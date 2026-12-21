@@ -219,7 +219,7 @@ var tierUntouchedTables = []string{
 	// Jobs reference a permanent keep_bindings row, already a touch
 	// source. Other keep metadata carries no title keys; an open dispatch
 	// names its job's title only to find it, and is removed when settled.
-	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_account_freezes", "keep_identities", "keep_jobs", "keep_dispatches",
+	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_account_freezes", "keep_identities", "keep_jobs", "keep_dispatches", "keep_candidates",
 	// Per-viewer Home generations hold no title references.
 	"state_watch_listing", "state_continue_hidden_revision", "state_playlists_revision", "watchlist_items_revision",
 	// Continue Watching projects episode keys from history and watch state,

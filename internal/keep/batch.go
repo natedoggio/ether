@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"weak"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -25,6 +26,9 @@ type Evidence struct {
 	Accounts   map[string]string
 	Pins       map[core.RatingKey]Pin
 	Payload    func(Hold, Binding) bool
+	// Reviewed reads each title's last candidate review time (ReviewedAt),
+	// never the list itself.
+	Reviewed bool
 }
 
 type Page struct {
@@ -47,6 +51,9 @@ type TitleRow struct {
 	State  State
 	Pin    Pin  // the title's pin, read with Evidence.Configured
 	PinMet bool // a strict pin names this binding's release
+	// ReviewedAt is the title's last candidate review, read with
+	// Evidence.Reviewed.
+	ReviewedAt time.Time
 }
 
 // ErrPending is a read whose index or backfill an upgrade is still building.
@@ -345,9 +352,15 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	if err != nil {
 		return nil, nil, err
 	}
+	var reviewed map[[2]int64]time.Time
+	if e.Reviewed {
+		if reviewed, err = s.reviewedAt(ctx, where, args...); err != nil {
+			return nil, nil, err
+		}
+	}
 	var out []TitleRow
 	for _, b := range bindings {
-		row := TitleRow{Binding: b, Hold: holds[b.HoldID], Routes: routes[b.HoldID]}
+		row := TitleRow{Binding: b, Hold: holds[b.HoldID], Routes: routes[b.HoldID], ReviewedAt: reviewed[[2]int64{b.KeepID, int64(b.TitleKey)}]}
 		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey], Losses: LossesWithin(b.RecentLosses, now)}
 		row.Hold.ReleaseID = b.ReleaseID
 		pin, pinned := strict[b.TitleKey]

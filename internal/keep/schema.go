@@ -261,4 +261,21 @@ CREATE INDEX keep_jobs_latest ON keep_jobs(keep_id,title_key,id DESC);
 `)
 	// Job.Found; an existing job has found nothing.
 	store.Register("keep", 21, `ALTER TABLE keep_jobs ADD COLUMN found INTEGER NOT NULL DEFAULT 0;`)
+	// A title's last candidate review (candidates.go): one row per binding,
+	// replaced by each review and removed with the binding. candidates holds
+	// the display rows, choices the tokens and the exact releases they name.
+	store.Register("keep", 22, `
+CREATE TABLE keep_candidates(
+ keep_id INTEGER NOT NULL,
+ title_key INTEGER NOT NULL,
+ keep_revision INTEGER NOT NULL,
+ binding_revision INTEGER NOT NULL,
+ profile TEXT NOT NULL,
+ checked_at INTEGER NOT NULL,
+ candidates TEXT NOT NULL,
+ choices TEXT NOT NULL DEFAULT '[]',
+ PRIMARY KEY(keep_id, title_key),
+ FOREIGN KEY(keep_id,title_key) REFERENCES keep_bindings(keep_id,title_key) ON DELETE CASCADE ON UPDATE CASCADE
+);
+`)
 }

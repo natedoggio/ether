@@ -110,6 +110,8 @@ query parameters; either gets HTTP 400 with code `invalid_request`.
 | `DELETE /ether/api/kept/{key}` | Removes the caller's own reason |
 | `POST /ether/api/kept/{key}/retry` | Runs a timed wait again now |
 | `POST /ether/api/kept/{key}/search` | Searches again |
+| `GET /ether/api/kept/{key}/candidates` | Returns the title's last candidate review |
+| `POST /ether/api/kept/{key}/candidates` | Runs a candidate review and returns it |
 
 The list accepts `limit` from 1 to 100 (default 50) and returns `next` when
 another page may follow; pass it back as `after`. With `attention=1` the
@@ -156,7 +158,8 @@ configured provider ID), `name` when the owner named the account, `service`,
 `origin` (`matched`, `added` or `served`), `status` and `seenAt`. A title
 whose job is active also gets `job` with `status`, `outcome`, `reason`,
 `tried`, `adds`, `coverage`, `selectionStop`, `waitingSince` and
-`updatedAt`, where known. Anyone else asking gets the plain response. These
+`updatedAt`, where known. A title that has had a candidate review gets
+`interactiveSearchAt`, the time of its last one. Anyone else asking gets the plain response. These
 come from what Keep stored; a read asks no provider and writes nothing. A
 time that is not known is left out.
 
@@ -174,6 +177,97 @@ still being confirmed. Retry needs a timed wait, which includes "no release
 found" and "adds off", and otherwise answers 409 with code `not_eligible`.
 Search also replaces a wait that only new evidence ends and starts again
 after a job has finished. Each new job has its own limit on adds.
+
+### Candidate reviews
+
+A candidate review shows the releases Keep's own search finds for a kept
+film or episode and why each one it would not take was ruled out. Only the
+owner and administrators with Sources manage can use the two routes. A
+Sources viewer is refused with HTTP 403 on both: `admins_forbidden` on
+`POST`, as on every Kept change, and `forbidden` on `GET`. Both take no body
+and no query.
+
+`POST` runs one review: one Keep torrent search for the title under its
+stored profile, using the same sources, share, pacing and rules as Keep's
+automatic search, and at the same time one listing read of each debrid
+account that has a library listing (at most 16). It reads no file details,
+checks no cache, adds nothing and changes no job. The search keeps its own
+30-second limit, and one 45-second limit covers the whole review: search,
+account reading and saving. A press can therefore take longer than other
+Kept requests. The stored list is a snapshot of what Keep currently
+considers available: the review trusts the search's own completeness, as
+Keep's automatic search does. A complete search replaces the list, even
+with an empty one; an incomplete search that found torrents from indexer
+sources is stored with `partial` true. An incomplete search that found no
+torrent from an indexer source (library rows do not count), including one
+withheld for missing title evidence, stores nothing: the earlier snapshot
+and its tokens stay, and the press answers 503 `search_failed`. A known
+limit: a source that returns nothing without searching (an anime-only
+indexer asked for a film, a source plugin the tunnel rule refuses, a
+Stremio source with no usable lookup id) counts as a complete answer,
+for the automatic search too, so a review whose only sources are such
+saves an empty list; so does a review with every torrent source disabled.
+Presses for the same title on the
+same server while a review runs share that review; presses on different
+servers of a cluster each run their own. Shutting the server down cancels
+a running review and starts no new one. `GET` returns the
+stored review and asks no indexer or account. Neither the list nor any
+read of keeps loads a stored review, apart from `GET` on this route.
+
+Each review replaces the last, including with an empty list, and is
+removed with the keep. A response has `state`: `none` (never reviewed),
+`ready`, `expired` (six hours after `searchedAt`, by the database clock)
+or `stale` (the keep's profile or settings, or the bound release, changed
+since). An expired or stale list is still returned, without tokens.
+`searchedAt`, `pickableUntil` and `profile` describe it. `pinned` is true
+while a strict pin chooses the release. `coverage` lists the kinds of
+Keep's own source refusals the search met, as on a job. `heldIncomplete`
+is true unless every active debrid account was read completely by a
+listing that can prove a release is not there; accounts without a listing
+(Premiumize, Debridge) and presence-only or rolling listings (TorBox,
+Torrin, Debrid-Link, Offcloud) leave it true. `nonTorrents` counts other protocols left out, which Keep cannot
+keep yet. `omitted` counts releases left off the list: at most 128
+eligible and 64 ruled-out releases are kept, within a size limit.
+
+`eligible` lists the releases Keep would take, best first, and `ruledOut`
+the rest, in the order the release console uses. Each has `rank`, `name`,
+`source`, `origin` when known, `size`, `publishedAt` when known,
+`quality` (`height`, `source`, `videoCodec`, `hdr10`, `dolbyVision`,
+`audioCodec`, `atmos`, `channels`, `edition`, `group`, `languages`) and
+`held`: `held` (finished on an account), `pending` (on an account, not
+finished, including waiting for a file selection), `none` (`heldIncomplete`
+is false and no account has it) or `unknown` (`heldIncomplete` is true
+and no account shows it, or the release has no info hash).
+`current` is true for the release the title is bound to. Names, sources
+and origins that could carry a link, a credential, a hash or control
+characters read `Release name hidden`; a hidden name also hides the
+`edition` and `group` read from it. On a `ready` list an eligible
+release with a known source has an opaque `token`. A ruled-out release has
+`reason`, one of `resolution_below`, `resolution_above`,
+`quality_excluded`, `size`, `cam_screener`, `hardcoded_subs`,
+`blocked_format`, `release_preference`, `blocked_term_group`,
+`audio_language`, `audio_unverified`, `language`, `fallback_only`,
+`below_minimum_score`, `title_mismatch`, `episode_mismatch`,
+`year_mismatch`, `air_date`, `runtime`, `posted_early`,
+`identity_uncertain`, `not_media`, `passworded`, `sample`, `marked_bad`,
+`title_blocked`, `no_info_hash` or `not_eligible` (any other reason). No
+response carries links, magnets, info hashes, release or item IDs,
+credentials or cache claims.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | A body, a query or a key that is not a rating key |
+| 400 | `kind_not_supported` | A show or season key |
+| 403 | `admins_forbidden` | `POST` by an administrator without Sources manage |
+| 403 | `forbidden` | `GET` by an administrator without Sources manage |
+| 404 | `not_found` | The title is not kept as a film or episode |
+| 409 | `pinned` | `POST` while a strict pin chooses the release |
+| 409 | `not_released` | `POST` for a title that is not out yet |
+| 409 | `changed` | The keep, its profile or the bound release changed during the review; nothing was stored |
+| 503 | `search_failed` | The search failed, or was incomplete and found no torrent from an indexer source, or the title could not be read from the catalogue; nothing was stored and the earlier list stays |
+| 503 | `keep_unavailable` | Keep is not available on this server, or the server is shutting down |
+| 503 | `keep_upgrading` | The upgrade that adds candidate reviews has not finished |
+| 500 | `keep_failed` | Any other failure |
 
 ## Manage viewers
 

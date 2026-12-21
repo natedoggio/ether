@@ -27,6 +27,7 @@ type keptFixture struct {
 	db                     *sql.DB
 	st                     *keep.Store
 	h                      http.Handler
+	svc                    *keep.Service
 	viewer, read, manage   string
 	film, waiting, episode core.RatingKey
 	// names overrides the catalogue stub per key; nil means not stored.
@@ -107,6 +108,7 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 		c.Debrid.Providers = []config.DebridProvider{{ID: "deb-1", Kind: config.DebridRealDebrid, Name: "Home", APIKey: "k1", Enabled: true},
 			{ID: "deb-2", Kind: config.DebridTorBox, APIKey: "k2", Enabled: true}}
 	})
+	f.svc = svc
 	f.h = admin.NewHandler(admin.Deps{Config: cfg, Kept: svc, Admins: roles, IdentityGrants: grants,
 		ResolveOwnerToken: func(_ context.Context, s string) (*core.User, error) {
 			return &core.User{ID: 44, IsOwner: s == "owner"}, nil

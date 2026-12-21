@@ -36,9 +36,12 @@ func (a *App) keptService() *keep.Service {
 	if a.keepRunner.Store == nil || a.catalog == nil || a.resolver == nil {
 		return nil
 	}
-	s := &keep.Service{Store: a.keepRunner.Store, Titles: a.catalog.TitleNames, ProfileFor: a.keepProfile}
+	s := &keep.Service{Store: a.keepRunner.Store, Titles: a.catalog.TitleNames, ProfileFor: a.keepProfile,
+		CatalogTitle: a.catalog.Get, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter}
 	if a.debrid != nil {
 		s.Configured = a.debrid.KeepCredentials
+		store := a.keepRunner.Store
+		s.Holdings = func(ctx context.Context) (map[string]bool, bool) { return a.debrid.KeepHeld(ctx, store.DatabaseTime) }
 	}
 	return s
 }

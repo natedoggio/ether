@@ -161,6 +161,13 @@ func keepLists(p Provider) bool {
 // reads details on the same lane with the same refusals; it writes nothing
 // Play reads either.
 func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Context) (time.Time, error)) []Observation {
+	return s.observeKeepAccounts(ctx, clock, false)
+}
+
+// observeKeepAccounts is ObserveKeepAccounts. With wholeBodies each
+// account's reading also tracks incomplete HTTP successes, as a scheduled
+// reading does, and is Partial when one was seen.
+func (s *Service) observeKeepAccounts(ctx context.Context, clock func(context.Context) (time.Time, error), wholeBodies bool) []Observation {
 	var out []Observation
 	listed := 0
 	for _, e := range s.active() {
@@ -176,7 +183,16 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 			return append(out, Observation{Coverage: CoverageFailed, Err: ErrListIncomplete})
 		}
 		listed++
-		out = append(out, s.observeKeepAccount(ctx, e, cfg, clock))
+		if !wholeBodies {
+			out = append(out, s.observeKeepAccount(ctx, e, cfg, clock))
+			continue
+		}
+		var partial atomic.Bool
+		read := s.observeKeepAccount(context.WithValue(ctx, keepPartialKey{}, &partial), e, cfg, clock)
+		if partial.Load() && read.Coverage == CoverageComplete {
+			read.Coverage = CoveragePartial
+		}
+		out = append(out, read)
 	}
 	return out
 }

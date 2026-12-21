@@ -230,6 +230,8 @@ type Store struct {
 	// gates (AsLeader).
 	leader string
 	epoch  int64
+	// reviews joins concurrent candidate reviews of a title.
+	reviews *reviews
 }
 
 // changeHook is shared by a store and its transaction views.
@@ -244,7 +246,7 @@ func NewStore(db *sql.DB, now func() time.Time) *Store {
 	if now == nil {
 		now = time.Now
 	}
-	return &Store{pool: db, db: db, now: now, changes: &changeHook{}}
+	return &Store{pool: db, db: db, now: now, changes: &changeHook{}, reviews: &reviews{}}
 }
 
 // A change is a committed write that creates, replaces, invalidates or

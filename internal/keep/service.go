@@ -41,6 +41,16 @@ type Service struct {
 	Configured func() map[string]string
 	// Titles names catalogued titles from the local mirror; optional.
 	Titles func(context.Context, []core.RatingKey) ([]core.Title, error)
+	// CatalogTitle, Review and Holdings serve a candidate review (candidates.go):
+	// the catalogued title, Keep's own search with what it ruled out, and
+	// one reading of the accounts. Without CatalogTitle or Review a review fails.
+	CatalogTitle func(context.Context, core.RatingKey) (*core.Title, error)
+	Review       func(context.Context, *core.Title, string) (core.KeepReview, error)
+	Holdings     Holdings
+	// Work admits a review to the server's lifetime work: shutdown cancels
+	// it and waits for it, and admits none after it begins. Nil runs a
+	// review detached (tests).
+	Work func(context.Context) (context.Context, func(), bool)
 }
 
 // Keep records the wish and, for a film or episode, its first job atomically.
