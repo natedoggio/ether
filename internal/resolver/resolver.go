@@ -31,6 +31,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/flight"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
@@ -146,6 +147,15 @@ type Options struct {
 	// have changed (zero: every title): after this node's pin writes and
 	// before a reload of pins another node changed. It must not block.
 	PinChanged func(core.RatingKey)
+	// KeptCopy reads the kept copy of a title the Kept page calls Ready
+	// (keep.Mirror.Lookup in the Auto slot); nil: kept titles play the
+	// ordinary way.
+	KeptCopy func(core.RatingKey) (keep.Held, bool)
+	// KeptCredentials is the live debrid provider to credential map the
+	// kept copy's routes are checked against.
+	KeptCredentials func() map[string]string
+	// FetchHeld opens a recorded debrid item, never acquiring.
+	FetchHeld func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
 	// SeriesNamesake reports a same-name show with a different premiere year.
 	SeriesNamesake func(ctx context.Context, show core.RatingKey, title string, year int) (bool, error)
 	// SeriesYearConflict reports whether the catalogue holds a different
@@ -465,6 +475,10 @@ type Service struct {
 	pinVisibilityChanged func()
 	pinsChanged          func()
 	pinChanged           func(core.RatingKey)
+	keptCopy             func(core.RatingKey) (keep.Held, bool)
+	keptCredentials      func() map[string]string
+	fetchHeld            func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
+	kept                 keptStats
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
 
@@ -501,6 +515,7 @@ type Service struct {
 	quality              config.Quality
 	catalogLang          string // catalogue metadata language ("en-US"): the server's language
 	debridCachedOnly     bool
+	debridOrder          map[string]int // provider id to its place in the debrid config
 	slowPlaybackPaths    playbackSourcePaths
 	directSourceAccounts bool
 	pinUpkeep            bool // config.Availability.PinUpkeep (pin_upkeep.go)
@@ -651,6 +666,10 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		pinVisibilityChanged: opts.PinVisibilityChanged,
 		pinsChanged:          opts.PinsChanged,
 		pinChanged:           opts.PinChanged,
+		keptCopy:             opts.KeptCopy,
+		keptCredentials:      opts.KeptCredentials,
+		fetchHeld:            opts.FetchHeld,
+		kept:                 keptStats{openFailed: newKeptOpenCounters()},
 	}
 	s.SetProbedMedia(opts.ProbedMedia)
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
@@ -798,6 +817,10 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	s.quality = cfg.Quality
 	s.catalogLang = cfg.Catalog.Language
 	s.debridCachedOnly = cfg.Debrid.CachedOnly
+	s.debridOrder = make(map[string]int, len(cfg.Debrid.Providers))
+	for i, p := range cfg.Debrid.Providers {
+		s.debridOrder[p.ID] = i
+	}
 	s.slowPlaybackPaths = configuredPlaybackPaths(cfg)
 	s.directSourceAccounts = slices.ContainsFunc(cfg.Debrid.Providers, func(p config.DebridProvider) bool { return p.Enabled }) ||
 		slices.ContainsFunc(cfg.Usenet.Providers, func(p config.UsenetProvider) bool { return p.Enabled })
@@ -1878,8 +1901,9 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		exclude[failedPreference] = true
 		skipIDs[failedPreference] = true
 	}
-	if core.IsAutoVersionSelector(req.Prefer) && !req.PreferredOnly && pin == nil &&
-		s.viewerTitleChoiceForResolve(ctx, req, skipIDs) == nil && s.viewerShowChoiceForResolve(req) == nil {
+	if autoFastStart(ctx, req, &trace, savedChoices{pin: pin != nil,
+		title: func() bool { return s.viewerTitleChoiceForResolve(ctx, req, skipIDs) != nil },
+		show:  func() bool { return s.viewerShowChoiceForResolve(req) != nil }}) && knownCopyOnly(ctx, req, profile) {
 		search := s.cachedSearchRequest(t)
 		readLocalFiles := func(ctx context.Context) []core.Release {
 			if !s.mayHaveLocalFileFor(ctx, search) {
@@ -2042,6 +2066,18 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			}
 		}()
 	}
+	kept, keptFailed := s.resolveKept(ctx, req, sreq, profile, keptRequest{warming: warming, excluded: hasExclude, forgotten: forgotten,
+		routed: route != nil, playing: prepared != nil || len(playPick.nzb) > 0, local: len(localFiles) > 0 || waitForLocal,
+		showFits: s.showChoiceFits(ctx, showVC), saved: savedChoices{pin: pin != nil, title: func() bool { return titleVC != nil }}}, &trace)
+	if kept != nil {
+		if req.Prefer != "" {
+			selector, slotRelease = req.Prefer, kept.Release.ID
+		}
+		return kept, nil
+	}
+	if keptFailed != nil {
+		ctx = withKeptExcluded(ctx, *keptFailed)
+	}
 	hdrAuto := req.Client.Protocol == "vela" && deviceHDRSourcePreference(req.Client, profile) && core.IsAutoVersionSelector(req.Prefer)
 	finishLibrary := core.SourceSelectionStage(ctx, "library_sources")
 	library, hit, retry, libErr := s.libraryCandidates(ctx, req, sreq, profile, fp, &trace, forgotten || hdrAuto || prepared != nil || preferLocal && (playbackSearch(ctx) || len(localFiles) > 0))
@@ -2092,7 +2128,8 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		}
 	}
 
-	if !profileChanged && !retry && !forgotten && pin == nil && showVC == nil && titleVC == nil && (!hasExclude || prepared != nil) && !early.disabled && !waitForLocal {
+	if !profileChanged && !retry && !forgotten && (!hasExclude || prepared != nil) && !early.disabled && !waitForLocal &&
+		autoFastStart(ctx, req, &trace, savedChoices{pin: pin != nil, title: func() bool { return titleVC != nil }, show: func() bool { return showVC != nil }}) {
 		if res := s.resolveReadyAuto(ctx, req, sreq, profile, prepared, library, discovered, &trace); res != nil {
 			if req.Prefer != "" {
 				selector, slotRelease = req.Prefer, res.Release.ID
@@ -4684,7 +4721,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			reason = ReasonBelowProfileMinResolution
 		} else if effectiveThreeD == core.ThreeDRequire && !isStereo && !menu && !explicitVersion {
 			reason = "profile requires 3D"
-		} else if env.exclusions.MatchesContent(rel) || core.PlaybackAudioSearch(ctx).KnownWrong(rel) {
+		} else if env.exclusions.MatchesContent(rel) || keptExcluded(ctx, rel) || core.PlaybackAudioSearch(ctx).KnownWrong(rel) {
 			reason = "excluded (already tried)"
 		} else if rcfg.HardSubtitles == "exclude" && hardSubbed {
 			reason = "blocked hardcoded subtitles"

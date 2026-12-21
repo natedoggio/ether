@@ -1204,6 +1204,10 @@ func (f *remoteFile) adopt(p Payload) {
 		f.pl.URL, f.pl.Expires, f.pl.RefreshAt, f.pl.noCache = p.URL, p.Expires, p.RefreshAt, p.noCache
 		f.pl.ProviderLinkProof = p.ProviderLinkProof
 		f.pl.Provider, f.pl.Kind, f.pl.TorrentID, f.pl.FileID, f.pl.Link, f.pl.Zip = p.Provider, p.Kind, p.TorrentID, p.FileID, p.Link, p.Zip
+		// How the link renews belongs to the same identity: a recorded
+		// item's link stays on that item and account, any other may be
+		// acquired again.
+		f.pl.Held, f.pl.HeldAccount = p.Held, p.HeldAccount
 		f.pl.Redirectable, f.pl.PlainAddonStream = p.Redirectable, p.PlainAddonStream
 		f.pl.MediaLink, f.pl.PluginStream, f.pl.StreamProvider = p.MediaLink, p.PluginStream, p.StreamProvider
 		f.pl.Headers, f.pl.Origin, f.pl.DisplayOrigin = p.Headers, p.Origin, p.DisplayOrigin

@@ -98,7 +98,11 @@ func (a *App) keepStatus(context.Context) any {
 	if a.keepMirror == nil {
 		return nil
 	}
-	return map[string]any{"ready": a.keepMirror.Status()}
+	out := map[string]any{"ready": a.keepMirror.Status()}
+	if a.resolver != nil {
+		out["play"] = a.resolver.KeptPlayStatus()
+	}
+	return out
 }
 
 // keptService serves the Kept API on the runner's own store, so its writes

@@ -578,7 +578,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			return v
 		}
 		if !pinned {
-			if ex, _ := ctx.Value(releaseExclusionsKey{}).(core.ReleaseExclusions); ex.MatchesContent(rel) {
+			if ex, _ := ctx.Value(releaseExclusionsKey{}).(core.ReleaseExclusions); ex.MatchesContent(rel) || keptExcluded(ctx, rel) {
 				v.err = core.ErrSourceUnavailable
 				return v
 			}

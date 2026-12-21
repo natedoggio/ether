@@ -103,6 +103,13 @@ type Payload struct {
 	// Zip is set when the provider holds the torrent only as a server-side ZIP
 	// and Path/Size name a member inside that archive.
 	Zip *ZipMember `json:"zip,omitempty"`
+	// Held marks a payload opened from a recorded account item (OpenHeld).
+	// Its link is renewed on that provider and item only: never another
+	// account, a stored payload or an add.
+	Held bool `json:"held,omitempty"`
+	// HeldAccount is the account a held payload was opened on (the
+	// entry's account fingerprint): a relink is refused on any other.
+	HeldAccount string `json:"heldAccount,omitempty"`
 }
 
 // IsPayload reports whether b is an encoded debrid Payload.

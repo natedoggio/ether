@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -13,7 +12,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
-	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -26,10 +24,6 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 	if r.Target != nil {
 		target = *r.Target
 	}
-	if t.Type == core.TypeEpisode && target.Episode == 0 {
-		target.Season, target.Episode = t.Season, t.Episode
-		target.AbsoluteEpisode = t.AbsoluteEpisode
-	}
 	seen := map[string]bool{}
 	for _, f := range files {
 		if f.Path == "" || strings.Contains(f.Path, "://") || seen[f.Path] {
@@ -41,35 +35,10 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 			selection.Paths = append(selection.Paths, f.Path)
 		}
 	}
-	chosen, err := debrid.ChooseKeepFile(list, &target)
-	if err != nil || chosen.Size <= 0 || !selection.Covers(chosen.Path) {
+	// Keep's one file rule, the one a kept Play checks the binding by.
+	chosen, err := debrid.KeepChoose(list, target, r, t)
+	if err != nil || !selection.Covers(chosen.Path) {
 		return chosen, selection, false
-	}
-	// A ranked target identifies the requested season, not the season
-	// of an unqualified E02 inside a multi-season pack.
-	if t.Type == core.TypeEpisode && t.Season > 0 {
-		normalized := strings.ReplaceAll(chosen.Path, "\\", "/")
-		info := releaseparse.Parse(path.Base(normalized))
-		if len(info.Episodes) > 0 && len(info.Seasons) == 0 {
-			seasons := releaseparse.FolderSeasons(normalized)
-			if len(seasons) == 0 {
-				seasons = r.Info.Seasons
-			}
-			if len(seasons) == 0 {
-				seasons = releaseparse.Parse(r.Name).Seasons
-			}
-			if len(seasons) != 1 || seasons[0] != target.Season {
-				return chosen, selection, false
-			}
-		}
-	}
-	// A second independently resolvable copy is ambiguous. Keep all the
-	// other files together so the chooser retains pack context.
-	if t.Type == core.TypeEpisode && target.ExactFile == "" && target.FileIndex == nil && target.FileSelector == nil {
-		rest := slices.DeleteFunc(list, func(f debrid.File) bool { return f.Path == chosen.Path })
-		if _, err := debrid.ChooseKeepFile(rest, &target); err == nil {
-			return chosen, selection, false
-		}
 	}
 	return chosen, selection, true
 }

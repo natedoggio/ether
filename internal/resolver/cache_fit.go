@@ -41,12 +41,6 @@ type cachedCopyEvidence struct {
 }
 
 func (s *Service) resolveCachedCopyFit(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, readLocalFiles func(context.Context) []core.Release, trace *Trace) *core.Resolution {
-	if !playbackSearch(ctx) || trace.Speculative || core.IsPlaybackProbe(ctx) || core.KeepWork(ctx) ||
-		!core.IsAutoVersionSelector(req.Prefer) || req.PreferredOnly || req.PreferVideoCodec != "" ||
-		req.Client.Download || req.Client.OriginalDownload || req.Client.BroadcastBitrateKbps > 0 ||
-		core.DiscNavigation(ctx) || channelAvailabilityCheck(ctx) || usesPluginRanking(profile) {
-		return nil
-	}
 	if req.Title.Type != core.TypeMovie && req.Title.Type != core.TypeEpisode {
 		return nil
 	}
@@ -185,7 +179,8 @@ func (s *Service) resolveCachedCopyFit(ctx context.Context, req core.ResolveRequ
 			return ct.CacheBlock == "" && !ct.Attempted
 		})...)
 	}()
-	if allowed != nil && !allowed(attempt, req.User, req.Title) {
+	req, denied, viewerErr := s.knownCopyViewerWith(attempt, req, allowed, viewer)
+	if denied {
 		for _, id := range ids {
 			if entry, ok := ready[id]; ok {
 				ct := pinCandidateTrace(entry.release)
@@ -195,12 +190,8 @@ func (s *Service) resolveCachedCopyFit(ctx context.Context, req core.ResolveRequ
 		}
 		return nil
 	}
-	if viewer != nil {
-		user, err := viewer(attempt, req)
-		if err != nil {
-			return nil
-		}
-		req.User = user
+	if viewerErr != nil {
+		return nil
 	}
 	core.NotePrivate(ctx, releases)
 	fitted, _, err := s.rankCandidatesWith(attempt, req, search, profile, releases, trace, "", rankEnv{cacheFit: true})

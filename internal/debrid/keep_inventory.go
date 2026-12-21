@@ -7,11 +7,13 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 // KeepInventory is positive evidence only. Even an incomplete list can
@@ -455,4 +457,60 @@ func keepPath(p string) string {
 // check Keep cannot take the final unnumbered single-video fallback.
 func ChooseKeepFile(files []File, target *core.ReleaseTarget) (File, error) {
 	return chooseFile(files, target, false)
+}
+
+// errKeepNotChosen: Keep's chooser does not take the file for the title.
+var errKeepNotChosen = errors.New("debrid: Keep's chooser does not take the file for this title")
+
+// KeepChoose is Keep's file choice on an item's complete file list: the
+// one rule Keep binds a file with and a kept Play checks the binding by.
+// ChooseKeepFile's numbering rules (no unnumbered single-video fallback)
+// under target, filled from an episode title when it names no episode;
+// the chosen file has a size; for an episode, an unqualified episode
+// number in a multi-season pack counts only in the requested season, and,
+// without an explicit file, no second copy may be chosen as well. rel is
+// the release, for the season of an unqualified number; t may be nil.
+func KeepChoose(files []File, target core.ReleaseTarget, rel core.Release, t *core.Title) (File, error) {
+	episode := t != nil && t.Type == core.TypeEpisode
+	if episode && target.Episode == 0 {
+		target.Season, target.Episode = t.Season, t.Episode
+		target.AbsoluteEpisode = t.AbsoluteEpisode
+	}
+	chosen, err := ChooseKeepFile(files, &target)
+	if err != nil {
+		return chosen, err
+	}
+	if chosen.Size <= 0 {
+		return chosen, errKeepNotChosen
+	}
+	if !episode {
+		return chosen, nil
+	}
+	// A ranked target identifies the requested season, not the season
+	// of an unqualified E02 inside a multi-season pack.
+	if t.Season > 0 {
+		normalized := strings.ReplaceAll(chosen.Path, "\\", "/")
+		info := releaseparse.Parse(path.Base(normalized))
+		if len(info.Episodes) > 0 && len(info.Seasons) == 0 {
+			seasons := releaseparse.FolderSeasons(normalized)
+			if len(seasons) == 0 {
+				seasons = rel.Info.Seasons
+			}
+			if len(seasons) == 0 {
+				seasons = releaseparse.Parse(rel.Name).Seasons
+			}
+			if len(seasons) != 1 || seasons[0] != target.Season {
+				return chosen, errKeepNotChosen
+			}
+		}
+	}
+	// A second independently resolvable copy is ambiguous. Keep all the
+	// other files together so the chooser retains pack context.
+	if target.ExactFile == "" && target.FileIndex == nil && target.FileSelector == nil {
+		rest := slices.DeleteFunc(slices.Clone(files), func(f File) bool { return f.Path == chosen.Path })
+		if _, err := ChooseKeepFile(rest, &target); err == nil {
+			return chosen, errKeepNotChosen
+		}
+	}
+	return chosen, nil
 }

@@ -643,9 +643,10 @@ func TestOpenHeldContract(t *testing.T) {
 		{scenario: "duplicate path"},
 		{scenario: "case twin"},
 		{scenario: "release targets another file", item: func(it *HeldItem) { it.Path = "Show/Show.S01E02.mkv" }},
-		// The recorded path, size and unique id name one file; the release
-		// does not contradict it, so the selector's own doubt does not matter.
-		{scenario: "ambiguous pack", ok: true, rel: func(r *core.Release) { r.Target.ExactFile = "Show.S01E01.mkv" }},
+		// The recorded path, size and unique id name one file, but Keep's
+		// chooser finds the file twice on the complete list: Keep would not
+		// bind it, so it is not opened.
+		{scenario: "ambiguous pack", reason: errHeldNotChosen, rel: func(r *core.Release) { r.Target.ExactFile = "Show.S01E01.mkv" }},
 		// Episode identity alone, no exact file.
 		{scenario: "episode target", ok: true, rel: func(r *core.Release) { r.Target.ExactFile = "" }},
 		{scenario: "release targets another episode", rel: func(r *core.Release) { r.Target = &core.ReleaseTarget{Season: 1, Episode: 2} }},
@@ -1141,7 +1142,14 @@ func TestOpenHeldPayloadParity(t *testing.T) {
 				if err != nil {
 					t.Fatalf("acquireOn: %v", err)
 				}
-				if got, want := string(held), string(ordinary.Encode()); got != want {
+				// The held marker is the one field ordinary acquisition does
+				// not set: compare everything else.
+				hp, err := DecodePayload(held)
+				if err != nil || !hp.Held {
+					t.Fatalf("held payload not marked: %v", err)
+				}
+				hp.Held, hp.HeldAccount = false, ""
+				if got, want := string(hp.Encode()), string(ordinary.Encode()); got != want {
 					t.Errorf("payloads differ:\n held     %s\n ordinary %s", got, want)
 				}
 				if p, _ := DecodePayload(held); p.Private != private || p.Magnet != magnet {

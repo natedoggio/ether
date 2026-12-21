@@ -28,6 +28,9 @@ type HeldItem struct {
 	InfoHash     string
 	Path         string
 	Size         int64
+	// Title is the title the item is opened for: Keep's chooser checks the
+	// recorded file against it (KeepChoose). Nil checks without a title.
+	Title *core.Title
 }
 
 // ErrHeldUnavailable means the recorded item cannot be opened as recorded:
@@ -45,6 +48,44 @@ func heldUnavailable(reason string, err error) error {
 		return fmt.Errorf("%w: %s", ErrHeldUnavailable, reason)
 	}
 	return fmt.Errorf("%w: %s: %w", ErrHeldUnavailable, reason, err)
+}
+
+// HeldOpenReasons names every outcome HeldOpenReason reports.
+var HeldOpenReasons = []string{"time", "unsupported", "file-missing", "gone", "other-item", "not-ready", "not-selected",
+	"ambiguous", "not-chosen", "wrong-file", "auth", "refused", "link", "unavailable"}
+
+// HeldOpenReason names, from HeldOpenReasons, why an open of a recorded
+// item failed. Anything not named otherwise is "unavailable".
+func HeldOpenReason(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "time"
+	case errors.Is(err, ErrUnsupported):
+		return "unsupported"
+	case errors.Is(err, errFileMissing):
+		return "file-missing"
+	case errors.Is(err, ErrGone):
+		return "gone"
+	case errors.Is(err, errHeldOtherItem):
+		return "other-item"
+	case errors.Is(err, errHeldNotReady):
+		return "not-ready"
+	case errors.Is(err, errHeldNotSelected):
+		return "not-selected"
+	case errors.Is(err, errHeldAmbiguous):
+		return "ambiguous"
+	case errors.Is(err, errHeldNotChosen):
+		return "not-chosen"
+	case errors.Is(err, core.ErrWrongContent):
+		return "wrong-file"
+	case errors.Is(err, ErrAuth):
+		return "auth"
+	case errors.Is(err, ErrBlocked):
+		return "refused"
+	case errors.Is(err, errHeldLinkSize), errors.Is(err, errHeldLinkStale):
+		return "link"
+	}
+	return "unavailable"
 }
 
 // FetchHeld returns the playback payload of rel from the recorded item
@@ -145,8 +186,11 @@ func (s *Service) OpenHeld(ctx context.Context, rel core.Release, item HeldItem)
 	defer cancel()
 	octx = context.WithValue(octx, diagnosticKey{}, providerDiagnostic{s.log, displayName(cfg), rel.Name, hash})
 	octx = withTrackerRedaction(octx, magnet)
-	f, dl, err := openHeldItem(octx, e.p, id, hash, path, item.Size, func(f File) error {
-		return g.check(ctx, octx, &f, nil)
+	f, dl, err := openHeldItem(octx, e.p, id, hash, path, item.Size, func(files []File, at int) error {
+		if err := heldChosen(files, at, rel, item.Title); err != nil {
+			return err
+		}
+		return g.check(ctx, octx, &files[at], nil)
 	})
 	if err != nil {
 		scrubProviderError(octx, &err, cfg.APIKey)
@@ -161,8 +205,15 @@ func (s *Service) OpenHeld(ctx context.Context, rel core.Release, item HeldItem)
 	if dl.Size > 0 && dl.Size != f.Size {
 		return nil, heldUnavailable("the item", errHeldLinkSize)
 	}
-	p := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, InfoHash: hash, Magnet: magnet, Private: rel.Private, Target: rel.Target, Release: rel.Name}
-	p.Provider, p.Kind = cfg.ID, cfg.Kind
+	// The payload names the recorded file outright, and the account the
+	// item was opened on: a relink is refused on any other.
+	target := core.ReleaseTarget{}
+	if rel.Target != nil {
+		target = *rel.Target
+	}
+	target.ExactFile = path
+	p := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, InfoHash: hash, Magnet: magnet, Private: rel.Private, Target: &target, Release: rel.Name, Held: true}
+	p.Provider, p.Kind, p.HeldAccount = cfg.ID, cfg.Kind, e.accountFP()
 	p.TorrentID, p.FileID, p.Path, p.Size, p.Link, p.Zip = id, f.ID, f.Path, f.Size, f.Link, f.Zip
 	p.URL, p.Expires, p.RefreshAt, p.noCache, p.Redirectable = dl.URL, dl.Expires, dl.refreshAt, dl.noCache, dl.redirectable
 	s.attestProviderLink(e.p, &p)
@@ -183,6 +234,26 @@ func (s *Service) OpenHeld(ctx context.Context, rel core.Release, item HeldItem)
 // title identity), then the fields that name a file outright.
 func heldFileFits(filePath string, target *core.ReleaseTarget) bool {
 	return fileIdentityMatches(File{Path: filePath}, target) && chosenFileMatchesTarget(filePath, target) && heldTargetFile(filePath, target)
+}
+
+// heldChosen is Keep's chooser on the item's complete file list: the
+// recorded file at files[at] must be the file Keep binds for the title.
+// A file picked by hand that the chooser would not take under the title's
+// own target is refused here too.
+func heldChosen(files []File, at int, rel core.Release, t *core.Title) error {
+	list := make([]File, len(files))
+	for i, f := range files {
+		list[i] = File{Path: keepPath(f.Path), Size: f.Size}
+	}
+	target := core.ReleaseTarget{}
+	if rel.Target != nil {
+		target = *rel.Target
+	}
+	chosen, err := KeepChoose(list, target, rel, t)
+	if err != nil || chosen.Path != list[at].Path {
+		return heldUnavailable("Keep's chooser takes another file", errHeldNotChosen)
+	}
+	return nil
 }
 
 // heldTargetFile reports that target does not name another file than the
@@ -382,6 +453,7 @@ var (
 	errHeldNotReady    = errors.New("debrid: the item is not finished")
 	errHeldNotSelected = errors.New("debrid: the file is not selected on the item")
 	errHeldAmbiguous   = errors.New("debrid: the item holds the file ambiguously")
+	errHeldNotChosen   = errors.New("debrid: Keep's chooser does not take the recorded file")
 	errHeldLinkSize    = errors.New("debrid: the link reports another size")
 	errHeldLinkStale   = errors.New("debrid: the link is expired or due for refresh")
 )
@@ -416,13 +488,13 @@ func heldFile(files []File, path string, size int64) (int, error) {
 // openHeldItem is the one read of item id and the link of its file, per
 // kind, through readers that forget and remember nothing. check sees the
 // matched file before any link request.
-func openHeldItem(ctx context.Context, p Provider, id, hash, path string, size int64, check func(File) error) (File, DirectLink, error) {
+func openHeldItem(ctx context.Context, p Provider, id, hash, path string, size int64, check func([]File, int) error) (File, DirectLink, error) {
 	pick := func(files []File) (int, error) {
 		at, err := heldFile(files, path, size)
 		if err != nil {
 			return -1, err
 		}
-		if err := check(files[at]); err != nil {
+		if err := check(files, at); err != nil {
 			return -1, err
 		}
 		return at, nil
@@ -701,4 +773,11 @@ func (p *allDebrid) heldFiles(ctx context.Context, id, expectedHash string) ([]F
 		return nil, ErrListIncomplete
 	}
 	return out, nil
+}
+
+// heldRelinkAllowed is the one rule every relink of a held payload passes:
+// the entry is still the account and kind the item was opened on. A
+// provider id reused for another account or service relinks nothing.
+func heldRelinkAllowed(e *entry, p Payload) bool {
+	return !p.Held || p.HeldAccount != "" && e.config().Kind == p.Kind && e.accountFP() == p.HeldAccount
 }

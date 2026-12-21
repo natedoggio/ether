@@ -19,11 +19,6 @@ import (
 // A probe proves compatibility, but only cached or verified sources get an
 // admission attempt here. A failed attempt falls through to live discovery.
 func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, prepared *core.Resolution, library, feed []core.Release, trace *Trace) *core.Resolution {
-	if !playbackSearch(ctx) || trace.Speculative || !core.IsAutoVersionSelector(req.Prefer) || req.PreferredOnly ||
-		req.Client.Download || req.Client.BroadcastBitrateKbps > 0 || core.DiscNavigation(ctx) ||
-		channelAvailabilityCheck(ctx) {
-		return nil
-	}
 	hasPrepared := prepared != nil && len(prepared.NZB) > 0
 	if hasPrepared && prepared.ProfileIdentity != "" && prepared.ProfileIdentity != profile.SelectionIdentity() {
 		return nil
@@ -142,17 +137,6 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		if !hasSearch && c.autoVideo > autoVideoCopy {
 			continue
 		}
-		if c.fallback || c.belowScore || c.identityWeak || c.identityConflict || c.audioUnverified ||
-			!c.langOK || c.policy.Fallback > 0 || c.rel.OpensOnDemand() {
-			continue
-		}
-		if s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) || s.rejectedFor(req.Title.Key, c.rel) ||
-			s.recentlyFailedForTitle(req.Title.Key, c.rel) || (!isPrepared && s.recentlyUncachedTorrent(c.rel)) {
-			continue
-		}
-		if c.audioEvidence < core.AudioUnknown || core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && c.audioEvidence != core.AudioConfirmed {
-			continue
-		}
 		if !isPrepared && prepared != nil && (c.rel.Info.Edition != baseline.rel.Info.Edition ||
 			c.trackPreference < baseline.trackPreference && !cachedUsenetPrecedes(c, baseline)) {
 			continue
@@ -160,28 +144,8 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		if !isPrepared && !c.verified && c.cacheTier == 0 && !s.candidateKnownCached(c) && vault.KeyOf(c.rel) == "" {
 			continue
 		}
-		probe, ok := c.media, c.videoProbed
-		if !ok && preferReadyCopy && c.knownVideoCopy() {
-			// A known-cached release can be tried before discovery using
-			// its existing compatibility estimate. Open still probes the
-			// actual media before choosing delivery.
-			probe = estimateVariantInfo(req.Title, sizedForEpisode(c.rel), nil)
-		}
-		video := probe.Video()
-		if video == nil || video.Codec == "" ||
-			profile.MinHeight > 0 && max(video.Height, core.ResolutionTier(video.Width, video.Height)) < profile.MinHeight {
-			continue
-		}
-		if selection.Decide != nil {
-			d := selection.Decide(probe, &core.Resolution{Release: c.rel, Title: req.Title.Key})
-			// An estimate can earn a ready attempt by confirming a copy.
-			// Measured media can also start with an allowed encode.
-			if d.Kind == "" || (videoOff || !ok) && d.EncodesVideo(probe) ||
-				d.Kind == core.DecisionDirectPlay && !selection.Options.DirectPlay ||
-				d.VideoCopy && d.Kind != core.DecisionDirectPlay && !selection.Options.DirectStream {
-				continue
-			}
-		} else if videoOff && c.videoPenalty != 0 {
+		if !s.readyAdmits(ctx, req, profile, c, readyAdmission{selection: selection, videoOff: videoOff,
+			skipUncached: isPrepared, estimate: preferReadyCopy && c.knownVideoCopy()}) {
 			continue
 		}
 		ready = append(ready, i)
@@ -226,6 +190,61 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		return res
 	}
 	return nil
+}
+
+// readyAdmission is what a known source is judged with before it may start
+// without waiting for live discovery.
+type readyAdmission struct {
+	selection core.SourceDecision // the request's device decision, if any
+	videoOff  bool                // video conversion is off for this client
+	// skipUncached skips the recent cache-miss mark: the source's payload
+	// is already in hand.
+	skipUncached bool
+	// estimate lets an unprobed source be judged on its parsed-info
+	// estimate; open still probes the actual media before delivery.
+	estimate bool
+}
+
+// readyAdmits applies the conditions a known source must meet to start
+// before live discovery: its ranking flags, failure and rejection marks,
+// audio evidence, the profile's minimum height and the device decision.
+func (s *Service) readyAdmits(ctx context.Context, req core.ResolveRequest, profile core.QualityProfile, c candidate, a readyAdmission) bool {
+	if c.fallback || c.belowScore || c.identityWeak || c.identityConflict || c.audioUnverified ||
+		!c.langOK || c.policy.Fallback > 0 || c.rel.OpensOnDemand() {
+		return false
+	}
+	if s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) || s.rejectedFor(req.Title.Key, c.rel) ||
+		s.recentlyFailedForTitle(req.Title.Key, c.rel) || (!a.skipUncached && s.recentlyUncachedTorrent(c.rel)) {
+		return false
+	}
+	if c.audioEvidence < core.AudioUnknown || core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && c.audioEvidence != core.AudioConfirmed {
+		return false
+	}
+	probe, ok := c.media, c.videoProbed
+	if !ok && a.estimate {
+		// A known-cached release can be tried before discovery using
+		// its existing compatibility estimate. Open still probes the
+		// actual media before choosing delivery.
+		probe = estimateVariantInfo(req.Title, sizedForEpisode(c.rel), nil)
+	}
+	video := probe.Video()
+	if video == nil || video.Codec == "" ||
+		profile.MinHeight > 0 && max(video.Height, core.ResolutionTier(video.Width, video.Height)) < profile.MinHeight {
+		return false
+	}
+	if a.selection.Decide != nil {
+		d := a.selection.Decide(probe, &core.Resolution{Release: c.rel, Title: req.Title.Key})
+		// An estimate can earn a ready attempt by confirming a copy.
+		// Measured media can also start with an allowed encode.
+		if d.Kind == "" || (a.videoOff || !ok) && d.EncodesVideo(probe) ||
+			d.Kind == core.DecisionDirectPlay && !a.selection.Options.DirectPlay ||
+			d.VideoCopy && d.Kind != core.DecisionDirectPlay && !a.selection.Options.DirectStream {
+			return false
+		}
+	} else if a.videoOff && c.videoPenalty != 0 {
+		return false
+	}
+	return true
 }
 
 // A prepared pass can bridge requests independently of the verification
