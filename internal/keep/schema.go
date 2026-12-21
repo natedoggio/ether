@@ -207,4 +207,10 @@ CREATE INDEX keep_dispatches_keep ON keep_dispatches(keep_id,id);
 CREATE INDEX keep_routes_by_item ON keep_routes(item_id,hold_id) WHERE item_id<>'';
 `)
 	store.Register("keep", 6, `ALTER TABLE keep_routes ADD COLUMN claim_id TEXT;`)
+	store.Register("keep", 7, `ALTER TABLE keep_jobs ADD COLUMN adopting_hash TEXT NOT NULL DEFAULT '';`)
+	// Exclude empty hashes so this index cannot compete with the lease
+	// and owner indexes for recovery of running jobs.
+	store.Register("keep", 8, `
+CREATE INDEX keep_jobs_adopting ON keep_jobs(adopting_hash) WHERE status='running' AND adopting_hash<>'';
+`)
 }

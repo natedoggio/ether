@@ -679,10 +679,14 @@ func TestDispatchPlans(t *testing.T) {
 	unknown := ref
 	unknown.Configured = nil
 	unknownQuery, unknownArgs := itemProtectedSQL(unknown)
+	noHash := ref
+	noHash.InfoHash = ""
+	noHashQuery, noHashArgs := itemProtectedSQL(noHash)
 	protectedIndexes := "keep_dispatches_item&keep_dispatches_queue&keep_routes_by_item&keep_bindings_hold"
 	plans := []planRow{
 		{"item protected", protectedIndexes, refQuery, refArgs},
 		{"item protected, configuration unknown", protectedIndexes, unknownQuery, unknownArgs},
+		{"item protected, no hash", protectedIndexes + "&keep_jobs_adopting", noHashQuery, noHashArgs},
 		{"reserved sends", "keep_dispatches_job", reservedSQL, []any{j.ID}},
 		{"due, first", "keep_dispatches_read", dispatchDueFirst + limit(64), nil},
 		{"title's open adds", "keep_dispatches_keep", titleDispatchesSQL, []any{j.KeepID, j.TitleKey}},
@@ -714,6 +718,10 @@ func TestDispatchPlans(t *testing.T) {
 				// The first page walks the deadline index from its start,
 				// in order; the page size stops the walk.
 				walk := q.name == "due, first" && strings.Contains(plan, m+" USING INDEX keep_dispatches_read")
+				// Without a hash, EXISTS stops at the first entry in the partial index.
+				if q.name == "item protected, no hash" && m == "SCAN keep_jobs" && strings.Contains(plan, m+" USING COVERING INDEX keep_jobs_adopting") {
+					continue
+				}
 				if m != "SCAN CONSTANT" && !walk {
 					scans = append(scans, m)
 				}
@@ -1004,8 +1012,13 @@ func beginDispatchIdentityFirst(t *testing.T, half string) {
 }
 
 func TestRouteIndexAfterListening(t *testing.T) {
+	checkIndexAfterListening(t, 5, "keep_routes_by_item")
+}
+
+func checkIndexAfterListening(t *testing.T, version int, index string) {
+	t.Helper()
 	for _, m := range store.MigrationScripts(map[string]int{"keep": 3}) {
-		if m.Component != "keep" || m.Version != 5 {
+		if m.Component != "keep" || m.Version != version {
 			continue
 		}
 		for _, tc := range []struct {
@@ -1016,11 +1029,11 @@ func TestRouteIndexAfterListening(t *testing.T) {
 			{"sqlite", m.Statements, m.IndexOnly},
 			{"postgres", m.Postgres, m.PostgresDeferred},
 		} {
-			if !tc.deferred || len(tc.statements) != 1 || !strings.Contains(tc.statements[0], "CREATE INDEX keep_routes_by_item ") {
-				t.Errorf("%s: want only the deferred route index, got %v (deferred %t)", tc.name, tc.statements, tc.deferred)
+			if !tc.deferred || len(tc.statements) != 1 || !strings.Contains(tc.statements[0], "CREATE INDEX "+index+" ") {
+				t.Errorf("%s: want only the deferred %s index, got %v (deferred %t)", tc.name, index, tc.statements, tc.deferred)
 			}
 		}
 		return
 	}
-	t.Fatal("missing keep/5 route index")
+	t.Fatalf("missing keep/%d index %s", version, index)
 }

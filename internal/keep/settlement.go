@@ -224,6 +224,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		st.clock = func(context.Context) (time.Time, error) { return at, nil }
 		current := j.ID != 0 && j.KeepID == k.ID && k.Revision == j.KeepRevision && binding == j.BindingRevision
 		dec, adopt := settleRules(d, in, at, !inline, j.active() && current)
+		if in.Reading.State == ReadAdoption && (!inline || dec.Action != DispatchBind) {
+			return ErrStale
+		}
 		// What happened to the send, before any rewrite below.
 		outcome := attemptOutcome(dec, in, d)
 		if !j.active() && (dec.Action == DispatchFollow || dec.Action == DispatchResume) {

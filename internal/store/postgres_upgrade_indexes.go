@@ -94,7 +94,7 @@ func deferredPostgresIndexes(m migration) []upgradeIndex {
 			return nil
 		}
 	case "keep":
-		if m.version != 5 {
+		if m.version != 5 && m.version != 8 {
 			return nil
 		}
 	case "localmedia":

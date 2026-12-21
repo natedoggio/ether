@@ -281,7 +281,8 @@ func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
 		j.OwnerNode = ""
 		j.LeaseUntil = time.Time{}
 	}
-	out, err := scanJob(s.db.QueryRowContext(ctx, `UPDATE keep_jobs SET status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,due_at=?,revision=revision+1,updated_at=?
+	out, err := scanJob(s.db.QueryRowContext(ctx, `UPDATE keep_jobs SET adopting_hash=CASE WHEN status='running' THEN adopting_hash ELSE '' END,
+ status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,due_at=?,revision=revision+1,updated_at=?
 WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','running','waiting') AND (status<>'running' OR (owner_node=? AND lease_until>?)) RETURNING `+jobColumns,
 		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
 	if errors.Is(err, ErrNotFound) {

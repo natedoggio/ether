@@ -93,6 +93,9 @@ const (
 	// evidence that a holding was lost). The leader only: SettleDispatch
 	// refuses it from the owner inline.
 	ReadLookup
+	// ReadAdoption verifies only the pending item handed back to the job.
+	// It says nothing about other items or absence.
+	ReadAdoption
 )
 
 // ItemState is what a complete reading shows for the content.
@@ -226,7 +229,8 @@ type DispatchDecision struct {
 // the caller reads the evidence and applies the decision.
 //
 // A definite receipt decides; "nothing left" only for a row that shows no
-// sign of a send. Otherwise only a complete reading begun at least
+// sign of a send. ReadAdoption without a receipt can only bind the
+// charged pending item. Otherwise a complete reading begun at least
 // DispatchReadAfter after authorization decides: a usable holding binds;
 // an item or queue entry of the content that is not usable yet is
 // followed, whether or not it is linked to the add (linkOf), and resumed
@@ -246,6 +250,13 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 	on := func(a DispatchAction, charge bool, itemID, queueID string) DispatchDecision {
 		link := linkOf(d, r, c, itemID, queueID)
 		return DispatchDecision{Action: a, Charge: charge, Ours: link != LinkNone, Created: link == LinkCreated, ItemID: itemID, QueueID: queueID}
+	}
+	if read.State == ReadAdoption {
+		if r == (Receipt{}) && d.State == DispatchPending && d.Charged && d.ItemID != "" && read.ItemID == d.ItemID &&
+			read.Item == ItemUsable && ms(d.AuthorizedAt) != 0 && ms(read.At) >= ms(d.AuthorizedAt) {
+			return on(DispatchBind, false, d.ItemID, "")
+		}
+		return DispatchDecision{Action: DispatchWait}
 	}
 	switch {
 	case fresh(d) && (r.Outcome == ReceiptUnsent || r.Outcome == ReceiptReused && r.ItemID == ""):

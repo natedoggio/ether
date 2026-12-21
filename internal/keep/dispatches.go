@@ -364,12 +364,43 @@ type ItemRef struct {
 	OnAccount, Configured []string
 }
 
+// ProtectAdoption commits the job's reference before the fresh
+// debrid.Service.RemovalStarted read. Call once per intended item of the
+// same hash, outside the publication transaction. On any error retry
+// without publishing. Leaving running ends protection, even on recovery.
+func (s *Store) ProtectAdoption(ctx context.Context, j Job, ref ItemRef, removalStarted func(context.Context, string, string) (bool, error)) error {
+	hash := strings.ToLower(ref.InfoHash)
+	if s.db != s.pool || !validHash(hash) || ref.CredentialFP == "" || ref.ItemID == "" || removalStarted == nil {
+		return fmt.Errorf("keep: invalid adoption")
+	}
+	clock, args, err := s.clockSQL(ctx)
+	if err != nil {
+		return err
+	}
+	// Renewals can advance the revision while the step runs. Like
+	// BeginDispatch, fence on the running lease without changing it.
+	if err := changed(s.pool.ExecContext(ctx, `UPDATE keep_jobs SET adopting_hash=?
+ WHERE id=? AND status='running' AND owner_node=? AND (adopting_hash='' OR adopting_hash=?) AND lease_until>`+clock,
+		append([]any{hash, j.ID, j.OwnerNode, hash}, args...)...)); err != nil {
+		return err
+	}
+	started, err := removalStarted(ctx, ref.CredentialFP, ref.ItemID)
+	if err != nil {
+		return err
+	}
+	if started {
+		return fmt.Errorf("keep: item removal started")
+	}
+	return nil
+}
+
 // ItemProtected reports whether Keep still needs the item: an open
 // dispatch other than the caller's own, or a bound hold's route, names it,
-// its queue entry or its content on the account. The account is matched
-// by Keep's account fingerprint as read through any of its providers, so a
-// removed or renamed alias still counts. One indexed read; the caller
-// treats an error as protected.
+// its queue entry or its content on the account. A running adoption
+// protects every copy of the hash, including the caller's own trial.
+// Dispatches and routes match by Keep's account fingerprint as read
+// through any of its providers, so a removed or renamed alias still counts.
+// One indexed read; the caller treats an error as protected.
 func (s *Store) ItemProtected(ctx context.Context, ref ItemRef) (bool, error) {
 	if ref.ProviderID == "" || slices.Contains(ref.OnAccount, "") || ref.ItemID == "" && ref.QueueID == "" && ref.InfoHash == "" {
 		return false, fmt.Errorf("keep: invalid item")
@@ -382,7 +413,7 @@ func (s *Store) ItemProtected(ctx context.Context, ref ItemRef) (bool, error) {
 
 // itemProtectedSQL is ItemProtected's statement: each test starts from one
 // index (keep_dispatches_item, _queue, the dispatch key,
-// keep_routes_by_item, the hold key).
+// keep_routes_by_item, the hold key, keep_jobs_adopting).
 func itemProtectedSQL(ref ItemRef) (string, []any) {
 	on := append([]string{ref.ProviderID}, ref.OnAccount...)
 	list := func(ids []string) (string, []any) {
@@ -426,8 +457,15 @@ func itemProtectedSQL(ref ItemRef) (string, []any) {
 		args = append(args, ref.QueueID, ref.ClaimID)
 		tests = append(tests, `EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.queue_id=? AND d.queue_id<>'' AND d.claim_id<>? AND `+scope("d", true)+`)`)
 	}
+	key := strings.ToLower(ref.InfoHash)
+	if validHash(key) {
+		args = append(args, key)
+		tests = append(tests, `EXISTS(SELECT 1 FROM keep_jobs WHERE status='running' AND adopting_hash<>'' AND adopting_hash=?)`)
+	} else {
+		// Without a usable hash the removal cannot rule out an adoption.
+		tests = append(tests, `EXISTS(SELECT 1 FROM keep_jobs WHERE status='running' AND adopting_hash<>'')`)
+	}
 	if ref.InfoHash != "" {
-		key := strings.ToLower(ref.InfoHash)
 		args = append(args, key, ref.ClaimID)
 		tests = append(tests, `EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.content_key=? AND d.claim_id<>? AND `+scope("d", true)+`)`)
 		args = append(args, key)
