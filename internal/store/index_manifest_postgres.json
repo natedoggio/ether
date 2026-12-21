@@ -405,6 +405,8 @@
 {"name":"debrid_claims_hash","table":"debrid_claims","def":"ON debrid_claims USING btree (account_fp, info_hash, sent_at)"},
 {"name":"debrid_claims_item","table":"debrid_claims","def":"ON debrid_claims USING btree (account_fp, item_kind, item_id)"},
 {"name":"debrid_claims_prunable","table":"debrid_claims","def":"ON debrid_claims USING btree (sent_at) WHERE ((state = ANY (ARRAY['refused'::text, 'not-added'::text])) OR (removed_at \u003e 0) OR ((state = 'acked'::text) AND (item_kind = ANY (ARRAY['stream'::text, 'transfer'::text]))))"},
+{"name":"debrid_claims_queued","table":"debrid_claims","def":"ON debrid_claims USING btree (account_fp, alt_id, item_kind, item_id) WHERE ((item_kind = 'queued'::text) AND (item_id = ''::text))"},
+{"name":"debrid_claims_removing","table":"debrid_claims","def":"ON debrid_claims USING btree (claim_id) WHERE ((remove_state = 'removing'::text) AND (removed_at = 0))"},
 {"name":"debrid_claims_state","table":"debrid_claims","def":"ON debrid_claims USING btree (state, sent_at)"},
 {"name":"debrid_keep_admission_expiry","table":"debrid_keep_admission","def":"ON debrid_keep_admission USING btree (expires_at)"},
 {"name":"debrid_leases_expires","table":"debrid_leases","def":"ON debrid_leases USING btree (expires_at)"},

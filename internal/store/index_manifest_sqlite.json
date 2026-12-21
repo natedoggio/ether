@@ -404,6 +404,8 @@
 {"name":"debrid_claims_hash","table":"debrid_claims","def":"ON debrid_claims(account_fp, info_hash, sent_at)"},
 {"name":"debrid_claims_item","table":"debrid_claims","def":"ON debrid_claims(account_fp, item_kind, item_id)"},
 {"name":"debrid_claims_prunable","table":"debrid_claims","def":"ON debrid_claims(sent_at) WHERE (state IN ('refused', 'not-added') OR removed_at\u003e0 OR (state='acked' AND item_kind IN ('stream', 'transfer')))"},
+{"name":"debrid_claims_queued","table":"debrid_claims","def":"ON debrid_claims(account_fp, alt_id, item_kind, item_id) WHERE item_kind='queued' AND item_id=''"},
+{"name":"debrid_claims_removing","table":"debrid_claims","def":"ON debrid_claims(claim_id) WHERE remove_state='removing' AND removed_at=0"},
 {"name":"debrid_claims_state","table":"debrid_claims","def":"ON debrid_claims(state, sent_at)"},
 {"name":"debrid_keep_admission_expiry","table":"debrid_keep_admission","def":"ON debrid_keep_admission(expires_at)"},
 {"name":"debrid_leases_expires","table":"debrid_leases","def":"ON debrid_leases(expires_at)"},
