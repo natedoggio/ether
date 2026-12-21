@@ -546,9 +546,15 @@ func (s *Store) fenced(ctx context.Context, fn func(*Store) (int64, error)) (int
 	return int(n), nil
 }
 
+// checkLeader passes while node holds epoch. A step-down keeps the row at
+// its epoch with no node, which leads nobody: a view with no node never
+// passes.
 func checkLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, epoch int64) error {
 	if epoch == 0 {
 		return nil
+	}
+	if node == "" {
+		return ErrNotLeader
 	}
 	var one int
 	err := tx.QueryRowContext(ctx, `SELECT 1 FROM cluster_leader WHERE id=1 AND epoch=? AND node_id=?`+store.ForUpdate(store.DialectOf(pool)), epoch, node).Scan(&one)

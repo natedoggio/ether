@@ -748,9 +748,11 @@ func genericPlan(t *testing.T, db *sql.DB, query string) string {
 	return fmt.Sprint(plan)
 }
 
-// Every recovery and repair the runner makes commits only under the
-// leadership epoch it led with: a stale leader's call returns ErrNotLeader
-// and changes no row, and the same call under the current epoch does.
+// Every recovery and repair the runner makes, and its steps, commit only
+// under the leadership epoch it led with: a stale leader's call returns
+// ErrNotLeader and changes no row, as does a call with no node after a
+// step-down left the epoch's row with no node, and the same call under the
+// current epoch commits.
 func TestRecoveriesAreFenced(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
@@ -783,10 +785,19 @@ func TestRecoveriesAreFenced(t *testing.T) {
 		check(t, rows.Err())
 		return strings.Join(out, "\n")
 	}
+	queued := add(Job{})
 	calls := []struct {
 		name string
 		call func(*Store) (bool, error)
 	}{
+		{"runner step", func(v *Store) (bool, error) {
+			cur := must(s.Job(ctx, queued.ID))
+			_, err := v.Advance(ctx, cur, v.leader, v.epoch, func(_ *Store, cur Job, at time.Time, _ bool) (Job, error) {
+				cur.Status, cur.WaitUntil = JobParked, at.Add(time.Hour)
+				return cur, nil
+			})
+			return err == nil, err
+		}},
 		{"requeue expired", func(v *Store) (bool, error) { n, err := v.RequeueExpired(ctx); return n > 0, err }},
 		{"requeue own", func(v *Store) (bool, error) { n, err := v.Requeue(ctx, "a"); return n > 0, err }},
 		{"requeue parked", func(v *Store) (bool, error) { n, err := v.RequeueParked(ctx); return n > 0, err }},
@@ -805,6 +816,14 @@ func TestRecoveriesAreFenced(t *testing.T) {
 		if after := snapshot(); after != before {
 			t.Errorf("%s under a stale epoch changed rows:\n%s\nwas\n%s", c.name, after, before)
 		}
+		must(db.ExecContext(ctx, `UPDATE cluster_leader SET node_id='' WHERE id=1`))
+		if changed, err := c.call(s.AsLeader("", 2)); !errors.Is(err, ErrNotLeader) || changed {
+			t.Errorf("%s with no node after a step-down: changed %v, %v; want ErrNotLeader", c.name, changed, err)
+		}
+		if after := snapshot(); after != before {
+			t.Errorf("%s with no node after a step-down changed rows:\n%s\nwas\n%s", c.name, after, before)
+		}
+		must(db.ExecContext(ctx, `UPDATE cluster_leader SET node_id='b' WHERE id=1`))
 		if changed, err := c.call(current); err != nil || !changed {
 			t.Errorf("%s under the current epoch: changed %v, %v", c.name, changed, err)
 		}
