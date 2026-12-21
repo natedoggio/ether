@@ -89,23 +89,15 @@ func classifyKeepRow(row any) ObservedState {
 		return keepTorBoxState(r)
 	case tbQueued:
 		return ObservedTransfer
-	case dlTorrent:
-		if r.SrvMaint || r.Status < 0 {
-			return ObservedUnknown
-		}
-		if dlComplete(&r) {
-			return ObservedFinished
-		}
-		if r.DownloadPercent > 0 {
-			return ObservedTransfer
-		}
+	case keepDLRow:
+		return keepDLState(r.SrvMaint, r.Status, r.DownloadPercent)
 	case keepCloudRow:
 		switch strings.ToLower(r.Status) {
 		case "downloaded":
 			return ObservedFinished
 		case "created", "queued", "downloading":
 			return ObservedTransfer
-		case "error", "failed", "canceled", "cancelled", "stalled":
+		case "error", "failed", "canceled", "cancelled", "stalled": // no end is documented for a stall
 			return ObservedFailed
 		}
 	case torrinJob:
@@ -128,8 +120,6 @@ type keepRowKey struct {
 }
 
 // list reads p's library into o.Rows (rules on Observation and below).
-// Debrid-Link and Offcloud keep their earlier rules: a failed row is dropped
-// and an unknown one makes the reading incomplete.
 func (o *Observation) list(ctx context.Context, p Provider) error {
 	err := o.walk(ctx, p)
 	o.Rows = slices.DeleteFunc(o.Rows, func(r ObservedItem) bool { return r.Kind == 0 })
@@ -139,29 +129,30 @@ func (o *Observation) list(ctx context.Context, p Provider) error {
 func (o *Observation) walk(ctx context.Context, p Provider) error {
 	seen := map[keepRowKey]int{} // index+1 in o.Rows
 	var partial error
-	var earlier bool
-	switch p.(type) {
-	case *debridLink, *offcloud:
-		earlier = true
-	}
-	// An id names a row only if it is not blank and the provider's own
-	// detail read would accept it, so a later step can address that row.
+	// An id names a row only if the provider's own detail read can address
+	// it: never blank; not "." or ".." where it is a path segment
+	// (Real-Debrid, Offcloud, Torrin); no comma in Debrid-Link's ids= list,
+	// where an id it does not know returns the whole account. AllDebrid and
+	// TorBox ids are checked as exact integers before they get here.
 	usable := func(id string) bool {
-		_, isTorrin := p.(*torrin)
-		return strings.TrimSpace(id) != "" && (!isTorrin || torrinJobPath(id) != "")
+		if strings.TrimSpace(id) == "" {
+			return false
+		}
+		switch p.(type) {
+		case *torrin:
+			return torrinJobPath(id) != ""
+		case *realDebrid, *offcloud:
+			return strings.TrimSpace(id) != "." && strings.TrimSpace(id) != ".."
+		case *debridLink:
+			return !strings.Contains(id, ",")
+		}
+		return true
 	}
 	add := func(kind ItemKind, hash, id string, state ObservedState) {
-		if earlier && state == ObservedFailed {
-			return
-		}
 		if len(hash) == 64 {
 			if _, err := hex.DecodeString(hash); err == nil {
 				return
 			}
-		}
-		if earlier && state == ObservedUnknown {
-			partial = ErrListIncomplete
-			return
 		}
 		limit := 256
 		if kind == ObservedQueue {
@@ -169,7 +160,7 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		}
 		hash = strings.ToLower(hash)
 		key := keepRowKey{kind, id}
-		if !reInfoHash.MatchString(hash) || id == "" || !earlier && !usable(id) || len(id) > limit {
+		if !reInfoHash.MatchString(hash) || id == "" || !usable(id) || len(id) > limit {
 			partial = ErrListIncomplete
 			return
 		}
@@ -262,8 +253,8 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		if err != nil {
 			return err
 		}
-		var rows []dlTorrent
-		if json.Unmarshal(data, &rows) != nil || rows == nil {
+		rows, ok := keepDLRows(data)
+		if !ok {
 			return ErrListIncomplete
 		}
 		for _, r := range rows {
@@ -283,24 +274,9 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 			return ErrListIncomplete
 		}
 		for _, r := range rows {
-			u, err := url.Parse(r.OriginalLink)
-			if err != nil {
-				partial = ErrListIncomplete
+			hash, skip := keepCloudHash(r.OriginalLink)
+			if skip {
 				continue
-			}
-			if u.Scheme == "http" || u.Scheme == "https" {
-				continue
-			}
-			var hash string
-			for _, xt := range u.Query()["xt"] {
-				xt = strings.ToLower(xt)
-				if strings.HasPrefix(xt, "urn:btih:") {
-					hash = strings.TrimPrefix(xt, "urn:btih:")
-					break
-				}
-				if strings.HasPrefix(xt, "urn:btmh:1220") && len(xt) == len("urn:btmh:1220")+64 {
-					hash = strings.TrimPrefix(xt, "urn:btmh:1220")
-				}
 			}
 			add(ObservedTorrent, hash, r.RequestID, classifyKeepRow(r))
 		}
@@ -356,11 +332,20 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 	selected := false
 	switch p := p.(type) {
 	case *realDebrid:
-		r, err := p.info(ctx, id)
+		r, err := p.readInfo(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		if r.ID != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(rdListItem{Status: r.Status}) != ObservedFinished {
+		// Play's own rule for a usable detail: some files selected, one
+		// link per selected file.
+		chosen := 0
+		for _, f := range r.Files {
+			if f.Selected == 1 {
+				chosen++
+			}
+		}
+		if r.ID != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(rdListItem{Status: r.Status}) != ObservedFinished ||
+			chosen == 0 || chosen != len(r.Links) {
 			return nil, ErrListIncomplete
 		}
 		files, selected = rdFiles(r), true
@@ -397,16 +382,18 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 			files = append(files, File{Path: f.Name, Size: f.Size})
 		}
 	case *debridLink:
-		r, err := p.torrent(ctx, id)
+		r, err := p.keepTorrent(ctx, id)
 		if err != nil {
 			return nil, err
 		}
 		if !strings.EqualFold(r.HashString, hash) || r.IsZip || classifyKeepRow(*r) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
-		files = dlFiles(r)
+		for _, f := range r.Files {
+			files = append(files, File{ID: f.ID, Path: f.Name, Size: f.Size, Link: f.DownloadURL})
+		}
 	case *torrin:
-		r, err := p.job(ctx, id)
+		r, err := p.readJob(ctx, id)
 		if err != nil {
 			return nil, err
 		}

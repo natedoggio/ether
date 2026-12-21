@@ -62,9 +62,8 @@ type ObservedItem struct {
 	State ObservedState
 }
 
-// Observation is one Keep reading of one account. On Real-Debrid,
-// AllDebrid, TorBox and Torrin, Rows hold every row with a usable id and a v1 hash,
-// failed and unknown ones included; only a row whose identity cannot be read
+// Observation is one Keep reading of one account. Rows hold every row with
+// a usable id and a v1 hash, failed and unknown ones included; only a row whose identity cannot be read
 // (a missing or corrupt hash, an unusable id, an id seen twice in its
 // namespace, the row cap) makes the reading incomplete, and a valid v2-only
 // hash is skipped. Zero values grant no authority: CanShowPresence and
@@ -141,9 +140,10 @@ func keepLists(p Provider) bool {
 // Play; the listing writes nothing Play reads. clock is read after those
 // refusals and before the slot and the first provider request of each
 // reading; its error ends that reading before any request. A nil clock
-// leaves At zero (no authority). Files reads details on the same lane with
-// the same refusals, through the provider's own detail read: an item it
-// reports gone is still dropped from Play's list cache (inherited).
+// leaves At zero (no authority). Errors are the provider path's own,
+// pauses included: the breaker's own check refuses a paused account. Files
+// reads details on the same lane with the same refusals; it writes nothing
+// Play reads either.
 func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Context) (time.Time, error)) []Observation {
 	var out []Observation
 	listed := 0

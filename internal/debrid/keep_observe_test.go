@@ -359,7 +359,7 @@ type obsRowProvider struct {
 func obsRowProviders() []obsRowProvider {
 	torrinAt := obsTime
 	return []obsRowProvider{
-		{kind: config.DebridRealDebrid, pagedIDs: true, badIDs: []string{" ", strings.Repeat("a", 257)},
+		{kind: config.DebridRealDebrid, pagedIDs: true, badIDs: []string{" ", ".", "..", strings.Repeat("a", 257)},
 			goodIDs: [][2]string{{strings.Repeat("a", 256), strings.Repeat("a", 256)}},
 			list:    func(rows ...string) string { return "[" + strings.Join(rows, ",") + "]" },
 			row: func(id, hash, status string) string {
@@ -402,6 +402,31 @@ func obsRowProviders() []obsRowProvider {
 				return fmt.Sprintf(`{"id":%s,"hash":"%s",%s}`, id, hash, status)
 			},
 			states: obsTorBoxStates},
+		{kind: config.DebridDebridLink, badIDs: []string{" ", "a,b", strings.Repeat("a", 257)},
+			goodIDs: [][2]string{{".", "."}, {"a/b", "a/b"}, {strings.Repeat("a", 256), strings.Repeat("a", 256)}},
+			list:    func(rows ...string) string { return `{"success":true,"value":[` + strings.Join(rows, ",") + `]}` },
+			row: func(id, hash, state string) string {
+				return fmt.Sprintf(`{"id":"%s","hashString":"%s",%s}`, id, hash, state)
+			},
+			// Written by hand; the full table is TestKeepDebridLinkStateTable.
+			states: map[string]ObservedState{
+				`"status":100`: ObservedFinished, `"status":104`: ObservedFinished, `"downloadPercent":100`: ObservedFinished,
+				`"status":4,"downloadPercent":50`: ObservedTransfer, `"status":0,"downloadPercent":0`: ObservedTransfer,
+				`"downloadPercent":0`: ObservedTransfer, `"status":4`: ObservedTransfer,
+				`"status":-1`: ObservedUnknown, `"srvMaint":true,"status":100`: ObservedUnknown, `"status":4,"downloadPercent":1e400`: ObservedUnknown,
+			}},
+		{kind: config.DebridOffcloud, badIDs: []string{" ", ".", "..", " .. ", strings.Repeat("a", 257)},
+			goodIDs: [][2]string{{"a,b", "a,b"}, {strings.Repeat("a", 256), strings.Repeat("a", 256)}},
+			list:    func(rows ...string) string { return "[" + strings.Join(rows, ",") + "]" },
+			row: func(id, hash, status string) string {
+				return fmt.Sprintf(`{"requestId":"%s","originalLink":"magnet:?xt=urn:btih:%s","status":"%s"}`, id, hash, status)
+			},
+			states: map[string]ObservedState{
+				"downloaded": ObservedFinished, "DOWNLOADED": ObservedFinished,
+				"created": ObservedTransfer, "queued": ObservedTransfer, "downloading": ObservedTransfer,
+				"stalled": ObservedFailed, "Stalled": ObservedFailed, "error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
+				"other": ObservedUnknown, "": ObservedUnknown,
+			}},
 		{kind: config.DebridTorrin, badIDs: []string{" ", ".", "..", strings.Repeat("a", 257)}, goodIDs: [][2]string{{"a/b", "a/b"}, {strings.Repeat("a", 256), strings.Repeat("a", 256)}},
 			list: func(rows ...string) string { return "[" + strings.Join(rows, ",") + "]" },
 			row: func(id, hash, status string) string {
@@ -455,13 +480,17 @@ func obsHeld(kind string) string {
 		return "4"
 	case config.DebridTorBox:
 		return `"download_state":"cached","download_present":true,"download_finished":true`
+	case config.DebridDebridLink:
+		return `"status":100`
+	case config.DebridOffcloud:
+		return "downloaded"
 	}
 	return "complete"
 }
 
-// Generated over every status and identity case of Real-Debrid, AllDebrid,
-// TorBox and Torrin, checked against these invariants (TorBox shows
-// presence only, so it never proves absence):
+// Generated over every status and identity case of each listing provider,
+// checked against these invariants (TorBox, Debrid-Link and Offcloud show
+// presence only, so they never prove absence):
 //   - a row with a valid id and v1 hash is kept, whatever its state: a row
 //     never disappears because it failed;
 //   - such a row, Unknown included, changes nothing concluded about another
@@ -508,7 +537,7 @@ func TestKeepObservationRowRules(t *testing.T) {
 					})
 					o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
 					first := ObservedItem{ObservedTorrent, "1", testHash, ObservedFinished}
-					absence := pv.kind != config.DebridTorBox
+					absence := slices.Contains(obsAbsenceKinds, pv.kind)
 					switch {
 					case id.valid:
 						second := ObservedItem{ObservedTorrent, id.want, hashB, want}
@@ -968,6 +997,8 @@ func TestKeepInventoryDuplicateIDs(t *testing.T) {
 	states := []ObservedState{ObservedFinished, ObservedTransfer, ObservedFailed, ObservedUnknown}
 	ad := map[ObservedState]string{ObservedFinished: "4", ObservedTransfer: "1", ObservedFailed: "5", ObservedUnknown: "null"}
 	tr := map[ObservedState]string{ObservedFinished: "complete", ObservedTransfer: "queued", ObservedFailed: "failed", ObservedUnknown: "other"}
+	dl := map[ObservedState]string{ObservedFinished: `"status":100`, ObservedTransfer: `"status":4,"downloadPercent":50`, ObservedUnknown: `"status":-1`}
+	oc := map[ObservedState]string{ObservedFinished: "downloaded", ObservedTransfer: "downloading", ObservedFailed: "error", ObservedUnknown: "other"}
 	tb := map[ObservedState]string{ObservedFinished: `"download_state":"cached","download_present":true,"download_finished":true`,
 		ObservedTransfer: `"download_state":"downloading"`, ObservedFailed: `"download_state":"error"`, ObservedUnknown: `"download_state":"other"`}
 	for _, a := range states {
@@ -1002,6 +1033,20 @@ func TestKeepInventoryDuplicateIDs(t *testing.T) {
 						}
 						return `{"success":true,"data":[` + strings.Join(out, ",") + `]}`
 					}},
+					{"DebridLink", func(o ProviderOptions) Provider { return newDebridLink(testKey, o) }, func(rs []ObservedItem) string {
+						var out []string
+						for _, r := range rs {
+							out = append(out, fmt.Sprintf(`{"id":"%s","hashString":"%s",%s}`, r.ID, r.Hash, dl[r.State]))
+						}
+						return `{"success":true,"value":[` + strings.Join(out, ",") + `]}`
+					}},
+					{"Offcloud", func(o ProviderOptions) Provider { return newOffcloud(testKey, o) }, func(rs []ObservedItem) string {
+						var out []string
+						for _, r := range rs {
+							out = append(out, fmt.Sprintf(`{"requestId":"%s","originalLink":"magnet:?xt=urn:btih:%s","status":"%s"}`, r.ID, r.Hash, oc[r.State]))
+						}
+						return "[" + strings.Join(out, ",") + "]"
+					}},
 					{"Torrin", func(o ProviderOptions) Provider { return newTorrin(testKey, o) }, func(rs []ObservedItem) string {
 						var out []string
 						for _, r := range rs {
@@ -1010,8 +1055,11 @@ func TestKeepInventoryDuplicateIDs(t *testing.T) {
 						return "[" + strings.Join(out, ",") + "]"
 					}},
 				} {
-					if pv.name == "Torrin" && between > 1 {
-						continue // Torrin's page budget ends far below the bound
+					if (pv.name == "Torrin" || pv.name == "DebridLink") && between > 1 {
+						continue // their page budgets end far below the bound
+					}
+					if pv.name == "DebridLink" && (a == ObservedFailed || b == ObservedFailed) {
+						continue // Debrid-Link has no failed state
 					}
 					t.Run(fmt.Sprintf("%s/%d-%d/%d", pv.name, a, b, between), func(t *testing.T) {
 						t.Parallel()
@@ -1231,61 +1279,6 @@ func TestKeepObservationFiles(t *testing.T) {
 	s.mu.Unlock()
 	if _, err := o.Files(t.Context(), testHash, "7"); err == nil {
 		t.Error("a replaced account read files")
-	}
-}
-
-// Inherited, unchanged here: a detail read of an item the provider reports
-// gone makes Real-Debrid and Torrin forget it in Play's list cache. The
-// listing itself writes nothing Play reads.
-func TestKeepObservationFilesInheritsDetailForget(t *testing.T) {
-	s, _ := obsService(t, []string{config.DebridRealDebrid, config.DebridTorrin}, func(_ string, r *http.Request) (int, string) {
-		if r.URL.Path == "/torrents/info/7" || r.URL.Path == torrinJobsPath+"/7" {
-			return http.StatusNotFound, `{"error":"unknown_ressource","error_code":7}`
-		}
-		return 200, ""
-	})
-	rd, tr := s.entries[0].p.(*realDebrid), s.entries[1].p.(*torrin)
-	rd.list.recent.byHash = map[string]string{testHash: "7"}
-	tr.list.byHash = map[string]string{testHash: "7"}
-	for _, o := range s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock) {
-		if _, err := o.Files(t.Context(), testHash, "7"); err == nil {
-			t.Errorf("%s: gone item read", o.Kind)
-		}
-	}
-	if rd.list.recent.byHash[testHash] != "" || tr.list.byHash[testHash] != "" {
-		t.Error("the inherited forget no longer happens: update this test and the notes")
-	}
-}
-
-// Debrid-Link and Offcloud keep today's rules in this change: a failed row
-// is dropped, an unknown one leaves the reading Partial and is not kept, and
-// an id is taken as written.
-func TestKeepObservationEarlierProviders(t *testing.T) {
-	finished := []ObservedItem{{ObservedTorrent, " ", testHash, ObservedFinished}}
-	for _, c := range []struct {
-		name, kind, path, body string
-		coverage               Coverage
-		rows                   []ObservedItem
-	}{
-		{"Debrid-Link unknown", config.DebridDebridLink, "/seedbox/list", `{"success":true,"value":[{"id":"1","hashString":"H","status":-1}]}`, CoveragePartial, nil},
-		{"Debrid-Link blank id", config.DebridDebridLink, "/seedbox/list", `{"success":true,"value":[{"id":" ","hashString":"H","status":100,"downloadPercent":100}]}`, CoverageComplete, finished},
-		{"Offcloud failed", config.DebridOffcloud, "/cloud/history", `[{"requestId":"1","originalLink":"magnet:?xt=urn:btih:H","status":"error"}]`, CoverageComplete, nil},
-		{"Offcloud unknown", config.DebridOffcloud, "/cloud/history", `[{"requestId":"1","originalLink":"magnet:?xt=urn:btih:H","status":"other"}]`, CoveragePartial, nil},
-		{"Offcloud blank id", config.DebridOffcloud, "/cloud/history", `[{"requestId":" ","originalLink":"magnet:?xt=urn:btih:H","status":"downloaded"}]`, CoverageComplete, finished},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			body := strings.ReplaceAll(c.body, `H"`, testHash+`"`)
-			s, _ := obsService(t, []string{c.kind}, func(_ string, r *http.Request) (int, string) {
-				if r.URL.Path == c.path {
-					return 200, body
-				}
-				return 200, ""
-			})
-			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-			if o.Coverage != c.coverage || !slices.Equal(o.Rows, c.rows) || c.coverage == CoveragePartial && !errors.Is(o.Err, ErrListIncomplete) {
-				t.Errorf("%+v", o)
-			}
-		})
 	}
 }
 

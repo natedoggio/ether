@@ -74,11 +74,8 @@ type rdInfo struct {
 	Links  []string `json:"links"`
 }
 
-func (p *realDebrid) do(ctx context.Context, r apiRequest, out any) (retErr error) {
-	defer scrubProviderError(ctx, &retErr, p.key)
-	_, err := pacedCall(ctx, p.pace, r, endpointClass(r) == "add", func(ctx context.Context, r apiRequest) (struct{}, error) {
-		return struct{}{}, p.request(ctx, r, out)
-	})
+func (p *realDebrid) do(ctx context.Context, r apiRequest, out any) error {
+	err := p.send(ctx, r, out)
 	if rest, ok := strings.CutPrefix(r.path, "/torrents/"); ok && errors.Is(err, ErrGone) {
 		// A torrent reported gone is dropped from the lists held: they
 		// may still name it, and it may hide another copy.
@@ -88,6 +85,15 @@ func (p *realDebrid) do(ctx context.Context, r apiRequest, out any) (retErr erro
 			}
 		}
 	}
+	return err
+}
+
+// send is do without its forget of a torrent reported gone.
+func (p *realDebrid) send(ctx context.Context, r apiRequest, out any) (retErr error) {
+	defer scrubProviderError(ctx, &retErr, p.key)
+	_, err := pacedCall(ctx, p.pace, r, endpointClass(r) == "add", func(ctx context.Context, r apiRequest) (struct{}, error) {
+		return struct{}{}, p.request(ctx, r, out)
+	})
 	return err
 }
 
@@ -192,9 +198,21 @@ func (p *realDebrid) classify(status int, e rdError) error {
 	return statusError("real-debrid", status, msg)
 }
 
+// info is Play's detail read: readInfo, then the forget of a torrent
+// reported gone that do applies to every torrent path.
 func (p *realDebrid) info(ctx context.Context, id string) (*rdInfo, error) {
+	info, err := p.readInfo(ctx, id)
+	if errors.Is(err, ErrGone) && id != "" {
+		p.list.forget(id)
+	}
+	return info, err
+}
+
+// readInfo is the detail request and decode Play's info and Keep share. It
+// forgets nothing, so Keep's reads leave Play's list cache as it was.
+func (p *realDebrid) readInfo(ctx context.Context, id string) (*rdInfo, error) {
 	var info rdInfo
-	if err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id)}, &info); err != nil {
+	if err := p.send(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id)}, &info); err != nil {
 		return nil, err
 	}
 	return &info, nil
