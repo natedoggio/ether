@@ -3,6 +3,7 @@ import { localized, t } from "../i18n";
 import { ApiError, apiFetch } from "./api";
 import { formatDateTime } from "./format";
 import type { AdminsSession } from "./admins";
+import type { KeptPick } from "./keptPick";
 
 /** The three states a kept title shows. */
 export type KeptKind = "ready" | "not-held" | "needs-you";
@@ -32,9 +33,14 @@ export interface KeptTitle {
   found: boolean;
   unverified: boolean;
   nextAt?: string;
-  release?: { name: string; size: number };
+  /** nameHidden: Keep hid the name (it reads "Release name hidden"). */
+  release?: { name: string; size: number; nameHidden?: boolean };
   places?: { service: string }[];
   confirmedAt?: string;
+  /** A strict pin chooses the release. */
+  pinned?: boolean;
+  /** The release a manager picked, while it is being added or after it failed. */
+  pick?: KeptPick;
   // details=1 only
   boundAt?: string;
   boundBy?: string;
@@ -42,6 +48,8 @@ export interface KeptTitle {
   infoHash?: string;
   copies?: KeptCopy[];
   job?: KeptJob;
+  /** When a manager last searched the title's releases. */
+  interactiveSearchAt?: string;
 }
 
 export interface KeptKeep {
@@ -86,8 +94,11 @@ export const keptApi = {
       method: "DELETE",
       signal,
     }),
-  act: (key: string, action: "retry" | "search") =>
-    apiFetch<{ batch: string }>(`/kept/${encodeURIComponent(key)}/${action}`, { method: "POST" }),
+  act: (key: string, action: "retry" | "search", signal?: AbortSignal) =>
+    apiFetch<{ batch: string }>(`/kept/${encodeURIComponent(key)}/${action}`, {
+      method: "POST",
+      signal,
+    }),
 };
 
 /** Reading kept titles needs Sources view; changing them, Sources manage. */
@@ -133,26 +144,68 @@ export function keptKeepKey(raw: string): string | null {
   return k % KEY_KIND_BASE > 0n ? k.toString() : null;
 }
 
-// Keep and Stop keeping in flight, by title key, from any view of the title.
+// Kept writes in flight (Keep, Stop keeping, Search, Retry, a pick and its
+// clear), by title key, from any view of the title.
 const keptWrites = new Map<string, Promise<void>>();
+
+// How many writes for a title have settled in this tab while something held
+// the count (an open picker, a running search). A read or search that started
+// at an older count may describe the title before that write. A title nothing
+// holds keeps no entry, so the map stays as small as what is open.
+const writeGens = new Map<string, number>();
+const genHolders = new Map<string, Set<() => void>>();
+
+/** The title's write count: it goes up as each write for the title settles. */
+export function keptWriteGen(key: string): number {
+  return writeGens.get(key) ?? 0;
+}
+
+/**
+ * Holds the title's write count while the returned release is not called;
+ * fn (if given) is called whenever a write for the title settles. The count
+ * is dropped when the last holder lets go.
+ */
+export function holdKeptWrites(key: string, fn: () => void = () => {}): () => void {
+  const held = genHolders.get(key) ?? new Set<() => void>();
+  genHolders.set(key, held);
+  // One entry per hold, even for the same function.
+  const entry = () => fn();
+  held.add(entry);
+  return () => {
+    held.delete(entry);
+    if (held.size === 0 && genHolders.get(key) === held) {
+      genHolders.delete(key);
+      writeGens.delete(key);
+    }
+  };
+}
 
 /**
  * The write in flight for this title, if any. It never fails and settles
  * within READ_TIMEOUT_MS, so a view waiting on it waits no longer than that.
+ * The candidate search, which may take a minute, is not a write here.
  */
 export function keptWriteFor(key: string): Promise<void> | undefined {
   return keptWrites.get(key);
 }
 
 /**
- * Sends a Keep or Stop keeping for a title with the same bounded life as a
- * read: it fails with an AbortError after READ_TIMEOUT_MS if the server has
- * not answered. Until it settles it is remembered by title key, so another
+ * Sends one write for a title with the same bounded life as a read: it
+ * fails with an AbortError after READ_TIMEOUT_MS if the server has not
+ * answered. Until it settles it is remembered by title key, so another
  * view of the same title waits for it instead of offering the action again.
  */
 export function keptWrite<T>(key: string, send: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const timed = timedSignal(new AbortController().signal);
-  const write = timed.run(send(timed.ctl.signal)).finally(timed.done);
+  const write = timed.run(send(timed.ctl.signal)).finally(() => {
+    timed.done();
+    // Settled, whatever it did on the server: anything read before it is older.
+    const held = genHolders.get(key);
+    if (held) {
+      writeGens.set(key, keptWriteGen(key) + 1);
+      for (const fn of [...held]) fn();
+    }
+  });
   const settled = write.then(
     () => undefined,
     () => undefined,
@@ -183,9 +236,9 @@ export const READ_TIMEOUT_MS = 20_000;
 
 /**
  * A read's own signal: aborted with the view that started it, or after
- * READ_TIMEOUT_MS. run() ends the request even if the request ignores it.
+ * timeoutMs (READ_TIMEOUT_MS unless the caller says otherwise). run() ends the request even if the request ignores it.
  */
-export function timedSignal(view: AbortSignal) {
+export function timedSignal(view: AbortSignal, timeoutMs = READ_TIMEOUT_MS) {
   const ctl = new AbortController();
   let timedOut = false;
   const stop = () => ctl.abort();
@@ -193,7 +246,7 @@ export function timedSignal(view: AbortSignal) {
   const timer = window.setTimeout(() => {
     timedOut = true;
     ctl.abort();
-  }, READ_TIMEOUT_MS);
+  }, timeoutMs);
   return {
     ctl,
     timedOut: () => timedOut,
@@ -284,9 +337,9 @@ export function keptHint(state: string): string | null {
   switch (state) {
     case "needs-you/nothing-added":
     case "needs-you/select-files":
-      return t("Search to try other releases.");
+      return t("Search to try other releases, or pick one yourself.");
     case "needs-you/gone-from-account":
-      return t("Search to find it again.");
+      return t("Search to find it again, or pick a release yourself.");
     case "needs-you/account-full-or-paused":
       return t("Make room on the account or resume it.");
     case "needs-you/pin-unavailable":
@@ -299,11 +352,12 @@ export function keptHint(state: string): string | null {
 
 /**
  * Search is offered when the title is not being worked on, except on a Ready
- * title (choosing another release comes with the hand pick) and when adds are
- * off on the server. The API itself allows more.
+ * title (choosing another release is the hand pick), when adds are off on
+ * the server, and while a picked release is on the title: Search would
+ * answer "picked" then, and "Let Ether choose again" takes its place.
  */
 export function canSearch(row: KeptTitle): boolean {
-  if (row.working || row.state === "not-held/adds-off") return false;
+  if (row.working || row.pick || row.state === "not-held/adds-off") return false;
   return keptKind(row.state) !== "ready";
 }
 
@@ -391,8 +445,44 @@ export function keptRefusal(e: unknown): string | null {
   if (e.code === "busy") return t("This title is still being worked on. Try again when it stops.");
   if (e.code === "not_eligible") return t("There is nothing to try again. Use Search instead.");
   if (e.code === "keep_upgrading") return t("Keep is finishing an upgrade. Try again shortly.");
+  if (e.code === "picked")
+    return t("A release you picked is on this title. Use Let Ether choose again first.");
+  if (e.code === "pinned") return t("A strict pin chooses this title's release.");
+  if (e.code === "choice_stale")
+    return t("That list is out of date. Search again and choose a release.");
   if (e.status === 404) return t("This title is no longer kept.");
   return null;
+}
+
+/**
+ * Any Kept action's failure in one plain line from the catalogue, never the
+ * server's text: the card, the Keep block and the picker all say it this way.
+ * `adding`: a Keep, where 404 means the catalogue does not know the title.
+ */
+export function keptActionError(e: unknown, adding = false): string {
+  if (e instanceof ApiError) {
+    if (adding && e.status === 404) return t("Ether does not know this title yet.");
+    const refusal = keptRefusal(e);
+    if (refusal) return refusal;
+    if (e.status === 401) return t("Your session has expired. Sign in again.");
+    if (e.code === "keep_unavailable") return t("Keep is not available on this server.");
+    if (e.code === "kind_not_supported") return t("Keep works on films and episodes.");
+    if (e.status === 403) return t("You need to manage Sources to change this title's keep.");
+  }
+  return t("Keep could not finish that. Try again.");
+}
+
+/** What Keep sends in place of a release name that is not safe to show. */
+const HIDDEN_NAME = "Release name hidden";
+
+/**
+ * A release name or source from Keep, with Keep's hidden-name stand-in in the
+ * reader's language. Keep marks a hidden name with `nameHidden`; the text
+ * match covers a server without the flag, and sources and origins, which
+ * carry no flag.
+ */
+export function keptShownName(name: string, hidden?: boolean): string {
+  return hidden || name === HIDDEN_NAME ? t("Release name hidden") : name;
 }
 
 export const POLL_MS = 5000;

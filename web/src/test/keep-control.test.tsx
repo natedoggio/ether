@@ -255,7 +255,7 @@ describe("the Keep control", () => {
     );
   });
 
-  it("shows a keep that is someone else's without Stop keeping or Keep", async () => {
+  it("shows a keep that is someone else's without Stop keeping or Keep, with the picker", async () => {
     as(["sources.view", "sources.manage"]);
     fakeApi({
       [`GET /kept/${FILM}`]: () => ({
@@ -267,7 +267,12 @@ describe("the Keep control", () => {
     expect(section()).toHaveTextContent("Needs you");
     expect(section()).toHaveTextContent("Kept by someone else");
     expect(section()).toHaveTextContent("No release could be added.");
-    expect(within(section()).queryByRole("button")).toBeNull();
+    // A manager may pick a release on any kept title, as on the Kept page.
+    expect(
+      within(section())
+        .queryAllByRole("button")
+        .map((b) => b.textContent?.trim()),
+    ).toEqual(["Pick a release"]);
     expect(screen.getByRole("link", { name: "View on the Kept page" })).toBeInTheDocument();
   });
 

@@ -147,12 +147,12 @@ describe("the wording table", () => {
         "select-files",
       ].map((n) => keptHint(`needs-you/${n}`)),
     ).toEqual([
-      "Search to try other releases.",
-      "Search to find it again.",
+      "Search to try other releases, or pick one yourself.",
+      "Search to find it again, or pick a release yourself.",
       "Make room on the account or resume it.",
       "Change or remove the pin under Pinned releases.",
       "Check who removes it, then Search.",
-      "Search to try other releases.",
+      "Search to try other releases, or pick one yourself.",
     ]);
     expect(keptHint("not-held/no-release")).toBeNull();
     expect(keptHint("ready")).toBeNull();
@@ -868,9 +868,9 @@ describe("the Kept page", () => {
     const [one, two, three] = screen.getAllByRole("article");
     const names = (el: HTMLElement) =>
       Array.from(el.querySelectorAll("button")).map((b) => b.textContent?.trim());
-    expect(names(one!)).toEqual(["Details", "Search", "Retry", "Stop keeping"]);
+    expect(names(one!)).toEqual(["Details", "Pick a release", "Search", "Retry", "Stop keeping"]);
     expect(names(two!)).toEqual(["Details", "Stop keeping"]);
-    expect(names(three!)).toEqual(["Details", "Search"]);
+    expect(names(three!)).toEqual(["Details", "Pick a release", "Search"]);
     expect(three).toHaveTextContent("Kept by someone else");
     fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
     await flush();
