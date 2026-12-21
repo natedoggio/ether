@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,141 +39,119 @@ type KeepFile struct {
 	Selected bool
 }
 
-// KeepInventories takes one snapshot per configured account. Match hashes
-// before requesting details. Hot reload replaces an entry on identity edits.
+// KeepInventories takes one snapshot per configured account with a library
+// listing: the matcher's view of ObserveKeepAccounts. Match hashes before
+// requesting details. Hot reload replaces an entry on identity edits.
 func (s *Service) KeepInventories(ctx context.Context) []KeepInventory {
 	var out []KeepInventory
-	for _, e := range s.active() {
+	for _, o := range s.ObserveKeepAccounts(ctx, nil) {
 		// Only adapters with a library listing can prove account holdings.
-		// Skip the others before spending an account slot or making a read.
-		switch e.p.(type) {
-		case *realDebrid, *allDebrid, *torBox, *debridLink, *offcloud, *torrin:
-		default:
+		if o.Coverage == CoverageUnsupported {
 			continue
 		}
-		if len(out) >= 16 || ctx.Err() != nil {
-			return append(out, KeepInventory{Err: ErrListIncomplete})
-		}
-		cfg := e.config()
-		inv := KeepInventory{ProviderID: cfg.ID, CredentialFP: e.accountFP(), Items: make(map[string][]KeepItem)}
-		current := func() bool { return s.entryByID(cfg.ID) == e }
-		inv.Current = current
-		read := func(ctx context.Context, fn func(context.Context) error) error {
-			if !current() || core.ExplicitPlay(ctx) {
-				return ErrListIncomplete
-			}
-			ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 20*time.Second)
-			defer cancel()
-			if err := e.blocked(s.now()); err != nil {
-				return err
-			}
-			if err := e.acquire(ctx); err != nil {
-				return err
-			}
-			defer e.release()
-			return e.withCooldown(fn(ctx))
-		}
-		inv.Err = read(ctx, func(ctx context.Context) error {
-			account, err := e.p.Account(ctx)
-			if err != nil {
-				return err
-			}
-			inv.Fingerprint = account.KeepFingerprint(cfg, nil)
-			if inv.Fingerprint == "" {
-				return ErrListIncomplete
-			}
-			return inv.list(ctx, e.p)
-		})
-		inv.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
-			err = read(ctx, func(ctx context.Context) error {
-				var err error
-				files, err = keepFiles(ctx, e.p, hash, id)
-				return err
-			})
-			return
-		}
-		out = append(out, inv)
+		out = append(out, o.inventory())
 	}
 	return out
 }
-
-type keepState int
-
-const (
-	keepUnknown keepState = iota
-	keepHeld
-	keepPending
-	keepFailed
-)
 
 type keepCloudRow struct{ RequestID, Status, OriginalLink string }
 
 // A detail read must still be held by the same rule as the listing.
 // Only known activity can keep a match pending.
-func classifyKeepRow(row any) keepState {
+func classifyKeepRow(row any) ObservedState {
 	switch r := row.(type) {
 	case rdListItem:
 		switch r.Status {
 		case "downloaded":
-			return keepHeld
-		case "magnet_conversion", "waiting_files_selection", "queued", "downloading", "compressing", "uploading":
-			return keepPending
+			return ObservedFinished
+		case "waiting_files_selection":
+			return ObservedAwaitSelection
+		case "magnet_conversion", "queued", "downloading", "compressing", "uploading":
+			return ObservedTransfer
 		case "error", "magnet_error", "virus", "dead":
-			return keepFailed
+			return ObservedFailed
 		}
 	case adListed:
 		if r.StatusCode == nil || *r.StatusCode < 0 {
-			return keepUnknown
+			return ObservedUnknown
 		}
 		if *r.StatusCode == adStatusReady {
-			return keepHeld
+			return ObservedFinished
 		}
 		if *r.StatusCode < adStatusReady {
-			return keepPending
+			return ObservedTransfer
 		}
-		return keepFailed
+		// 5-15 are AllDebrid's documented errors; a later code is Unknown.
+		if *r.StatusCode <= adStatusLastError {
+			return ObservedFailed
+		}
 	case tbTorrent:
 		return keepTorBoxState(r)
 	case tbQueued:
-		return keepPending
+		return ObservedTransfer
 	case dlTorrent:
 		if r.SrvMaint || r.Status < 0 {
-			return keepUnknown
+			return ObservedUnknown
 		}
 		if dlComplete(&r) {
-			return keepHeld
+			return ObservedFinished
 		}
 		if r.DownloadPercent > 0 {
-			return keepPending
+			return ObservedTransfer
 		}
 	case keepCloudRow:
 		switch strings.ToLower(r.Status) {
 		case "downloaded":
-			return keepHeld
+			return ObservedFinished
 		case "created", "queued", "downloading":
-			return keepPending
+			return ObservedTransfer
 		case "error", "failed", "canceled", "cancelled", "stalled":
-			return keepFailed
+			return ObservedFailed
 		}
 	case torrinJob:
 		if r.ready() {
-			return keepHeld
+			return ObservedFinished
 		}
 		switch r.Status {
 		case "pending", "queued", "downloading", "processing", "publishing":
-			return keepPending
+			return ObservedTransfer
 		case "failed", "evicted":
-			return keepFailed
+			return ObservedFailed
 		}
 	}
-	return keepUnknown
+	return ObservedUnknown
 }
 
-func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
-	seen := map[string]bool{}
+type keepRowKey struct {
+	kind ItemKind
+	id   string
+}
+
+// list reads p's library into o.Rows (rules on Observation and below).
+// TorBox, Debrid-Link and Offcloud keep their earlier rules: a failed row is
+// dropped and an unknown one makes the reading incomplete.
+func (o *Observation) list(ctx context.Context, p Provider) error {
+	err := o.walk(ctx, p)
+	o.Rows = slices.DeleteFunc(o.Rows, func(r ObservedItem) bool { return r.Kind == 0 })
+	return err
+}
+
+func (o *Observation) walk(ctx context.Context, p Provider) error {
+	seen := map[keepRowKey]int{} // index+1 in o.Rows
 	var partial error
-	add := func(hash, id string, state keepState) {
-		if state == keepFailed {
+	var earlier bool
+	switch p.(type) {
+	case *torBox, *debridLink, *offcloud:
+		earlier = true
+	}
+	// An id names a row only if it is not blank and the provider's own
+	// detail read would accept it, so a later step can address that row.
+	usable := func(id string) bool {
+		_, isTorrin := p.(*torrin)
+		return strings.TrimSpace(id) != "" && (!isTorrin || torrinJobPath(id) != "")
+	}
+	add := func(kind ItemKind, hash, id string, state ObservedState) {
+		if earlier && state == ObservedFailed {
 			return
 		}
 		if len(hash) == 64 {
@@ -180,24 +159,47 @@ func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
 				return
 			}
 		}
-		if state == keepUnknown {
+		if earlier && state == ObservedUnknown {
 			partial = ErrListIncomplete
 			return
+		}
+		limit := 256
+		if kind == ObservedQueue {
+			limit -= len(keepQueuedPrefix)
 		}
 		hash = strings.ToLower(hash)
-		if !reInfoHash.MatchString(hash) || id == "" || len(id) > 256 || seen[id] || len(seen) >= rdListMaxRows {
+		key := keepRowKey{kind, id}
+		if !reInfoHash.MatchString(hash) || id == "" || !earlier && !usable(id) || len(id) > limit {
 			partial = ErrListIncomplete
 			return
 		}
-		seen[id] = true
-		inv.Items[hash] = append(inv.Items[hash], KeepItem{id, state == keepPending})
+		usableState := func(s ObservedState) bool { return s != ObservedFailed && s != ObservedUnknown }
+		i := seen[key]
+		if i == 0 && len(seen) >= rdListMaxRows {
+			// The row bound counts distinct ids: an id already read never
+			// meets it.
+			partial = ErrListIncomplete
+			return
+		}
+		if i > 0 {
+			// An id seen twice leaves the reading incomplete. A failed or
+			// unknown row never took an id from the matcher before, so a
+			// usable row after one replaces it, in its own place.
+			partial = ErrListIncomplete
+			if prev := o.Rows[i-1]; usableState(prev.State) || !usableState(state) {
+				return
+			}
+			o.Rows[i-1].Kind = 0 // dropped by list
+		}
+		o.Rows = append(o.Rows, ObservedItem{kind, id, hash, state})
+		seen[key] = len(o.Rows)
 	}
 	get := apiRequest{method: http.MethodGet}
 	switch p := p.(type) {
 	case *realDebrid:
 		rows, _, err := p.listPages(ctx, true)
 		for _, r := range rows {
-			add(r.Hash, r.ID, classifyKeepRow(r))
+			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r))
 		}
 		if err != nil {
 			return err
@@ -208,17 +210,21 @@ func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
 		if err != nil {
 			return err
 		}
-		rows, err := decodeADMagnetList(raw, true)
+		rows, err := keepADMagnets(raw)
 		if err != nil {
 			return err
 		}
 		for _, r := range rows {
-			add(r.Hash, r.ID.String(), classifyKeepRow(r))
+			id := r.ID.String()
+			if !reKeepNumericID.MatchString(id) {
+				id = "" // not an exact id: the row cannot be identified
+			}
+			add(ObservedTorrent, r.Hash, id, classifyKeepRow(r))
 		}
 	case *torBox:
 		rows, err := p.keepTorrents(ctx)
 		for _, r := range rows {
-			add(r.Hash, tbID(r.ID), classifyKeepRow(r))
+			add(ObservedTorrent, r.Hash, tbID(r.ID), classifyKeepRow(r))
 		}
 		if err != nil {
 			// A failed read ends the listing so its retry time survives.
@@ -243,11 +249,7 @@ func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
 			if q.Type != "" && q.Type != "torrent" {
 				continue
 			}
-			id := tbID(q.ID)
-			if id != "" {
-				id = "queued:" + id
-			}
-			add(q.Hash, id, classifyKeepRow(q))
+			add(ObservedQueue, q.Hash, tbID(q.ID), classifyKeepRow(q))
 		}
 	case *debridLink:
 		get.path = "/seedbox/list"
@@ -261,7 +263,7 @@ func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
 			return ErrListIncomplete
 		}
 		for _, r := range rows {
-			add(r.HashString, r.ID, classifyKeepRow(r))
+			add(ObservedTorrent, r.HashString, r.ID, classifyKeepRow(r))
 		}
 		if len(rows) >= 100 {
 			return ErrListIncomplete
@@ -296,26 +298,44 @@ func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
 					hash = strings.TrimPrefix(xt, "urn:btmh:1220")
 				}
 			}
-			add(hash, r.RequestID, classifyKeepRow(r))
+			add(ObservedTorrent, hash, r.RequestID, classifyKeepRow(r))
 		}
 	case *torrin:
 		get.path = torrinJobsPath
 		get.query = url.Values{"limit": {"50"}}
+		// Newest first, keyset by (created_at, id). The walk ends only on a
+		// short page that kept to the cursor: after the first page every row,
+		// read or skipped, must have a time not after the cursor's and must
+		// not be the cursor's own row (equal times move on by id). A null
+		// page, a page that breaks this and the page budget leave the
+		// reading incomplete: never the list's end.
+		var before time.Time
 		for page := 0; page < 16; page++ {
 			var rows []torrinJob
 			if _, err := p.do(ctx, get, &rows); err != nil {
 				return err
 			}
+			if rows == nil {
+				return ErrListIncomplete
+			}
+			kept := true
 			for _, r := range rows {
-				add(r.InfoHash, r.ID, classifyKeepRow(r))
+				add(ObservedTorrent, r.InfoHash, r.ID, classifyKeepRow(r))
+				if page > 0 && (r.CreatedAt.IsZero() || r.CreatedAt.After(before) || r.ID == get.query.Get("before_id")) {
+					kept = false
+				}
+			}
+			if !kept {
+				return ErrListIncomplete
 			}
 			if len(rows) < 50 {
 				return partial
 			}
 			last := rows[len(rows)-1]
-			if last.CreatedAt.IsZero() || last.ID == "" || get.query.Get("before_id") == last.ID {
+			if last.CreatedAt.IsZero() || last.ID == "" {
 				return ErrListIncomplete
 			}
+			before = last.CreatedAt
 			get.query.Set("before", last.CreatedAt.Format(time.RFC3339Nano))
 			get.query.Set("before_id", last.ID)
 		}
@@ -336,7 +356,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		if err != nil {
 			return nil, err
 		}
-		if r.ID != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(rdListItem{Status: r.Status}) != keepHeld {
+		if r.ID != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(rdListItem{Status: r.Status}) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
 		files, selected = rdFiles(r), true
@@ -345,7 +365,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		if statusErr != nil {
 			return nil, statusErr
 		}
-		if r.ID.String() != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(adListed{StatusCode: &r.StatusCode}) != keepHeld {
+		if r.ID.String() != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(adListed{StatusCode: &r.StatusCode}) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
 		files, err = p.magnetFiles(ctx, id, hash)
@@ -354,7 +374,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		if statusErr != nil {
 			return nil, statusErr
 		}
-		if classifyKeepRow(keepCloudRow{Status: status}) != keepHeld {
+		if classifyKeepRow(keepCloudRow{Status: status}) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
 		files, err = p.files(ctx, id)
@@ -363,7 +383,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		if err != nil {
 			return nil, err
 		}
-		if tbID(r.ID) != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(*r) != keepHeld {
+		if tbID(r.ID) != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(*r) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
 		for _, f := range r.Files {
@@ -377,7 +397,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		if err != nil {
 			return nil, err
 		}
-		if !strings.EqualFold(r.HashString, hash) || r.IsZip || classifyKeepRow(*r) != keepHeld {
+		if !strings.EqualFold(r.HashString, hash) || r.IsZip || classifyKeepRow(*r) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
 		files = dlFiles(r)
@@ -386,7 +406,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		if err != nil {
 			return nil, err
 		}
-		if r.ID != id || !strings.EqualFold(r.InfoHash, hash) || classifyKeepRow(r) != keepHeld {
+		if r.ID != id || !strings.EqualFold(r.InfoHash, hash) || classifyKeepRow(r) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
 		for _, f := range r.Streams {

@@ -56,26 +56,26 @@ func sameKeepPage(a, b []tbTorrent) bool {
 	return true
 }
 
-func keepTorBoxState(r tbTorrent) keepState {
+func keepTorBoxState(r tbTorrent) ObservedState {
 	state := strings.ToLower(strings.TrimSpace(r.DownloadState))
 	switch state {
 	case "error", "failed", "missingfiles", "expired", "reported missing", "cancelled", "canceled":
-		return keepFailed
+		return ObservedFailed
 	}
 	if strings.HasPrefix(state, "stalled") {
-		return keepFailed
+		return ObservedFailed
 	}
 	if r.DownloadPresent && (r.DownloadFinished || strings.HasSuffix(state, "up") || state == "completed" || state == "cached" || state == "seeding" || state == "downloaded") {
-		return keepHeld
+		return ObservedFinished
 	}
 	if strings.HasPrefix(state, "queued") || strings.HasPrefix(state, "checking") || strings.HasPrefix(state, "paused") {
-		return keepPending
+		return ObservedTransfer
 	}
 	switch state {
 	case "allocating", "metadl", "downloading", "processing", "forceddl", "moving", "incomplete", "uploading":
-		return keepPending
+		return ObservedTransfer
 	}
-	return keepUnknown
+	return ObservedUnknown
 }
 
 func keepTorBoxQueue(data []byte) ([]tbQueued, error) {
