@@ -206,7 +206,7 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 				return ErrStale
 			}
 		}
-		h, err = st.publishLocked(ctx, former, h, r, func(h Hold) error {
+		h, err = st.publishLocked(ctx, former, h, r, nil, func(h Hold) error {
 			if job.ID != 0 && r.Origin == OriginAdded {
 				return recordAdd(ctx, tx, job, h, at)
 			}
@@ -237,7 +237,7 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 // publishLocked writes a publication's hold, then charge, then its route,
 // on rows its caller locked (the live descriptor included), and returns
 // the hold.
-func (s *Store) publishLocked(ctx context.Context, former int64, h Hold, r Route, charge func(Hold) error) (Hold, error) {
+func (s *Store) publishLocked(ctx context.Context, former int64, h Hold, r Route, claimID *string, charge func(Hold) error) (Hold, error) {
 	release := h.ReleaseID
 	h, err := s.putHold(ctx, h, former)
 	if err != nil {
@@ -249,7 +249,7 @@ func (s *Store) publishLocked(ctx context.Context, former int64, h Hold, r Route
 		return Hold{}, err
 	}
 	r.HoldID = h.ID
-	return h, s.PutRoute(ctx, r)
+	return h, s.putRoute(ctx, r, claimID)
 }
 
 // lockLive locks the live descriptor with key, if there is one, and

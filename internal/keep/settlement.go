@@ -262,13 +262,15 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if r.ItemID != dec.ItemID {
 				return ErrStale // the publication verified another item
 			}
+			var claimID *string
 			r.Origin = OriginMatched
 			if dec.Created {
 				r.Origin = OriginAdded
+				claimID = &d.ClaimID
 			} else if in.Publication.Hold.VaultKey != "" && !described {
 				return ErrStale // a match needs its live descriptor
 			}
-			h, err := st.publishLocked(ctx, former, in.Publication.Hold, r, func(Hold) error { return nil })
+			h, err := st.publishLocked(ctx, former, in.Publication.Hold, r, claimID, func(Hold) error { return nil })
 			if err != nil {
 				return err
 			}
