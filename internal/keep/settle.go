@@ -85,17 +85,26 @@ const (
 	ReadFailed                    // the reading failed
 	ReadPartial                   // the list was incomplete or ambiguous
 	ReadComplete                  // the whole account was read
+	// ReadLookup: reconciliation looked for the add's own content on the
+	// account, by the recorded item's id or by the hash in an account
+	// reading of any coverage. It decides as a complete reading does; an
+	// item it shows is there, whoever made it. Absent only after a clean
+	// miss, which closes this add attempt and nothing else (it is not
+	// evidence that a holding was lost). The leader only: SettleDispatch
+	// refuses it from the owner inline.
+	ReadLookup
 )
 
 // ItemState is what a complete reading shows for the content.
 type ItemState uint8
 
 const (
-	ItemAbsent   ItemState = iota // nothing with the hash on the account
-	ItemUsable                    // a verified usable holding (whoever made it)
-	ItemTransfer                  // present, downloading or queued
-	ItemSelect                    // present, waiting for its file selection
-	ItemFailed                    // present, failed on the provider
+	ItemAbsent    ItemState = iota // nothing with the hash on the account
+	ItemUsable                     // a verified usable holding (whoever made it)
+	ItemTransfer                   // present, downloading or queued
+	ItemSelect                     // present, waiting for its file selection
+	ItemFailed                     // present, failed on the provider
+	ItemNoAccount                  // ReadLookup only: the configured account changed or was removed
 )
 
 // Reading is one fresh account reading taken for the dispatch.
@@ -225,6 +234,8 @@ type DispatchDecision struct {
 // closes. A matching item that is not linked is followed only: the match
 // never gives selection authority. The claims record alone never decides:
 // it only links an item.
+// Reconciliation's lookup (ReadLookup) passes the same gate and then
+// decides as a complete reading does.
 // A row without an authorization time (zero) has no earliest deciding
 // reading: unless a definite receipt decides, it waits with a zero ReadAt
 // and the caller supplies the deadline of its next reading.
@@ -258,12 +269,15 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 		// began late enough: it waits, and the caller sets the deadline.
 		return DispatchDecision{Action: DispatchWait}
 	}
-	if earliest := ms(d.AuthorizedAt) + DispatchReadAfter.Milliseconds(); read.State != ReadComplete || ms(read.At) < earliest {
+	if earliest := ms(d.AuthorizedAt) + DispatchReadAfter.Milliseconds(); read.State != ReadComplete && read.State != ReadLookup || ms(read.At) < earliest {
 		w := DispatchDecision{Action: DispatchWait}
 		if ms(read.At) < earliest {
 			w.ReadAt = fromMS(earliest)
 		}
 		return w
+	}
+	if read.State == ReadLookup && read.Item == ItemNoAccount {
+		return DispatchDecision{Action: DispatchClose, Charge: charge}
 	}
 	if read.Item != ItemAbsent && read.ItemID == "" && (read.QueueID == "" || read.Item == ItemUsable || read.Item == ItemSelect) {
 		// Contradictory evidence is never a miss.

@@ -173,6 +173,10 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		for _, r := range rows {
 			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r))
 		}
+		if IsListBudgetStop(err) && (partial != nil || len(rows) == 0) {
+			// A skipped row, or no validated page: not a clean newest-first prefix.
+			return ErrListIncomplete
+		}
 		if err != nil {
 			return err
 		}

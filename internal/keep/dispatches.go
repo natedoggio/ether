@@ -510,6 +510,28 @@ func (s *Store) DueDispatches(ctx context.Context, after DueCursor, n int) ([]Di
 
 var errDueAhead = errors.New("keep: not due yet")
 
+// earliestDispatchSQL follows keep_dispatches_read in order, skipping the
+// rows of running jobs by the job's primary key.
+const earliestDispatchSQL = `SELECT d.read_at FROM keep_dispatches d WHERE NOT EXISTS(SELECT 1 FROM keep_jobs j WHERE j.id=d.job_id AND j.status='running') ORDER BY d.read_at,d.id LIMIT 1`
+
+// EarliestDispatchRead is the earliest reading time of an open dispatch
+// that reconciliation may settle, for the runner's deadline: a row of a
+// running job is left out (its owner settles it, and the leader's
+// settlement refuses it), a row whose job is gone counts. It may be at or
+// before the database time; zero for none. A stored time that does not
+// convert is read as the due walk reads it (dueOf): never an error.
+func (s *Store) EarliestDispatchRead(ctx context.Context) (time.Time, error) {
+	var raw any
+	err := s.db.QueryRowContext(ctx, earliestDispatchSQL).Scan(&raw)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, err
+	}
+	if at, ok := dueOf(raw); ok {
+		return fromMS(at), nil
+	}
+	return time.Time{}, nil
+}
+
 // titleDispatchesSQL reads the open adds of every job of a title by the
 // jobs' current keep and title key: a re-key moves the job's key, not the
 // dispatch's copy. The dispatch's keep, which never changes, leads the index

@@ -917,7 +917,88 @@ func TestKeepObservationReadErrors(t *testing.T) {
 			return 200, "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
 		})
 		o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-		if o.Coverage != CoveragePartial || len(o.Rows) == 0 || o.CanProveAbsence() || !errors.Is(o.Err, errRDListBudget) {
+		if o.Coverage != CoveragePartial || len(o.Rows) == 0 || o.CanProveAbsence() || !errors.Is(o.Err, errRDListBudget) || !IsListBudgetStop(o.Err) {
+			t.Errorf("coverage %d, %d rows, err %v", o.Coverage, len(o.Rows), o.Err)
+		}
+		// Only the budget stop: a list whose pages do not add up, a bad row
+		// and any other failure are not a clean prefix.
+		for _, err := range []error{errListUnsettled, errRDListCountMissing, ErrListIncomplete, fmt.Errorf("%w: %w", ErrListIncomplete, errListUnsettled), nil} {
+			if IsListBudgetStop(err) {
+				t.Errorf("budget stop: %v", err)
+			}
+		}
+	})
+	// Zero validated rows at the budget: an incomplete listing, not a budget
+	// stop (the predicate's contract is "after validated pages").
+	pad := strings.Repeat("x", 50<<10)
+	row := func(i int) string {
+		return fmt.Sprintf(`{"id":"%d","hash":"%040x","status":"downloaded","pad":"%s"}`, i, i, pad)
+	}
+	exact := func(n, size int) string { // n rows, the body exactly size bytes
+		var rows []string
+		for i := 1; i <= n; i++ {
+			rows = append(rows, fmt.Sprintf(`{"id":"%d","hash":"%040x","status":"downloaded","pad":""}`, i, i))
+		}
+		body := "[" + strings.Join(rows, ",") + "]"
+		fill := size - len(body)
+		return strings.Replace(body, `"pad":""`, `"pad":"`+strings.Repeat("x", fill)+`"`, 1)
+	}
+	for _, tc := range []struct {
+		name   string
+		answer func(limit int) (string, http.Header)
+	}{
+		{"realdebrid budget: first page and its smaller retry over the byte budget", func(int) (string, http.Header) {
+			var rows []string
+			for i := 1; i <= 100; i++ {
+				rows = append(rows, row(i))
+			}
+			return "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
+		}},
+		{"realdebrid budget: no count, then the head probe out of budget", func(limit int) (string, http.Header) {
+			if limit == rdListPage {
+				var rows []string
+				for i := 1; i <= 100; i++ {
+					rows = append(rows, row(i))
+				}
+				return "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
+			}
+			// The smaller retry fills what is left of the budget exactly and
+			// carries no count: the head probe has nothing left to read.
+			return exact(limit, rdListMaxBytes-rdListPageBytes-1), http.Header{}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := obsServiceH(t, []string{config.DebridRealDebrid}, func(_ string, r *http.Request) (int, string, http.Header) {
+				limit := 0
+				fmt.Sscan(r.URL.Query().Get("limit"), &limit)
+				body, h := tc.answer(limit)
+				return 200, body, h
+			})
+			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
+			if len(o.Rows) != 0 || IsListBudgetStop(o.Err) || !errors.Is(o.Err, ErrListIncomplete) || o.Coverage == CoverageComplete {
+				t.Errorf("coverage %d, %d rows, err %v", o.Coverage, len(o.Rows), o.Err)
+			}
+		})
+	}
+	t.Run("realdebrid budget with a row that cannot be identified", func(t *testing.T) {
+		// The prefix skipped a row (a blank hash): an incomplete listing, not a
+		// clean newest-first prefix.
+		s, _ := obsServiceH(t, []string{config.DebridRealDebrid}, func(_ string, r *http.Request) (int, string, http.Header) {
+			offset, limit := 0, 0
+			fmt.Sscan(r.URL.Query().Get("offset"), &offset)
+			fmt.Sscan(r.URL.Query().Get("limit"), &limit)
+			var rows []string
+			for i := offset + 1; i <= offset+limit; i++ {
+				hash := fmt.Sprintf("%040x", i)
+				if i == 2 {
+					hash = ""
+				}
+				rows = append(rows, fmt.Sprintf(`{"id":"%d","hash":"%s","status":"downloaded"}`, i, hash))
+			}
+			return 200, "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
+		})
+		o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
+		if o.Coverage != CoveragePartial || len(o.Rows) == 0 || IsListBudgetStop(o.Err) || !errors.Is(o.Err, ErrListIncomplete) {
 			t.Errorf("coverage %d, %d rows, err %v", o.Coverage, len(o.Rows), o.Err)
 		}
 	})

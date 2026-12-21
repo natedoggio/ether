@@ -214,19 +214,27 @@ func TestKeepLookupAnswers(t *testing.T) {
 // A queue id is looked up in TorBox's queue, never as a torrent id. In the
 // queue it is present (a transfer); missing from a queue read is not the
 // provider's "no such item" answer (the entry may have become a torrent):
-// unknown.
+// unknown. Only a queue read that succeeded and does not hold the entry
+// says so (IsKeepNotQueued); a failed or malformed read does not.
 func TestKeepLookupTorBoxQueue(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		queue lookupAnswer
-		want  KeepAnswer
+		name      string
+		queue     lookupAnswer
+		want      KeepAnswer
+		notQueued bool
 	}{
-		{"queued", lookupAnswer{200, `{"success":true,"data":[{"id":9,"hash":"` + testHash + `","type":"torrent"}]}`}, KeepPresent},
-		{"not queued", lookupAnswer{200, `{"success":true,"data":[{"id":8,"hash":"` + testHash + `","type":"torrent"}]}`}, KeepUnknown},
-		{"empty queue", lookupAnswer{200, `{"success":true,"data":[]}`}, KeepUnknown},
-		{"another type", lookupAnswer{200, `{"success":true,"data":[{"id":9,"hash":"` + testHash + `","type":"usenet"}]}`}, KeepUnknown},
-		{"no data", lookupAnswer{200, `{"success":true,"data":{}}`}, KeepUnknown},
-		{"not found", lookupAnswer{404, `{"success":true,"error":"ITEM_NOT_FOUND","data":{}}`}, KeepUnknown},
+		{"queued", lookupAnswer{200, `{"success":true,"data":[{"id":9,"hash":"` + testHash + `","type":"torrent"}]}`}, KeepPresent, false},
+		{"not queued", lookupAnswer{200, `{"success":true,"data":[{"id":8,"hash":"` + testHash + `","type":"torrent"}]}`}, KeepUnknown, true},
+		{"empty queue", lookupAnswer{200, `{"success":true,"data":[]}`}, KeepUnknown, true},
+		{"another type", lookupAnswer{200, `{"success":true,"data":[{"id":9,"hash":"` + testHash + `","type":"usenet"}]}`}, KeepUnknown, true},
+		{"a queued torrent without an id", lookupAnswer{200, `{"success":true,"data":[{"hash":"` + testHash + `","type":"torrent"}]}`}, KeepUnknown, false},
+		{"a queued torrent without an id, the entry listed too", lookupAnswer{200, `{"success":true,"data":[{"hash":"` + testHash + `","type":"torrent"},{"id":9,"hash":"` + testHash + `","type":"torrent"}]}`}, KeepPresent, false},
+		{"the entry listed, then a queued torrent without an id", lookupAnswer{200, `{"success":true,"data":[{"id":9,"hash":"` + testHash + `","type":"torrent"},{"hash":"` + testHash + `","type":"torrent"}]}`}, KeepPresent, false},
+		{"queued with a hash that cannot be read", lookupAnswer{200, `{"success":true,"data":[{"id":9,"hash":"zz","type":"torrent"}]}`}, KeepUnknown, false},
+		{"no data", lookupAnswer{200, `{"success":true,"data":{}}`}, KeepUnknown, false},
+		{"not found", lookupAnswer{404, `{"success":true,"error":"ITEM_NOT_FOUND","data":{}}`}, KeepUnknown, false},
+		{"throttled", lookupAnswer{429, `{"success":false,"error":"TOO_MANY_REQUESTS"}`}, KeepUnknown, false},
+		{"server error", lookupAnswer{500, `oops`}, KeepUnknown, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, e, _ := lookupService(t, config.DebridTorBox, map[string]lookupAnswer{
@@ -234,14 +242,15 @@ func TestKeepLookupTorBoxQueue(t *testing.T) {
 				"/torrents/mylist":  {200, `{"success":true,"data":{"id":9,"hash":"` + testHash + `","download_state":"cached","download_present":true,"download_finished":true}}`},
 			})
 			got := s.LookupKeepItem(t.Context(), "id-torbox", e.accountFP(), ObservedQueue, "9")
-			if got.Answer != tc.want || tc.want == KeepPresent && (got.Hash != testHash || got.State != ObservedTransfer) {
-				t.Fatalf("got %+v, want %v", got, tc.want)
+			if got.Answer != tc.want || tc.want == KeepPresent && (got.Hash != testHash || got.State != ObservedTransfer) || IsKeepNotQueued(got.Err) != tc.notQueued {
+				t.Fatalf("got %+v, want %v, not queued %v", got, tc.want, tc.notQueued)
 			}
 		})
 	}
 	// The lookup reads the queue as the account reading does, with its
 	// limit: a full page that holds the id is still present, and a full
-	// page without it is an incomplete read, never the queue's last word.
+	// page without it is an incomplete read, never the queue's last word
+	// (never "not queued").
 	full := func(extra string) lookupAnswer {
 		rows := make([]string, 0, keepQueueLimit+1)
 		for i := range keepQueueLimit {
@@ -268,7 +277,7 @@ func TestKeepLookupTorBoxQueue(t *testing.T) {
 				return &http.Response{StatusCode: tc.queue.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.queue.body)), Request: r}, nil
 			})}
 			got := s.LookupKeepItem(t.Context(), "id-torbox", e.accountFP(), ObservedQueue, "9")
-			if got.Answer != tc.want || fmt.Sprint(limits) != fmt.Sprintf("[%d]", keepQueueLimit) ||
+			if got.Answer != tc.want || fmt.Sprint(limits) != fmt.Sprintf("[%d]", keepQueueLimit) || IsKeepNotQueued(got.Err) ||
 				tc.want == KeepUnknown && !errors.Is(got.Err, ErrListIncomplete) {
 				t.Fatalf("got %+v after requests with limits %q, want %v", got, limits, tc.want)
 			}

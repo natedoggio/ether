@@ -259,6 +259,13 @@ func IsListLookupDeferred(err error) bool {
 	return errors.Is(err, errRDListBudget) || errors.Is(err, errListUnsettled)
 }
 
+// IsListBudgetStop reports that a Real-Debrid list read stopped at its read
+// budget after validated pages: the rows read are the newest part of the
+// list, and nothing older was read.
+func IsListBudgetStop(err error) bool {
+	return errors.Is(err, errRDListBudget)
+}
+
 // listAll reads the account's whole torrent list (newest first), one page
 // at a time, each page through the account's pacer like any other call.
 // Every page must report the same total in X-Total-Count. Each page after

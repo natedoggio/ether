@@ -98,6 +98,10 @@ type Settled struct {
 // job's owner, inline, publishes.
 var errLeaderPublication = errors.New("keep: reconciliation never publishes")
 
+// errInlineLookup refuses lookup evidence from the job's owner: only
+// reconciliation looks an add up.
+var errInlineLookup = errors.New("keep: lookup evidence is reconciliation's")
+
 // errTwoItems refuses evidence that names two items, or two queue entries,
 // for one add: one add has one item, and nothing is written.
 var errTwoItems = fmt.Errorf("keep: settlement evidence names two items: %w", ErrStale)
@@ -113,6 +117,7 @@ const (
 	settleDeleteSQL  = `DELETE FROM keep_dispatches WHERE dispatch_id=?`
 	settleReleaseSQL = settleDeleteSQL + ` AND state=? AND item_id='' AND queue_id='' AND select_count=0 AND charged=0`
 	settleMoveSQL    = `UPDATE keep_dispatches SET state=?,item_id=?,queue_id=?,read_at=?,updated_at=? WHERE dispatch_id=?`
+	settleSpentSQL   = `UPDATE keep_dispatches SET select_count=? WHERE dispatch_id=?`
 	settleJobSQL     = `UPDATE keep_jobs SET adds=?,tried=?,attempts=?,updated_at=? WHERE id=?`
 	settleChargeOnly = `UPDATE keep_jobs SET adds=adds+1,updated_at=? WHERE id=?`
 )
@@ -149,6 +154,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 	inline := by.Owner.ID != 0
 	if !inline && in.Publication != nil {
 		return Settled{}, errLeaderPublication
+	}
+	if inline && in.Reading.State == ReadLookup {
+		return Settled{}, errInlineLookup
 	}
 	var out Settled
 	err := s.tx(ctx, func(tx *sql.Tx) error {
@@ -283,8 +291,10 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			case dec.Action == DispatchWait:
 			case dec.ItemID != "":
 				item, queue = dec.ItemID, ""
-			case item == "":
-				queue = dec.QueueID
+			case item == "" || in.Reading.State == ReadLookup:
+				// A lookup may follow a queue entry in place of the row's item:
+				// the row records what is followed.
+				item, queue = "", dec.QueueID
 			}
 			if dec.Action == DispatchFollow {
 				state = DispatchPending
@@ -297,6 +307,12 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				updated = d.UpdatedAt
 			}
 			err = changed(tx.ExecContext(ctx, settleMoveSQL, state, item, queue, ms(dec.ReadAt), ms(updated), d.ID))
+			if err == nil && in.Reading.State == ReadLookup && item != d.ItemID && d.SelectCount > 0 && d.SelectCount < MaxSelections {
+				// A lookup found the content under another item than the one
+				// the row's selections went to: their authority does not move
+				// with it. The row is followed read-only from now on.
+				err = changed(tx.ExecContext(ctx, settleSpentSQL, MaxSelections, d.ID))
+			}
 		}
 		if err != nil {
 			return err
@@ -439,7 +455,9 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 }
 
 // oneItem reports whether the row, the receipt and the reading name at
-// most one item, and at most one queue entry, between them.
+// most one item, and at most one queue entry, between them. A lookup with
+// no receipt may find the content under another id than the row's: the
+// row then follows that item (SettleDispatch spends its selections).
 func oneItem(d Dispatch, in Settlement) bool {
 	one := func(ids ...string) bool {
 		var first string
@@ -452,7 +470,11 @@ func oneItem(d Dispatch, in Settlement) bool {
 		}
 		return true
 	}
-	return one(d.ItemID, in.Receipt.ItemID, in.Reading.ItemID) && one(d.QueueID, in.Receipt.QueueID, in.Reading.QueueID)
+	item, queue := in.Reading.ItemID, in.Reading.QueueID
+	if in.Reading.State == ReadLookup && in.Receipt.ItemID == "" && in.Receipt.QueueID == "" {
+		item, queue = "", ""
+	}
+	return one(d.ItemID, in.Receipt.ItemID, item) && one(d.QueueID, in.Receipt.QueueID, queue)
 }
 
 // lastOutcome is the outcome last recorded for release id, if any.
@@ -474,6 +496,8 @@ func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 		return "sent"
 	case in.Receipt.Outcome == ReceiptRejected:
 		return "refused"
+	case in.Reading.State == ReadLookup && in.Reading.Item == ItemNoAccount:
+		return "no-account"
 	case in.Receipt.Outcome == ReceiptFailed || in.Reading.Item == ItemFailed && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone:
 		return "failed"
 	}

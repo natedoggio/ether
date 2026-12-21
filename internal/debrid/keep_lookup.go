@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -38,7 +39,16 @@ var (
 	errKeepLookupAccount = errors.New("debrid: the account is not configured with these credentials")
 	errKeepLookupID      = errors.New("debrid: the provider cannot address this id")
 	errKeepLookupAnswer  = errors.New("debrid: the answer does not name the item")
+	// errKeepNotQueued: the queue was read whole and does not hold the entry.
+	errKeepNotQueued = fmt.Errorf("debrid: the queue does not hold the entry: %w", errKeepLookupAnswer)
 )
+
+// IsKeepNotQueued reports that a queue lookup read the whole queue and the
+// entry was not in it (it may have become a torrent), as opposed to a
+// lookup that failed.
+func IsKeepNotQueued(err error) bool {
+	return errors.Is(err, errKeepNotQueued)
+}
 
 // KeepAccountConfigured checks the dispatch against configuration alone.
 // Unlike entryByID it includes enabled providers that failed to start.
@@ -117,13 +127,22 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 		}
 	case *torBox:
 		if kind == ObservedQueue {
-			// The account reading's queue read; a full page that lacks the
-			// id stays incomplete (an error), never an answer.
+			// The account reading's queue read; a full page, or a torrent
+			// row whose id cannot be read (it may be the entry), stays
+			// incomplete without the id, never "not queued".
 			rows, qerr := p.keepQueue(ctx, get)
-			err = cmp.Or(qerr, errKeepLookupAnswer)
+			err = cmp.Or(qerr, errKeepNotQueued) // until a row names it
 			for _, q := range rows {
-				if (q.Type == "" || q.Type == "torrent") && keepTBID(q.ID) == id {
+				if q.Type != "" && q.Type != "torrent" {
+					continue
+				}
+				switch keepTBID(q.ID) {
+				case id:
 					hash, state, err = q.Hash, ObservedTransfer, nil
+				case "":
+					if errors.Is(err, errKeepNotQueued) {
+						err = ErrListIncomplete
+					}
 				}
 			}
 			break
