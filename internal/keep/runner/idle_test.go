@@ -131,6 +131,7 @@ type harness struct {
 	timer   chan time.Time
 	armed   *sleep
 	step    func(context.Context, keep.Job) Result
+	rec     *Reconcile // the runner's reconciliation, when set
 	visits  map[int64]int
 	onIdle  func()
 	onRead  func(n int)   // called with the count after each named call
@@ -354,7 +355,7 @@ func (h *harness) start() {
 	if h.cl != nil {
 		c = h.cl
 	}
-	r := Runner{Store: h.s, Cluster: c, NewPass: func() Step {
+	r := Runner{Store: h.s, Cluster: c, Reconcile: h.rec, NewPass: func() Step {
 		return stepFunc(func(ctx context.Context, j keep.Job) Result {
 			h.mu.Lock()
 			h.visits[j.ID]++

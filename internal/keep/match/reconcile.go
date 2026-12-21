@@ -138,6 +138,46 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 	return ev
 }
 
+// Pass is one reconciliation pass's reader (the runner's
+// Reconcile.Evidence): one Accounts for the pass, then for each due open
+// add the settlement Reduce gives from its Evidence, and the read that
+// failed when that left it undecided (Evidence.Failure).
+func (s ReconcileSources) Pass() func(context.Context, keep.Dispatch) (keep.Settlement, error) {
+	a := s.NewAccounts()
+	return func(ctx context.Context, d keep.Dispatch) (keep.Settlement, error) {
+		ev := a.Evidence(ctx, d)
+		in := Reduce(d, ev)
+		if in.Reading.State != keep.ReadFailed {
+			return in, nil
+		}
+		return in, ev.Failure()
+	}
+}
+
+// errNoReading: the account's reading was needed and did not show it
+// (failed, not named, or no longer the account read).
+var errNoReading = errors.New("keep: no usable reading of the account")
+
+// Failure is the read that failed in ev: the claims record, the by-id
+// lookup (not a spent budget, not a clean "not in the queue"), or the
+// account's reading when it was needed. Nil when every read answered.
+func (ev Evidence) Failure() error {
+	l := ev.Lookup
+	switch {
+	case ev.ClaimErr != nil:
+		return ev.ClaimErr
+	case ev.Asked && l.Answer == debrid.KeepUnknown && l.Err != nil && !notQueued(l.Err) && !errors.Is(l.Err, errLookupBudget):
+		return l.Err
+	case ev.Reading.Current == nil: // not read
+		return nil
+	case ev.Reading.Err != nil && !ev.Reading.CanShowPresence():
+		return ev.Reading.Err
+	case !ev.Reading.CanShowPresence():
+		return errNoReading
+	}
+	return nil
+}
+
 // Evidence is what one pass found for one open dispatch.
 type Evidence struct {
 	// NoAccountAt is the database time of a confirmed configuration mismatch.

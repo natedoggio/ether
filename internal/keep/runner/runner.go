@@ -29,6 +29,10 @@ type Runner struct {
 	// NewPass creates a step with shared inventory and search results.
 	// Long passes refresh it independently of SQL page boundaries.
 	NewPass func() Step
+	// Reconcile, when set, settles what interrupted Keep requests left at
+	// the start of each leader turn (see Reconcile); its deadlines join the
+	// runner's. Nil: none.
+	Reconcile *Reconcile
 
 	seams *seams // tests only
 }
@@ -152,7 +156,7 @@ type verdict struct {
 // counts afresh. So the loop sleeps with no timer while work is due only
 // once the scheduled row retries or store retries are used up.
 func (r Runner) lead(ctx context.Context, wake *signal) {
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams}
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
 		if w.epoch == 0 {
@@ -300,19 +304,54 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		}
 		changed, recovered = n, at
 	}
+	// Reconciliation runs before the walk, which then meets a job it made
+	// due (an adoption, a closed add) in the same turn. Its store errors
+	// fail the turn, after the walk.
+	var reconErr error
+	more := false
+	if w.rec != nil {
+		r, err := w.reconcile(ctx)
+		if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
+			return verdict{err: err}
+		}
+		changed, more, reconErr = changed+r.progress, r.more, err
+	}
 	w.seams.note("walk")
 	walked, handled, failed, err := w.pass(ctx, time.Now, newPass)
 	if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: err}
 	}
 	changed += handled
-	left := err == nil && failed > 0
+	left := err == nil && reconErr == nil && failed > 0
+	err = errors.Join(err, reconErr)
 	if left {
 		err = errLeft
 	}
 	// Read even after a failed pass: the retries then know the deadlines.
 	w.seams.note("deadlines")
 	d, readErr := w.store.NextDeadlines(ctx, walked, recovered)
+	// Reconciliation's deadlines: the removal walk's next page or its
+	// earliest record, and the earliest open add a pass may settle. Ahead
+	// of d.Now they are wake times; at or before it they are due work.
+	// Every row a pass settles or defers reads again after the pass, and
+	// a row it skips belongs to a running job, which the read leaves out.
+	// A failed read of the open adds' deadline fails the turn like a store
+	// error and keeps the deadlines read: the runner still wakes for them.
+	dueRecon := false
+	if w.rec != nil && readErr == nil {
+		dueRecon = more || due(&d, w.rs.next)
+		if w.rec.Evidence != nil {
+			w.seams.note("dispatch-deadline")
+			if at, err2 := w.store.EarliestDispatchRead(ctx); err2 != nil {
+				if left {
+					err = nil // errLeft: the store failure decides
+				}
+				left, err = false, errors.Join(err, err2)
+			} else {
+				dueRecon = due(&d, at) || dueRecon
+			}
+		}
+	}
 	switch {
 	case readErr != nil:
 		return verdict{err: errors.Join(err, readErr)}
@@ -321,7 +360,7 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		return verdict{d: d, read: true, again: true, left: left, err: err}
 	case err != nil && !left:
 		return verdict{d: d, read: true, err: err}
-	case (d.Due || d.Expired) && changed > 0:
+	case (d.Due || d.Expired || dueRecon) && changed > 0:
 		// A turn that made progress and still finds work runs again: work
 		// that ran may stand in front of work added meanwhile.
 		return verdict{d: d, read: true, again: true, left: left, err: err}
@@ -330,11 +369,12 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	case d.Survived:
 		// A lease that had expired when the recovery ran is still there.
 		return verdict{d: d, read: true, left: true, err: errLeft}
-	case d.Due || d.Expired:
+	case d.Due || d.Expired || dueRecon:
 		// Due work the walk did not meet: added after it read the highest
 		// id, or moved behind its cursor while it ran. Each needs a write,
 		// and so a wake, that the next walk sees; an expired lease here has
-		// Fell or Survived.
+		// Fell or Survived. Reconciliation's work here fell due after its
+		// pass read it, or is the removal walk's next page.
 		return verdict{d: d, read: true, again: true}
 	}
 	return verdict{d: d, read: true}
@@ -352,6 +392,8 @@ type worker struct {
 	epoch int64
 	wake  *signal
 	seams *seams
+	rec   *Reconcile  // nil: no reconciliation
+	rs    *reconState // the term's, with rec
 }
 
 // pass visits the jobs due at the database time it returns, from the start
