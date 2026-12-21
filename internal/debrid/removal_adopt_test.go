@@ -529,7 +529,10 @@ func TestRemovalAdoptionSameAccountTwoIDs(t *testing.T) {
 // answer for the account. Rows are the cases where the Play reaches the
 // item: without a held id only Torrin's lookup finds it (the others check
 // the cache first and stop). Another node holding the id on Real-Debrid or
-// Torrin is a stated limit: neither leaves a record of it.
+// Torrin is a stated limit: neither leaves a record of it. Torrin's second
+// submit on another node protects the item once its claim has committed,
+// and the claim is written asynchronously, so that row waits for it before
+// the first node decides; on one node the take-up is in memory at once.
 func TestRemovalPrivatePlayAdopts(t *testing.T) {
 	type row struct {
 		kind  string
@@ -540,16 +543,20 @@ func TestRemovalPrivatePlayAdopts(t *testing.T) {
 	for _, kind := range deletingKinds {
 		rows = append(rows, row{kind, 0, true})
 	}
-	rows = append(rows, row{"torrin", 0, false}, row{"torrin", 2, false}, row{"alldebrid", 2, true}, row{"torbox", 2, true})
+	rows = append(rows, row{"torrin", 0, false}, row{"torrin", 1, false}, row{"torrin", 2, false}, row{"alldebrid", 2, true}, row{"torbox", 2, true})
 	for _, r := range rows {
 		name := r.kind + "/on this node"
-		if r.nodes > 0 {
+		if r.nodes == 1 {
+			name = r.kind + "/on one cluster node"
+		} else if r.nodes == 2 {
 			name = r.kind + "/on another node"
 		}
 		if r.held {
 			name += ", holding the id"
+		} else if r.nodes == 2 {
+			name += ", second submit committed"
 		} else {
-			name += ", found by the adapter"
+			name += ", second submit answered"
 		}
 		t.Run(name, func(t *testing.T) {
 			e := newAdoptEnv(t, r.kind, r.nodes)
@@ -560,6 +567,9 @@ func TestRemovalPrivatePlayAdopts(t *testing.T) {
 					p.TorrentID = "77"
 				}
 				_, took = e.b.acquireOn(core.WithExplicitPlay(t.Context()), e.b.active()[0], p, acquireReq(false).Choose, false, false)
+				if r.kind == "torrin" && r.nodes == 2 {
+					flushClaims(t, e.b.claims)
+				}
 			})
 			if !errors.Is(took, core.ErrPrivateUncached) {
 				t.Fatalf("the private Play answered %v", took)
