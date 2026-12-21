@@ -128,8 +128,8 @@ type keepRowKey struct {
 }
 
 // list reads p's library into o.Rows (rules on Observation and below).
-// TorBox, Debrid-Link and Offcloud keep their earlier rules: a failed row is
-// dropped and an unknown one makes the reading incomplete.
+// Debrid-Link and Offcloud keep their earlier rules: a failed row is dropped
+// and an unknown one makes the reading incomplete.
 func (o *Observation) list(ctx context.Context, p Provider) error {
 	err := o.walk(ctx, p)
 	o.Rows = slices.DeleteFunc(o.Rows, func(r ObservedItem) bool { return r.Kind == 0 })
@@ -141,7 +141,7 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 	var partial error
 	var earlier bool
 	switch p.(type) {
-	case *torBox, *debridLink, *offcloud:
+	case *debridLink, *offcloud:
 		earlier = true
 	}
 	// An id names a row only if it is not blank and the provider's own
@@ -222,34 +222,38 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 			add(ObservedTorrent, r.Hash, id, classifyKeepRow(r))
 		}
 	case *torBox:
+		// The queue is read before the list, so an item promoted from one to
+		// the other between the reads is in at least one. Its rows are
+		// admitted after the list's, so the order and the row bound are the
+		// list's first. A queued transfer exists only in getqueued; its id
+		// is a namespace of its own. A real error on either read ends the
+		// listing so its retry time survives. A full queue page keeps its
+		// rows but is not the whole queue: QueueRead stays false.
+		queued, queueErr := p.keepQueue(ctx, get)
+		if queueErr != nil && !errors.Is(queueErr, ErrListIncomplete) {
+			return queueErr
+		}
 		rows, err := p.keepTorrents(ctx)
 		for _, r := range rows {
-			add(ObservedTorrent, r.Hash, tbID(r.ID), classifyKeepRow(r))
+			add(ObservedTorrent, r.Hash, keepTBID(r.ID), classifyKeepRow(r))
 		}
-		if err != nil {
-			// A failed read ends the listing so its retry time survives.
-			if !errors.Is(err, ErrListIncomplete) {
-				return err
-			}
-			partial = err
-		}
-		// A queued transfer can exist only in getqueued. Its ID is in a
-		// separate namespace from the promoted torrent ID.
-		get.path = "/queued/getqueued"
-		get.query = url.Values{"type": {"torrent"}, "bypass_cache": {"true"}}
-		data, err := p.do(ctx, get)
-		if err != nil {
-			return err
-		}
-		queued, err := keepTorBoxQueue(data)
-		if err != nil {
-			return err
-		}
+		listed := partial
+		partial = queueErr
 		for _, q := range queued {
 			if q.Type != "" && q.Type != "torrent" {
 				continue
 			}
-			add(ObservedQueue, q.Hash, tbID(q.ID), classifyKeepRow(q))
+			add(ObservedQueue, q.Hash, keepTBID(q.ID), classifyKeepRow(q))
+		}
+		o.QueueRead = partial == nil
+		if partial == nil {
+			partial = listed
+		}
+		if err != nil {
+			if !errors.Is(err, ErrListIncomplete) {
+				return err
+			}
+			partial = err
 		}
 	case *debridLink:
 		get.path = "/seedbox/list"
@@ -383,7 +387,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		if err != nil {
 			return nil, err
 		}
-		if tbID(r.ID) != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(*r) != ObservedFinished {
+		if got := keepTBID(r.ID); got == "" || got != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(*r) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
 		for _, f := range r.Files {

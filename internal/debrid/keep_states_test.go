@@ -36,7 +36,7 @@ func TestKeepInventoryStates(t *testing.T) {
 	}{
 		{"RealDebrid", func(o ProviderOptions) Provider { return newRealDebrid(testKey, o) }, `[%s]`, `{"id":"%d","hash":"%s","status":"%s"}`, "downloaded", "magnet_conversion", "magnet_error", "other"},
 		{"AllDebrid", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) }, `{"status":"success","data":{"magnets":[%s]}}`, `{"id":%d,"hash":"%s","statusCode":%s}`, "4", "2", "5", "-1"},
-		{"TorBox", func(o ProviderOptions) Provider { return newTorBox(testKey, o) }, `{"success":true,"data":[%s]}`, `{"id":%d,"hash":"%s","download_state":%s}`, `"cached","download_present":true`, `"downloading","active":true`, `"stalled (no seeds)"`, `"other"`},
+		{"TorBox", func(o ProviderOptions) Provider { return newTorBox(testKey, o) }, `{"success":true,"data":[%s]}`, `{"id":%d,"hash":"%s","download_state":%s}`, `"cached","download_present":true`, `"downloading","active":true`, `"error"`, `"other"`},
 		{"DebridLink", func(o ProviderOptions) Provider { return newDebridLink(testKey, o) }, `{"success":true,"value":[%s]}`, `{"id":"%d","hashString":"%s",%s}`, `"status":100`, `"downloadPercent":35`, `"status":-1`, `"srvMaint":true`},
 		{"Offcloud", func(o ProviderOptions) Provider { return newOffcloud(testKey, o) }, `[%s]`, `{"requestId":"%d","originalLink":"magnet:?xt=urn:btih:%s","status":"%s"}`, "downloaded", "downloading", "canceled", "other"},
 		{"Torrin", func(o ProviderOptions) Provider { return newTorrin(testKey, o) }, `[%s]`, `{"id":"%d","info_hash":"%s","status":"%s"}`, "complete", "publishing", "evicted", "other"},
@@ -50,10 +50,11 @@ func TestKeepInventoryStates(t *testing.T) {
 				}
 				return 200, body
 			}))
-			for _, state := range []struct {
+			type rowCase struct {
 				name, hash, state         string
 				pending, skip, incomplete bool
-			}{
+			}
+			cases := []rowCase{
 				{"pending", testHash, tc.pending, true, false, false},
 				{"failed", testHash, tc.failed, false, true, tc.name == "DebridLink"},
 				{"unknown", testHash, tc.unknown, false, true, true},
@@ -61,7 +62,12 @@ func TestKeepInventoryStates(t *testing.T) {
 				{"corrupt", "bad", tc.pending, false, true, true},
 				{"v2", strings.Repeat("a", 64), tc.pending, false, true, false},
 				{"bad-v2", strings.Repeat("z", 64), tc.pending, false, true, true},
-			} {
+			}
+			if tc.name == "TorBox" {
+				// A TorBox stall can recover: the row is followed as pending.
+				cases = append(cases, rowCase{"stalled", testHash, `"stalled (no seeds)"`, true, false, false})
+			}
+			for _, state := range cases {
 				body = fmt.Sprintf(tc.list, fmt.Sprintf(tc.row, 1, testHash, tc.held)+","+fmt.Sprintf(tc.row, 2, state.hash, state.state))
 				inv := KeepInventory{Items: map[string][]KeepItem{}}
 				err := inv.list(ctx, p)
@@ -73,7 +79,7 @@ func TestKeepInventoryStates(t *testing.T) {
 			// A ready row can change while Keep is choosing which details to read.
 			states := []string{tc.pending, tc.failed, tc.unknown}
 			if tc.name == "TorBox" {
-				states = append(states, `"completed","download_finished":true,"download_present":false`)
+				states = append(states, `"completed","download_finished":true,"download_present":false`, `"stalled (no seeds)"`)
 			}
 			for _, state := range append(states, tc.held) {
 				row := fmt.Sprintf(tc.row, 1, testHash, state)
@@ -333,6 +339,9 @@ func TestKeepInventoryReadErrors(t *testing.T) {
 							after++
 							// A malformed queued row would mark the listing incomplete.
 							body = `{"success":true,"data":[{"id":7,"hash":"bad","download_state":"queued"}]}`
+						case r.URL.Path == "/queued/getqueued":
+							// TorBox reads its queue first; the pages counted are the list's.
+							body = `{"success":true,"data":[]}`
 						case listed == at:
 							failed = true
 							if f.status == 0 {
@@ -374,9 +383,9 @@ func TestKeepInventoryReadErrors(t *testing.T) {
 	}
 }
 
-// The queued listing still runs after an incomplete main listing, and its own
-// failure is reported as itself.
-func TestKeepTorBoxQueueAfterList(t *testing.T) {
+// Both TorBox reads count: queued rows survive an incomplete main listing,
+// and a queue failure is reported as itself.
+func TestKeepTorBoxQueueAndList(t *testing.T) {
 	for _, tc := range []struct {
 		name, main       string
 		queueStatus      int
@@ -384,12 +393,12 @@ func TestKeepTorBoxQueueAfterList(t *testing.T) {
 		queued           bool
 		incomplete, auth bool
 	}{
-		{"unknown row then queued", `{"success":true,"data":[{"id":1,"hash":"` + testHash + `","download_state":"other"}]}`, 200,
+		{"unknown listed row beside a queued row", `{"success":true,"data":[{"id":1,"hash":"` + testHash + `","download_state":"other"}]}`, 200,
 			`{"success":true,"data":[{"id":7,"hash":"` + strings.Repeat("b", 40) + `","download_state":"queued"}]}`, true, true, false},
 		// The main listing itself ends incomplete (no page it can confirm).
-		{"incomplete listing then queued", `{"success":true,"data":null}`, 200,
+		{"incomplete listing beside a queued row", `{"success":true,"data":null}`, 200,
 			`{"success":true,"data":[{"id":7,"hash":"` + strings.Repeat("b", 40) + `","download_state":"queued"}]}`, true, true, false},
-		{"listed then queue refused", `{"success":true,"data":[{"id":1,"hash":"` + testHash + `","download_present":true,"download_finished":true}]}`, 401,
+		{"queue refused before the list", `{"success":true,"data":[{"id":1,"hash":"` + testHash + `","download_present":true,"download_finished":true}]}`, 401,
 			`{"success":false,"error":"AUTH_ERROR"}`, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

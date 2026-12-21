@@ -240,7 +240,9 @@ func (p *torBox) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retEr
 	}
 	if core.KeepWork(ctx) && r.path == "/queued/getqueued" && status/100 == 2 {
 		if raw := bytes.TrimSpace(body); len(raw) == 0 || bytes.Equal(raw, []byte("null")) || bytes.Equal(raw, []byte("[]")) {
-			return nil, nil
+			// An explicit empty queue; nil is kept for an envelope that
+			// carries no data field.
+			return json.RawMessage("[]"), nil
 		}
 	}
 	var env tbEnvelope

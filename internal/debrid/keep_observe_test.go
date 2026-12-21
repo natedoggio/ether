@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -173,8 +174,11 @@ func TestKeepObservationEveryKind(t *testing.T) {
 			}
 			continue
 		}
-		if o.Coverage != CoverageComplete || o.Err != nil || !o.At.Equal(obsTime) || o.AccountFP == "" || requests[kind].Load() == 0 || len(o.Rows) != 0 {
-			t.Errorf("%s: empty account not read in full: %+v", kind, o)
+		// The account lookup and the listing; TorBox reads its queue too.
+		want := map[string]int32{config.DebridRealDebrid: 2, config.DebridAllDebrid: 2, config.DebridTorBox: 3,
+			config.DebridDebridLink: 2, config.DebridOffcloud: 2, config.DebridTorrin: 2}[kind]
+		if o.Coverage != CoverageComplete || o.Err != nil || !o.At.Equal(obsTime) || o.AccountFP == "" || requests[kind].Load() != want || len(o.Rows) != 0 {
+			t.Errorf("%s: empty account not read in full: %+v, %d requests, want %d", kind, o, requests[kind].Load(), want)
 		}
 		if o.Absence != absence || !o.CanShowPresence() || o.CanProveAbsence() != absence {
 			t.Errorf("%s: absence %t, can prove %t, want %t", kind, o.Absence, o.CanProveAbsence(), absence)
@@ -387,6 +391,17 @@ func obsRowProviders() []obsRowProvider {
 				"11": ObservedFailed, "12": ObservedFailed, "13": ObservedFailed, "14": ObservedFailed, "15": ObservedFailed,
 				"16": ObservedUnknown, "99": ObservedUnknown, "-1": ObservedUnknown, "null": ObservedUnknown,
 			}},
+		{kind: config.DebridTorBox, badIDs: []string{"0", "-1", "1.5", "1.0", "1e3", "1" + strings.Repeat("0", 256), obsBigNumber(20)},
+			goodIDs: [][2]string{{"9223372036854775808", "9223372036854775808"}, {"12345678901234567890", "12345678901234567890"}, {`"7"`, "7"},
+				{"1" + strings.Repeat("0", 255), "1" + strings.Repeat("0", 255)}},
+			list: func(rows ...string) string { return `{"success":true,"data":[` + strings.Join(rows, ",") + `]}` },
+			row: func(id, hash, status string) string {
+				if id == "" {
+					return fmt.Sprintf(`{"hash":"%s",%s}`, hash, status)
+				}
+				return fmt.Sprintf(`{"id":%s,"hash":"%s",%s}`, id, hash, status)
+			},
+			states: obsTorBoxStates},
 		{kind: config.DebridTorrin, badIDs: []string{" ", ".", "..", strings.Repeat("a", 257)}, goodIDs: [][2]string{{"a/b", "a/b"}, {strings.Repeat("a", 256), strings.Repeat("a", 256)}},
 			list: func(rows ...string) string { return "[" + strings.Join(rows, ",") + "]" },
 			row: func(id, hash, status string) string {
@@ -400,18 +415,53 @@ func obsRowProviders() []obsRowProvider {
 	}
 }
 
+// obsTorBoxStates is TorBox's state table: the state string decides, a
+// stall can recover, and a finished row not (yet) present is still moving
+// unless its state says it expired.
+var obsTorBoxStates = map[string]ObservedState{
+	`"download_state":"cached","download_present":true,"download_finished":true`:       ObservedFinished,
+	`"download_state":"downloading","download_present":true,"download_finished":false`: ObservedTransfer,
+	`"download_state":"downloading"`:                                                   ObservedTransfer,
+	`"download_state":"queued"`:                                                        ObservedTransfer,
+	`"download_state":"paused"`:                                                        ObservedTransfer,
+	`"download_state":"metaDL"`:                                                        ObservedTransfer,
+	`"download_state":"stalled (no seeds)"`:                                            ObservedTransfer,
+	`"download_state":"stalledDL"`:                                                     ObservedTransfer,
+	`"download_state":"completed","download_present":false,"download_finished":true`:   ObservedTransfer,
+	`"download_state":"cached","download_present":false,"download_finished":true`:      ObservedTransfer,
+	`"download_state":"seeding","download_present":false,"download_finished":true`:     ObservedTransfer,
+	`"download_state":"downloaded","download_present":false,"download_finished":true`:  ObservedTransfer,
+	`"download_state":"expired","download_present":false,"download_finished":true`:     ObservedFailed,
+	`"download_state":"error"`:                                                         ObservedFailed,
+	`"download_state":"failed"`:                                                        ObservedFailed,
+	`"download_state":"missingFiles"`:                                                  ObservedFailed,
+	`"download_state":"reported missing"`:                                              ObservedFailed,
+	`"download_state":"cancelled"`:                                                     ObservedFailed,
+	`"download_state":"canceled"`:                                                      ObservedFailed,
+	`"download_state":"other"`:                                                         ObservedUnknown,
+	`"download_state":"stalledUP","download_present":true`:                             ObservedTransfer,
+	`"download_state":"stalledUP","download_present":true,"download_finished":true`:    ObservedFinished,
+	`"download_state":"expired","download_present":true,"download_finished":true`:      ObservedFailed,
+	`"download_state":"completed","download_present":true,"download_finished":false`:   ObservedFinished,
+	`"download_state":"other","download_present":false,"download_finished":true`:       ObservedUnknown,
+	`"download_state":"cached","download_present":false,"download_finished":false`:     ObservedUnknown,
+}
+
 func obsHeld(kind string) string {
 	switch kind {
 	case config.DebridRealDebrid:
 		return "downloaded"
 	case config.DebridAllDebrid:
 		return "4"
+	case config.DebridTorBox:
+		return `"download_state":"cached","download_present":true,"download_finished":true`
 	}
 	return "complete"
 }
 
-// Generated over every status and identity case of Real-Debrid, AllDebrid
-// and Torrin, checked against these invariants:
+// Generated over every status and identity case of Real-Debrid, AllDebrid,
+// TorBox and Torrin, checked against these invariants (TorBox shows
+// presence only, so it never proves absence):
 //   - a row with a valid id and v1 hash is kept, whatever its state: a row
 //     never disappears because it failed;
 //   - such a row, Unknown included, changes nothing concluded about another
@@ -450,17 +500,23 @@ func TestKeepObservationRowRules(t *testing.T) {
 			for _, id := range ids {
 				t.Run(fmt.Sprintf("%s/%s/%s", pv.kind, status, id.name), func(t *testing.T) {
 					body := pv.list(pv.row("1", testHash, obsHeld(pv.kind)), pv.row(id.id, id.hash, status))
-					s, _ := obsService(t, []string{pv.kind}, func(string, *http.Request) (int, string) { return 200, body })
+					s, _ := obsService(t, []string{pv.kind}, func(_ string, r *http.Request) (int, string) {
+						if r.URL.Path == "/queued/getqueued" {
+							return 200, "" // empty queue
+						}
+						return 200, body
+					})
 					o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
 					first := ObservedItem{ObservedTorrent, "1", testHash, ObservedFinished}
+					absence := pv.kind != config.DebridTorBox
 					switch {
 					case id.valid:
 						second := ObservedItem{ObservedTorrent, id.want, hashB, want}
-						if o.Coverage != CoverageComplete || o.Err != nil || !o.CanProveAbsence() || !slices.Equal(o.Rows, []ObservedItem{first, second}) {
+						if o.Coverage != CoverageComplete || o.Err != nil || o.CanProveAbsence() != absence || !slices.Equal(o.Rows, []ObservedItem{first, second}) {
 							t.Errorf("valid row: %+v", o)
 						}
 					case id.skip:
-						if o.Coverage != CoverageComplete || !o.CanProveAbsence() || !slices.Equal(o.Rows, []ObservedItem{first}) {
+						if o.Coverage != CoverageComplete || o.CanProveAbsence() != absence || !slices.Equal(o.Rows, []ObservedItem{first}) {
 							t.Errorf("v2 row: %+v", o)
 						}
 					default:
@@ -647,8 +703,9 @@ func TestKeepObservationTorrinWalk(t *testing.T) {
 	}
 }
 
-// TorBox keeps its earlier rules in this change; its queue rows have their
-// own namespace, and the view still spells them "queued:<id>".
+// TorBox's queue is read first but its rows are admitted after the list's,
+// in a namespace of their own; the view spells them "queued:<id>" and omits
+// the failed row.
 func TestKeepObservationTorBoxQueueKind(t *testing.T) {
 	s, _ := obsService(t, []string{config.DebridTorBox}, func(_ string, r *http.Request) (int, string) {
 		switch r.URL.Path {
@@ -660,7 +717,7 @@ func TestKeepObservationTorBoxQueueKind(t *testing.T) {
 		return 200, ""
 	})
 	o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-	want := []ObservedItem{{ObservedTorrent, "7", testHash, ObservedTransfer}, {ObservedQueue, "7", testHash, ObservedTransfer}}
+	want := []ObservedItem{{ObservedTorrent, "7", testHash, ObservedTransfer}, {ObservedTorrent, "8", testHash, ObservedFailed}, {ObservedQueue, "7", testHash, ObservedTransfer}}
 	if o.Coverage != CoverageComplete || o.Absence || o.CanProveAbsence() || !slices.Equal(o.Rows, want) {
 		t.Errorf("%+v", o)
 	}
@@ -911,6 +968,8 @@ func TestKeepInventoryDuplicateIDs(t *testing.T) {
 	states := []ObservedState{ObservedFinished, ObservedTransfer, ObservedFailed, ObservedUnknown}
 	ad := map[ObservedState]string{ObservedFinished: "4", ObservedTransfer: "1", ObservedFailed: "5", ObservedUnknown: "null"}
 	tr := map[ObservedState]string{ObservedFinished: "complete", ObservedTransfer: "queued", ObservedFailed: "failed", ObservedUnknown: "other"}
+	tb := map[ObservedState]string{ObservedFinished: `"download_state":"cached","download_present":true,"download_finished":true`,
+		ObservedTransfer: `"download_state":"downloading"`, ObservedFailed: `"download_state":"error"`, ObservedUnknown: `"download_state":"other"`}
 	for _, a := range states {
 		for _, b := range states {
 			for _, between := range []int{0, 1, rdListMaxRows - 1, rdListMaxRows} {
@@ -936,6 +995,13 @@ func TestKeepInventoryDuplicateIDs(t *testing.T) {
 						}
 						return `{"status":"success","data":{"magnets":[` + strings.Join(out, ",") + `]}}`
 					}},
+					{"TorBox", func(o ProviderOptions) Provider { return newTorBox(testKey, o) }, func(rs []ObservedItem) string {
+						var out []string
+						for _, r := range rs {
+							out = append(out, fmt.Sprintf(`{"id":%s,"hash":"%s",%s}`, r.ID, r.Hash, tb[r.State]))
+						}
+						return `{"success":true,"data":[` + strings.Join(out, ",") + `]}`
+					}},
 					{"Torrin", func(o ProviderOptions) Provider { return newTorrin(testKey, o) }, func(rs []ObservedItem) string {
 						var out []string
 						for _, r := range rs {
@@ -950,7 +1016,19 @@ func TestKeepInventoryDuplicateIDs(t *testing.T) {
 					t.Run(fmt.Sprintf("%s/%d-%d/%d", pv.name, a, b, between), func(t *testing.T) {
 						t.Parallel()
 						body := pv.body(rows)
-						p := pv.make(keepReadOptions(func(*http.Request) (int, string) { return 200, body }))
+						p := pv.make(keepReadOptions(func(r *http.Request) (int, string) {
+							switch {
+							case r.URL.Path == "/queued/getqueued":
+								return 200, `{"success":true,"data":[]}`
+							case pv.name == "TorBox":
+								// TorBox pages by offset and limit.
+								off, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+								limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+								off = min(off, len(rows))
+								return 200, pv.body(rows[off:min(off+limit, len(rows))])
+							}
+							return 200, body
+						}))
 						var o Observation
 						o.Err = o.list(keepReadContext(t.Context()), p)
 						inv := o.inventory()
@@ -1179,9 +1257,9 @@ func TestKeepObservationFilesInheritsDetailForget(t *testing.T) {
 	}
 }
 
-// TorBox, Debrid-Link and Offcloud keep today's rules in this change: a
-// failed row is dropped, an unknown one leaves the reading Partial and is
-// not kept, and an id is taken as written.
+// Debrid-Link and Offcloud keep today's rules in this change: a failed row
+// is dropped, an unknown one leaves the reading Partial and is not kept, and
+// an id is taken as written.
 func TestKeepObservationEarlierProviders(t *testing.T) {
 	finished := []ObservedItem{{ObservedTorrent, " ", testHash, ObservedFinished}}
 	for _, c := range []struct {
@@ -1189,17 +1267,10 @@ func TestKeepObservationEarlierProviders(t *testing.T) {
 		coverage               Coverage
 		rows                   []ObservedItem
 	}{
-		{"TorBox failed", config.DebridTorBox, "/torrents/mylist", `{"success":true,"data":[{"id":1,"hash":"H","download_state":"error"}]}`, CoverageComplete, nil},
-		{"TorBox unknown", config.DebridTorBox, "/torrents/mylist", `{"success":true,"data":[{"id":1,"hash":"H","download_state":"weird"}]}`, CoveragePartial, nil},
 		{"Debrid-Link unknown", config.DebridDebridLink, "/seedbox/list", `{"success":true,"value":[{"id":"1","hashString":"H","status":-1}]}`, CoveragePartial, nil},
 		{"Debrid-Link blank id", config.DebridDebridLink, "/seedbox/list", `{"success":true,"value":[{"id":" ","hashString":"H","status":100,"downloadPercent":100}]}`, CoverageComplete, finished},
 		{"Offcloud failed", config.DebridOffcloud, "/cloud/history", `[{"requestId":"1","originalLink":"magnet:?xt=urn:btih:H","status":"error"}]`, CoverageComplete, nil},
 		{"Offcloud unknown", config.DebridOffcloud, "/cloud/history", `[{"requestId":"1","originalLink":"magnet:?xt=urn:btih:H","status":"other"}]`, CoveragePartial, nil},
-		// A number too large to convert keeps its text as the id; with
-		// "queued:" in front the view's id must still fit 256 bytes.
-		{"TorBox queue id at the bound", config.DebridTorBox, "/queued/getqueued", `{"success":true,"data":[{"id":` + obsBigNumber(249) + `,"hash":"H","type":"torrent"}]}`,
-			CoverageComplete, []ObservedItem{{ObservedQueue, obsBigNumber(249), testHash, ObservedTransfer}}},
-		{"TorBox queue id past the bound", config.DebridTorBox, "/queued/getqueued", `{"success":true,"data":[{"id":` + obsBigNumber(250) + `,"hash":"H","type":"torrent"}]}`, CoveragePartial, nil},
 		{"Offcloud blank id", config.DebridOffcloud, "/cloud/history", `[{"requestId":" ","originalLink":"magnet:?xt=urn:btih:H","status":"downloaded"}]`, CoverageComplete, finished},
 	} {
 		t.Run(c.name, func(t *testing.T) {

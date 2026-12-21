@@ -63,7 +63,7 @@ type ObservedItem struct {
 }
 
 // Observation is one Keep reading of one account. On Real-Debrid,
-// AllDebrid and Torrin, Rows hold every row with a usable id and a v1 hash,
+// AllDebrid, TorBox and Torrin, Rows hold every row with a usable id and a v1 hash,
 // failed and unknown ones included; only a row whose identity cannot be read
 // (a missing or corrupt hash, an unusable id, an id seen twice in its
 // namespace, the row cap) makes the reading incomplete, and a valid v2-only
@@ -85,6 +85,10 @@ type Observation struct {
 	Err     error // the original error, retry time included
 	Current func() bool
 	Files   func(context.Context, string, string) ([]KeepFile, error)
+	// QueueRead: TorBox's queue was read cleanly and every queue row was
+	// identified and admitted. Only then may a queue entry's absence suggest
+	// a promotion. Always false when Coverage is Failed.
+	QueueRead bool
 }
 
 func (o Observation) identified() bool {
@@ -202,6 +206,7 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 			o.Coverage = CoveragePartial
 		default:
 			o.Coverage = CoverageFailed
+			o.QueueRead = false
 		}
 		o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
 			err = read(ctx, func(ctx context.Context) error {
@@ -246,7 +251,7 @@ func (o Observation) inventory() KeepInventory {
 // adStatusLastError is the last of AllDebrid's documented error codes (5-15).
 const adStatusLastError = 15
 
-// reKeepNumericID is an exact AllDebrid id: a positive decimal integer
+// reKeepNumericID is an exact AllDebrid or TorBox id: a positive decimal integer
 // written exactly (no sign, leading zero, fraction or exponent), compared as
 // text and never rounded through a float. The id cap bounds its length.
 var reKeepNumericID = regexp.MustCompile(`^[1-9][0-9]*$`)
