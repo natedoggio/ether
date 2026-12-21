@@ -88,6 +88,10 @@ type Options struct {
 	// InstallID names this installation on the add claims it writes
 	// (LoadInstallID); "" writes claims that name none.
 	InstallID string
+	// KeepProtected is Keep's protection of the items it holds, asked
+	// before any automatic delete leaves (SetKeepProtected); given here it
+	// also covers the cleanup that runs at start.
+	KeepProtected KeepProtected
 	// ProviderLinkKey authenticates provider-issued URLs across payload storage.
 	ProviderLinkKey []byte
 }
@@ -150,6 +154,8 @@ type Service struct {
 	// any of them is pending; a take-up meanwhile marks it, and no delete
 	// of the item is sent.
 	pendingRemovals map[removalKey]*pendingRemoval
+	// keepProtected is Keep's protection (SetKeepProtected), nil without.
+	keepProtected atomic.Pointer[KeepProtected]
 
 	payloadMetaMu sync.RWMutex
 	payloadMeta   map[string]CachedFileMeta // payloadKey or bt:<hash> -> already-fetched file metadata
@@ -400,6 +406,7 @@ func NewService(cfg config.Debrid, opts Options) *Service {
 		queuePace:  func(p *accountPacer) { s.verdictWriter.enqueuePace(s, p) },
 	}}
 	s.direct.guard = opts.DirectGuard
+	s.SetKeepProtected(opts.KeepProtected)
 	s.claims = newClaimWriter(opts.DB, opts.Logger)
 	s.claimsStart = opts.Now()
 	s.claims.markStale(opts.InstallID, "", s.claimsStart)

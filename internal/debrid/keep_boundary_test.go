@@ -605,6 +605,39 @@ func TestKeepOneAddBeforeChecks(t *testing.T) {
 	}
 }
 
+// A dispatch refused before Authorize gives its one-add slot back: in a
+// cluster whose earlier send cannot be confirmed, without an add claim,
+// and at a failed check.
+func TestKeepRefusalBeforeAuthorizeFreesSlot(t *testing.T) {
+	db := store.OpenTest(t)
+	for _, row := range []string{"unconfirmed", "no claim", "check"} {
+		t.Run(row, func(t *testing.T) {
+			sw := &keepSwitch{}
+			sw.set(true, "")
+			var calls atomic.Int32
+			tk := newKeepTicket("rd", "", testHash, nil, false)
+			tk.purpose, tk.sw = KeepPurposeNew, sw
+			tk.authorize = func(context.Context, KeepDispatch) error { calls.Add(1); return nil }
+			ctx := context.WithValue(core.WithKeepAdd(t.Context()), keepTicketKey{}, tk)
+			switch row {
+			case "unconfirmed":
+				ctx = context.WithValue(ctx, keepGuardKey{}, &keepGuard{db: db, provider: "rd", hash: testHash, token: "reconcile/nobody"})
+			case "no claim":
+				ctx = context.WithValue(ctx, keepGuardKey{}, &keepGuard{db: db, provider: "rd", hash: testHash})
+			case "check":
+				tk.waiting = func() bool { return true }
+			}
+			err := guardDispatch(ctx)
+			tk.mu.Lock()
+			slot := tk.slot
+			tk.mu.Unlock()
+			if err == nil || slot != keepSlotFree || calls.Load() != 0 {
+				t.Fatalf("refused before Authorize: %v, slot %v, Authorize ran %d times", err, slot, calls.Load())
+			}
+		})
+	}
+}
+
 // Authorize and AuthorizeSelect are given the request as the operation
 // describes it.
 func TestKeepCallbackContract(t *testing.T) {
@@ -800,8 +833,10 @@ func TestKeepCallbackCannotUseTicket(t *testing.T) {
 // check, stops the add (no add request leaves, the claim is released). One
 // that closes after the final check, as the request leaves, does not stop
 // it. A Service closed before the add is reserved refuses it at once.
+var errNoLongerWanted = errors.New("no longer wanted")
+
 func TestKeepClosedAtBoundary(t *testing.T) {
-	for _, row := range []string{"authorize allows", "authorize refuses", "before send", "past the last check"} {
+	for _, row := range []string{"recheck", "recheck refuses", "authorize allows", "authorize refuses", "before send", "past the last check"} {
 		t.Run(row, func(t *testing.T) {
 			f := newLifecycle(t, "realdebrid", "ready")
 			a, _ := f.nodes(true)
@@ -811,6 +846,16 @@ func TestKeepClosedAtBoundary(t *testing.T) {
 			req := keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
 			ctx := t.Context()
 			switch row {
+			case "recheck", "recheck refuses":
+				// The job's re-check, at the first add gate.
+				req.Recheck = func(context.Context) error {
+					close(in)
+					<-out
+					if row == "recheck refuses" {
+						return errNoLongerWanted
+					}
+					return nil
+				}
 			case "before send":
 				// After the sent claim's write, before the final check.
 				a.keepBeforeSend = func() { close(in); <-out }
@@ -849,11 +894,28 @@ func TestKeepClosedAtBoundary(t *testing.T) {
 			}
 			// A refusing callback's own cause comes first.
 			want := errKeepClosed
-			if row == "authorize refuses" {
+			switch row {
+			case "authorize refuses":
 				want = ErrKeepDenied
+			case "recheck", "recheck refuses":
+				// Stopped at the gate as the job's own withdrawal, before
+				// the dispatch guard; a refusing re-check keeps its cause.
+				if row == "recheck refuses" {
+					want = errNoLongerWanted
+				}
+				if !errors.Is(err, ErrKeepVetoed) || errors.Is(err, ErrKeepDenied) {
+					t.Fatalf("closed during Recheck: %v", err)
+				}
 			}
-			if f.adds.Load() != 0 || r.Sent || !errors.Is(err, want) || !f.released(a) {
-				t.Fatalf("closed at the boundary: %d adds, receipt %+v, %v, claim released %t", f.adds.Load(), r, err, f.released(a))
+			released := f.released(a)
+			if strings.HasPrefix(row, "recheck") {
+				// The re-check runs before any add claim is taken.
+				var held int
+				_ = a.db.QueryRow(`SELECT COUNT(*) FROM debrid_torrents WHERE claimed_by<>''`).Scan(&held)
+				released = held == 0
+			}
+			if f.adds.Load() != 0 || r.Sent || !errors.Is(err, want) || !released {
+				t.Fatalf("closed at the boundary: %d adds, receipt %+v, %v, claim released %t", f.adds.Load(), r, err, released)
 			}
 		})
 	}
@@ -1198,4 +1260,63 @@ var parityRefuse = func(_ *Service, req *KeepAdd) func(error) error {
 		}
 		return nil
 	}
+}
+
+// The checks before a callback, in their order: a Keep cluster claim no
+// longer this node's refuses (with the caller's own cancellation when it
+// has one); another acquisition's claim (a reconciliation) is not this
+// check's; the caller's cancellation comes before every other refusal;
+// and Authorize runs only on the slot this request holds.
+func TestKeepLocalChecksOrder(t *testing.T) {
+	db := store.OpenTest(t)
+	ticket := func() *keepTicket {
+		sw := &keepSwitch{}
+		sw.set(true, "")
+		tk := newKeepTicket("rd", "", testHash, nil, false)
+		tk.purpose, tk.sw = KeepPurposeNew, sw
+		return tk
+	}
+	gone := func(token string) context.Context {
+		return context.WithValue(t.Context(), keepGuardKey{}, &keepGuard{db: db, provider: "rd", hash: testHash, token: token})
+	}
+	cancelled := func(ctx context.Context) context.Context {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		return ctx
+	}
+	for _, c := range []struct {
+		name string
+		ctx  context.Context
+		edit func(*keepTicket)
+		want error // nil: passes
+	}{
+		{"keep claim gone", gone("keep/other"), nil, core.ErrBudgetExhausted},
+		{"keep claim gone, caller gone", cancelled(gone("keep/other")), nil, context.Canceled},
+		{"reconciliation claim", gone("reconcile/other"), nil, nil},
+		{"caller gone, adds off", cancelled(t.Context()), func(tk *keepTicket) { tk.sw.set(false, "") }, context.Canceled},
+		{"caller gone, closing", cancelled(t.Context()), func(tk *keepTicket) { tk.closing = func() bool { return true } }, context.Canceled},
+		{"caller gone, Play waiting", cancelled(t.Context()), func(tk *keepTicket) { tk.waiting = func() bool { return true } }, context.Canceled},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tk := ticket()
+			if c.edit != nil {
+				c.edit(tk)
+			}
+			err := tk.localChecks(c.ctx)
+			if c.want == nil && err != nil || c.want != nil && !errors.Is(err, c.want) {
+				t.Fatalf("localChecks: %v, want %v", err, c.want)
+			}
+			if errors.Is(c.want, context.Canceled) && (errors.Is(err, ErrKeepAddsOff) || errors.Is(err, errKeepClosed) || errors.Is(err, errKeepPlayWaiting)) {
+				t.Fatalf("localChecks: %v, want the caller's cancellation alone", err)
+			}
+		})
+	}
+	t.Run("authorize without the slot", func(t *testing.T) {
+		tk := ticket()
+		var calls atomic.Int32
+		tk.authorize = func(context.Context, KeepDispatch) error { calls.Add(1); return nil }
+		if err := tk.authorizeAdd(t.Context(), KeepDispatch{}); err == nil || calls.Load() != 0 {
+			t.Fatalf("authorizeAdd on a free slot: %v, Authorize ran %d times", err, calls.Load())
+		}
+	})
 }

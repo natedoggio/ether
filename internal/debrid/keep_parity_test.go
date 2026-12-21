@@ -94,12 +94,20 @@ type parityRow struct {
 	upload             bool   // the release's source is a torrent file
 	special            string // "regone": Real-Debrid item found listed, gone at its selection, re-added; "recreated": the item the add created, gone at its selection (no add again in the same add)
 	refused            bool   // the add request is refused at its last check (parityRefuse)
+	budget             bool   // the add runs on an approving background budget (a download-allowed add is then cached-only)
+	remove             bool   // removal of uncached adds is switched on
 }
 
 func (r parityRow) name() string {
 	mode := "cached-only"
 	if r.download {
 		mode = "download"
+	}
+	if r.budget {
+		mode += "+budget"
+	}
+	if r.remove {
+		mode += "+remove"
 	}
 	what := "film"
 	switch {
@@ -134,7 +142,9 @@ func (r parityRow) name() string {
 // exception and a private release; an item already listed (not on TorBox,
 // which adds without reading its listing); a torrent-file upload on
 // Real-Debrid and TorBox; on Real-Debrid a pack selection and an item gone
-// at its selection and added again.
+// at its selection and added again. Every row also runs on an approving
+// background budget, with removal of uncached adds switched on, and with
+// both.
 func parityRows() []parityRow {
 	scripts := map[string][][]string{
 		"realdebrid": {{"magnet_conversion"}, {"waiting_files_selection", "downloaded"}, {"waiting_files_selection", "downloading"},
@@ -189,6 +199,13 @@ func parityRows() []parityRow {
 					parityRow{kind: kind, download: download, files: film, states: []string{"waiting_files_selection", "downloading"}, special: "regone"},
 					parityRow{kind: kind, download: download, files: film, states: []string{"waiting_files_selection", "downloading"}, special: "recreated"})
 			}
+		}
+	}
+	base := slices.Clone(rows)
+	for _, v := range [][2]bool{{true, false}, {false, true}, {true, true}} {
+		for _, r := range base {
+			r.budget, r.remove = v[0], v[1]
+			rows = append(rows, r)
 		}
 	}
 	return rows
@@ -462,7 +479,7 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 		}
 		return true
 	})
-	s = parityService(t, f, db)
+	s = parityService(t, f, db, row.remove)
 	keepAll(s)
 	rel := keepFilm()
 	if row.episode {
@@ -485,16 +502,37 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 		if row.refused {
 			refusal = parityRefuse(s, &req)
 		}
-		err := keepAdd(t.Context(), s, s.active()[0].config().ID, req)
+		ctx := t.Context()
+		if row.budget {
+			// A background add answers from lists read recently: Real-Debrid
+			// refuses without one, and TorBox reads one beside the add, in an
+			// order that varies from run to run. A foreground lookup reads the
+			// account's list first, so every run sees the same requests. This
+			// only orders the test's reads; the add path is unchanged.
+			_, _ = s.active()[0].p.Find(ctx, rel.InfoHash)
+			ctx = core.WithBackgroundBudget(ctx, func(context.Context, string, string, int64) error { return nil })
+		}
+		mu.Lock()
+		readsBefore := reads
+		mu.Unlock()
+		err := keepAdd(ctx, s, s.active()[0].config().ID, req)
 		if refusal != nil {
 			if rerr := refusal(err); rerr != nil {
 				t.Error(rerr)
 			}
 		}
 		flushClaims(t, s.claims)
+		if row.remove {
+			// A removal decided once the add's claim is known runs off the
+			// add: it is over before the state is read.
+			s.cleanups.Wait()
+			flushClaims(t, s.claims)
+		}
 		mu.Lock()
 		trace.Steps = append(trace.Steps, snapshot("add returned", parityErrClass(err)))
-		done := reads >= len(row.states) || parityDeviations[row.name()] != "" || row.refused
+		// A background add may stop before the item is read at all (a
+		// refusal or a wait): the conversation ends there.
+		done := reads >= len(row.states) || parityDeviations[row.name()] != "" || row.refused || row.budget && reads == readsBefore
 		mu.Unlock()
 		if done {
 			break
@@ -510,10 +548,10 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 
 // parityService is the fixture's service with polls enough for an answer
 // to change between them.
-func parityService(t *testing.T, f *lifecycleAccount, db *sql.DB) *Service {
+func parityService(t *testing.T, f *lifecycleAccount, db *sql.DB, remove bool) *Service {
 	opts := fastOpts(f.url)
 	opts.Now = f.clock.now
-	cfg := config.Debrid{RemoveUncached: f.state.Load() == "cleanup",
+	cfg := config.Debrid{RemoveUncached: remove || f.state.Load() == "cleanup",
 		Providers: []config.DebridProvider{{ID: "account", Kind: f.kind, Enabled: true, APIKey: testKey}}}
 	s := NewService(cfg, Options{DB: db, UncachedTTL: time.Second, Now: f.clock.now, ProviderOptions: opts,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), InstallID: claimTestInstall})
@@ -609,11 +647,16 @@ func TestKeepAddMatchesBase(t *testing.T) {
 // parityDeviations are the conversations where a Keep add here stops at a
 // request the base sent, by the one-add boundary's rules: the row's name
 // and the request refused.
-var parityDeviations = map[string]string{
-	// A selection on an item the add did not create (found listed).
-	"realdebrid/download/regone/waiting_files_selection>downloading":    "POST /torrents/selectFiles/77",
-	"realdebrid/cached-only/regone/waiting_files_selection>downloading": "POST /torrents/selectFiles/77",
-}
+var parityDeviations = func() map[string]string {
+	m := map[string]string{}
+	for _, mode := range []string{"download", "cached-only"} {
+		for _, v := range []string{"", "+budget", "+remove", "+budget+remove"} {
+			// A selection on an item the add did not create (found listed).
+			m["realdebrid/"+mode+v+"/regone/waiting_files_selection>downloading"] = "POST /torrents/selectFiles/77"
+		}
+	}
+	return m
+}()
 
 // checkDeviation checks a conversation the boundary stops: the same as the
 // base up to the refused request, which does not leave; the add then

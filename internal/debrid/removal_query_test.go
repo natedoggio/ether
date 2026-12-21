@@ -59,6 +59,53 @@ VALUES (?, 'rd', 'realdebrid', ?, ?, 'i', 'trial', 'acked', ?, ?, 'torrent')`, f
 	}
 }
 
+// Keep's read of a delete that began (RemovalStarted) searches the item
+// index by the account, the kind and the id in all its lookups, never
+// every claim of the account. The account also holds a long history of
+// TorBox queued entries (no item id, a queue id each): the queued lookup
+// names that kind and the empty id as literals, so a partial index on
+// them can serve it.
+func TestRemovalStartedQueryUsesIndex(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3000 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, item_id, item_kind)
+VALUES (?, 'rd', 'realdebrid', 'fp-x', ?, 'i', 'trial', 'acked', ?, ?, 'torrent')`, fmt.Sprintf("c%d", i), fmt.Sprintf("%040x", i), int64(i), fmt.Sprintf("i%d", i)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, item_id, item_kind, alt_id)
+VALUES (?, 'tb', 'torbox', 'fp-x', ?, 'i', 'trial', 'acked', ?, '', 'queued', ?)`, fmt.Sprintf("q%d", i), fmt.Sprintf("%040x", i), int64(i), fmt.Sprintf("%d", i+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, analyzed := range []bool{false, true} {
+		if analyzed {
+			if _, err := db.ExecContext(ctx, `ANALYZE debrid_claims`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		searches := indexSearches(t, db, removalStartedQuery, removalStartedArgs("fp-x", "i5"), "debrid_claims")["debrid_claims"]
+		// Every lookup (the item per kind, and a queued entry by its queue id).
+		items := 0
+		for _, s := range searches {
+			s = strings.ReplaceAll(s, " ", "")
+			if strings.Contains(s, "item_kind=") && strings.Contains(s, "item_id=") {
+				items++
+			}
+		}
+		if items < 2 || len(searches) != items {
+			t.Fatalf("analyzed %v: index searches %q, want both lookups on the item's kind and id", analyzed, searches)
+		}
+	}
+}
+
 // The adoption check looks up a recorded torrent by its hash and a pending
 // answer by its primary key, on SQLite and PostgreSQL: with many records
 // of providers configured, disabled or removed, the plan searches the

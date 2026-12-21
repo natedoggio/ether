@@ -33,6 +33,26 @@ const (
 	removeKept     = "kept"     // a removal decision kept the item; never swept
 )
 
+// removalTimeout bounds a removal decision and the delete it sends: every
+// recorded delete leaves under it (cleanupAdded, deferRemoval,
+// finishClaimCleanup, TorBox's queued trial).
+const removalTimeout = 10 * time.Second
+
+// A recorded removal's intent (remove_state), with Keep's protection
+// installed:
+//
+//	'' or due --the decision commits its record (markRemoving)--> removing
+//	removing --the delete answered--> removed (removed_at)
+//	removing --a veto (Keep, another claim, a lease, the last check)--> kept
+//	removing --refused before the request was sent--> removing, as without
+//	          the protection on a recorded delete
+//	removing --interrupted (ctx ended, Close, a crash) at any point--> removing
+//
+// A removing record is never sent again; reconciling it with the account
+// is not done here. Only the decision that committed removing (its owner)
+// moves the row out of it; any other decision moves only '' or due to
+// kept (settleKept). Without the protection the rows move as before.
+
 // keepClaimWait is how long Keep work, never Play, may wait for its
 // claim's writes before a removal decision.
 var keepClaimWait = 100 * time.Millisecond
@@ -48,25 +68,66 @@ func (a *claimAttempt) issue(ctx context.Context) bool {
 	}
 	a.mu.Lock()
 	a.issued = true
-	deferred := a.deferred
+	recorded := a.deferred || a.inline
 	a.mu.Unlock()
-	return !deferred || a.markRemoving(ctx)
+	if !recorded {
+		return true
+	}
+	if !a.markRemoving(ctx) {
+		return false
+	}
+	a.mu.Lock()
+	a.owns = true
+	a.mu.Unlock()
+	return true
 }
 
-// waitKnown waits at most d for the claim's queued writes, reporting
-// whether they are known.
+// ownsIntent reports a decision, made with Keep's protection installed,
+// that committed the item's removing record.
+func (a *claimAttempt) ownsIntent() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.hookedLocked() && a.owns
+}
+
+// interrupted reports a decision, with Keep's protection installed, whose
+// ctx ended, or whose Service began closing, before it was answered: it
+// stops and leaves its record as it is (a removing record stays removing
+// and is never sent again). A take-up is still an answer: the item is
+// kept.
+func (a *claimAttempt) interrupted(ctx context.Context) bool {
+	if a == nil || ctx.Err() == nil && !a.closing() || a.isTaken() {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.hookedLocked()
+}
+
+// hookedLocked reports Keep's protection installed on the attempt's Service.
+func (a *claimAttempt) hookedLocked() bool { return a.scope.svc.keepProtection() != nil }
+
+// waitKnown waits at most d (d <= 0: as long as ctx) for the claim's
+// queued writes, reporting whether they are known.
 func (a *claimAttempt) waitKnown(ctx context.Context, d time.Duration) bool {
 	if a == nil {
 		return true
 	}
 	done := make(chan struct{})
 	a.whenKnown(func() { close(done) })
-	t := time.NewTimer(d)
-	defer t.Stop()
+	var timeout <-chan time.Time
+	if d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		timeout = t.C
+	}
 	select {
 	case <-done:
 		return true
-	case <-t.C:
+	case <-timeout:
 	case <-ctx.Done():
 	}
 	return false
@@ -100,7 +161,7 @@ func (r AcquireRequest) deferRemoval(ctx context.Context, att *claimAttempt, rea
 			defer s.removals.Done()
 			defer end()
 			defer done()
-			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, removalTimeout)
 			defer cancel()
 			snap, err := removeProviderItem(ctx, att, reason, id, r.enabledNow(s.svc), inUse, remove)
 			// A later proof write is queued again: the item is kept, and
@@ -344,38 +405,59 @@ func (a *claimAttempt) markRemoving(ctx context.Context) bool {
 	}
 }
 
-// mustRecord reports an inline decision in a cluster: another node's
-// claims are not in memory, so the delete is deferred, recorded and
-// checked again off the caller.
+// mustRecord reports an inline decision in a cluster, or with Keep's
+// protection installed: another node's claims are not in memory and
+// Keep's records are never read on a Play's path, so the delete is
+// deferred, recorded and checked again off the caller. With the
+// protection installed a caller that yields to Play (recordsHere) records
+// and decides it on its own goroutine instead, through the same steps: it
+// may wait, and a deferred delete at its priority would be refused while
+// the account is busy.
 func (a *claimAttempt) mustRecord() bool {
-	if a == nil || a.scope.svc == nil || a.scope.svc.clusterNode() == nil {
+	if a == nil || a.scope.svc == nil || a.scope.svc.clusterNode() == nil && a.scope.svc.keepProtection() == nil {
 		return false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return !a.deferred
+	return !a.deferred && !a.inline
+}
+
+// recordsHere chooses, once, a decision recorded on its caller's goroutine:
+// Keep's protection is installed and the caller yields to Play. The choice
+// is final: such a decision is never deferred.
+func (a *claimAttempt) recordsHere(ctx context.Context) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.inline && !a.deferred && a.scope.svc.keepProtection() != nil && yieldsToPlay(ctx) {
+		a.inline = true
+	}
+	return a.inline
 }
 
 // recheck runs before the delete is handed to the provider. After the
-// delete's own record committed (a deferred or startup decision) it makes
-// the reads the rule needs on what is committed now: claims other
-// acquisitions or nodes committed naming the item or its hash, then
-// leases and Play protection (and at a start the item itself). A failed
-// read keeps the item and settles its row as kept. The checks that need
-// no read (the window, sharing, a Play's use) run last, where the request
-// leaves (lastCheck). An inline decision (standalone only) has just made
-// them; no other node writes claims there.
+// delete's own record committed (a deferred, startup or recorded inline
+// decision) it makes the reads the rule needs on what is committed now:
+// claims other acquisitions or nodes committed naming the item or its
+// hash, then leases and Play protection (and at a start the item itself),
+// and last Keep's protection. A failed read keeps the item and settles its
+// row as kept. The checks that need no read (the window, sharing, a Play's
+// use) run last, where the request leaves (lastCheck). An unrecorded
+// inline decision (standalone, no Keep protection) has just made them; no
+// other node writes claims there.
 func (a *claimAttempt) recheck(ctx context.Context, id string, mayRemove func(context.Context, string) bool) bool {
 	if a == nil {
 		return true
 	}
 	a.mu.Lock()
-	recorded := a.deferred
+	recorded := a.deferred || a.inline
 	a.mu.Unlock()
 	if !recorded {
 		return true
 	}
-	return !a.othersCommitted(ctx, id) && !a.adoptionRecorded(ctx, id) && (mayRemove == nil || mayRemove(ctx, id))
+	return !a.othersCommitted(ctx, id) && !a.adoptionRecorded(ctx, id) && (mayRemove == nil || mayRemove(ctx, id)) && !a.keepProtects(ctx, id)
 }
 
 // adoptionRecorded reports, from what is committed, that an acquisition on
@@ -424,18 +506,24 @@ func (a *claimAttempt) adoptionQuery(id string) (string, []any) {
 
 // settleKept makes a decision that kept the item final: the settlement no
 // longer arms the row, and a row already armed or recorded as removing is
-// settled kept, so a start never reverses the decision.
+// settled kept, so a start never reverses the decision. It is the one
+// write that ends a decision that sent nothing; with Keep's protection
+// installed only the decision that committed a removing record ends it.
 func (a *claimAttempt) settleKept() {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
 	a.kept = true
-	deferred := a.deferred
+	recorded := a.deferred || a.inline
+	from := removeStarting
+	if a.hookedLocked() && !a.owns {
+		from = removeDue // another decision's removing record is not this one's to end
+	}
 	a.mu.Unlock()
-	if deferred {
+	if recorded {
 		a.write("kept", `UPDATE debrid_claims SET remove_state=?, cleanup_due=0, revision=revision+1 WHERE claim_id=? AND removed_at=0 AND remove_state IN ('', ?, ?)`,
-			nil, removeKept, a.id, removeDue, removeStarting)
+			nil, removeKept, a.id, removeDue, from)
 	}
 }
 
@@ -451,6 +539,9 @@ var errRemovalKept = errors.New("debrid: removal kept at the last check")
 // a Play's use or take-up) to the request that deletes the item.
 func (a *claimAttempt) lastCheck(ctx context.Context, reason claimReason, id string) context.Context {
 	return context.WithValue(ctx, removeGuardKey{}, func() bool {
+		if a.ownsIntent() && (ctx.Err() != nil || a.closing()) {
+			return false // interrupted: nothing leaves, the record stays
+		}
 		return snapshotRemoval(ctx, a, reason, id).key.Would() && !a.isTaken() &&
 			!a.scope.svc.followsQueued(a.scope.providerID, a.scope.accountFP, a.scope.hash, id)
 	})
@@ -671,7 +762,7 @@ ORDER BY sent_at, claim_id`,
 			lease := s.mayRemove(d.provider)
 			return lease == nil || lease(ctx, id)
 		}
-		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, removalTimeout)
 		snap, err := removeProviderItem(rctx, a, reasonUncachedTrial, d.item, s.Config().RemoveUncached, inUse, e.p.Remove)
 		cancel()
 		j.done()

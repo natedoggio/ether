@@ -255,7 +255,7 @@ func (r AcquireRequest) cleanupAdded(ctx context.Context, reason claimReason, ad
 	if !added {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removalTimeout)
 	defer cancel()
 	return r.removeTrial(ctx, att, reason, id, r.mayRemove, remove)
 }

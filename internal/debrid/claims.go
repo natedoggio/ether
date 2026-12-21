@@ -234,6 +234,11 @@ type claimAttempt struct {
 	issued   bool
 	taken    *atomic.Bool // set by a Play's take-up while a delete is pending (pend)
 	kept     bool         // a removal decision kept the item: never armed for a start
+
+	// inline: a removal recorded and decided on its caller's goroutine
+	// (recordsHere); owns: this attempt committed the removing record
+	// (markRemoving).
+	inline, owns bool
 	// noRestart: a Play trial whose protection (owner choice, owner pins)
 	// lives in its session; a start could not check it again.
 	noRestart bool
@@ -551,9 +556,12 @@ func (a *claimAttempt) whenKnown(fn func()) {
 // cleanupDueLocked is the deadline for finishing a trial whose removal
 // still waits for its claim, armed only by the settlement that records the
 // uncached outcome: 0 for anything else, or once a delete may have left.
+// With Keep's protection installed the removing record alone says that:
+// the settlement arms the row until that record commits (markRemoving
+// takes it over from due).
 func (a *claimAttempt) cleanupDueLocked() int64 {
 	s := a.scope
-	if !a.deferred || a.issued || a.kept || a.noRestart || a.trial != reasonUncachedTrial || !s.cachedOnly || s.purpose != purposeTrial || a.ackedAt.IsZero() {
+	if !a.deferred || a.issued && !a.hookedLocked() || a.kept || a.noRestart || a.trial != reasonUncachedTrial || !s.cachedOnly || s.purpose != purposeTrial || a.ackedAt.IsZero() {
 		return 0
 	}
 	return a.ackedAt.Add(claimCleanupWindow).UnixMilli()
@@ -668,12 +676,14 @@ func todayWord(veto string, removed bool) string {
 // removeProviderItem is the only automatic provider delete. The caller
 // establishes eligibility (added here, unprotected loser, blocked link);
 // the existing checks run in their order, then the removal rule decides
-// (gateWouldRemove with a committed claim). It never waits for a write:
-// while the claim's ack or proof is still queued a removal the rule would
-// allow is deferred until they are known (Keep alone may wait
-// keepClaimWait first), and the caller treats it as done. In a cluster
-// every delete the rule allows is deferred: other nodes' claims are read
-// only off the caller, after the delete's own record committed.
+// (gateWouldRemove with a committed claim). While the claim's ack or proof
+// is still queued a removal the rule would allow is deferred until they
+// are known, and the caller treats it as done; Keep work may wait
+// keepClaimWait first. In a cluster, and with Keep's protection installed,
+// the delete is recorded and checked again after its record committed:
+// off the caller (deferred), or, for a caller that yields to Play, on its
+// own goroutine, waiting for the claim's writes as long as the caller
+// does.
 func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReason, id string, enabled bool, mayRemove func(context.Context, string) bool, remove func(context.Context, string) error) (removalSnapshot, error) {
 	snap := snapshotRemoval(ctx, att, reason, id)
 	switch {
@@ -685,7 +695,12 @@ func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReas
 	case mayRemove != nil && !mayRemove(ctx, id):
 		snap.key.Veto = vetoInUse
 	default:
-		if snap.pending && core.KeepWork(ctx) && att.waitKnown(ctx, keepClaimWait) {
+		here := att.recordsHere(ctx)
+		wait := keepClaimWait // a decision recorded on its caller: as long as the caller
+		if here {
+			wait = 0
+		}
+		if snap.pending && (here || core.KeepWork(ctx)) && att.waitKnown(ctx, wait) {
 			snap = snapshotRemoval(ctx, att, reason, id)
 		}
 		switch {
@@ -702,7 +717,7 @@ func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReas
 				return snap, err
 			}
 			snap.key.Veto = vetoRule
-		case snap.key.Would(), snap.mayDefer():
+		case !here && (snap.key.Would() || snap.mayDefer()): // recorded on its caller: never deferred
 			snap.deferred = true
 		default:
 			snap.key.Veto = vetoRule
@@ -711,8 +726,12 @@ func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReas
 	// Every veto is final: a start never reverses it. While the Service
 	// closes, only a veto that needed no read (the switch, a take-up) is:
 	// another may come from the cancellation, so that row stays due and
-	// the next start decides it again.
-	if snap.key.Veto != "" && (!att.closing() || snap.key.Veto == vetoConfig || att.isTaken()) {
+	// the next start decides it again. With Keep's protection installed an
+	// interrupted decision writes nothing: its record stays as it is.
+	switch {
+	case snap.key.Veto == "":
+	case att.interrupted(ctx):
+	case att.ownsIntent() || !att.closing() || snap.key.Veto == vetoConfig || att.isTaken():
 		att.settleKept()
 	}
 	return snap, nil

@@ -667,7 +667,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				active := tbCount(out.CurrentActiveDownloads)
 				qerr := fmt.Errorf("torbox: torrent queued: %w", core.ErrNotCached)
 				if req.CachedOnly {
-					rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+					rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removalTimeout)
 					defer cancel()
 					req.removeTrial(rctx, att, reasonQueuedTrial, qid, req.mayRemove, p.removeQueued)
 					return nil, qerr
