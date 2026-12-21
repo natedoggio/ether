@@ -382,12 +382,13 @@ func TestNeedPlans(t *testing.T) {
 	if got := must(s.AttentionPage(ctx, 2100, 0, 100, Evidence{})); len(got) != 100 || got[99].KeepID != 2199 {
 		t.Fatalf("page of %d", len(got))
 	}
-	const lockSQL = `SELECT keep_id,title_key,revision FROM keep_bindings b`
+	const lockSQL = `SELECT keep_id,title_key,revision,` + pickOpenFailed + ` FROM keep_bindings b`
 	const seedRange = ` WHERE (b.keep_id,b.title_key)>(?,?) AND (b.keep_id,b.title_key)<=(?,?)`
 	checkPlans(t, s, []planRow{
 		{"warning page in order", "keep_bindings_attention", attentionKeys(100), []any{12, 11}},
 		{"warning jobs", "keep_bindings_attention&keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, attentionRange(d)), page},
 		{"warning bindings", "keep_bindings_attention", bindingQuery + attentionRange(d), page},
+		{"warning notes", "keep_bindings_attention", openFailedSQL + attentionRange(d) + ` AND ` + currentOpenFailed, page},
 		{"seed chunk end in order", "keep_bindings", `SELECT keep_id,title_key FROM keep_bindings WHERE (keep_id,title_key)>(?,?) ORDER BY keep_id,title_key LIMIT 1 OFFSET 255`, []any{k.ID, 0}},
 		{"seed chunk jobs", "keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, seedRange), []any{5000, 0, 5256, 0}},
 		{"job bindings", "keep_jobs_pkey|INTEGER PRIMARY KEY", `SELECT keep_id,title_key FROM keep_jobs WHERE id IN (?,?)`, []any{5, 6}},
@@ -456,7 +457,7 @@ type lockOrder struct {
 }
 
 func (q lockOrder) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if strings.HasPrefix(query, `SELECT keep_id,title_key,revision FROM keep_bindings b`) {
+	if strings.HasPrefix(query, `SELECT keep_id,title_key,revision,`) && strings.Contains(query, ` FROM keep_bindings b`) {
 		*q.keys = append(*q.keys, args)
 	}
 	return q.querier.QueryContext(ctx, query, args...)

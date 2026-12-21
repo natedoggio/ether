@@ -156,6 +156,9 @@ type Options struct {
 	KeptCredentials func() map[string]string
 	// FetchHeld opens a recorded debrid item, never acquiring.
 	FetchHeld func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
+	// KeptNote hands over, without waiting, that a kept copy did not open
+	// for reason, or opened (reason empty); nil: nothing is noted.
+	KeptNote func(keep.Held, string)
 	// SeriesNamesake reports a same-name show with a different premiere year.
 	SeriesNamesake func(ctx context.Context, show core.RatingKey, title string, year int) (bool, error)
 	// SeriesYearConflict reports whether the catalogue holds a different
@@ -478,6 +481,7 @@ type Service struct {
 	keptCopy             func(core.RatingKey) (keep.Held, bool)
 	keptCredentials      func() map[string]string
 	fetchHeld            func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
+	keptNote             func(keep.Held, string)
 	kept                 keptStats
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
@@ -669,6 +673,7 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		keptCopy:             opts.KeptCopy,
 		keptCredentials:      opts.KeptCredentials,
 		fetchHeld:            opts.FetchHeld,
+		keptNote:             opts.KeptNote,
 		kept:                 keptStats{openFailed: newKeptOpenCounters()},
 	}
 	s.SetProbedMedia(opts.ProbedMedia)

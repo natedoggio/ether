@@ -336,6 +336,16 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 		}
 		out["pick"] = pick
 	}
+	// The current binding revision's kept copy did not open at Play; a
+	// hand pick's note is the one that needs the owner.
+	if row.OpenFailed != "" {
+		note := map[string]any{"reason": row.OpenFailed}
+		keptTime(note, "at", row.OpenFailedAt)
+		if row.BoundBy == keep.BoundByPick {
+			note["picked"] = true
+		}
+		out["openFailed"] = note
+	}
 	if details && j != nil {
 		job := map[string]any{"status": j.Status, "outcome": j.Outcome, "tried": j.Tried, "adds": j.Adds}
 		for name, v := range map[string]string{"reason": j.Reason, "coverage": j.Coverage, "selectionStop": j.SelectionStop} {

@@ -410,7 +410,8 @@ type App struct {
 	// wrappers dispatch on the payload and delegate Usenet to engine and
 	// indexers, so every consumer uses media and sources.
 	keepRunner    runner.Runner
-	keepMirror    *keep.Mirror // Ready kept titles; built before the vault and resolver report to it
+	keepMirror    *keep.Mirror    // Ready kept titles; built before the vault and resolver report to it
+	keepNotes     *keep.PlayNotes // kept-open notes Play hands over; written in the background
 	debrid        *debrid.Service
 	media         *debrid.Engine  // core.Engine + core.HealthChecker over engine
 	sources       *debrid.Indexer // core.Indexer over indexers
@@ -1416,6 +1417,9 @@ func (a *App) Run(ctx context.Context) error {
 	background.run(ctx, "keep", a.keepRunner.Run)
 	if run := a.keptRecord(); run != nil {
 		background.run(ctx, "kept ready record", func(ctx context.Context) { run(ctx) })
+	}
+	if run := a.keptNotes(); run != nil {
+		background.run(ctx, "kept play notes", func(ctx context.Context) { run(ctx) })
 	}
 	background.run(ctx, "warm playback policy", func(ctx context.Context) { a.warmPlaybackPolicy(ctx) })
 	background.run(ctx, "catalog sort title repair", func(ctx context.Context) { a.catalog.RunSortTitleRepair(ctx) })

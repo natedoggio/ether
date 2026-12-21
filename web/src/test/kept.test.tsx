@@ -7,6 +7,8 @@ import {
   canUnkeep,
   keptHint,
   keptLine,
+  keptOpenFailedCause,
+  keptOpenFailedLine,
   keptSelectionStop,
   keptTitleParam,
   pollPlan,
@@ -81,6 +83,33 @@ describe("the selection stop line", () => {
     ["something new", "File selection stopped."],
   ])("%s", (reason, line) => {
     expect(keptSelectionStop(reason)).toBe(line);
+  });
+});
+
+describe("the kept-open note", () => {
+  it.each([
+    ["gone", "The kept copy was unavailable on the account."],
+    ["file-missing", "Its file could not be opened on the account."],
+    ["other-item", "The account's copy did not match the kept file."],
+    ["ambiguous", "The account's copy could not be matched to the kept file."],
+    ["wrong-file", "Ether would not play that file for this title."],
+    ["identity", "Ether would not play that file for this title."],
+    ["not-ready", "The account's copy was not ready to play."],
+    ["not-selected", "The account's copy was not ready to play."],
+    ["not-chosen", "Ether would not play that file for this title."],
+    ["refused", "The account would not stream it."],
+    ["link", "The account's link to it was not usable."],
+    ["something-new", null],
+  ])("%s", (reason, cause) => {
+    expect(keptOpenFailedCause(reason)).toBe(cause);
+  });
+
+  it("has a card line for a hand pick only", () => {
+    expect(keptOpenFailedLine(row({ state: "ready" }))).toBeNull();
+    expect(keptOpenFailedLine(row({ state: "ready", openFailed: { reason: "gone" } }))).toBeNull();
+    expect(
+      keptOpenFailedLine(row({ state: "ready", openFailed: { reason: "gone", picked: true } })),
+    ).toBe("The release you picked did not open when this title was last played.");
   });
 });
 
@@ -821,6 +850,60 @@ describe("the Kept page", () => {
     expect(screen.getByRole("link", { name: "Show all kept titles" })).toHaveAttribute(
       "href",
       "/releases/kept",
+    );
+  });
+
+  it("says on the card and in Details that a picked release did not open", async () => {
+    const at = "2026-12-20T21:00:00Z";
+    const picked = card(7, {
+      state: "ready",
+      copies: [],
+      boundBy: "pick",
+      openFailed: { reason: "gone", at, picked: true },
+    });
+    const automatic = card(8, {
+      state: "ready",
+      copies: [],
+      boundBy: "add",
+      openFailed: { reason: "link", at },
+    });
+    fakeKept([picked, automatic]);
+    renderRouted(<KeptTab />, "/releases/kept");
+    await flush();
+    const line = "The release you picked did not open when this title was last played.";
+    expect(screen.getAllByText(line)).toHaveLength(1);
+    const [first, second] = screen.getAllByRole("article");
+    expect(first).toHaveTextContent(line);
+    expect(second).not.toHaveTextContent(line);
+    for (const button of screen.getAllByRole("button", { name: "Details" }))
+      fireEvent.click(button);
+    await flush();
+    expect(screen.getAllByText("Kept copy")).toHaveLength(2);
+    expect(
+      screen.getByText(
+        `Did not open on ${formatDateTime(at)}. The kept copy was unavailable on the account.`,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        `Did not open on ${formatDateTime(at)}. The account's link to it was not usable.`,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps a Ready hand pick that did not open on the titles that need you, with its line", async () => {
+    const picked = card(7, {
+      state: "ready",
+      openFailed: { reason: "gone", at: "2026-12-20T21:00:00Z", picked: true },
+    });
+    const k = fakeKept([picked], { attention: true });
+    renderRouted(<KeptTab />, "/releases/kept?attention=1");
+    await flush();
+    expect(k.log[0]).toBe("GET /kept?limit=25&attention=1");
+    const [only] = screen.getAllByRole("article");
+    expect(only).toHaveTextContent("Film 7");
+    expect(only).toHaveTextContent(
+      "The release you picked did not open when this title was last played.",
     );
   });
 

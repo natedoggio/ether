@@ -20,6 +20,8 @@ import {
   keptKindVariant,
   keptLine,
   keptName,
+  keptOpenFailedCause,
+  keptOpenFailedLine,
   keptOrigin,
   keptSelectionStop,
   keptShownName,
@@ -185,6 +187,7 @@ export function KeptCard({
     );
   };
   const noteShown = note === KEPT_PIN_NOTE ? entry === "pinned" ? null : <KeptPinLine /> : note;
+  const openFailed = keptOpenFailedLine(row);
 
   return (
     <article className="rounded-lg border border-border bg-surface p-3.5 text-sm" aria-label={name}>
@@ -239,6 +242,7 @@ export function KeptCard({
         ) : (
           <p className="break-words text-fg">{keptLine(row)}</p>
         )}
+        {openFailed ? <p className="break-words text-fg">{openFailed}</p> : null}
         {hint ? <p className="text-fg">{hint}</p> : null}
         {row.nextAt ? (
           <p className="text-xs text-fg-muted">
@@ -427,6 +431,19 @@ function KeptDetails({
             )
           : null}
         {row.boundAt ? item(t("Chosen"), <When at={row.boundAt} />) : null}
+        {row.openFailed
+          ? item(
+              t("Kept copy"),
+              [
+                row.openFailed.at
+                  ? t("Did not open on {date}.", { date: formatDateTime(row.openFailed.at) })
+                  : t("Did not open."),
+                keptOpenFailedCause(row.openFailed.reason),
+              ]
+                .filter(Boolean)
+                .join(" "),
+            )
+          : null}
         {job?.selectionStop
           ? item(t("Why file selection stopped"), keptSelectionStop(job.selectionStop))
           : null}

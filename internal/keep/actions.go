@@ -174,9 +174,10 @@ func (s Service) Title(ctx context.Context, p Principal, key core.RatingKey, e E
 	return page, nil
 }
 
-// Attention reads up to n titles whose job warns, after (after, title), as
-// AttentionPage reads them with their batches, under their keeps with the
-// keeps' settings and reasons, in one snapshot.
+// Attention reads up to n titles that warn (a job, or a hand pick that did
+// not open), after (after, title), as AttentionPage reads them with their
+// batches, under their keeps with the keeps' settings and reasons, in one
+// snapshot.
 func (s Service) Attention(ctx context.Context, p Principal, after int64, title core.RatingKey, n int, e Evidence) (Page, error) {
 	if !p.allows("sources.view") {
 		return Page{}, ErrForbidden

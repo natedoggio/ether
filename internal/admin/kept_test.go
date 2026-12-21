@@ -509,3 +509,55 @@ func TestKeptWritesRejectBodies(t *testing.T) {
 	}
 	f.call("owner", "GET", "/"+f.film.String(), 200)
 }
+
+// A binding revision whose kept copy did not open says so on every read,
+// with whether a hand pick chose it; a binding without a note says nothing.
+func TestKeptOpenFailedNote(t *testing.T) {
+	f := newKeptFixture(t)
+	ctx := t.Context()
+	row := func(path string) map[string]any {
+		return f.call("owner", "GET", "/"+f.film.String()+path, 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
+	}
+	if _, ok := row("")["openFailed"]; ok {
+		t.Fatal("a note without one")
+	}
+	b, err := f.st.Bindings(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if did, err := f.st.NoteOpenFailed(ctx, b[0].KeepID, b[0].TitleKey, b[0].Revision, "gone"); err != nil || !did {
+		t.Fatal(did, err)
+	}
+	for _, path := range []string{"", "?details=1"} {
+		note, _ := row(path)["openFailed"].(map[string]any)
+		if note["reason"] != "gone" || note["at"] == nil || note["picked"] != nil {
+			t.Fatalf("%q: %v", path, note)
+		}
+	}
+	attention := func() (int, bool) {
+		got := f.call("owner", "GET", "?attention=1", 200)
+		return len(got["keeps"].([]any)), got["attention"] == true
+	}
+	if n, warns := attention(); n != 0 || warns {
+		t.Fatalf("an automatic choice's note needs the owner: %d listed, attention %v", n, warns)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE keep_bindings SET bound_by='pick'`); err != nil {
+		t.Fatal(err)
+	}
+	if note, _ := row("")["openFailed"].(map[string]any); note["picked"] != true {
+		t.Fatalf("a hand pick: %v", note)
+	}
+	// A hand pick's note puts the title on the attention list; its state
+	// stays what Keep holds.
+	state := row("")["state"]
+	if did, err := f.st.NoteOpenFailed(ctx, b[0].KeepID, b[0].TitleKey, b[0].Revision, "refused"); err != nil || !did {
+		t.Fatal(did, err)
+	}
+	if n, warns := attention(); n != 1 || !warns {
+		t.Fatalf("a hand pick's note: %d listed, attention %v", n, warns)
+	}
+	listed := f.call("owner", "GET", "?attention=1", 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
+	if note, _ := listed["openFailed"].(map[string]any); listed["state"] != state || note["reason"] != "refused" || note["picked"] != true {
+		t.Fatalf("listed as %v", listed)
+	}
+}

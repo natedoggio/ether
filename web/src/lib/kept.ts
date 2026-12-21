@@ -41,6 +41,12 @@ export interface KeptTitle {
   pinned?: boolean;
   /** The release a manager picked, while it is being added or after it failed. */
   pick?: KeptPick;
+  /**
+   * The kept copy did not open at Play: why (a held-open reason), when that
+   * reason was first seen for this release, and whether a manager picked the
+   * release. It goes when a kept play opens or the release changes.
+   */
+  openFailed?: { reason: string; at?: string; picked?: boolean };
   // details=1 only
   boundAt?: string;
   boundBy?: string;
@@ -418,6 +424,42 @@ export function keptHowChosen(boundBy: string | undefined): string | null {
       return t("Added by Ether");
     case "delivery":
       return t("Taken from what was played");
+  }
+  return null;
+}
+
+/**
+ * The card's line when a release a manager picked did not open at Play: only
+ * a hand pick, which nothing else replaces, so the title is also listed as
+ * needing attention. Every reader sees it.
+ */
+export function keptOpenFailedLine(row: KeptTitle): string | null {
+  if (!row.openFailed?.picked) return null;
+  return t("The release you picked did not open when this title was last played.");
+}
+
+/** Why the kept copy did not open, in one sentence; null for a reason not known here. */
+export function keptOpenFailedCause(reason: string): string | null {
+  switch (reason) {
+    case "gone":
+      return t("The kept copy was unavailable on the account.");
+    case "file-missing":
+      return t("Its file could not be opened on the account.");
+    case "other-item":
+      return t("The account's copy did not match the kept file.");
+    case "ambiguous":
+      return t("The account's copy could not be matched to the kept file.");
+    case "not-ready":
+    case "not-selected":
+      return t("The account's copy was not ready to play.");
+    case "not-chosen":
+    case "wrong-file":
+    case "identity":
+      return t("Ether would not play that file for this title.");
+    case "refused":
+      return t("The account would not stream it.");
+    case "link":
+      return t("The account's link to it was not usable.");
   }
   return null;
 }

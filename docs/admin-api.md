@@ -117,11 +117,12 @@ query parameters; either gets HTTP 400 with code `invalid_request`.
 
 The list accepts `limit` from 1 to 100 (default 50) and returns `next` when
 another page may follow; pass it back as `after`. With `attention=1` the
-list holds only the kept films and episodes whose job needs the owner
-(nothing could be added, a wait outlasted its bound, or the provider wants a
-file selection), and `after` must be the whole `next` it returned. The list
-also has `attention`, true when such a title's job needs the owner or an
-account is frozen. While an upgrade is
+list holds only the kept films and episodes that need the owner: their job
+does (nothing could be added, a wait outlasted its bound, or the provider
+wants a file selection), or a release picked by hand did not open when it
+was last played (`openFailed`); `after` must be the whole `next` it
+returned. The list also has `attention`, true when such a title needs the
+owner or an account is frozen. While an upgrade is
 still building that view, `attention` is left out and `attentionPending` is
 true; the rest of the list is unchanged and `attention=1` answers HTTP 503
 with code `keep_upgrading`. Until the upgrade has built the index the list
@@ -158,7 +159,15 @@ it is hidden), `size` when known, and
 `outcome`: for a failed pick why it failed (`refused`, `failed`,
 `not-arrived`, `no-account`, `gone` or `sends-spent`), otherwise
 the job's outcome, for example `adds-off`. A title can be `ready` and have
-a `pick` while a replacement is being added.
+a `pick` while a replacement is being added. A title whose kept copy did
+not open at Play has
+`openFailed` with `reason` (why the open failed: `gone`, `file-missing`,
+`other-item`, `not-ready`, `not-selected`, `ambiguous`, `not-chosen`,
+`wrong-file`, `refused`, `link` or `identity`), `at` (when that reason was first
+seen for the title's current release), and `picked: true`
+when the release was picked by hand; such a title is also on the attention
+list. It goes when a kept play of the same release opens, or when the
+title's release changes. The title's state does not change.
 
 With `details=1` (given once, only as `1`) the owner and administrators with
 Sources manage also get `createdAt` on each keep, and on a bound title
