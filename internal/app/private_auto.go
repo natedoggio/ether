@@ -1573,6 +1573,7 @@ func (a *App) runAutoSpecialist(ctx context.Context) error {
 	}
 	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { a.runNodeControl(ctx) })
+	a.startKeptReaders(ctx, &background)
 	if a.fetcher != nil {
 		background.start(func() { a.runBudgets(ctx) })
 		background.start(func() { a.runEgress(ctx) })

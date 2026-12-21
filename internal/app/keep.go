@@ -5,6 +5,9 @@ import (
 	"errors"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/clusterbus"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
@@ -17,6 +20,11 @@ import (
 // references. Only a full server runs the leader loop.
 func (a *App) initKeep(installID string) {
 	store := keep.NewStore(a.db, nil)
+	if a.keepMirror != nil {
+		// Before any writer can commit: no change goes unheard.
+		bus, tp, _ := a.keepBus()
+		a.keepMirror.Attach(store, bus, tp)
+	}
 	a.keepRunner = runner.Runner{Store: store, Cluster: a.cluster,
 		NewPass: func(leader *keep.Store) runner.Step {
 			return match.Sources{
@@ -28,6 +36,69 @@ func (a *App) initKeep(installID string) {
 			}.LeaderPass(leader)
 		},
 	}
+}
+
+// A clustered node publishes the Ready record's keys inside each write.
+var _ keep.TxPublisher = (*cluster.Postgres)(nil)
+
+// keepBus is the bus the Ready record listens and publishes on: nil on a
+// single server. tp sends inside a transaction on a PostgreSQL cluster,
+// connected says whether its listener is up.
+func (a *App) keepBus() (bus clusterbus.Bus, tp keep.TxPublisher, connected func() bool) {
+	node := a.clusterNode()
+	if node == nil {
+		return nil, nil, nil
+	}
+	tp, _ = a.cluster.(keep.TxPublisher)
+	if c, ok := a.cluster.(interface{ BusConnected() bool }); ok {
+		connected = c.BusConnected
+	}
+	return node, tp, connected
+}
+
+// keptRecord returns the Ready record's loop, which listens to the cluster
+// and the database and builds the record in the background; nil where no
+// store was built. The store's hooks were attached when it was built.
+func (a *App) keptRecord() func(context.Context) {
+	m, s := a.keepMirror, a.keepRunner.Store
+	if m == nil || s == nil {
+		return nil
+	}
+	bus, _, connected := a.keepBus()
+	return func(ctx context.Context) {
+		if a.dbAvail != nil {
+			// Notifications can be missed while the database is away.
+			defer a.dbAvail.Subscribe(func(up bool) {
+				if up {
+					m.MarkAll()
+				}
+			})()
+		}
+		m.Run(ctx, s, bus, connected)
+	}
+}
+
+// startKeptReaders starts, on a specialist node that serves Play, its own
+// Ready record (read-only). Every specialist run path calls it, explicit
+// or auto-managed: a record that is built but never run answers every
+// kept Play with a miss. A Live TV node serves no Play.
+func (a *App) startKeptReaders(ctx context.Context, background *backgroundGroup) {
+	if a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
+		return
+	}
+	for _, run := range []func(context.Context){a.keptRecord()} {
+		if run != nil {
+			background.start(func() { run(ctx) })
+		}
+	}
+}
+
+// keepStatus reports the Ready record on this node.
+func (a *App) keepStatus(context.Context) any {
+	if a.keepMirror == nil {
+		return nil
+	}
+	return map[string]any{"ready": a.keepMirror.Status()}
 }
 
 // keptService serves the Kept API on the runner's own store, so its writes

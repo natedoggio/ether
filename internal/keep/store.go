@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -232,6 +233,12 @@ type Store struct {
 	epoch  int64
 	// reviews joins concurrent candidate reviews of a title.
 	reviews *reviews
+	// caller holds the evidence keys written in a caller's transaction
+	// (WithTx) until the caller reports Changed after its commit. It lives
+	// and dies with the transaction's views: a rollback leaves nothing.
+	caller *txEvidence
+	// commit, when set by a test, replaces tx.Commit in Store.tx.
+	commit func(*sql.Tx) error
 }
 
 // changeHook is shared by a store and its transaction views.
@@ -239,6 +246,21 @@ type changeHook struct {
 	mu    sync.Mutex
 	local []*func(context.Context)
 	inTx  []*func(context.Context, *sql.Tx) error
+	// The evidence hooks hear of committed changes to what the Kept page
+	// reads for Ready, with the keys they touch (EvidenceKeep and its
+	// kin; empty is everything). They are not gated by quiet.
+	evLocal []*func(context.Context, []string)
+	evTx    []*func(context.Context, *sql.Tx, []string) error
+	// owned holds the evidence keys of each transaction Store.tx began,
+	// published once before its commit and applied after it. Every such
+	// transaction is registered, listeners or not, so one begun before a
+	// listener was added is never taken for a caller's. Store.tx removes
+	// it on every path.
+	owned map[*sql.Tx]*txEvidence
+}
+
+type txEvidence struct {
+	keys []string
 }
 
 // NewStore is a Store on db. now may be nil (time.Now).
@@ -287,12 +309,132 @@ func (h *changeHook) snapshot() ([]*func(context.Context), []*func(context.Conte
 }
 
 // Changed reports a committed change to the OnChange functions. Callers
-// that wrote through WithTx call it after their own commit; the store's
-// methods call it themselves.
+// that wrote through WithTx call it after their own commit, on the store
+// WithTx returned, which also applies that transaction's evidence; the
+// store's methods call it themselves.
 func (s *Store) Changed(ctx context.Context) {
+	if s.caller != nil && len(s.caller.keys) > 0 {
+		keys := s.caller.keys
+		s.caller.keys = nil
+		s.changes.applyEvidence(ctx, keys)
+	}
 	local, _ := s.changes.snapshot()
 	for _, fn := range local {
 		(*fn)(ctx)
+	}
+}
+
+// Evidence keys name what a change touched, for OnEvidence: a keep, a
+// hold, a title (pins) or a vault record. Empty means everything.
+func EvidenceKeep(id int64) string            { return "k:" + strconv.FormatInt(id, 10) }
+func EvidenceHold(id int64) string            { return "h:" + strconv.FormatInt(id, 10) }
+func EvidenceTitle(key core.RatingKey) string { return "t:" + strconv.FormatInt(int64(key), 10) }
+func EvidenceVault(key string) string         { return "v:" + key }
+
+// OnEvidence adds fn to the functions called, on the writer's goroutine
+// after the commit, with the keys of every committed change to what the
+// Kept page reads for Ready: keeps, bindings, routes, account identity.
+// The runner's own quiet writes are included. fn must not block.
+func (s *Store) OnEvidence(fn func(ctx context.Context, keys []string)) (remove func()) {
+	return subscribe(&s.changes.mu, &s.changes.evLocal, fn)
+}
+
+// OnEvidenceTx adds fn to the functions called inside the writing
+// transaction with the same keys, once per transaction before its commit.
+// An error from fn fails the write.
+func (s *Store) OnEvidenceTx(fn func(ctx context.Context, tx *sql.Tx, keys []string) error) (remove func()) {
+	return subscribe(&s.changes.mu, &s.changes.evTx, fn)
+}
+
+// evidence records that a write on q changed keys. In a transaction
+// Store.tx began, the keys wait for its commit. In a caller's transaction
+// (a WithTx view) they are published at once and applied when the caller
+// reports Changed on that view after its commit. Outside a transaction
+// the write has committed: they are applied now.
+func (s *Store) evidence(ctx context.Context, q querier, keys ...string) error {
+	h := s.changes
+	tx, inTx := q.(*sql.Tx)
+	h.mu.Lock()
+	if p := h.owned[tx]; inTx && p != nil {
+		p.keys = append(p.keys, keys...)
+		h.mu.Unlock()
+		return nil
+	}
+	listened := len(h.evLocal) > 0 || len(h.evTx) > 0
+	h.mu.Unlock()
+	if !listened {
+		return nil
+	}
+	if !inTx {
+		h.applyEvidence(ctx, keys)
+		return nil
+	}
+	if err := h.publishEvidence(ctx, tx, keys); err != nil {
+		return err
+	}
+	if s.caller != nil {
+		s.caller.keys = append(s.caller.keys, keys...)
+	} else {
+		// Not reachable: every transaction is Store.tx's or a view's.
+		h.applyEvidence(ctx, keys)
+	}
+	return nil
+}
+
+// begin starts collecting the evidence of a transaction Store.tx owns.
+func (h *changeHook) begin(tx *sql.Tx) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.owned == nil {
+		h.owned = map[*sql.Tx]*txEvidence{}
+	}
+	h.owned[tx] = &txEvidence{}
+}
+
+// end stops collecting the transaction's evidence.
+func (h *changeHook) end(tx *sql.Tx) {
+	h.mu.Lock()
+	delete(h.owned, tx)
+	h.mu.Unlock()
+}
+
+// peek returns the transaction's keys so far, sorted and without repeats.
+func (h *changeHook) peek(tx *sql.Tx) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.owned[tx]
+	if p == nil || len(p.keys) == 0 {
+		return nil
+	}
+	slices.Sort(p.keys)
+	p.keys = slices.Compact(p.keys)
+	return slices.Clone(p.keys)
+}
+
+func (h *changeHook) snapshotEvidence() ([]*func(context.Context, []string), []*func(context.Context, *sql.Tx, []string) error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.evLocal, h.evTx
+}
+
+func (h *changeHook) publishEvidence(ctx context.Context, tx *sql.Tx, keys []string) error {
+	h.mu.Lock()
+	fns := h.evTx
+	h.mu.Unlock()
+	for _, fn := range fns {
+		if err := (*fn)(ctx, tx, keys); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *changeHook) applyEvidence(ctx context.Context, keys []string) {
+	h.mu.Lock()
+	fns := h.evLocal
+	h.mu.Unlock()
+	for _, fn := range fns {
+		(*fn)(ctx, keys)
 	}
 }
 
@@ -482,6 +624,9 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 		if err := insertReason(ctx, tx, got.ID, r, now); err != nil {
 			return err
 		}
+		if err := s.evidence(ctx, tx, EvidenceKeep(got.ID)); err != nil {
+			return err
+		}
 		return s.notify(ctx, tx)
 	})
 	if err == nil {
@@ -603,6 +748,9 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 			}
 		}
 		removed = true
+		if err := s.evidence(ctx, tx, EvidenceKeep(id)); err != nil {
+			return err
+		}
 		return s.notify(ctx, tx)
 	})
 	if removed && err == nil {
@@ -695,6 +843,9 @@ WHERE id=? AND revision=?`, k.Slot, k.Profile, monitor, targets, ms(now), k.ID, 
 		if _, err := st.byIDs(ctx, releaseSQL, ids); err != nil {
 			return err
 		}
+		if err := s.evidence(ctx, tx, EvidenceKeep(k.ID)); err != nil {
+			return err
+		}
 		return s.notify(ctx, tx)
 	})
 	if err != nil {
@@ -781,6 +932,10 @@ func (s *Store) AccountRead(ctx context.Context, provider, fp string) (AccountRe
 	return a, err
 }
 
+// tx runs fn in a transaction, or in the caller's. A transaction it begins
+// is the one flush point for evidence: the keys its writes touched are
+// published once inside it, before the commit, and applied on this node
+// after the commit.
 func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if tx, ok := s.db.(*sql.Tx); ok {
 		return fn(tx)
@@ -790,17 +945,52 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 		return err
 	}
 	defer tx.Rollback()
+	s.changes.begin(tx)
+	defer s.changes.end(tx)
 	if err := fn(tx); err != nil {
 		return err
 	}
-	return tx.Commit()
+	keys := s.changes.peek(tx)
+	if len(keys) > 0 {
+		if err := s.changes.publishEvidence(ctx, tx, keys); err != nil {
+			return err
+		}
+	}
+	commit := tx.Commit
+	if s.commit != nil {
+		commit = func() error { return s.commit(tx) }
+	}
+	err = commit()
+	// A failed commit may still have committed (the reply was lost): the
+	// keys mark this node as if it had. A mark only makes titles miss.
+	if len(keys) > 0 {
+		s.changes.applyEvidence(ctx, keys)
+	}
+	return err
 }
 
 // WithTx uses the caller's transaction for all reads and writes. The caller
 // must roll back on error except for a spent add refused by Publish.
+//
+// A caller that owns the transaction makes ONE view, passes it through all
+// its operations, and calls Changed on it once after its commit: the view
+// holds the transaction's evidence until then. A second view of the same
+// transaction holds its own evidence, heard only through its own Changed.
+// The view is used serially, like the transaction: not from concurrent
+// goroutines.
 func (s *Store) WithTx(tx *sql.Tx) *Store {
 	v := *s
+	if s.db != tx {
+		v.caller = &txEvidence{}
+	}
 	v.db = tx
+	return &v
+}
+
+// readView reads in tx, a read-only transaction: it collects no evidence.
+func (s *Store) readView(tx *sql.Tx) *Store {
+	v := *s
+	v.db, v.caller = tx, nil
 	return &v
 }
 

@@ -65,6 +65,24 @@ func (s *Store) putHold(ctx context.Context, h Hold, former int64) (Hold, error)
 		if err := s.lockContent(ctx, tx, former, h.Protocol, h.ContentKey); err != nil {
 			return err
 		}
+		// Of the hold's columns Ready reads only the vault key (the release
+		// is the binding's): a hold whose key changes is evidence. The row is
+		// already locked (lockContent on PostgreSQL; SQLite has one writer).
+		var known int64
+		if h.VaultKey != "" {
+			var key string
+			err := tx.QueryRowContext(ctx, `SELECT id,vault_key FROM keep_holds WHERE protocol=? AND content_key=?`, h.Protocol, h.ContentKey).Scan(&known, &key)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && key == h.VaultKey {
+				known = 0
+			} else if err != nil {
+				return err
+			}
+		}
+		if known != 0 {
+			if err := s.evidence(ctx, tx, EvidenceHold(known)); err != nil {
+				return err
+			}
+		}
 		got, err := scanHold(tx.QueryRowContext(ctx, `INSERT INTO keep_holds(release_id,protocol,content_key,vault_key,name,size,created_at,verified_at) VALUES(?,?,?,?,?,?,?,?)
 ON CONFLICT(protocol,content_key) DO UPDATE SET
  release_id=CASE WHEN excluded.release_id<>'' THEN excluded.release_id ELSE keep_holds.release_id END,
@@ -109,6 +127,9 @@ func (s *Store) RekeyUsenet(ctx context.Context, id int64, key string) (Hold, er
 			// The same hold now names its final content: its bindings keep
 			// their revisions, and their parked work gets a new attempt.
 			if err := st.releaseParked(ctx, parked); err != nil {
+				return err
+			}
+			if err := s.evidence(ctx, tx, EvidenceHold(id)); err != nil {
 				return err
 			}
 			return s.notify(ctx, tx)
@@ -162,6 +183,9 @@ ON CONFLICT(hold_id,provider_id,account_fp,item_id) DO UPDATE SET
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM keep_holds WHERE id=?`, id); err != nil {
+			return err
+		}
+		if err := s.evidence(ctx, tx, EvidenceHold(id), EvidenceHold(out.ID)); err != nil {
 			return err
 		}
 		return s.notify(ctx, tx)
@@ -351,6 +375,9 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 		crc = b.proof.crc
 	}
 	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(?,0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, b.HoldID, b.ReleaseID, crc, b.FilePath, b.FileSize, b.BoundBy, ms(b.BoundAt), b.KeepID, b.TitleKey, b.Revision)); err != nil {
+		return err
+	}
+	if err := s.evidence(ctx, s.db, EvidenceKeep(b.KeepID)); err != nil {
 		return err
 	}
 	if err := s.cancelParked(ctx, parked); err != nil {

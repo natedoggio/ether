@@ -388,6 +388,7 @@ func (s *Service) ReloadStoredChoices(ctx context.Context) {
 // fails, or that began before a pin write on this node, keeps the cached
 // pins and joins the pin recovery.
 func (s *Service) loadPins(ctx context.Context) {
+	s.notePinChanged(0)
 	if err := s.loadPinsOnce(ctx); err != nil {
 		if !errors.Is(err, errPinReadStale) {
 			s.log.Warn("resolver pins unavailable", "err", err)
@@ -479,6 +480,14 @@ func (c *consoleState) upkeepChangedLocked(before, after string) bool {
 	return before != "" && n[before] == 0 || after != "" && n[after] == 1
 }
 
+// notePinChanged tells the PinChanged option a title's pin may have
+// changed (zero: every title).
+func (s *Service) notePinChanged(key core.RatingKey) {
+	if s.pinChanged != nil {
+		s.pinChanged(key)
+	}
+}
+
 // notePinsChanged tells the preferred pin upkeep that the torrents it
 // checks have changed. A pin's status note does not call it.
 func (s *Service) notePinsChanged() {
@@ -500,6 +509,7 @@ func (s *Service) reloadPin(ctx context.Context, key core.RatingKey) {
 	if s.db == nil || key == 0 {
 		return
 	}
+	s.notePinChanged(key)
 	if err := s.reloadPinOnce(ctx, key); err != nil {
 		if !errors.Is(err, errPinReadStale) {
 			s.log.Warn("resolver pin unavailable", "err", err)

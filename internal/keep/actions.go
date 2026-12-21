@@ -125,7 +125,11 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 	if err != nil {
 		return "", err
 	}
-	s.Store.Changed(ctx)
+	// In a caller's transaction nothing is committed yet: the caller calls
+	// Changed after its commit (WithTx), so its evidence is not applied early.
+	if _, inTx := s.Store.db.(*sql.Tx); !inTx {
+		s.Store.Changed(ctx)
+	}
 	return next.Batch, nil
 }
 

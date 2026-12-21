@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/braedonsaunders/ether/internal/admin"
+	"reflect"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/auth"
@@ -163,7 +164,11 @@ func (a *App) applySourceConfig(c config.Config) {
 	a.engine.UpdateRepair(c.Usenet.Repair)
 	a.engine.UpdateParallelism(c.Usenet.StreamParallelism())
 	a.engine.UpdateArticlePrefix(c.Usenet.ServeArticlePrefix)
+	accountsChanged := !reflect.DeepEqual(a.debrid.Config(), c.Debrid)
 	a.debrid.UpdateConfig(c.Debrid)
+	if accountsChanged {
+		a.keepMirror.MarkAll()
+	}
 	a.resolver.UpdateConfig(sources)
 	a.configureCache(c.Cache)
 	c.Cache = a.runningCacheConfig()

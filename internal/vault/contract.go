@@ -418,6 +418,9 @@ type Options struct {
 	Events   *events.Bus
 	// PinnedReleases reads the owner and playback pins for quota eviction.
 	PinnedReleases func(context.Context, *sql.Tx) ([]core.Release, error)
+	// HealthChanged, when set, is called on this node after a record's
+	// stored health changed. It must not block.
+	HealthChanged func(Key)
 }
 
 // Capper changes the payload cap at run time (0 = no limit).

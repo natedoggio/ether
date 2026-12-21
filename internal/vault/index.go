@@ -1965,6 +1965,9 @@ func (v *library) MarkHealthIfUnchanged(ctx context.Context, observed Entry, h H
 
 func (v *library) healthChanged(ctx context.Context, k Key, h Health) {
 	v.invalidateSearchProbeCache()
+	if v.HealthChanged != nil {
+		v.HealthChanged(k)
+	}
 	if h == HealthDead && v.Events != nil {
 		var kind, titleKey, releaseName string
 		if v.DB != nil {

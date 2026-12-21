@@ -361,6 +361,7 @@ func (a *App) buildAdmin() http.Handler {
 				return a.prefetch.Stats()
 			},
 			"debrid": a.debridStatus,
+			"keep":   a.keepStatus,
 			"sources": func(context.Context) any {
 				if a.resolver == nil {
 					return nil

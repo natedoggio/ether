@@ -86,6 +86,7 @@ func (a *App) tryCacheBackend(ctx context.Context, policy config.Cache, sharedPo
 		NodeID: a.cacheNodeID(), Shared: shared, CapBytes: policy.LibraryBudgetBytes,
 		Logger: a.log.With("component", "vault"), Events: a.eventBus,
 		PinnedReleases: a.vaultPinnedReleases(shared),
+		HealthChanged:  func(k vault.Key) { a.keepMirror.MarkVault(string(k)) },
 	})
 	if err != nil {
 		_ = cache.Close()

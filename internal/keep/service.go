@@ -113,7 +113,9 @@ func (s Service) ConfirmAccountLoss(ctx context.Context, p Principal, fp string,
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE keep_routes SET `+markGone+`,updated_at=? WHERE `+missingRoutes, ms(now), ms(now), fp)
-		return err
+		if _, err = tx.ExecContext(ctx, `UPDATE keep_routes SET `+markGone+`,updated_at=? WHERE `+missingRoutes, ms(now), ms(now), fp); err != nil {
+			return err
+		}
+		return s.Store.evidence(ctx, tx, "")
 	})
 }

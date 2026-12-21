@@ -1145,6 +1145,7 @@ func (a *App) runSpecialist(ctx context.Context) error {
 		background.start(func() { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
 	}
 	background.start(func() { a.runNodeControl(ctx) })
+	a.startKeptReaders(ctx, &background)
 	if a.fetcher != nil {
 		background.start(func() { a.runBudgets(ctx) })
 		background.start(func() { a.runEgress(ctx) })

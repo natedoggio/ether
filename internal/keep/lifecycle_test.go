@@ -88,33 +88,6 @@ func TestRestoreSelections(t *testing.T) {
 	}
 }
 
-func TestMirrorAccountSelection(t *testing.T) {
-	s, _, _ := newTestStore(t)
-	ctx := t.Context()
-	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
-	j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd}))
-	r := Route{ProviderID: "p", AccountFP: "a", ItemID: "1", Origin: OriginAdded, Status: RoutePresent, Selection: Selection{All: true}}
-	check(t, s.Publish(ctx, j, Hold{Protocol: "torrent", ContentKey: "abc"}, r, Binding{FilePath: "video", BoundBy: BoundByAdd}))
-	r.HoldID = must(s.Bindings(ctx, k.ID))[0].HoldID
-	r.AccountFP, r.Selection = "b", Selection{Paths: []string{"other"}}
-	check(t, s.PutRoute(ctx, r))
-	var m Mirror
-	check(t, m.Rebuild(ctx, s))
-	lookup := func(fp string) HeldRoute {
-		t.Helper()
-		h, ok := m.Lookup(k.TitleKey, AutoSlot, map[string]string{"p": fp})
-		if !ok || len(h.Routes) != 1 || h.Routes[0].AccountFP != fp {
-			t.Fatal(h)
-		}
-		route := h.Routes[0]
-		h.Routes[0].Status = RouteGone
-		return route
-	}
-	if !lookup("a").Covers || lookup("b").Covers || lookup("a").Status != RoutePresent {
-		t.Fatal("incorrect snapshot")
-	}
-}
-
 func TestChoiceLifetime(t *testing.T) {
 	s, _, _ := newTestStore(t)
 	ctx := t.Context()

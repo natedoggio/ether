@@ -58,6 +58,9 @@ type TitleRow struct {
 	// shows it (pickSummary); nil without one. Read from the job row the
 	// row already reads, never from the candidate list.
 	Pick *PickSummary
+	// PayloadCRC is the bound file's last verified descriptor CRC, read
+	// with Evidence.Configured; zero when none is recorded.
+	PayloadCRC int64
 }
 
 // ErrPending is a read whose index or backfill an upgrade is still building.
@@ -100,7 +103,7 @@ func (s *Store) snapshot(ctx context.Context, read func(*Store) error) error {
 		return err
 	}
 	defer tx.Rollback()
-	return read(s.WithTx(tx))
+	return read(s.readView(tx))
 }
 
 var appliedSteps sync.Map // appliedStep -> struct{}
@@ -312,17 +315,20 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	// A strict pin and a verified frame belong to one binding.
 	strict := map[core.RatingKey]string{}
 	payload := map[key]bool{}
+	crcs := map[key]int64{}
 	if e.Configured != nil {
 		e.Pins = make(map[core.RatingKey]Pin)
-		err = each(`SELECT b.keep_id,b.title_key,p.release_id,p.last_status,v.key
+		err = each(`SELECT b.keep_id,b.title_key,p.release_id,p.last_status,v.key,b.payload_crc
  FROM keep_bindings b LEFT JOIN keep_holds h ON h.id=b.hold_id
  LEFT JOIN vault_releases v ON v.key=h.vault_key AND v.kind=h.protocol AND v.crc=b.payload_crc AND v.dead=0 AND v.health<>?
  LEFT JOIN resolver_pins p ON p.rating_key=b.title_key AND p.fallback=0`+where, func(rows *sql.Rows) error {
 			var k key
 			var pin, status, frame sql.NullString
-			if err := rows.Scan(&k.id, &k.title, &pin, &status, &frame); err != nil {
+			var crc sql.NullInt64
+			if err := rows.Scan(&k.id, &k.title, &pin, &status, &frame, &crc); err != nil {
 				return err
 			}
+			crcs[k] = crc.Int64
 			if pin.Valid {
 				e.Pins[k.title] = PinHeld
 				switch status.String {
@@ -364,7 +370,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	}
 	var out []TitleRow
 	for _, b := range bindings {
-		row := TitleRow{Binding: b, Hold: holds[b.HoldID], Routes: routes[b.HoldID], ReviewedAt: reviewed[[2]int64{b.KeepID, int64(b.TitleKey)}]}
+		row := TitleRow{Binding: b, Hold: holds[b.HoldID], Routes: routes[b.HoldID], ReviewedAt: reviewed[[2]int64{b.KeepID, int64(b.TitleKey)}], PayloadCRC: crcs[key{b.KeepID, b.TitleKey}]}
 		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey], Losses: LossesWithin(b.RecentLosses, now)}
 		row.Hold.ReleaseID = b.ReleaseID
 		pin, pinned := strict[b.TitleKey]

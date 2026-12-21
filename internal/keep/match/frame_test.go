@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -64,16 +65,26 @@ func TestBindingFrame(t *testing.T) {
 			h := must(s.Store.Hold(ctx, b.HoldID))
 			h.ReleaseID = "another episode"
 			must(s.Store.PutHold(ctx, h))
-			var m keep.Mirror
-			check(t, m.Rebuild(ctx, s.Store))
-			if got, ok := m.Lookup(j.TitleKey, keep.AutoSlot, nil); !ok || got.ReleaseID != rel.ID {
-				t.Error("mirror used another release", got)
-			}
 			check(t, s.Store.RememberAccount(ctx, a.ProviderID, a.CredentialFP, a.Fingerprint, func() bool { return true }))
-			page := must(s.Store.Page(ctx, 0, 1, keep.Evidence{Configured: map[string]string{a.ProviderID: a.CredentialFP}}))
+			configured := map[string]string{a.ProviderID: a.CredentialFP}
+			page := must(s.Store.Page(ctx, 0, 1, keep.Evidence{Configured: configured}))
 			row := page.Keeps[0].Rows[0]
 			if row.State.Kind != keep.Ready || row.Hold.ReleaseID != rel.ID {
 				t.Fatalf("page = %v, release = %q", row.State, row.Hold.ReleaseID)
+			}
+			m := &keep.Mirror{Configured: func() map[string]string { return configured }}
+			runCtx, stop := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() { defer close(done); m.Run(runCtx, s.Store, nil, nil) }()
+			for deadline := time.Now().Add(30 * time.Second); !m.Status().Built; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("Ready record not built", m.Status())
+				}
+			}
+			stop()
+			<-done
+			if got, ok := m.Lookup(j.TitleKey, keep.AutoSlot); !ok || got.ReleaseID != rel.ID {
+				t.Error("Ready record used another release", got)
 			}
 		})
 	}

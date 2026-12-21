@@ -45,8 +45,10 @@ func (s *Service) notify(hint string) {
 	iv.Notify(hint)
 }
 
-// notifyPin tells the other nodes a title's pin changed.
+// notifyPin tells the other nodes, and this node's PinChanged, that a
+// title's pin changed. It follows the pin's database write.
 func (s *Service) notifyPin(key core.RatingKey) {
+	s.notePinChanged(key)
 	s.notify("pin:" + strconv.FormatInt(int64(key), 10))
 }
 

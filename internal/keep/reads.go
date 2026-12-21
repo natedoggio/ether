@@ -45,6 +45,17 @@ func (s *Store) putRoute(ctx context.Context, r Route, claimID *string) error {
 		if err != nil {
 			return err
 		}
+		// Ready reads a route's status and selection: a new route, or one
+		// whose status or (supplied) selection changes, is evidence. The
+		// row is locked, so a concurrent change cannot hide behind it.
+		var status, stored string
+		err = tx.QueryRowContext(ctx, `SELECT status,selection FROM keep_routes WHERE hold_id=? AND provider_id=? AND account_fp=? AND item_id=?`+store.ForUpdate(store.DialectOf(s.pool)), r.HoldID, r.ProviderID, r.AccountFP, r.ItemID).Scan(&status, &stored)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && (status != string(r.Status) || string(selection) != "{}" && string(selection) != stored) {
+			err = s.evidence(ctx, tx, EvidenceHold(r.HoldID))
+		}
+		if err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,selection,origin,status,seen_at,updated_at,claim_id,next_due) VALUES(?,?,?,?,?,?,?,?,?,?,NULL)
 ON CONFLICT(hold_id,provider_id,account_fp,item_id) DO UPDATE SET
  origin=CASE WHEN keep_routes.origin='matched' THEN keep_routes.origin ELSE excluded.origin END,
@@ -407,6 +418,22 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 	if complete {
 		set += ",seen_generation=CASE WHEN provider_id=? THEN ? ELSE seen_generation END"
 		args = append(args, a.provider, a.generation+1)
+	}
+	// A copy seen again or lost changes what Ready reads; a sighting of a
+	// present copy, a reset or a first miss does not.
+	var keys []string
+	for _, r := range c.seen {
+		if r.status != RoutePresent {
+			keys = append(keys, EvidenceHold(r.hold))
+		}
+	}
+	for _, r := range c.second {
+		keys = append(keys, EvidenceHold(r.hold))
+	}
+	if len(keys) > 0 {
+		if err := s.evidence(ctx, s.db, keys...); err != nil {
+			return false, err
+		}
 	}
 	if err := write(c.seen, set, args...); err != nil {
 		return false, err
