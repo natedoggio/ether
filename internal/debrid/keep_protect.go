@@ -140,7 +140,7 @@ func (a *claimAttempt) keepProtects(ctx context.Context, id string) bool {
 // still leave late (after Close began, or held after its last check); its
 // record is then removing, so Keep does not adopt the item. Nothing but
 // the decision that wrote a removing record may end it while that decision
-// could still send. The in-memory
+// could still send (RecoverKeepRemovals waits keepRemovingAge). The in-memory
 // take-up is not relied on: it may be lost, as for Play's own users.
 //
 // TakeUpItem is only a fast path within one process: it stops a delete of

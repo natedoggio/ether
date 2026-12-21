@@ -1204,7 +1204,7 @@ func TestRemoveStateWriters(t *testing.T) {
 		}
 		files = append(files, f)
 	}
-	want := map[string]int{"settleKept": 1, "markRemoving": 1, "removed": 1, "claimRemoval": 1, "settle": 1}
+	want := map[string]int{"settleKept": 1, "markRemoving": 1, "removed": 1, "claimRemoval": 1, "settle": 1, "settleRemoving": 1}
 	if got := removeStateWriters(files); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("remove_state written in %v, want %v", got, want)
 	}

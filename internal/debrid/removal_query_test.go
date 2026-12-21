@@ -63,8 +63,8 @@ VALUES (?, 'rd', 'realdebrid', ?, ?, 'i', 'trial', 'acked', ?, ?, 'torrent')`, f
 // index by the account, the kind and the id in all its lookups, never
 // every claim of the account. The account also holds a long history of
 // TorBox queued entries (no item id, a queue id each): the queued lookup
-// names that kind and the empty id as literals, so a partial index on
-// them can serve it.
+// names that kind and the empty id as literals, and its partial index on
+// the account and the queue id serves it.
 func TestRemovalStartedQueryUsesIndex(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := t.Context()
@@ -92,16 +92,21 @@ VALUES (?, 'tb', 'torbox', 'fp-x', ?, 'i', 'trial', 'acked', ?, '', 'queued', ?)
 			}
 		}
 		searches := indexSearches(t, db, removalStartedQuery, removalStartedArgs("fp-x", "i5"), "debrid_claims")["debrid_claims"]
-		// Every lookup (the item per kind, and a queued entry by its queue id).
-		items := 0
+		// Every item lookup searches the account, the kind and the id; the
+		// queued entry's lookup searches the account and the queue id on
+		// its partial index, so a long queued history costs nothing.
+		items, queued := 0, 0
 		for _, s := range searches {
 			s = strings.ReplaceAll(s, " ", "")
-			if strings.Contains(s, "item_kind=") && strings.Contains(s, "item_id=") {
+			switch {
+			case strings.Contains(s, "account_fp=") && strings.Contains(s, "alt_id="):
+				queued++
+			case strings.Contains(s, "item_kind=") && strings.Contains(s, "item_id="):
 				items++
 			}
 		}
-		if items < 2 || len(searches) != items {
-			t.Fatalf("analyzed %v: index searches %q, want both lookups on the item's kind and id", analyzed, searches)
+		if items != len(removalItemKinds) || queued != 1 || len(searches) != items+queued {
+			t.Fatalf("analyzed %v: index searches %q, want one per item kind on the kind and id and one on the queue id", analyzed, searches)
 		}
 	}
 }

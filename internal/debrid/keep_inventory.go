@@ -129,25 +129,6 @@ func (o *Observation) list(ctx context.Context, p Provider) error {
 func (o *Observation) walk(ctx context.Context, p Provider) error {
 	seen := map[keepRowKey]int{} // index+1 in o.Rows
 	var partial error
-	// An id names a row only if the provider's own detail read can address
-	// it: never blank; not "." or ".." where it is a path segment
-	// (Real-Debrid, Offcloud, Torrin); no comma in Debrid-Link's ids= list,
-	// where an id it does not know returns the whole account. AllDebrid and
-	// TorBox ids are checked as exact integers before they get here.
-	usable := func(id string) bool {
-		if strings.TrimSpace(id) == "" {
-			return false
-		}
-		switch p.(type) {
-		case *torrin:
-			return torrinJobPath(id) != ""
-		case *realDebrid, *offcloud:
-			return strings.TrimSpace(id) != "." && strings.TrimSpace(id) != ".."
-		case *debridLink:
-			return !strings.Contains(id, ",")
-		}
-		return true
-	}
 	add := func(kind ItemKind, hash, id string, state ObservedState) {
 		if len(hash) == 64 {
 			if _, err := hex.DecodeString(hash); err == nil {
@@ -160,7 +141,7 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		}
 		hash = strings.ToLower(hash)
 		key := keepRowKey{kind, id}
-		if !reInfoHash.MatchString(hash) || id == "" || !usable(id) || len(id) > limit {
+		if !reInfoHash.MatchString(hash) || id == "" || !keepAddressable(p, id) || len(id) > limit {
 			partial = ErrListIncomplete
 			return
 		}
@@ -326,13 +307,33 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 	return partial
 }
 
+// keepAddressable reports an id the provider's own detail read can
+// address: never blank; not "." or ".." where it is a path segment
+// (Real-Debrid, Offcloud, Torrin); no comma in Debrid-Link's ids= list,
+// where an id it does not know returns the whole account. AllDebrid and
+// TorBox ids are checked as exact integers before they get here.
+func keepAddressable(p Provider, id string) bool {
+	if strings.TrimSpace(id) == "" {
+		return false
+	}
+	switch p.(type) {
+	case *torrin:
+		return torrinJobPath(id) != ""
+	case *realDebrid, *offcloud:
+		return strings.TrimSpace(id) != "." && strings.TrimSpace(id) != ".."
+	case *debridLink:
+		return !strings.Contains(id, ",")
+	}
+	return true
+}
+
 func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, error) {
 	var files []File
 	var err error
 	selected := false
 	switch p := p.(type) {
 	case *realDebrid:
-		r, err := p.readInfo(ctx, id)
+		r, err := p.readInfo(ctx, id, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -393,7 +394,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 			files = append(files, File{ID: f.ID, Path: f.Name, Size: f.Size, Link: f.DownloadURL})
 		}
 	case *torrin:
-		r, err := p.readJob(ctx, id)
+		r, err := p.readJob(ctx, id, nil)
 		if err != nil {
 			return nil, err
 		}

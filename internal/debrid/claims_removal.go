@@ -47,11 +47,17 @@ const removalTimeout = 10 * time.Second
 //	removing --refused before the request was sent--> removing, as without
 //	          the protection on a recorded delete
 //	removing --interrupted (ctx ended, Close, a crash) at any point--> removing
+//	removing --keepRemovingAge after its stamp, a lookup by id--> removed
+//	          (gone) or kept (still there, or never decidable, with a
+//	          reason): RecoverKeepRemovals
 //
-// A removing record is never sent again; reconciling it with the account
-// is not done here. Only the decision that committed removing (its owner)
-// moves the row out of it; any other decision moves only '' or due to
-// kept (settleKept). Without the protection the rows move as before.
+// A removing record is never sent again. Only the decision that committed
+// removing (its owner) moves the row out of it while that decision could
+// still send (within removalTimeout); after keepRemovingAge only
+// RecoverKeepRemovals does, from a lookup of the item. The order holds
+// under that bound: a process stalled past it between its last check and
+// its request could still send after the record was settled. Any other decision moves only '' or due to kept
+// (settleKept). Without the protection the rows move as before.
 
 // keepClaimWait is how long Keep work, never Play, may wait for its
 // claim's writes before a removal decision.

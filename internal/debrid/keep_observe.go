@@ -164,19 +164,7 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 		current := func() bool { return s.entryByID(cfg.ID) == e }
 		o.Current = current
 		read := func(ctx context.Context, fn func(context.Context) error) error {
-			if !current() || core.ExplicitPlay(ctx) {
-				return ErrListIncomplete
-			}
-			ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 20*time.Second)
-			defer cancel()
-			if err := e.blocked(s.now()); err != nil {
-				return err
-			}
-			if err := e.acquire(ctx); err != nil {
-				return err
-			}
-			defer e.release()
-			return e.withCooldown(fn(ctx))
+			return s.readForKeep(ctx, e, current, fn)
 		}
 		started := false
 		switch {
@@ -219,6 +207,25 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 		out = append(out, o)
 	}
 	return out
+}
+
+// readForKeep runs fn on e under a Keep reading's refusals (e no longer
+// current, explicit Play, the breaker's pause, a busy account), on the kept
+// background lane, within 20 s.
+func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool, fn func(context.Context) error) error {
+	if !current() || core.ExplicitPlay(ctx) {
+		return ErrListIncomplete
+	}
+	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 20*time.Second)
+	defer cancel()
+	if err := e.blocked(s.now()); err != nil {
+		return err
+	}
+	if err := e.acquire(ctx); err != nil {
+		return err
+	}
+	defer e.release()
+	return e.withCooldown(fn(ctx))
 }
 
 const keepQueuedPrefix = "queued:"

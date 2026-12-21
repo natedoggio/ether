@@ -201,7 +201,7 @@ func (p *realDebrid) classify(status int, e rdError) error {
 // info is Play's detail read: readInfo, then the forget of a torrent
 // reported gone that do applies to every torrent path.
 func (p *realDebrid) info(ctx context.Context, id string) (*rdInfo, error) {
-	info, err := p.readInfo(ctx, id)
+	info, err := p.readInfo(ctx, id, nil)
 	if errors.Is(err, ErrGone) && id != "" {
 		p.list.forget(id)
 	}
@@ -210,9 +210,10 @@ func (p *realDebrid) info(ctx context.Context, id string) (*rdInfo, error) {
 
 // readInfo is the detail request and decode Play's info and Keep share. It
 // forgets nothing, so Keep's reads leave Play's list cache as it was.
-func (p *realDebrid) readInfo(ctx context.Context, id string) (*rdInfo, error) {
+// reply, when set, receives the answer.
+func (p *realDebrid) readInfo(ctx context.Context, id string, reply *apiReply) (*rdInfo, error) {
 	var info rdInfo
-	if err := p.send(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id)}, &info); err != nil {
+	if err := p.send(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id), reply: reply}, &info); err != nil {
 		return nil, err
 	}
 	return &info, nil

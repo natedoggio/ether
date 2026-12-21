@@ -457,7 +457,7 @@ type apiRequest struct {
 	maxResponseBytes int64              // optional endpoint-specific response limit
 	classify429      func([]byte) error // optional account quota errors that share HTTP 429 with API throttling
 	retryDelay       *time.Duration
-	reply            *apiReply // when set, receives the response status and headers
+	reply            *apiReply // when set, receives the response status, headers and body
 	pace             *accountPacer
 	retry            bool
 	paced            bool
@@ -488,11 +488,12 @@ func torrentUpload(path, field string, data []byte) apiRequest {
 	return apiRequest{method: http.MethodPost, path: path, body: &body, ctype: w.FormDataContentType()}
 }
 
-// apiReply is the status and headers of a provider response.
+// apiReply is the status, headers and body of a provider response.
 type apiReply struct {
 	size   int64
 	status int
 	header http.Header
+	body   []byte
 }
 
 type diagnosticKey struct{}
@@ -876,7 +877,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		return resp.StatusCode, nil, errAPIResponseTooLarge
 	}
 	if r.reply != nil {
-		r.reply.size = int64(len(data))
+		r.reply.size, r.reply.body = int64(len(data)), data
 	}
 	return resp.StatusCode, data, nil
 }
