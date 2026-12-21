@@ -490,6 +490,7 @@
 {"name":"keep_dispatches_queue","table":"keep_dispatches","def":"ON keep_dispatches(queue_id) WHERE queue_id\u003c\u003e''"},
 {"name":"keep_dispatches_read","table":"keep_dispatches","def":"ON keep_dispatches(read_at,id)"},
 {"name":"keep_jobs_active","table":"keep_jobs","unique":true,"def":"ON keep_jobs(keep_id,title_key) WHERE status IN ('queued','running','waiting')"},
+{"name":"keep_jobs_adopting","table":"keep_jobs","def":"ON keep_jobs(adopting_hash) WHERE status='running' AND adopting_hash\u003c\u003e''"},
 {"name":"keep_jobs_batch","table":"keep_jobs","def":"ON keep_jobs(batch) WHERE batch\u003c\u003e''"},
 {"name":"keep_jobs_due_at","table":"keep_jobs","def":"ON keep_jobs(due_at,id) WHERE due_at IS NOT NULL"},
 {"name":"keep_jobs_keep","table":"keep_jobs","def":"ON keep_jobs(keep_id)"},

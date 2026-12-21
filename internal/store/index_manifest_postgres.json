@@ -490,6 +490,7 @@
 {"name":"keep_dispatches_queue","table":"keep_dispatches","def":"ON keep_dispatches USING btree (queue_id) WHERE (queue_id \u003c\u003e ''::text)"},
 {"name":"keep_dispatches_read","table":"keep_dispatches","def":"ON keep_dispatches USING btree (read_at, id)"},
 {"name":"keep_jobs_active","table":"keep_jobs","unique":true,"def":"ON keep_jobs USING btree (keep_id, title_key) WHERE (status = ANY (ARRAY['queued'::text, 'running'::text, 'waiting'::text]))"},
+{"name":"keep_jobs_adopting","table":"keep_jobs","def":"ON keep_jobs USING btree (adopting_hash) WHERE ((status = 'running'::text) AND (adopting_hash \u003c\u003e ''::text))"},
 {"name":"keep_jobs_batch","table":"keep_jobs","def":"ON keep_jobs USING btree (batch) WHERE (batch \u003c\u003e ''::text)"},
 {"name":"keep_jobs_due_at","table":"keep_jobs","def":"ON keep_jobs USING btree (due_at, id) WHERE (due_at IS NOT NULL)"},
 {"name":"keep_jobs_keep","table":"keep_jobs","def":"ON keep_jobs USING btree (keep_id)"},
