@@ -11,6 +11,11 @@ import (
 	"time"
 )
 
+// DebridProviderTimeout bounds one call to a debrid provider, an add or a
+// file selection included. Keep reads it as the longest an add can take to
+// leave (keep.DispatchSendBound).
+const DebridProviderTimeout = 45 * time.Second
+
 // Release protocols (Release.Protocol).
 const (
 	ProtocolUsenet  = ""        // the zero value: an NZB from a Newznab indexer

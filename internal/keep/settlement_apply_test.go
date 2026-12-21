@@ -243,6 +243,24 @@ func TestSettleCrashAtEveryWrite(t *testing.T) {
 			must(s.SupersedeJob(ctx, j, JobRetry))
 			return leader, Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptRejected}}
 		}, []string{"keep_titles UPDATE", "keep_dispatches UPDATE", "keep_dispatches DELETE", "keep_jobs UPDATE"}},
+		{"adoption by reconciliation", func() (Settler, Settlement) {
+			j, d := openAdd(t, s, clock, n)
+			asJob(t, s, j, JobParked, testEpoch.Add(time.Minute))
+			clock.db = testEpoch.Add(2 * time.Minute)
+			return leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1")}
+		}, []string{"keep_titles UPDATE", "keep_dispatches UPDATE", "keep_dispatches UPDATE OF read_at", "keep_jobs UPDATE"}},
+		{"park without evidence, by reconciliation", func() (Settler, Settlement) {
+			j, d := openAdd(t, s, clock, n)
+			asJob(t, s, j, JobParked, testEpoch.Add(time.Minute))
+			clock.db = testEpoch.Add(time.Hour)
+			return leader, Settlement{DispatchID: d.ID}
+		}, []string{"keep_titles UPDATE", "keep_dispatches UPDATE", "keep_dispatches UPDATE OF read_at", "keep_jobs UPDATE"}},
+		{"spent selections followed", func() (Settler, Settlement) {
+			j, d := openAdd(t, s, clock, n)
+			must(s.BindSelection(ctx, d.ID, "T1", []string{"1"}))
+			must(s.BindSelection(ctx, d.ID, "T1", []string{"1"}))
+			return inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptInterrupted, ItemID: "T1"}}
+		}, []string{"keep_titles UPDATE", "keep_dispatches UPDATE", "keep_dispatches UPDATE OF read_at", "keep_jobs UPDATE"}},
 	}
 	for _, sc := range scenarios {
 		var hit []string
@@ -269,6 +287,12 @@ func TestSettleCrashAtEveryWrite(t *testing.T) {
 				hit = append(hit, table+" "+op)
 				if after := snapshot(t, db); after != before {
 					t.Errorf("%s: failing %s %s committed part of it:\n%s\nwant\n%s", sc.name, table, op, after, before)
+				}
+				// Replayed, the same settlement goes through whole.
+				if _, err := s.SettleDispatch(ctx, by, in, park); err != nil {
+					t.Errorf("%s: replay after failing %s %s: %v", sc.name, table, op, err)
+				} else if _, open := openRow(t, db, in.DispatchID); open == slices.Contains(sc.writes, "keep_dispatches DELETE") {
+					t.Errorf("%s: replay after failing %s %s: row open=%v", sc.name, table, op, open)
 				}
 			}
 		}
@@ -336,13 +360,14 @@ func TestSettleInterruptedLeavesEverything(t *testing.T) {
 
 // Reconciliation settles through the same operation: a job that is gone
 // is not touched, a superseded one is charged without a new revision and
-// gets no publication, a waiting one gets its continuation, and a running
-// job, live or not, is left to its owner or to lease recovery.
+// gets no publication, a waiting one adopts the item (reconciliation never
+// publishes), and a running job, live or not, is left to its owner or to
+// lease recovery.
 func TestSettleByReconciliation(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
 	usable := func(d Dispatch) Settlement {
-		return Settlement{DispatchID: d.ID, Reading: complete(testEpoch.Add(time.Minute), ItemUsable, "T1"), Publication: pubFor(d, "T1")}
+		return Settlement{DispatchID: d.ID, Reading: complete(testEpoch.Add(time.Minute), ItemUsable, "T1")}
 	}
 	t.Run("job gone", func(t *testing.T) {
 		clock.db = testEpoch
@@ -393,9 +418,15 @@ func TestSettleByReconciliation(t *testing.T) {
 		must(s.SettleDispatch(ctx, inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptPending, ItemID: "T1"}}, park))
 		parked := must(s.Job(ctx, j.ID))
 		clock.db = testEpoch.Add(6 * time.Minute)
-		out := must(s.SettleDispatch(ctx, leader, usable(d), park))
+		// Read after the row's deadline (the follow's recheck): reconciliation
+		// decides from no earlier reading.
+		in := usable(d)
+		in.Reading.At = clock.db
+		out := must(s.SettleDispatch(ctx, leader, in, park))
 		got := must(s.Job(ctx, j.ID))
-		if !out.Bound || got.Status != JobDone || got.Adds != 1 || got.Revision != parked.Revision+1 || must(s.Bindings(ctx, j.KeepID))[0].HoldID == 0 {
+		row, open := openRow(t, db, d.ID)
+		due, ok := jobDue(t, s, j.ID)
+		if !out.Adopt || out.Bound || !open || row.ItemID != "T1" || !row.Charged || got.Adds != 1 || got.Revision != parked.Revision+1 || !ok || due > ms(clock.db) || must(s.Bindings(ctx, j.KeepID))[0].HoldID != 0 {
 			t.Fatalf("%+v job %+v", out, got)
 		}
 	})
@@ -428,11 +459,13 @@ func TestSettleChargesOnceAcrossRounds(t *testing.T) {
 	j, d := openAdd(t, s, clock, 401)
 	first := must(s.SettleDispatch(ctx, inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptPending, ItemID: "T1"}}, park))
 	clock.db = testEpoch.Add(6 * time.Minute)
+	// The owner binds it (reconciliation never publishes).
 	in := Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Publication: pubFor(d, "T1")}
-	second := must(s.SettleDispatch(ctx, leader, in, park))
-	if !first.Charged || second.Charged || must(s.Job(ctx, j.ID)).Adds != 1 {
+	second := must(s.SettleDispatch(ctx, inline(rerun(t, s, clock, j.ID)), in, park))
+	if !first.Charged || second.Charged || !second.Bound || must(s.Job(ctx, j.ID)).Adds != 1 {
 		t.Fatalf("%+v %+v", first, second)
 	}
+	in.Publication = nil
 	if _, err := s.SettleDispatch(ctx, leader, in, park); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}

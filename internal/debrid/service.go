@@ -50,7 +50,7 @@ const (
 	defaultPayloadTTL  = 7 * 24 * time.Hour
 	defaultCachedTTL   = 12 * time.Hour
 	defaultUncachedTTL = 30 * time.Minute
-	providerOpTimeout  = 45 * time.Second
+	providerOpTimeout  = core.DebridProviderTimeout
 	providerParallel   = 4
 	authBackoff        = 15 * time.Minute
 	maxBackoff         = 5 * time.Minute

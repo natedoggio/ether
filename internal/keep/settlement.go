@@ -40,14 +40,18 @@ type Publication struct {
 	Binding Binding
 }
 
-// Settlement is the evidence an open dispatch is settled from.
+// Settlement is the evidence an open dispatch is settled from. Receipts
+// are the owner's, from the request it sent: a reconciliation caller passes
+// none it did not receive itself, and never a reused one.
 type Settlement struct {
 	DispatchID string
 	Receipt    Receipt
 	Claim      Claim
 	Reading    Reading
-	// Publication binds a usable item; without one a Bind waits one
-	// DownloadRecheck.
+	// Publication binds a usable item, for the job's owner inline only:
+	// reconciliation never publishes, and a settlement by the leader that
+	// carries one is refused. Without one, the owner's Bind waits one
+	// DownloadRecheck and reconciliation's becomes an adoption (Settled.Adopt).
 	Publication *Publication
 	// Jitter in [0,1) spreads a retry wait; RetryAt is a later retry time
 	// the provider named; SentBy, when known, is the latest the request can
@@ -79,7 +83,20 @@ type Settled struct {
 	ReadAt time.Time
 	// Unreadable: the settlement's account reading failed or was partial.
 	Unreadable bool
+	// Adopt: reconciliation verified a usable item for a job that can take
+	// it; the row follows the item, and the job is due at the settlement's
+	// time, ahead of the row's next reading, for the execution step to adopt
+	// it.
+	Adopt bool
+	// Malformed: the row has no authorization time. It may have sent: it
+	// waits with backoff, keeps its reserved send and is never released; the
+	// caller reports it.
+	Malformed bool
 }
+
+// errLeaderPublication refuses a publication from reconciliation: only the
+// job's owner, inline, publishes.
+var errLeaderPublication = errors.New("keep: reconciliation never publishes")
 
 // errTwoItems refuses evidence that names two items, or two queue entries,
 // for one add: one add has one item, and nothing is written.
@@ -115,8 +132,9 @@ const (
 // unreadable (its adds still count). Inline, the job must be the owner's,
 // running here under a live lease with current revisions; reconciliation
 // never settles for a running job (its owner settles inline, or lease
-// recovery comes first). Any refusal or error leaves every row as it was,
-// for a later settlement: there is nothing to undo.
+// recovery comes first), and never with a publication. Any refusal or error
+// leaves every row as it was, for a later settlement: there is nothing to
+// undo. A row it cannot decode is refused; DeferDispatch moves it.
 func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, next func(Job, Settled, time.Time) (Job, error)) (Settled, error) {
 	epoch := by.Epoch
 	if s.epoch != 0 {
@@ -129,6 +147,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		return Settled{}, fmt.Errorf("keep: invalid settlement")
 	}
 	inline := by.Owner.ID != 0
+	if !inline && in.Publication != nil {
+		return Settled{}, errLeaderPublication
+	}
 	var out Settled
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
@@ -190,9 +211,11 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			return err
 		}
 		// One clock: every write below (row, job, publication) uses at, so
-		// the job's next run is exactly the row's stored read_at.
+		// the job's next run is exactly the row's stored read_at, except for
+		// an adoption, which makes it due at at.
 		st.clock = func(context.Context) (time.Time, error) { return at, nil }
-		dec := settleRules(d, in, at)
+		current := j.ID != 0 && j.KeepID == k.ID && k.Revision == j.KeepRevision && binding == j.BindingRevision
+		dec, adopt := settleRules(d, in, at, !inline, j.active() && current)
 		// What happened to the send, before any rewrite below.
 		outcome := attemptOutcome(dec, in, d)
 		if !j.active() && (dec.Action == DispatchFollow || dec.Action == DispatchResume) {
@@ -201,7 +224,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			dec.Action = DispatchClose
 		}
 		unreadable := in.Reading.State == ReadFailed || in.Reading.State == ReadPartial
-		out = Settled{Decision: dec, Unreadable: unreadable, Current: j.ID != 0 && j.KeepID == k.ID && k.Revision == j.KeepRevision && binding == j.BindingRevision}
+		out = Settled{Decision: dec, Unreadable: unreadable, Current: current, Adopt: adopt, Malformed: ms(d.AuthorizedAt) == 0}
 		live := j.Status == JobRunning && ms(j.LeaseUntil) > ms(at)
 		if inline && (j.ID != by.Owner.ID || j.Revision != by.Owner.Revision || !live || j.OwnerNode != by.Node || !out.Current) || !inline && j.Status == JobRunning {
 			return ErrStale
@@ -287,6 +310,15 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if n.Status != JobRunning {
 				n.OwnerNode = j.OwnerNode
 			}
+			if out.Adopt && (n.Status == JobParked || n.Status == JobQueued) {
+				// Due now, whatever the continuation chose: the row reads
+				// again only after DownloadRecheck, so the job walk, which
+				// runs after reconciliation, meets the job first.
+				n.Park, n.RetryAt = "", time.Time{}
+				if n.Status == JobParked {
+					n.WaitUntil = at
+				}
+			}
 			if _, err := st.updateJob(ctx, n); err != nil {
 				return err
 			}
@@ -321,37 +353,71 @@ func (s *Store) releaseRow(ctx context.Context, id string) error {
 }
 
 // settleRules is SettleDecision for the locked row d with the settlement's
-// own rules, in one place:
-//   - a Bind without a verified publication waits one DownloadRecheck;
-//   - a reading begun before the row's read_at, or before SentBy +
+// own rules, in one place. recovery: reconciliation settles (Owner zero);
+// canBind: the job is active and its settings and choice are current.
+//   - a row without an authorization time may have sent: never released;
+//   - reconciliation decides nothing from a reading begun before the row's
+//     read_at or SentBy + DispatchReadAfter, whatever it shows (Bind, Follow,
+//     Resume, a linked failure or a miss): it waits until then; a definite
+//     receipt is not delayed;
+//   - a Bind for a job that cannot bind closes the row unpublished;
+//   - a Bind without a verified publication: reconciliation keeps the item
+//     and the charge as a Follow for the execution step to adopt (adopt);
+//     the owner inline waits one DownloadRecheck;
+//   - inline, a reading begun before the row's read_at, or before SentBy +
 //     DispatchReadAfter, never concludes that nothing of ours arrived (a
 //     Close from it waits until then); a definite receipt, a bind and a
 //     follow are not delayed;
-//   - a wait without a deadline of its own backs off from authorization,
-//     not before authorization + DispatchReadAfter; without an
-//     authorization time, from the row's updated_at, which such a wait
-//     leaves as it is, and with neither the longest step;
+//   - a dispatch whose selections are spent is never resumed: it is
+//     followed read-only, read again no sooner than DownloadRecheck and the
+//     backoff from authorization;
+//   - a wait keeps a deadline still ahead of at; a passed deadline is kept
+//     only for a complete reading with a time (merely early: it waits
+//     exactly until a fresh reading can decide); a wait with any other
+//     passed deadline, with none, or with no evidence at all (no receipt,
+//     claim or reading) backs off from authorization, not before
+//     authorization + DispatchReadAfter; without an authorization time,
+//     from the row's updated_at, which such a wait leaves as it is, and
+//     with neither the longest step: never a retry 1 ms after at;
 //   - Follow and Resume recheck after DownloadRecheck;
 //   - every transition that leaves the row open (Wait, Follow, Resume) is
 //     due no earlier than the row's read_at, the provider's retry time and
 //     SentBy + DispatchReadAfter, and always after at.
-func settleRules(d Dispatch, in Settlement, at time.Time) DispatchDecision {
+func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool) (DispatchDecision, bool) {
 	dec := SettleDecision(d, in.Receipt, in.Claim, in.Reading)
 	after := DispatchReadAfter.Milliseconds()
 	gate := ms(d.ReadAt)
 	if !in.SentBy.IsZero() {
 		gate = max(gate, ms(in.SentBy)+after)
 	}
+	// The table decides definite receipts before any reading, and a reading
+	// never decides without one: so a receipt decided exactly when the same
+	// evidence without the reading does not wait.
+	byReceipt := SettleDecision(d, in.Receipt, in.Claim, Reading{}).Action != DispatchWait
 	receipt := in.Receipt.Outcome == ReceiptRejected || in.Receipt.Outcome == ReceiptFailed
 	failed := in.Reading.Item == ItemFailed && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone
+	adopt := false
 	switch {
+	case dec.Action == DispatchRelease && ms(d.AuthorizedAt) == 0:
+		dec = DispatchDecision{Action: DispatchWait}
+	case recovery && !byReceipt && dec.Action != DispatchWait && ms(in.Reading.At) < gate:
+		dec = DispatchDecision{Action: DispatchWait, ReadAt: fromMS(gate)}
+	case dec.Action == DispatchBind && !canBind:
+	case dec.Action == DispatchBind && in.Publication == nil && recovery:
+		dec.Action, dec.ReadAt, adopt = DispatchFollow, at.Add(DownloadRecheck), true
 	case dec.Action == DispatchBind && in.Publication == nil:
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: at.Add(DownloadRecheck)}
 	case dec.Action == DispatchClose && !receipt && !failed && ms(in.Reading.At) < gate:
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: fromMS(gate)}
+	case dec.Action == DispatchResume && d.SelectCount >= MaxSelections:
+		dec.Action = DispatchFollow
+		dec.ReadAt = at.Add(max(DownloadRecheck, Backoff(at.Sub(d.AuthorizedAt), in.Jitter)))
 	case dec.Action == DispatchFollow || dec.Action == DispatchResume:
 		dec.ReadAt = at.Add(DownloadRecheck)
-	case dec.Action == DispatchWait && ms(dec.ReadAt) == 0:
+	}
+	none := in.Receipt.Outcome == ReceiptNone && in.Claim.State == ClaimNone && in.Reading.State == ReadNone
+	timed := in.Reading.State == ReadComplete && ms(in.Reading.At) != 0
+	if dec.Action == DispatchWait && (ms(dec.ReadAt) == 0 || none || !timed && ms(dec.ReadAt) <= ms(at)) {
 		from, floor := d.AuthorizedAt, int64(0)
 		if ms(from) != 0 {
 			floor = ms(from) + after
@@ -369,7 +435,7 @@ func settleRules(d Dispatch, in Settlement, at time.Time) DispatchDecision {
 	if dec.Action == DispatchWait || dec.Action == DispatchFollow || dec.Action == DispatchResume {
 		dec.ReadAt = fromMS(max(ms(dec.ReadAt), gate, ms(in.RetryAt), ms(at)+1))
 	}
-	return dec
+	return dec, adopt
 }
 
 // oneItem reports whether the row, the receipt and the reading name at

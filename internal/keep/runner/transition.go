@@ -142,7 +142,10 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 // settlement implies. A bind ends the job; a row still open keeps it
 // waiting until exactly the row's next reading; a closed row lets it go on
 // at once (the charge is its progress); a release keeps r's verdict. The
-// owner's inline settlement and reconciliation both use it.
+// owner's inline settlement and reconciliation both use it. A resume keeps
+// the job waiting with its row, like a follow: reconciliation, which runs
+// first in the leader's turn, can postpone it again, so a file selection
+// needs its own handover, as an adoption has (keep.Settled.Adopt).
 func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, error) {
 	return func(j keep.Job, s keep.Settled, now time.Time) (keep.Job, error) {
 		r.Publish = nil

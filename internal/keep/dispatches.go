@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -23,6 +24,10 @@ import (
 // removed when its outcome is settled; the table holds open rows only.
 type Dispatch struct {
 	ID string // random, assigned by BeginDispatch
+	// Unreadable: a page read (DueDispatches, TitleDispatches) met a stored value that does not convert (see
+	// errUnreadable); that field is zero, Selected is empty, every other
+	// field is as stored. It cannot be settled; DeferDispatch moves it.
+	Unreadable bool
 
 	// Where: Keep's account fingerprint, and the account as the debrid
 	// claims record names it.
@@ -73,6 +78,10 @@ const (
 	// MaxSelections bounds the file selections one dispatch may send, across
 	// restarts.
 	MaxSelections = 2
+	// DispatchSendBound is the longest an authorized add or file selection
+	// can take to leave (the debrid provider timeout): its effect can show
+	// in a reading begun DispatchReadAfter after that.
+	DispatchSendBound = core.DebridProviderTimeout
 )
 
 var (
@@ -84,26 +93,79 @@ var (
 	ErrSendsSpent = errors.New("keep: the job has no add left")
 	// ErrSelectionsSpent refuses a selection past MaxSelections.
 	ErrSelectionsSpent = errors.New("keep: the dispatch has no file selection left")
+	// ErrTitleAddOpen refuses an add while an add of the same title, by this
+	// job or an earlier job of the title, is open for other content or on
+	// another account: that add is settled first.
+	ErrTitleAddOpen = fmt.Errorf("keep: another add for this title is open: %w", ErrDispatchOpen)
+	// errNoTime refuses an authorization stamp of zero: such a row would
+	// have no earliest deciding reading.
+	errNoTime = errors.New("keep: no database time to authorize an add")
 )
 
 const dispatchColumns = `dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,selection,release_id,release_name,release_size,private,target,purpose,cached_only,backup,job_id,keep_id,title_key,claim_id,install_id,node,epoch,state,charged,item_kind,item_id,queue_id,selected,select_count,authorized_at,read_at,updated_at`
 
 func scanDispatch(row interface{ Scan(...any) error }) (Dispatch, error) {
 	var d Dispatch
-	var private, cachedOnly, backup, charged bool
 	var selected string
 	var authorized, read, updated int64
-	err := row.Scan(&d.ID, &d.ProviderID, &d.ProviderKind, &d.AccountFP, &d.CredentialFP, &d.ContentKey, &d.Selection, &d.ReleaseID, &d.ReleaseName, &d.ReleaseSize, &private, &d.Target, &d.Purpose, &cachedOnly, &backup,
-		&d.JobID, &d.KeepID, &d.TitleKey, &d.ClaimID, &d.InstallID, &d.Node, &d.Epoch, &d.State, &charged, &d.ItemKind, &d.ItemID, &d.QueueID, &selected, &d.SelectCount, &authorized, &read, &updated)
+	var bad bool
+	err := row.Scan(cell(&d.ID, &bad), cell(&d.ProviderID, &bad), cell(&d.ProviderKind, &bad), cell(&d.AccountFP, &bad), cell(&d.CredentialFP, &bad), cell(&d.ContentKey, &bad),
+		cell(&d.Selection, &bad), cell(&d.ReleaseID, &bad), cell(&d.ReleaseName, &bad), cell(&d.ReleaseSize, &bad), cell(&d.Private, &bad), cell(&d.Target, &bad),
+		cell(&d.Purpose, &bad), cell(&d.CachedOnly, &bad), cell(&d.Backup, &bad), cell(&d.JobID, &bad), cell(&d.KeepID, &bad), cell(&d.TitleKey, &bad),
+		cell(&d.ClaimID, &bad), cell(&d.InstallID, &bad), cell(&d.Node, &bad), cell(&d.Epoch, &bad), cell(&d.State, &bad), cell(&d.Charged, &bad),
+		cell(&d.ItemKind, &bad), cell(&d.ItemID, &bad), cell(&d.QueueID, &bad), cell(&selected, &bad), cell(&d.SelectCount, &bad),
+		cell(&authorized, &bad), cell(&read, &bad), cell(&updated, &bad))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Dispatch{}, ErrNotFound
 	}
 	if err != nil {
 		return Dispatch{}, err
 	}
-	d.Private, d.CachedOnly, d.Backup, d.Charged = private, cachedOnly, backup, charged
 	d.AuthorizedAt, d.ReadAt, d.UpdatedAt = fromMS(authorized), fromMS(read), fromMS(updated)
-	return d, json.Unmarshal([]byte(selected), &d.Selected)
+	if !bad && json.Unmarshal([]byte(selected), &d.Selected) != nil {
+		bad = true
+	}
+	if bad {
+		d.Selected, d.Unreadable = nil, true
+		return d, errUnreadable
+	}
+	return d, nil
+}
+
+// errUnreadable is a dispatch row with a stored value that does not convert
+// to its field: a flag other than 0 or 1, a non-integer number column, a
+// selection that is not a JSON list of IDs.
+var errUnreadable = errors.New("keep: unreadable dispatch row")
+
+// field scans one column of a dispatch row the way database/sql converts it,
+// except that a value that does not convert leaves the field zero and marks
+// the row instead of failing the scan: no stored value of one row can end a
+// page read.
+type field[T any] struct {
+	v   *T
+	bad *bool
+}
+
+func cell[T any](v *T, bad *bool) field[T] { return field[T]{v, bad} }
+
+func (f field[T]) Scan(src any) error {
+	var n sql.Null[T]
+	if err := n.Scan(src); err != nil || !n.Valid {
+		*f.bad = true
+		return nil
+	}
+	*f.v = n.V
+	return nil
+}
+
+// scanPaged is scanDispatch for a page read: an unreadable row comes back
+// marked Unreadable instead of ending the page.
+func scanPaged(row interface{ Scan(...any) error }) (Dispatch, error) {
+	d, err := scanDispatch(row)
+	if errors.Is(err, errUnreadable) {
+		err = nil
+	}
+	return d, err
 }
 
 // BeginDispatch records d before its add may leave, in one short
@@ -114,7 +176,9 @@ func scanDispatch(row interface{ Scan(...any) error }) (Dispatch, error) {
 // same content to the same account is refused (ErrDispatchOpen). The lease
 // and the leadership are checked again after the insert, which may wait on
 // another add of the content, and the row carries that later database
-// time. Leadership: the epoch of an AsLeader view, else d.Epoch; epoch 0
+// time. While an add of the job's title is open (TitleDispatches) only the
+// same content on the same account gets past to the unique key; anything
+// else is refused (ErrTitleAddOpen). Leadership: the epoch of an AsLeader view, else d.Epoch; epoch 0
 // only while no node leads (a server without a cluster). It changes no
 // job: neither its revision nor its adds.
 func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error) {
@@ -167,6 +231,15 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		if j.Adds+reserved >= MaxAdds {
 			return ErrSendsSpent
 		}
+		open, err := st.TitleDispatches(ctx, j.KeepID, j.TitleKey)
+		if err != nil {
+			return err
+		}
+		for _, o := range open {
+			if o.ContentKey != d.ContentKey || o.AccountFP != d.AccountFP {
+				return ErrTitleAddOpen
+			}
+		}
 		var rowID int64
 		err = tx.QueryRowContext(ctx, `INSERT INTO keep_dispatches(`+dispatchColumns+`)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CONFLICT(content_key,account_fp) DO NOTHING RETURNING id`,
@@ -188,6 +261,9 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 		}
 		if at, err = st.DatabaseTime(ctx); err != nil {
 			return err
+		}
+		if ms(at) <= 0 {
+			return errNoTime
 		}
 		if ms(j.LeaseUntil) <= ms(at) {
 			return ErrStale
@@ -231,8 +307,10 @@ func dispatchLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, 
 // recorded across restarts. It is fenced as BeginDispatch is, by the
 // leadership of this view (AsLeader), not the epoch the row was begun
 // under: epoch 0 only while no node leads. The database time that stamps
-// the row is read after the leadership lock. Whether the job's lease and
-// settings still allow the selection is the caller's to check.
+// the row is read after the leadership lock. The row's next reading moves,
+// never earlier, to DispatchReadAfter after the latest the selection can
+// leave (DispatchSendBound). Whether the job's lease and settings still
+// allow the selection is the caller's to check.
 func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fileIDs []string) (Dispatch, error) {
 	if itemID == "" || len(fileIDs) == 0 || slices.Contains(fileIDs, "") {
 		return Dispatch{}, fmt.Errorf("keep: invalid selection")
@@ -260,8 +338,9 @@ func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fi
 		if err != nil {
 			return err
 		}
-		out, err = scanDispatch(tx.QueryRowContext(ctx, `UPDATE keep_dispatches SET item_id=?,selected=?,select_count=select_count+1,state=?,updated_at=? WHERE dispatch_id=? RETURNING `+dispatchColumns,
-			itemID, string(files), DispatchSelecting, ms(at), dispatchID))
+		read := max(ms(d.ReadAt), ms(at.Add(DispatchSendBound+DispatchReadAfter)))
+		out, err = scanDispatch(tx.QueryRowContext(ctx, `UPDATE keep_dispatches SET item_id=?,selected=?,select_count=select_count+1,state=?,read_at=?,updated_at=? WHERE dispatch_id=? RETURNING `+dispatchColumns,
+			itemID, string(files), DispatchSelecting, read, ms(at), dispatchID))
 		return err
 	})
 	return out, err
@@ -393,15 +472,21 @@ func (s *Store) DueDispatches(ctx context.Context, after DueCursor, n int) ([]Di
 		defer rows.Close()
 		for rows.Next() {
 			var c DueCursor
-			var due int64
-			d, err := scanDispatch(dueRow{rows, &c.ID, &due})
+			var raw any
+			d, err := scanPaged(dueRow{rows, &c.ID, &raw})
 			if err != nil {
 				return err
 			}
-			if due > ms(now) {
+			due, ok := dueOf(raw)
+			if !ok || due > ms(now) {
 				return errDueAhead
 			}
 			c.At = fromMS(due)
+			if _, whole := raw.(int64); !whole {
+				// A fraction (the row is Unreadable): the next page starts
+				// at the next whole millisecond, after this row.
+				c.ID = -1
+			}
 			out, after = append(out, d), c
 		}
 		return rows.Err()
@@ -425,10 +510,59 @@ func (s *Store) DueDispatches(ctx context.Context, after DueCursor, n int) ([]Di
 
 var errDueAhead = errors.New("keep: not due yet")
 
+// titleDispatchesSQL reads the open adds of every job of a title by the
+// jobs' current keep and title key: a re-key moves the job's key, not the
+// dispatch's copy. The dispatch's keep, which never changes, leads the index
+// keep_dispatches_keep, so the read is bounded by the keep's open adds, not
+// its job history.
+var titleDispatchesSQL = `SELECT d.` + strings.ReplaceAll(dispatchColumns, ",", ",d.") + ` FROM keep_dispatches d JOIN keep_jobs j ON j.id=d.job_id
+WHERE d.keep_id=? AND j.keep_id=d.keep_id AND j.title_key=? ORDER BY d.id`
+
+// TitleDispatches returns the open adds of the title's jobs, the current
+// one and every earlier one (superseded, ended), oldest first. An add whose
+// job is gone (Unkeep), one under an earlier keep of the same title, and
+// one whose stored job or keep does not convert (no job joins it) are
+// outside the gate; any other unreadable row is returned marked. The gate fails closed: a title behind an open add that
+// never settles (no authorization time, a reading that stays partial) waits
+// with no expiry, and an add closing does not wake the title's next job.
+func (s *Store) TitleDispatches(ctx context.Context, keepID int64, title core.RatingKey) ([]Dispatch, error) {
+	rows, err := s.db.QueryContext(ctx, titleDispatchesSQL, keepID, title)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Dispatch
+	for rows.Next() {
+		d, err := scanPaged(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
 // dueRow scans the row ID and deadline in front of a dispatch's columns.
 type dueRow struct {
-	rows    *sql.Rows
-	id, due *int64
+	rows *sql.Rows
+	id   *int64
+	due  *any
+}
+
+// dueOf is a stored reading deadline as the due walk orders it: an integer
+// as it is, a fraction (SQLite stores one in an INTEGER column) rounded up
+// to the next millisecond. Anything else orders after every number, so no
+// row from there on is due.
+func dueOf(v any) (int64, bool) {
+	switch v := v.(type) {
+	case int64:
+		return v, true
+	case float64:
+		if f := math.Ceil(v); f >= math.MinInt64 && f < math.MaxInt64 {
+			return int64(f), true
+		}
+	}
+	return 0, false
 }
 
 func (r dueRow) Scan(dest ...any) error {
@@ -441,4 +575,68 @@ func validHash(h string) bool {
 	}
 	_, err := hex.DecodeString(h)
 	return err == nil && h == strings.ToLower(h)
+}
+
+// DeferDispatch moves an open dispatch's next reading later, by its key,
+// without decoding the row and reading of its job only the status: the
+// leader's way past a row it cannot settle (one it cannot decode, an active
+// job whose attempt list it cannot read, evidence it refused). The row waits
+// the backoff from its authorization (from its last update without one, the
+// longest step with neither; a stamp that does not convert counts as
+// none), never earlier than it was; nothing else changes. A running job's row is refused (ErrStale): it waits for its
+// owner or lease recovery. Locks: the job, the row, the leadership.
+func (s *Store) DeferDispatch(ctx context.Context, by Settler, dispatchID string, jitter float64) (time.Time, error) {
+	epoch := by.Epoch
+	if s.epoch != 0 {
+		if s.leader != by.Node || epoch != 0 && epoch != s.epoch {
+			return time.Time{}, ErrNotLeader
+		}
+		epoch = s.epoch
+	}
+	if by.Node == "" || epoch < 0 || by.Owner.ID != 0 {
+		return time.Time{}, fmt.Errorf("keep: invalid deferral")
+	}
+	var out time.Time
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		lock := store.ForUpdate(store.DialectOf(s.pool))
+		// Read as a page read does: a value that does not convert counts as
+		// none (no job, no stamp), and the update writes a whole read_at.
+		var jobID, authorized, updated, read int64
+		var status string
+		var bad bool
+		if err := tx.QueryRowContext(ctx, `SELECT job_id FROM keep_dispatches WHERE dispatch_id=?`, dispatchID).Scan(cell(&jobID, &bad)); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM keep_jobs WHERE id=?`+lock, jobID).Scan(&status); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if JobStatus(status) == JobRunning {
+			return ErrStale
+		}
+		err := tx.QueryRowContext(ctx, `SELECT authorized_at,updated_at,read_at FROM keep_dispatches WHERE dispatch_id=?`+lock, dispatchID).Scan(cell(&authorized, &bad), cell(&updated, &bad), cell(&read, &bad))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if err := dispatchLeader(ctx, tx, s.pool, by.Node, epoch); err != nil {
+			return err
+		}
+		at, err := s.WithTx(tx).DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		elapsed, from := time.Duration(1<<63-1), max(authorized, 0)
+		if from == 0 {
+			from = updated
+		}
+		if from != 0 {
+			elapsed = at.Sub(fromMS(from))
+		}
+		out = fromMS(max(read, ms(at.Add(Backoff(elapsed, jitter)))))
+		return changed(tx.ExecContext(ctx, `UPDATE keep_dispatches SET read_at=? WHERE dispatch_id=?`, ms(out), dispatchID))
+	})
+	return out, err
 }

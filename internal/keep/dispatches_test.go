@@ -278,12 +278,14 @@ func TestDispatchLeaseEndsWhileBlocked(t *testing.T) {
 
 // One open add per account and content: another selection of the same
 // content is refused too, whatever the case of the hash; another account
-// or another content is not.
+// or another content is not (for another title: one title has one open add,
+// TestReconcileTitleAddGate).
 func TestOneOpenDispatch(t *testing.T) {
 	s, _, clock := newTestStore(t)
 	ctx := t.Context()
 	j := runningJob(t, s, clock, 1)
 	other := runningJob(t, s, clock, 2)
+	third := runningJob(t, s, clock, 3)
 	must(s.BeginDispatch(ctx, dispatchFor(j, "acct", hashA)))
 	for _, tc := range []struct {
 		name string
@@ -294,7 +296,7 @@ func TestOneOpenDispatch(t *testing.T) {
 		{"same content, other job", dispatchFor(other, "acct", hashA), ErrDispatchOpen},
 		{"same content, upper case", dispatchFor(other, "acct", strings.ToUpper(hashA)), ErrDispatchOpen},
 		{"same content, other account", dispatchFor(other, "acct2", hashA), nil},
-		{"other content, same account", dispatchFor(j, "acct", hashB), nil},
+		{"other content, same account", dispatchFor(third, "acct", hashB), nil},
 	} {
 		if _, err := s.BeginDispatch(ctx, tc.d); !errors.Is(err, tc.want) || tc.want == nil && err != nil {
 			t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
@@ -303,25 +305,27 @@ func TestOneOpenDispatch(t *testing.T) {
 }
 
 // A job's sends are its charged adds plus its open uncharged dispatches:
-// with nine counted one more may begin, with ten none.
+// with nine counted one more may begin, with ten none. Counted first: below
+// the limit, a job with an open add of other content is refused by the
+// title's gate instead (ErrTitleAddOpen).
 func TestDispatchReservesASend(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		adds          int
 		open, charged int // the job's open dispatches, and how many of them are charged
 		otherJobsOpen int
-		staleTitle    bool // the open rows' title copy is stale, as after a title re-key
+		staleTitle    bool // the open rows' title copy is stale, as after a title re-key (the keep stays)
 		want          error
 		afterwards    error // a further dispatch once this one is open
 	}{
 		{name: "nine adds", adds: 9, want: nil, afterwards: ErrSendsSpent},
 		{name: "ten adds", adds: 10, want: ErrSendsSpent},
-		{name: "eight adds, one open", adds: 8, open: 1, want: nil, afterwards: ErrSendsSpent},
+		{name: "eight adds, one open", adds: 8, open: 1, want: ErrTitleAddOpen},
 		{name: "nine adds, one open", adds: 9, open: 1, want: ErrSendsSpent},
-		{name: "nine adds, one open and charged", adds: 9, open: 1, charged: 1, want: nil, afterwards: ErrSendsSpent},
+		{name: "nine adds, one open and charged", adds: 9, open: 1, charged: 1, want: ErrTitleAddOpen},
 		{name: "nine adds, other jobs open", adds: 9, otherJobsOpen: 3, want: nil, afterwards: ErrSendsSpent},
 		{name: "nine adds, one open under an old title key", adds: 9, open: 1, staleTitle: true, want: ErrSendsSpent},
-		{name: "eight adds, one open under an old title key", adds: 8, open: 1, staleTitle: true, want: nil, afterwards: ErrSendsSpent},
+		{name: "eight adds, one open under an old title key", adds: 8, open: 1, staleTitle: true, want: ErrTitleAddOpen},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, db, clock := newTestStore(t)
@@ -336,7 +340,7 @@ func TestDispatchReservesASend(t *testing.T) {
 				}
 			}
 			if tc.staleTitle {
-				must(db.ExecContext(ctx, `UPDATE keep_dispatches SET title_key=title_key+1,keep_id=keep_id+100 WHERE job_id=?`, j.ID))
+				must(db.ExecContext(ctx, `UPDATE keep_dispatches SET title_key=title_key+1 WHERE job_id=?`, j.ID))
 			}
 			for i := range tc.otherJobsOpen {
 				o := runningJob(t, s, clock, int64(10+i))
@@ -662,7 +666,11 @@ func TestDispatchPlans(t *testing.T) {
 	must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key,hold_id) SELECT ?,10000000+id,id FROM keep_holds WHERE id%2=0`, j.KeepID))
 	must(db.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,origin,status,updated_at)
  SELECT id,'rd-9','old'||id,'SHARED','matched','gone',0 FROM keep_holds WHERE id%64=1`))
-	for _, table := range []string{"keep_dispatches", "keep_routes", "keep_holds", "keep_bindings", "keep_account_reads"} {
+	// A long job history on the one keep (one finished job per binding): the
+	// title's open adds are read from the keep's open adds, not its jobs.
+	must(db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,created_at,updated_at)
+ SELECT keep_id,title_key,1,1,'add','done',0,0 FROM keep_bindings WHERE keep_id=? AND title_key<>?`, j.KeepID, j.TitleKey))
+	for _, table := range []string{"keep_dispatches", "keep_routes", "keep_holds", "keep_bindings", "keep_account_reads", "keep_jobs"} {
 		must(db.ExecContext(ctx, "ANALYZE "+table))
 	}
 	ref := ItemRef{ClaimID: "other", ProviderID: "rd-2", CredentialFP: "cred-acct", InfoHash: hashA, ItemID: "SHARED", QueueID: "ITEM",
@@ -677,6 +685,7 @@ func TestDispatchPlans(t *testing.T) {
 		{"item protected, configuration unknown", protectedIndexes, unknownQuery, unknownArgs},
 		{"reserved sends", "keep_dispatches_job", reservedSQL, []any{j.ID}},
 		{"due, first", "keep_dispatches_read", dispatchDueFirst + limit(64), nil},
+		{"title's open adds", "keep_dispatches_keep", titleDispatchesSQL, []any{j.KeepID, j.TitleKey}},
 	}
 	if pg {
 		plans = append(plans, planRow{"due, next", "keep_dispatches_read", dispatchDueNext + limit(64), []any{0, 5}})
