@@ -39,7 +39,7 @@ const Topic = "keep:wake"
 const (
 	pageSize = 64
 	// Refresh before starting a job once a download recheck interval has elapsed.
-	readLifetime = 5 * time.Minute
+	readLifetime = keep.DownloadRecheck
 	// A failed turn is retried after 30 s, doubling to 30 min, seven times
 	// in all; then only a wake or the last deadline read runs it again.
 	retryFirst = 30 * time.Second
@@ -509,9 +509,16 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			_, err = w.advance(ctx, j, finish, r)
-			if r.Publish != nil && errors.Is(err, keep.ErrStale) {
-				// Publication rolled back. Retry only under the original lease and
+			if r.Settle != nil {
+				in := *r.Settle
+				in.Jitter = rand.Float64()
+				_, err = w.store.SettleDispatch(ctx, keep.Settler{Node: w.node, Epoch: w.epoch, Owner: j}, in, Continuation(r))
+			} else {
+				_, err = w.advance(ctx, j, finish, r)
+			}
+			if r.Publish != nil && r.Settle == nil && errors.Is(err, keep.ErrStale) || r.Settle != nil && (errors.Is(err, keep.ErrStale) || errors.Is(err, keep.ErrNotFound)) {
+				// Publication or settlement rolled back (a settlement's row is
+				// left for a later one). Retry only under the original lease and
 				// epoch so a successor can never be parked by the old worker.
 				_, err = w.advance(ctx, j, finish, Result{Verdict: Retry})
 			}

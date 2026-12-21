@@ -521,7 +521,10 @@ func (s *Store) NextDeadlines(ctx context.Context, walked, recovered time.Time) 
 // AsLeader returns a view of s whose recoveries (Requeue, RequeueExpired,
 // RequeueParked, CloseInvalid and Unblock) commit only while node still holds the
 // cluster leadership epoch, as Advance does, and return ErrNotLeader
-// otherwise. Epoch zero (a single node) has no fence.
+// otherwise. Epoch zero (a single node) has no fence there. The dispatch
+// gates (BeginDispatch, BindSelection, SettleDispatch) take the view's
+// node and epoch in place of the caller's, and with epoch zero pass only
+// while no node leads (no cluster_leader row).
 func (s *Store) AsLeader(node string, epoch int64) *Store {
 	v := *s
 	v.leader, v.epoch = node, epoch
@@ -889,12 +892,20 @@ func recordAdd(ctx context.Context, tx *sql.Tx, j Job, h Hold, at time.Time) err
 	if id == "" {
 		id = h.ContentKey
 	}
-	if !slices.ContainsFunc(j.Attempts, func(a Attempt) bool { return a.ReleaseID == id }) {
-		j.Tried++
-	}
-	data, err := encodeAttempts(append(j.Attempts, Attempt{ReleaseID: id, Outcome: "added"}))
+	j = addAttempt(j, id, "added")
+	data, err := encodeAttempts(j.Attempts)
 	if err != nil {
 		return err
 	}
 	return changed(tx.ExecContext(ctx, `UPDATE keep_jobs SET adds=adds+1,tried=?,attempts=?,revision=revision+1,updated_at=? WHERE id=?`, j.Tried, string(data), ms(at), j.ID))
+}
+
+// addAttempt appends an attempt on release id to j's history, counting the
+// release as tried the first time it appears there.
+func addAttempt(j Job, id, outcome string) Job {
+	if !slices.ContainsFunc(j.Attempts, func(a Attempt) bool { return a.ReleaseID == id }) {
+		j.Tried++
+	}
+	j.Attempts = append(slices.Clone(j.Attempts), Attempt{ReleaseID: id, Outcome: outcome})
+	return j
 }

@@ -200,28 +200,19 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 		}
 		// Hold the live descriptor until retention can see the new binding.
 		if h.VaultKey != "" && (r.Origin == OriginServed || r.Origin == OriginMatched && h.Protocol == core.ProtocolTorrent) {
-			var live int
-			q := "SELECT 1 FROM vault_releases WHERE key=? AND dead=0 AND health<>?" + store.ForUpdate(store.DialectOf(s.pool))
-			if err := tx.QueryRowContext(ctx, q, h.VaultKey, vault.HealthDead).Scan(&live); errors.Is(err, sql.ErrNoRows) {
+			if live, err := st.lockLive(ctx, h.VaultKey); err != nil {
+				return err
+			} else if !live {
 				return ErrStale
-			} else if err != nil {
-				return err
 			}
 		}
-		release := h.ReleaseID
-		h, err = st.putHold(ctx, h, former)
+		h, err = st.publishLocked(ctx, former, h, r, func(h Hold) error {
+			if job.ID != 0 && r.Origin == OriginAdded {
+				return recordAdd(ctx, tx, job, h, at)
+			}
+			return nil
+		})
 		if err != nil {
-			return err
-		}
-		if job.ID != 0 && r.Origin == OriginAdded {
-			// A previous sighting's release ID is not this attempt's ID.
-			h.ReleaseID = release
-			if err := recordAdd(ctx, tx, job, h, at); err != nil {
-				return err
-			}
-		}
-		r.HoldID = h.ID
-		if err = st.PutRoute(ctx, r); err != nil {
 			return err
 		}
 		if refused == nil {
@@ -241,6 +232,37 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 	}
 	s.wake(ctx)
 	return refused
+}
+
+// publishLocked writes a publication's hold, then charge, then its route,
+// on rows its caller locked (the live descriptor included), and returns
+// the hold.
+func (s *Store) publishLocked(ctx context.Context, former int64, h Hold, r Route, charge func(Hold) error) (Hold, error) {
+	release := h.ReleaseID
+	h, err := s.putHold(ctx, h, former)
+	if err != nil {
+		return Hold{}, err
+	}
+	// A previous sighting's release ID is not this attempt's ID.
+	h.ReleaseID = release
+	if err := charge(h); err != nil {
+		return Hold{}, err
+	}
+	r.HoldID = h.ID
+	return h, s.PutRoute(ctx, r)
+}
+
+// lockLive locks the live descriptor with key, if there is one, and
+// reports whether there is.
+func (s *Store) lockLive(ctx context.Context, key string) (bool, error) {
+	var live int
+	q := "SELECT 1 FROM vault_releases WHERE key=? AND dead=0 AND health<>?" + store.ForUpdate(store.DialectOf(s.pool))
+	if err := s.db.QueryRowContext(ctx, q, key, vault.HealthDead).Scan(&live); errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Bind changes only the choice. Revision one is the initial empty row.

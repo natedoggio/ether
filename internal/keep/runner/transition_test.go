@@ -165,7 +165,7 @@ func symbol(j keep.Job, ok bool) string {
 
 func TestDelays(t *testing.T) {
 	for _, elapsed := range []time.Duration{0, time.Minute, time.Hour, 24 * time.Hour} {
-		a, b := backoff(elapsed, 0), backoff(elapsed, 0.99)
+		a, b := keep.Backoff(elapsed, 0), keep.Backoff(elapsed, 0.99)
 		if a < 30*time.Second || b > 30*time.Minute || a >= b {
 			t.Fatal(elapsed, a, b)
 		}
