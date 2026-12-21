@@ -1,12 +1,14 @@
 package match
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -233,5 +235,207 @@ func scriptedProvider(t *testing.T, s Sources, j keep.Job, kind, state string, a
 			h.Set("X-Total-Count", "0")
 		}
 		return &http.Response{Request: r, StatusCode: code, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}
+}
+
+// Through the real Real-Debrid service: an add whose answer is lost is
+// uncertain, and Ether restarts (a new service on the same database: the
+// provider layer's in-memory send guard is gone). A clean listing at +61 s
+// waits; one after the send window (+241 s), with Real-Debrid's authority
+// to prove absence, closes it as an unconfirmed miss and the same release
+// goes to the provider again, charged once more. A listing answered 206
+// with a whole body is partial, as in the scheduled reading: the add stays
+// open and nothing is sent.
+func TestUncertainAddResentThroughAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		partial bool
+	}{
+		{"clean listing after a restart: sent again after the window", false},
+		{"listing answered 206: partial, stays open", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, j := execution(t)
+			s.Download = func() bool { return false }
+			adds, lost, partial := 0, false, false
+			scripted := scriptedProvider(t, s, j, config.DebridRealDebrid, "ready", &adds)
+			transport := providerTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/torrents/addMagnet" && !lost {
+					lost = true
+					adds++
+					return nil, errors.New("connection reset by peer")
+				}
+				resp, err := scripted(r)
+				if partial && err == nil && r.Method == http.MethodGet && r.URL.Path == "/torrents" {
+					resp.StatusCode = http.StatusPartialContent
+				}
+				return resp, err
+			})
+			db := store.OpenTest(t)
+			// The service's background work reads its clock too.
+			var clock atomic.Int64
+			clock.Store(executionTime.UnixNano())
+			start := func() *debrid.Service {
+				cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}}
+				svc := debrid.NewService(cfg, debrid.Options{DB: db, InstallID: s.InstallID, Now: func() time.Time { return time.Unix(0, clock.Load()).UTC() },
+					ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
+				t.Cleanup(svc.Close)
+				check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
+				s.Inventories, s.Add = svc.KeepInventories, svc.AcquireForKeep
+				return svc
+			}
+			at := func(now time.Time) {
+				clock.Store(now.UnixNano())
+				s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+			}
+			start()
+			r := s.NewPass().Run(ctx, j)
+			j = settle(t, s, j, r)
+			rows := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+			if adds != 1 || len(rows) != 1 || rows[0].ItemID != "" {
+				t.Fatalf("first add: %d requests, open %+v, receipt %+v", adds, rows, r.Settle)
+			}
+			svc := start() // the restart
+			partial = tc.partial
+			reconcile := func(now time.Time) []keep.Dispatch {
+				at(now)
+				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime}
+				open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+				if len(open) == 1 {
+					in, _ := src.Pass()(ctx, open[0])
+					must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
+				}
+				return must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+			}
+			if open := reconcile(rows[0].ReadAt.Add(time.Second)); len(open) != 1 || adds != 1 {
+				t.Fatalf("at +61 s: open %+v, %d add requests", open, adds)
+			}
+			open := reconcile(rows[0].AuthorizedAt.Add(keep.DispatchSendBound + keep.DispatchSendWindow + keep.DispatchReadAfter + time.Second))
+			j = leaseJob(t, s, must(s.Store.Job(ctx, j.ID)))
+			r = s.NewPass().Run(ctx, j)
+			if tc.partial {
+				if len(open) != 1 || adds != 1 || !errors.Is(r.Err, keep.ErrTitleAddOpen) {
+					t.Fatalf("partial listing: open %+v, %d add requests, result %+v", open, adds, r)
+				}
+				return
+			}
+			if len(open) != 0 || !slices.ContainsFunc(j.Attempts, func(a keep.Attempt) bool { return a.Outcome == "unconfirmed-miss" }) {
+				t.Fatalf("after the window: open %+v, attempts %+v", open, j.Attempts)
+			}
+			if adds != 2 || r.Settle == nil {
+				t.Fatalf("second run: %d add requests, result %+v", adds, r)
+			}
+			if got := settle(t, s, j, r); got.Adds != 2 || got.Attempts[len(got.Attempts)-1].ReleaseID != "r000" {
+				t.Fatalf("charged %d, attempts %+v", got.Adds, got.Attempts)
+			}
+		})
+	}
+}
+
+// Only a complete, clean walk settles an uncertain add as a miss; every
+// listing shape that leaves the reading partial waits. Through the real
+// services, after a restart, read once past the resend gate:
+//
+//	shape                                   now
+//	RD 200 [] (count 0)                     closed, unconfirmed-miss
+//	RD 204, no body (count 0)               waits
+//	RD 200 [] with a count of 5             waits
+//	RD prefix stop (byte budget, 100 rows)  waits
+//	RD page past the cap, then 100 of 100   waits
+//	RD 206 []                               waits
+//	RD 206 100-row page, then prefix stop   waits
+//	TorBox list [] and queue 204            waits
+func TestReconcileListingShapes(t *testing.T) {
+	big := "[" + strings.Repeat(" ", 4<<20+16)
+	var hundred []string
+	for i := range 100 {
+		hundred = append(hundred, fmt.Sprintf(`{"id":"%d","hash":"%040x","status":"downloaded"}`, i+1000, i+1000))
+	}
+	rdPrefix := func(status int, total string) func(*http.Request) (int, string, http.Header) {
+		return func(r *http.Request) (int, string, http.Header) {
+			count := http.Header{"X-Total-Count": {total}}
+			if r.URL.Query().Get("limit") != "100" {
+				return 200, big, count
+			}
+			return status, "[" + strings.Join(hundred, ",") + "]", count
+		}
+	}
+	count := func(n string) http.Header { return http.Header{"X-Total-Count": {n}} }
+	for _, tc := range []struct {
+		name    string
+		kind    string
+		path    string
+		listing func(*http.Request) (int, string, http.Header)
+		outcome string // "": still open
+	}{
+		{"RD 200 []", config.DebridRealDebrid, "/torrents", func(*http.Request) (int, string, http.Header) { return 200, "[]", count("0") }, "unconfirmed-miss"},
+		{"RD 204, no body", config.DebridRealDebrid, "/torrents", func(*http.Request) (int, string, http.Header) { return 204, "", count("0") }, ""},
+		{"RD 200 [] with a count of 5", config.DebridRealDebrid, "/torrents", func(*http.Request) (int, string, http.Header) { return 200, "[]", count("5") }, ""},
+		{"RD prefix stop", config.DebridRealDebrid, "/torrents", rdPrefix(200, "5000"), ""},
+		{"RD page past the cap, then all 100 rows", config.DebridRealDebrid, "/torrents", rdPrefix(200, "100"), ""},
+		{"RD 206 []", config.DebridRealDebrid, "/torrents", func(*http.Request) (int, string, http.Header) { return 206, "[]", count("0") }, ""},
+		{"RD 206 100-row page, then the prefix stop", config.DebridRealDebrid, "/torrents", rdPrefix(206, "5000"), ""},
+		{"TorBox list [] and queue 204", config.DebridTorBox, "/queued/getqueued", func(*http.Request) (int, string, http.Header) { return 204, "", nil }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, j := execution(t)
+			s.Download = func() bool { return false }
+			adds, lost, shaped := 0, false, false
+			scripted := scriptedProvider(t, s, j, tc.kind, "ready", &adds)
+			transport := providerTransport(func(r *http.Request) (*http.Response, error) {
+				if (r.URL.Path == "/torrents/addMagnet" || r.URL.Path == "/torrents/createtorrent") && !lost {
+					lost = true
+					adds++
+					return nil, errors.New("connection reset by peer")
+				}
+				if shaped && r.Method == http.MethodGet && r.URL.Path == tc.path {
+					status, body, h := tc.listing(r)
+					if h == nil {
+						h = http.Header{}
+					}
+					return &http.Response{Request: r, StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}
+				return scripted(r)
+			})
+			db := store.OpenTest(t)
+			var clock atomic.Int64
+			clock.Store(executionTime.UnixNano())
+			start := func() *debrid.Service {
+				cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: tc.kind, Enabled: true, APIKey: "test-key-123"}}}
+				svc := debrid.NewService(cfg, debrid.Options{DB: db, InstallID: s.InstallID, Now: func() time.Time { return time.Unix(0, clock.Load()).UTC() },
+					ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
+				t.Cleanup(svc.Close)
+				check(t, svc.SetKeepAdds(true, tc.kind))
+				s.Inventories, s.Add = svc.KeepInventories, svc.AcquireForKeep
+				return svc
+			}
+			start()
+			j = settle(t, s, j, s.NewPass().Run(ctx, j))
+			rows := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+			if adds != 1 || len(rows) != 1 || rows[0].ItemID != "" {
+				t.Fatalf("first add: %d requests, open %+v", adds, rows)
+			}
+			svc := start() // the restart
+			shaped = true
+			now := rows[0].AuthorizedAt.Add(keep.DispatchSendBound + keep.DispatchSendWindow + keep.DispatchReadAfter + time.Second)
+			clock.Store(now.UnixNano())
+			s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+			src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime}
+			in, _ := src.Pass()(ctx, rows[0])
+			must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
+			open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+			var last string
+			if a := must(s.Store.Job(ctx, j.ID)).Attempts; len(a) > 0 {
+				last = a[len(a)-1].Outcome
+			}
+			switch {
+			case tc.outcome == "" && len(open) != 1:
+				t.Fatalf("closed (%q), want open; evidence %+v", last, in.Reading)
+			case tc.outcome != "" && (len(open) != 0 || last != tc.outcome):
+				t.Fatalf("open %d, last %q, want closed %q; evidence %+v", len(open), last, tc.outcome, in.Reading)
+			}
+		})
 	}
 }

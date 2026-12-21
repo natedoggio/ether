@@ -83,7 +83,16 @@ const (
 	// can take to leave (the debrid provider timeout): its effect can show
 	// in a reading begun DispatchReadAfter after that.
 	DispatchSendBound = core.DebridProviderTimeout
+	// DispatchSendWindow is the provider layer's send window
+	// (core.KeepSendWindow): an add sent again after an unconfirmed miss
+	// only on a reading begun this long plus DispatchReadAfter after the
+	// first send.
+	DispatchSendWindow = core.KeepSendWindow
 )
+
+// stamped is the one test of an authorization stamp (milliseconds): set
+// and positive. Zero, negative or unconvertible stamps are no stamp.
+func stamped(v int64) bool { return v > 0 }
 
 var (
 	// ErrDispatchOpen refuses an add while another is open for the same
@@ -589,8 +598,9 @@ WHERE d.keep_id=? AND j.keep_id=d.keep_id AND j.title_key=? ORDER BY d.id`
 // job is gone (Unkeep), one under an earlier keep of the same title, and
 // one whose stored job or keep does not convert (no job joins it) are
 // outside the gate; any other unreadable row is returned marked. The gate fails closed: a title behind an open add that
-// never settles (no authorization time, a reading that stays partial) waits
-// with no expiry, and an add closing does not wake the title's next job.
+// cannot be checked (one that does not decode or name its account and
+// content even once restamped, a reading that stays partial) waits with no
+// expiry, and an add closing does not wake the title's next job.
 func (s *Store) TitleDispatches(ctx context.Context, keepID int64, title core.RatingKey) ([]Dispatch, error) {
 	rows, err := s.db.QueryContext(ctx, titleDispatchesSQL, keepID, title)
 	if err != nil {
@@ -705,4 +715,95 @@ func (s *Store) DeferDispatch(ctx context.Context, by Settler, dispatchID string
 		return changed(tx.ExecContext(ctx, `UPDATE keep_dispatches SET read_at=? WHERE dispatch_id=?`, ms(out), dispatchID))
 	})
 	return out, err
+}
+
+// ErrUncheckable refuses to restamp a row that still does not decode, or
+// does not name the provider, account, credential and v1 hash a check of
+// the account needs, once its stamps are rewritten.
+var ErrUncheckable = errors.New("keep: the open add cannot be checked")
+
+// Stamped reports whether d decodes and has its authorization time: what
+// reconciliation needs to know when a reading can decide. Without it the
+// leader restamps the row first (RestampDispatch).
+func (d Dispatch) Stamped() bool { return !d.Unreadable && stamped(ms(d.AuthorizedAt)) }
+
+// Checkable reports whether d names what a check of its account needs: the
+// provider and its kind, Keep's account, the claims credential and a v1
+// info hash.
+func (d Dispatch) Checkable() bool {
+	return d.ProviderID != "" && d.ProviderKind != "" && d.AccountFP != "" && d.CredentialFP != "" && validHash(d.ContentKey)
+}
+
+// RestampDispatch gives an open add that lost its authorization time (zero,
+// or a stamp that does not convert) a conservative one, so that
+// reconciliation checks its account as for any other add: the database
+// time now plus DispatchSendBound, the latest such an add can still leave,
+// and its first reading DispatchReadAfter after that. A stamp that converts
+// and is set is kept. Only the three stamps change; when the row still does
+// not decode, or is not Checkable, nothing changes and it returns
+// ErrUncheckable. It never closes the row and never charges. A running
+// job's row is refused (ErrStale): it waits for its owner or lease
+// recovery. The leader only; locks the job, the row, the leadership, as
+// DeferDispatch does.
+func (s *Store) RestampDispatch(ctx context.Context, by Settler, dispatchID string) (Dispatch, error) {
+	epoch := by.Epoch
+	if s.epoch != 0 {
+		if s.leader != by.Node || epoch != 0 && epoch != s.epoch {
+			return Dispatch{}, ErrNotLeader
+		}
+		epoch = s.epoch
+	}
+	if by.Node == "" || epoch < 0 || by.Owner.ID != 0 {
+		return Dispatch{}, fmt.Errorf("keep: invalid restamp")
+	}
+	var out Dispatch
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		lock := store.ForUpdate(store.DialectOf(s.pool))
+		var jobID, authorized int64
+		var bad, badStamp bool
+		if err := tx.QueryRowContext(ctx, `SELECT job_id FROM keep_dispatches WHERE dispatch_id=?`, dispatchID).Scan(cell(&jobID, &bad)); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		var status string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM keep_jobs WHERE id=?`+lock, jobID).Scan(&status); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if JobStatus(status) == JobRunning {
+			return ErrStale
+		}
+		err := tx.QueryRowContext(ctx, `SELECT authorized_at FROM keep_dispatches WHERE dispatch_id=?`+lock, dispatchID).Scan(cell(&authorized, &badStamp))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if err := dispatchLeader(ctx, tx, s.pool, by.Node, epoch); err != nil {
+			return err
+		}
+		at, err := s.WithTx(tx).DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		if ms(at) <= 0 {
+			return errNoTime
+		}
+		if badStamp || !stamped(authorized) {
+			authorized = ms(at.Add(DispatchSendBound))
+		}
+		read := max(authorized+DispatchReadAfter.Milliseconds(), ms(at)+1)
+		if _, err := tx.ExecContext(ctx, `UPDATE keep_dispatches SET authorized_at=?,read_at=?,updated_at=? WHERE dispatch_id=?`, authorized, read, ms(at), dispatchID); err != nil {
+			return err
+		}
+		out, err = scanDispatch(tx.QueryRowContext(ctx, settleRowSQL, dispatchID))
+		if errors.Is(err, errUnreadable) || err == nil && !out.Checkable() {
+			return ErrUncheckable // rolled back: the row stays as it was
+		}
+		return err
+	})
+	if err != nil {
+		return Dispatch{}, err
+	}
+	return out, nil
 }

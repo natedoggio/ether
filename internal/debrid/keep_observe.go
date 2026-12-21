@@ -165,8 +165,8 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 }
 
 // observeKeepAccounts is ObserveKeepAccounts. With wholeBodies each
-// account's reading also tracks incomplete HTTP successes, as a scheduled
-// reading does, and is Partial when one was seen.
+// account's reading tracks partial HTTP answers as a scheduled reading
+// does (observeWhole) and is Partial when one was seen.
 func (s *Service) observeKeepAccounts(ctx context.Context, clock func(context.Context) (time.Time, error), wholeBodies bool) []Observation {
 	var out []Observation
 	listed := 0
@@ -187,11 +187,7 @@ func (s *Service) observeKeepAccounts(ctx context.Context, clock func(context.Co
 			out = append(out, s.observeKeepAccount(ctx, e, cfg, clock))
 			continue
 		}
-		var partial atomic.Bool
-		read := s.observeKeepAccount(context.WithValue(ctx, keepPartialKey{}, &partial), e, cfg, clock)
-		if partial.Load() && read.Coverage == CoverageComplete {
-			read.Coverage = CoveragePartial
-		}
+		read, _ := s.observeWhole(ctx, e, cfg, clock)
 		out = append(out, read)
 	}
 	return out
@@ -329,8 +325,10 @@ func keepADMagnets(raw json.RawMessage) ([]adListed, error) {
 	return nil, nil
 }
 
-// Only a scheduled reading tracks incomplete HTTP successes across all
-// its pages and subsequent exact lookups.
+// Only a reading with whole-body tracking (observeWhole: the scheduled
+// reading, reconciliation and the candidate review) tracks partial HTTP
+// answers across all its pages; the scheduled reading's exact lookups
+// share its mark.
 type keepPartialKey struct{}
 
 // ObserveKeepAccount reads just the scheduled listing, under the same
@@ -341,13 +339,9 @@ func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clo
 		return Observation{ProviderID: providerID, Err: ErrUnsupported}
 	}
 	deadline := time.Now().Add(keepReadTimeout)
-	var partial atomic.Bool
-	o := s.observeKeepAccount(context.WithValue(ctx, keepPartialKey{}, &partial), e, e.config(), clock)
-	if partial.Load() && o.Coverage == CoverageComplete {
-		o.Coverage = CoveragePartial
-	}
+	o, partial := s.observeWhole(ctx, e, e.config(), clock)
 	if o.QueueRead {
-		o.partialHTTP = &partial
+		o.partialHTTP = partial
 		current, credential := o.Current, o.CredentialFP
 		o.lookupMissing = func(ctx context.Context, id string) KeepLookup {
 			if !current() {
@@ -356,10 +350,24 @@ func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clo
 			// Release the slot between requests and share the walk's timeout.
 			ctx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
-			return s.LookupKeepItem(context.WithValue(ctx, keepPartialKey{}, &partial), providerID, credential, ObservedTorrent, id)
+			return s.LookupKeepItem(context.WithValue(ctx, keepPartialKey{}, partial), providerID, credential, ObservedTorrent, id)
 		}
 	}
 	return o
+}
+
+// observeWhole is one account's reading with partial HTTP answers tracked
+// on every request (call's readBody marks them): the scheduled reading,
+// reconciliation and the candidate review all grade answers here. A walk
+// that was otherwise complete is Partial when one was seen. The mark is
+// returned so the scheduled reading's exact lookups can share it.
+func (s *Service) observeWhole(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) (Observation, *atomic.Bool) {
+	var partial atomic.Bool
+	o := s.observeKeepAccount(context.WithValue(ctx, keepPartialKey{}, &partial), e, cfg, clock)
+	if partial.Load() && o.Coverage == CoverageComplete {
+		o.Coverage = CoveragePartial
+	}
+	return o, &partial
 }
 
 type keepReadHook struct {

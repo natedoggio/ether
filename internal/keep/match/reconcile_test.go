@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,8 +26,8 @@ import (
 // row's id or another (ReadLookup); finished only when the detail check
 // passed for that item. A clean miss (by-id Gone, unless a reading the pass
 // already holds shows the hash under another id, which a row of unknown
-// state there turns into a wait; a complete clean walk or
-// Real-Debrid's newest-first prefix at its budget without the hash): Absent.
+// state there turns into a wait; a complete clean walk without the hash):
+// Absent.
 // Everything else waits (ReadFailed): an unknown answer, a failed or
 // partial walk without the hash, a row of unknown state for the hash, a
 // claims read that failed, another account's reading.
@@ -124,6 +125,22 @@ func TestReduceTable(t *testing.T) {
 		{"id: failed", recordedItem, byIDAnswer(present, rcHash, debrid.ObservedFailed), look(keep.ItemFailed, "I1", "", rcLook)},
 		{"id: unknown state", recordedItem, byIDAnswer(present, rcHash, debrid.ObservedUnknown), wait(time.Time{})},
 		{"id: another hash", recordedItem, byIDAnswer(present, rcOther, debrid.ObservedTransfer), wait(time.Time{})},
+		// The recorded id names other content: the hash in the account's
+		// reading decides, as for a provider without a lookup. A failed lookup
+		// never falls through to the reading.
+		{"id: another hash, the hash under another id in the reading: followed", recordedItem, with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), complete(torrent("I2", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I2", "", rcAt)},
+		{"id: another hash, a complete reading without the hash: closes", recordedItem, with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), complete(rcRow(debrid.ObservedTorrent, "I1", rcOther, debrid.ObservedTransfer))), miss(rcAt)},
+		{"id: another hash, a partial reading without the hash: waits", recordedItem, with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), partial()), wait(rcAt)},
+		{"id: another hash, another account's reading: waits", recordedItem, with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), other(func(o *debrid.Observation) { o.AccountFP = "else" })), wait(rcAt)},
+		// The recorded id now names other content: that id's row in the
+		// reading (taken before it was reused) does not count; another item
+		// with the hash is followed, none closes (never a resume of the
+		// recorded item on its selections).
+		{"id: another hash, the reading's stale row of the id and another item with the hash: the other followed", func(d *keep.Dispatch) { recordedItem(d); d.SelectCount = 1 },
+			with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), complete(torrent("I1", debrid.ObservedAwaitSelection), torrent("I2", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I2", "", rcAt)},
+		{"id: another hash, only the reading's stale row of the id: closes", func(d *keep.Dispatch) { recordedItem(d); d.SelectCount = 1 },
+			with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), complete(torrent("I1", debrid.ObservedAwaitSelection))), miss(rcAt)},
+		{"id: failed lookup, the hash in the reading: waits", recordedItem, with(lookupErr(errors.New("throttled")), complete(torrent("I2", debrid.ObservedTransfer))), wait(time.Time{})},
 		{"id: gone", recordedItem, byIDAnswer(debrid.KeepGone, "", 0), miss(rcLook)},
 		// Gone by id, with a reading of the account the pass already holds: the
 		// hash under another id there is the content (followed or adopted);
@@ -264,29 +281,29 @@ type fakeAccounts struct {
 func (f *fakeAccounts) sources() ReconcileSources {
 	return ReconcileSources{
 		Configured: func(string, string, string) bool { return true },
-		Observe: func(ctx context.Context, clock func(context.Context) (time.Time, error)) []debrid.Observation {
+		Observe: func(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) debrid.Observation {
 			f.observe++
 			if clock != nil {
 				at, err := clock(ctx)
 				f.clocked = err == nil && at.Equal(rcAt)
 			}
-			out := append([]debrid.Observation(nil), f.readings...)
-			for i := range out {
-				o := &out[i]
-				if o.ProviderID != "" {
-					o.Files = func(_ context.Context, hash, id string) ([]debrid.KeepFile, error) {
-						f.files = append(f.files, o.ProviderID+"/"+hash[:4]+"/"+id)
-						if f.filesErr != nil {
-							return nil, f.filesErr
-						}
-						if f.noFiles {
-							return []debrid.KeepFile{}, nil
-						}
-						return []debrid.KeepFile{{Path: "a.mkv"}}, nil
-					}
+			for _, o := range f.readings {
+				if o.ProviderID != providerID {
+					continue
 				}
+				o.Files = func(_ context.Context, hash, id string) ([]debrid.KeepFile, error) {
+					f.files = append(f.files, o.ProviderID+"/"+hash[:4]+"/"+id)
+					if f.filesErr != nil {
+						return nil, f.filesErr
+					}
+					if f.noFiles {
+						return []debrid.KeepFile{}, nil
+					}
+					return []debrid.KeepFile{{Path: "a.mkv"}}, nil
+				}
+				return o
 			}
-			return out
+			return debrid.Observation{}
 		},
 		Lookup: func(_ context.Context, providerID, credentialFP string, kind debrid.ItemKind, id string) debrid.KeepLookup {
 			f.lookups = append(f.lookups, providerID+"/"+id)
@@ -354,18 +371,17 @@ func TestAccountsPerPass(t *testing.T) {
 	stubPredicates(t)
 	ctx := t.Context()
 	item := func(id string) func(*keep.Dispatch) { return func(d *keep.Dispatch) { d.ItemID = id } }
-	t.Run("one reading per pass, failures and missing accounts kept", func(t *testing.T) {
+	t.Run("one reading per account per pass, failures and missing accounts kept", func(t *testing.T) {
 		f := &fakeAccounts{readings: []debrid.Observation{
 			readingFor("a", "ca", debrid.CoverageComplete, torrent("I1", debrid.ObservedTransfer)),
 			readingFor("b", "cb", debrid.CoverageFailed),
-			{Coverage: debrid.CoverageFailed, Err: debrid.ErrListIncomplete}, // the anonymous entry past the account bound
 		}}
 		accounts := f.sources().NewAccounts()
 		var got []keep.Reading
 		for _, d := range []keep.Dispatch{onAccount("a", "ca", nil), onAccount("b", "cb", nil), onAccount("b", "cb", nil), onAccount("c", "cc", nil), onAccount("a", "ca", nil)} {
 			got = append(got, Reduce(d, accounts.Evidence(ctx, d)).Reading)
 		}
-		if f.observe != 1 || !f.clocked || len(f.lookups) != 0 {
+		if f.observe != 3 || !f.clocked || len(f.lookups) != 0 {
 			t.Fatalf("observed %d times, clock %v, lookups %v", f.observe, f.clocked, f.lookups)
 		}
 		for i, r := range got {
@@ -373,8 +389,52 @@ func TestAccountsPerPass(t *testing.T) {
 				t.Errorf("dispatch %d: %+v", i, r)
 			}
 		}
-		if next := f.sources().NewAccounts(); next.Evidence(ctx, onAccount("a", "ca", nil)).Reading.ProviderID != "a" || f.observe != 2 {
+		if next := f.sources().NewAccounts(); next.Evidence(ctx, onAccount("a", "ca", nil)).Reading.ProviderID != "a" || f.observe != 4 {
 			t.Errorf("a new pass reads again: %d", f.observe)
+		}
+	})
+	// Only accounts with a due row are read, in the order of the rows, at
+	// most reconcileReadings in a pass: an account's place in the
+	// configuration never strands its row; rows past the bound wait.
+	t.Run("accounts read for their due rows, up to the bound", func(t *testing.T) {
+		f := &fakeAccounts{}
+		for i := range reconcileReadings + 2 {
+			f.readings = append(f.readings, readingFor(fmt.Sprintf("p%02d", i), "c", debrid.CoverageComplete))
+		}
+		accounts := f.sources().NewAccounts()
+		// The 17th configured account (past the old bound of a reading of
+		// every account) has a due row: it is read.
+		if r := Reduce(onAccount("p16", "c", nil), accounts.Evidence(ctx, onAccount("p16", "c", nil))).Reading; r.State != keep.ReadLookup || f.observe != 1 {
+			t.Fatalf("the account at position 17: %+v, observed %d", r, f.observe)
+		}
+		for i := range reconcileReadings - 1 {
+			d := onAccount(fmt.Sprintf("p%02d", i), "c", nil)
+			if r := Reduce(d, accounts.Evidence(ctx, d)).Reading; r.State != keep.ReadLookup {
+				t.Fatalf("account %d: %+v", i, r)
+			}
+		}
+		if r := Reduce(onAccount("p17", "c", nil), accounts.Evidence(ctx, onAccount("p17", "c", nil))).Reading; r.State != keep.ReadFailed || f.observe != reconcileReadings {
+			t.Fatalf("past the bound: %+v, observed %d", r, f.observe)
+		}
+	})
+	// A provider Keep cannot list answers without a request: it never
+	// takes one of the pass's readings.
+	t.Run("unsupported accounts use none of the bound", func(t *testing.T) {
+		f := &fakeAccounts{}
+		for i := range reconcileReadings {
+			o := readingFor(fmt.Sprintf("u%02d", i), "c", debrid.CoverageFailed)
+			o.Err = debrid.ErrUnsupported
+			f.readings = append(f.readings, o, readingFor(fmt.Sprintf("p%02d", i), "c", debrid.CoverageComplete))
+		}
+		accounts := f.sources().NewAccounts()
+		for i := range reconcileReadings {
+			accounts.Evidence(ctx, onAccount(fmt.Sprintf("u%02d", i), "c", nil))
+		}
+		for i := range reconcileReadings {
+			d := onAccount(fmt.Sprintf("p%02d", i), "c", nil)
+			if r := Reduce(d, accounts.Evidence(ctx, d)).Reading; r.State != keep.ReadLookup {
+				t.Fatalf("account p%02d after the unsupported ones: %+v", i, r)
+			}
 		}
 	})
 	t.Run("no reading when the lookup decides; none for a row that does not decode or a failed claims read", func(t *testing.T) {
@@ -602,6 +662,46 @@ func TestReconcileNoAccount(t *testing.T) {
 		src.Clock = func(context.Context) (time.Time, error) { return rcAt, errors.New("clock") }
 		if read().State != keep.ReadFailed {
 			t.Fatal("closed without database time")
+		}
+	}
+}
+
+// Whether a miss is proven is the reading's own authority, never the
+// provider's name: for every kind, only a complete, error-free reading of
+// a listing that can prove absence (Observation.Absence), with no row of a
+// state Ether does not know, proves it. A complete clean walk without that
+// authority closes unproven, as before. Every partial reading waits: an
+// incomplete HTTP success (which the scheduled reading reports as Partial)
+// and Real-Debrid's prefix stop included.
+func TestReduceProvenByFlag(t *testing.T) {
+	stubPredicates(t)
+	unknownRow := rcRow(debrid.ObservedTorrent, "U", rcOther, debrid.ObservedUnknown)
+	for _, kind := range append(slices.Clone(config.DebridKinds), "plugin:fixture") {
+		for _, absence := range []bool{false, true} {
+			for _, tc := range []struct {
+				name   string
+				o      debrid.Observation
+				closes bool
+				proven bool
+			}{
+				{"complete", rcReading(debrid.CoverageComplete, nil), true, absence},
+				{"complete, a row of unknown state", rcReading(debrid.CoverageComplete, nil, unknownRow), true, false},
+				{"prefix stop", rcReading(debrid.CoveragePartial, budgetStop), false, false},
+				{"partial", rcReading(debrid.CoveragePartial, debrid.ErrListIncomplete), false, false},
+			} {
+				o := tc.o
+				o.Kind, o.Absence = kind, absence
+				d := rcDispatch(func(d *keep.Dispatch) { d.ProviderKind = kind })
+				got := Reduce(d, Evidence{Reading: o})
+				switch {
+				case tc.closes && (got.Reading.State != keep.ReadLookup || got.Reading.Item != keep.ItemAbsent):
+					t.Errorf("%s/%v/%s: %+v, want a miss", kind, absence, tc.name, got.Reading)
+				case !tc.closes && got.Reading.State != keep.ReadFailed:
+					t.Errorf("%s/%v/%s: %+v, want a wait", kind, absence, tc.name, got.Reading)
+				case got.Reading.Proven != tc.proven:
+					t.Errorf("%s/%v/%s: proven %v, want %v", kind, absence, tc.name, got.Reading.Proven, tc.proven)
+				}
+			}
 		}
 	}
 }

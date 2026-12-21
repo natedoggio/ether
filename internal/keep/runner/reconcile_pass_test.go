@@ -275,23 +275,42 @@ func TestReconcileTurn(t *testing.T) {
 		{name: "clean miss: closed", answer: miss, evidence: true, charged: true, stepped: true, outcome: keep.JobWaiting, reason: keep.ReasonAwaitingAdd},
 		{name: "account unreadable: waits", answer: failed, evidence: true, open: true, state: keep.DispatchAuthorized, moved: true, outcome: keep.JobWaiting, reason: keep.ReasonAccountUnreadable,
 			note: "read_failed"},
-		{name: "row that does not decode: deferred", answer: usable, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
+		{name: "row that does not decode: uncheckable, deferred", answer: usable, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
 			must(e.db.ExecContext(e.t.Context(), `UPDATE keep_dispatches SET private=2 WHERE dispatch_id=?`, d.ID))
-		}, open: true, state: keep.DispatchAuthorized, moved: true, stepped: true, outcome: keep.JobWaiting, reason: keep.ReasonAwaitingAdd, note: "unreadable"},
+		}, open: true, state: keep.DispatchAuthorized, moved: true, stepped: true, outcome: keep.JobWaiting, reason: keep.ReasonAwaitingAdd, note: "uncheckable"},
 		{name: "evidence naming another item: refused and deferred", answer: otherItem, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
 			must(e.db.ExecContext(e.t.Context(), `UPDATE keep_dispatches SET item_id='T1' WHERE dispatch_id=?`, d.ID))
 		}, evidence: true, open: true, state: keep.DispatchAuthorized, moved: true, stepped: true, outcome: keep.JobWaiting, reason: keep.ReasonAwaitingAdd, note: "refused"},
 		{name: "job whose attempts do not decode: refused and deferred", answer: usable, prepare: func(e *turnEnv, j keep.Job, _ keep.Dispatch) {
 			must(e.db.ExecContext(e.t.Context(), `UPDATE keep_jobs SET attempts='{' WHERE id=?`, j.ID))
 		}, evidence: true, open: true, state: keep.DispatchAuthorized, moved: true, note: "refused"},
-		{name: "no authorization time: waits and is reported", answer: failed, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
+		{name: "no authorization time: restamped, not read yet", answer: failed, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
 			must(e.db.ExecContext(e.t.Context(), `UPDATE keep_dispatches SET authorized_at=0 WHERE dispatch_id=?`, d.ID))
-		}, evidence: true, open: true, state: keep.DispatchAuthorized, moved: true, outcome: keep.JobWaiting, reason: keep.ReasonAccountUnreadable,
-			note: "no_authorization_time"},
+		}, open: true, state: keep.DispatchAuthorized, moved: true, stepped: true, outcome: keep.JobWaiting, reason: keep.ReasonAwaitingAdd, note: "restamped"},
+		{name: "authorization time that does not convert: restamped", answer: failed, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
+			if store.DialectOf(e.db) == store.Postgres {
+				e.t.Skip("a typed column there refuses text")
+			}
+			must(e.db.ExecContext(e.t.Context(), `UPDATE keep_dispatches SET authorized_at='soon' WHERE dispatch_id=?`, d.ID))
+		}, open: true, state: keep.DispatchAuthorized, moved: true, stepped: true, outcome: keep.JobWaiting, reason: keep.ReasonAwaitingAdd, note: "restamped"},
+		// A negative stamp is no stamp (the one predicate): restamped, not
+		// read at once, whatever the account would show.
+		{name: "negative authorization time: restamped, not read", answer: usable, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
+			must(e.db.ExecContext(e.t.Context(), `UPDATE keep_dispatches SET authorized_at=-5 WHERE dispatch_id=?`, d.ID))
+		}, open: true, state: keep.DispatchAuthorized, moved: true, stepped: true, outcome: keep.JobWaiting, reason: keep.ReasonAwaitingAdd, note: "restamped"},
+		{name: "no authorization time, no account: uncheckable, deferred", answer: usable, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
+			must(e.db.ExecContext(e.t.Context(), `UPDATE keep_dispatches SET authorized_at=0,account_fp='' WHERE dispatch_id=?`, d.ID))
+		}, open: true, state: keep.DispatchAuthorized, moved: true, stepped: true, outcome: keep.JobWaiting, reason: keep.ReasonAwaitingAdd, note: "uncheckable"},
+		{name: "no content hash: uncheckable, deferred, never read", answer: usable, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
+			must(e.db.ExecContext(e.t.Context(), `UPDATE keep_dispatches SET content_key='' WHERE dispatch_id=?`, d.ID))
+		}, open: true, state: keep.DispatchAuthorized, moved: true, stepped: true, outcome: keep.JobWaiting, reason: keep.ReasonAwaitingAdd, note: "uncheckable"},
 		{name: "running job: left to its owner", answer: usable, running: true, evidence: true, open: true, state: keep.DispatchAuthorized},
 		{name: "running job, failed read: left to its owner, not reported", answer: failed, running: true, evidence: true, open: true, state: keep.DispatchAuthorized},
 		{name: "running job, row that does not decode: left to its owner, not reported", answer: usable, running: true, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
 			must(e.db.ExecContext(e.t.Context(), `UPDATE keep_dispatches SET private=2 WHERE dispatch_id=?`, d.ID))
+		}, open: true, state: keep.DispatchAuthorized},
+		{name: "running job, no authorization time: left to its owner, not reported", answer: usable, running: true, prepare: func(e *turnEnv, _ keep.Job, d keep.Dispatch) {
+			must(e.db.ExecContext(e.t.Context(), `UPDATE keep_dispatches SET authorized_at=0 WHERE dispatch_id=?`, d.ID))
 		}, open: true, state: keep.DispatchAuthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -990,5 +1009,93 @@ func TestSelectionStopReportedOnEntry(t *testing.T) {
 	}
 	if got := notes.take(); matching(got, d.ID, "creation not confirmed") != 1 {
 		t.Fatal(got)
+	}
+}
+
+// A row that lost its authorization time is never closed without a
+// reading: the leader gives it the latest time its add could still leave
+// (the turn's time plus the send bound) and reads its account a minute
+// after that, as for any add; then each answer settles as usual (present:
+// followed or adopted; a clean miss the listing cannot prove: closed and
+// charged once, as before; a proven one: it waits for the send window; an
+// unreadable account: it waits).
+func TestRestampThenRead(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		answer  func(keep.Dispatch, time.Time) (keep.Settlement, error)
+		open    bool
+		state   string
+		outcome string // the job's last attempt
+	}{
+		{"usable", func(_ keep.Dispatch, now time.Time) (keep.Settlement, error) {
+			return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "T1"}}, nil
+		}, true, keep.DispatchPending, "sent"},
+		{"downloading", func(_ keep.Dispatch, now time.Time) (keep.Settlement, error) {
+			return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemTransfer, ItemID: "T1"}}, nil
+		}, true, keep.DispatchPending, "sent"},
+		{"clean miss the listing cannot prove: closed as before", func(_ keep.Dispatch, now time.Time) (keep.Settlement, error) {
+			return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemAbsent}}, nil
+		}, false, "", "not-arrived"},
+		{"proven clean miss: waits for the send window", func(_ keep.Dispatch, now time.Time) (keep.Settlement, error) {
+			return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemAbsent, Proven: true}}, nil
+		}, true, keep.DispatchAuthorized, ""},
+		{"account unreadable", func(keep.Dispatch, time.Time) (keep.Settlement, error) {
+			return keep.Settlement{Reading: keep.Reading{State: keep.ReadFailed}}, errors.New("account unreadable")
+		}, true, keep.DispatchAuthorized, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			e := newTurnEnv(t)
+			e.fake.answer = tc.answer
+			j, d := e.waitingAdd(1)
+			e.clock.add(time.Hour)
+			must(e.db.ExecContext(ctx, `UPDATE keep_dispatches SET authorized_at=0 WHERE dispatch_id=?`, d.ID))
+			at := must(e.base.DatabaseTime(ctx))
+			e.fake.calls()
+			check(t, e.turn().err)
+			var authorized, readAt int64
+			check(t, e.db.QueryRowContext(ctx, `SELECT authorized_at,read_at FROM keep_dispatches WHERE dispatch_id=?`, d.ID).Scan(&authorized, &readAt))
+			if want := at.Add(keep.DispatchSendBound); authorized != want.UnixMilli() || readAt != want.Add(keep.DispatchReadAfter).UnixMilli() {
+				t.Fatalf("stamped %d reads %d, want %d and a minute later", authorized, readAt, want.UnixMilli())
+			}
+			if slices.Contains(e.fake.calls(), "evidence "+d.ID) {
+				t.Fatal("read before its new deadline")
+			}
+			// Just before the deadline: nothing read, nothing closed.
+			e.clock.add(time.UnixMilli(readAt).Sub(at) - time.Millisecond)
+			check(t, e.turn().err)
+			if slices.Contains(e.fake.calls(), "evidence "+d.ID) || !e.stored(j.ID, d.ID).open {
+				t.Fatal("decided before its new deadline")
+			}
+			e.clock.add(time.Millisecond)
+			check(t, e.turn().err)
+			after := e.stored(j.ID, d.ID)
+			if !tc.open && after.open {
+				// A miss read before the premature-absence gate (the stamp
+				// plus DispatchSendBound and DispatchReadAfter) waits for a
+				// reading at the gate, and closes then.
+				gate := authorized + (keep.DispatchSendBound + keep.DispatchReadAfter).Milliseconds()
+				if after.readAt != gate {
+					t.Fatalf("waits until %d, want the gate %d", after.readAt, gate)
+				}
+				e.clock.add(time.UnixMilli(gate).Sub(time.UnixMilli(readAt)))
+				check(t, e.turn().err)
+				after = e.stored(j.ID, d.ID)
+			}
+			var last string
+			if n := len(after.job.Attempts); n > 0 {
+				last = after.job.Attempts[n-1].Outcome
+			}
+			switch {
+			case !slices.Contains(e.fake.calls(), "evidence "+d.ID):
+				t.Fatal("not read at its new deadline")
+			case after.open != tc.open || tc.open && after.state != tc.state:
+				t.Fatalf("row open %v state %q, want %v %q", after.open, after.state, tc.open, tc.state)
+			case tc.outcome != "" && last != tc.outcome:
+				t.Fatalf("attempts %+v, want last %q", after.job.Attempts, tc.outcome)
+			case (tc.outcome != "") != (after.job.Adds == 1):
+				t.Fatalf("adds %d", after.job.Adds)
+			}
+		})
 	}
 }

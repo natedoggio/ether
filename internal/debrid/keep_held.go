@@ -11,7 +11,8 @@ import (
 // that a hash missing from held is on no account. That needs every active
 // account to prove absence by its own provider's authority
 // (Observation.CanProveAbsence: a complete, current, error-free walk of a
-// listing that can prove it, with no incomplete HTTP success), so one
+// listing that can prove it, with no partial answer, graded as the
+// scheduled reading grades them in observeWhole), so one
 // account without a listing, with a presence-only or rolling listing, or
 // read only in part leaves every miss unproven. Presence is always shown.
 func (s *Service) KeepHeld(ctx context.Context, clock func(context.Context) (time.Time, error)) (held map[string]bool, proven bool) {

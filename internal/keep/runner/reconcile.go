@@ -141,12 +141,37 @@ func leftoverReason(reason debrid.KeepLeftoverReason) string {
 }
 
 // reconcileRow settles d, or defers it when it cannot be settled: a row
-// that does not decode, or one whose settlement is refused (evidence
-// naming another item, a job whose attempts cannot be read). A running
-// job's row is left for its owner or lease recovery (worked false).
-// moved: the row was settled or deferred.
+// whose settlement is refused (evidence naming another item, a job whose
+// attempts cannot be read), or one that cannot be checked. A row without
+// its authorization time (zero, or a row that does not decode) is first
+// given a conservative one (RestampDispatch) and is checked as any other
+// once that reading is due; one that still does not decode, or does not
+// name its account and content, cannot be checked: it waits, deferred, and
+// is counted in the pass's note. A running job's row is left for its owner
+// or lease recovery (worked false). moved: the row was settled, restamped
+// or deferred.
 func (w worker) reconcileRow(ctx context.Context, by keep.Settler, evidence func(context.Context, keep.Dispatch) (keep.Settlement, error), d keep.Dispatch, notes *passNotes) (worked, moved bool, err error) {
-	if !d.Unreadable {
+	switch {
+	case !d.Stamped():
+		w.seams.note("restamp")
+		_, err := w.store.RestampDispatch(ctx, by, d.ID)
+		switch {
+		case err == nil:
+			notes.restamped = append(notes.restamped, d.ID)
+			return true, true, nil
+		case errors.Is(err, keep.ErrStale):
+			return false, false, nil // a running job's row: left to its owner
+		case errors.Is(err, keep.ErrNotFound):
+			return true, false, nil
+		case errors.Is(err, keep.ErrNotLeader):
+			return false, false, err
+		case !errors.Is(err, keep.ErrUncheckable):
+			return true, false, err
+		}
+		notes.uncheckable = append(notes.uncheckable, d.ID)
+	case !d.Checkable():
+		notes.uncheckable = append(notes.uncheckable, d.ID)
+	default:
 		in, why := evidence(ctx, d)
 		if ctx.Err() != nil {
 			return false, false, ctx.Err()
@@ -162,9 +187,6 @@ func (w worker) reconcileRow(ctx context.Context, by keep.Settler, evidence func
 			if s.SelectionStopped != "" {
 				slog.Warn("keep: selection stopped", "dispatch", d.ID, "reason", s.SelectionStopped)
 			}
-			if s.Malformed {
-				notes.malformed = append(notes.malformed, d.ID)
-			}
 			return true, true, nil
 		case errors.Is(err, keep.ErrNotFound):
 			return true, false, nil // closed since the page was read
@@ -175,8 +197,6 @@ func (w worker) reconcileRow(ctx context.Context, by keep.Settler, evidence func
 		}
 		// Refused, or the job is running: the deferral tells them apart.
 		notes.refused = append(notes.refused, d.ID)
-	} else {
-		notes.unreadable = append(notes.unreadable, d.ID)
 	}
 	w.seams.note("defer")
 	_, err = w.store.DeferDispatch(ctx, by, d.ID, rand.Float64())
@@ -185,7 +205,7 @@ func (w worker) reconcileRow(ctx context.Context, by keep.Settler, evidence func
 		return true, true, nil
 	case errors.Is(err, keep.ErrStale):
 		// A running job's row: left to its owner and not reported.
-		for _, l := range []*[]string{&notes.unreadable, &notes.refused, &notes.waiting} {
+		for _, l := range []*[]string{&notes.uncheckable, &notes.refused, &notes.waiting} {
 			if n := len(*l); n > 0 && (*l)[n-1] == d.ID {
 				*l = (*l)[:n-1]
 			}
@@ -198,18 +218,19 @@ func (w worker) reconcileRow(ctx context.Context, by keep.Settler, evidence func
 }
 
 // passNotes collects, for one report per pass, the open adds it could not
-// settle: rows that do not decode, rows without an authorization time,
-// refused settlements (each deferred), and rows waiting on a failed read.
+// settle: rows given a conservative authorization time (restamped), rows
+// that cannot be checked (each deferred, and counted), refused settlements
+// (each deferred), and rows waiting on a failed read.
 type passNotes struct {
-	unreadable, malformed, refused, waiting []string
+	restamped, uncheckable, refused, waiting []string
 }
 
 func (n passNotes) report() {
-	if len(n.unreadable)+len(n.malformed)+len(n.refused)+len(n.waiting) == 0 {
+	if len(n.restamped)+len(n.uncheckable)+len(n.refused)+len(n.waiting) == 0 {
 		return
 	}
 	slog.Warn("keep reconciliation: open adds it could not settle",
-		"unreadable", n.unreadable, "no_authorization_time", n.malformed, "refused", n.refused, "read_failed", n.waiting)
+		"restamped", n.restamped, "uncheckable", n.uncheckable, "uncheckable_count", len(n.uncheckable), "refused", n.refused, "read_failed", n.waiting)
 }
 
 // due merges a reconciliation deadline into d: true when it is at or

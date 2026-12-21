@@ -74,16 +74,17 @@ func TestReconcilePass(t *testing.T) {
 			t.Errorf("%s: settlement %+v, Reduce gives %+v", tc.name, in, want)
 		}
 	}
-	// One reading per pass, a new one for the next pass.
+	// One reading per account per pass, a new one for the next pass.
 	f.claimErr, f.observe = nil, 0
 	read := f.sources().Pass()
 	_, _ = read(ctx, onAccount("a", "ca", nil))
 	_, _ = read(ctx, onAccount("b", "cb", nil))
-	if f.observe != 1 {
+	_, _ = read(ctx, onAccount("a", "ca", nil))
+	if f.observe != 2 {
 		t.Fatalf("one pass observed %d times", f.observe)
 	}
 	_, _ = f.sources().Pass()(ctx, onAccount("a", "ca", nil))
-	if f.observe != 2 {
+	if f.observe != 3 {
 		t.Fatalf("a second pass observed %d times in all", f.observe)
 	}
 }

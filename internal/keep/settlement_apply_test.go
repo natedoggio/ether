@@ -700,6 +700,14 @@ func TestSettleOrigin(t *testing.T) {
 func TestSettleAttempts(t *testing.T) {
 	s, _, clock := newTestStore(t)
 	ctx := t.Context()
+	// late is the first reading after the send window; every row settles
+	// then (a reading's start never follows the settlement).
+	late := testEpoch.Add(DispatchSendBound + DispatchSendWindow + DispatchReadAfter)
+	proven := func(at time.Time) Reading {
+		r := complete(at, ItemAbsent, "")
+		r.Proven = true
+		return r
+	}
 	for i, tc := range []struct {
 		name string
 		in   func(Dispatch) Settlement
@@ -718,15 +726,36 @@ func TestSettleAttempts(t *testing.T) {
 		{"arrived", func(d Dispatch) Settlement {
 			return Settlement{Receipt: Receipt{Outcome: ReceiptReady, ItemID: "T1"}, Publication: pubFor(d, "T1")}
 		}, "arrived"},
-		{"never arrived", func(d Dispatch) Settlement {
-			return Settlement{Reading: complete(testEpoch.Add(time.Minute), ItemAbsent, "")}
+		// Nothing ever showed the add on the account, and a listing with
+		// the provider's authority missed it after the send window: an
+		// unconfirmed miss. Inside the window it waits; a listing without
+		// that authority closes it as before.
+		{"never arrived, never seen, proven after the send window", func(d Dispatch) Settlement {
+			return Settlement{Reading: proven(late)}
+		}, "unconfirmed-miss"},
+		{"never arrived, never seen, proven inside the send window: waits", func(d Dispatch) Settlement {
+			return Settlement{Reading: proven(testEpoch.Add(time.Minute))}
+		}, ""},
+		{"never arrived, never seen, the listing cannot prove absence", func(d Dispatch) Settlement {
+			return Settlement{Reading: complete(late, ItemAbsent, "")}
+		}, "not-arrived"},
+		// Its answered claim named an item: it was seen, then missed.
+		{"never arrived, its claim named an item", func(d Dispatch) Settlement {
+			return Settlement{Reading: proven(late), Claim: strongClaim(d, "T1")}
+		}, "not-arrived"},
+		// Its claim records a refusal: the provider answered, so the add
+		// counts as seen and the release is spent.
+		{"never arrived, its claim recorded as refused", func(d Dispatch) Settlement {
+			c := strongClaim(d, "")
+			c.State = ClaimRefused
+			return Settlement{Reading: proven(late), Claim: c}
 		}, "not-arrived"},
 	} {
 		clock.db = testEpoch
 		j, d := openAdd(t, s, clock, int64(700+i))
 		in := tc.in(d)
 		in.DispatchID = d.ID
-		clock.db = testEpoch.Add(time.Minute)
+		clock.db = late
 		j = renew(t, s, clock, j)
 		must(s.SettleDispatch(ctx, inline(j), in, park))
 		got := must(s.Job(ctx, j.ID)).Attempts

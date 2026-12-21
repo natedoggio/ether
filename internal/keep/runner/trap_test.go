@@ -175,7 +175,7 @@ func reconcileTransport(t *testing.T, partial bool) {
 	seen = nil
 	mu.Unlock()
 
-	src := match.ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccounts, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: st.DatabaseTime}
+	src := match.ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: st.DatabaseTime}
 	r := runner.Runner{Store: st, NewPass: func(*keep.Store) runner.Step { return idleStep{} },
 		Reconcile: &runner.Reconcile{Removals: svc.RecoverKeepRemovals, Evidence: src.Pass}}
 	if partial {

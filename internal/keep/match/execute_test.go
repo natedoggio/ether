@@ -368,7 +368,8 @@ func TestExecuteInterruption(t *testing.T) {
 			must(s.Store.RequeueExpired(ctx))
 			read := keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "item"}
 			if cut == "before request" {
-				read.Item, read.ItemID = keep.ItemAbsent, ""
+				// A clean miss with the provider's authority, after the send window.
+				read.Item, read.ItemID, read.Proven = keep.ItemAbsent, "", true
 			}
 			in := keep.Settlement{DispatchID: rows[0].ID, Reading: read}
 			out := must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "next"}, in, runner.Continuation(runner.Result{})))
@@ -376,8 +377,9 @@ func TestExecuteInterruption(t *testing.T) {
 			j.Status, j.OwnerNode, j.LeaseUntil, j.WaitUntil = keep.JobRunning, "next", now.Add(time.Hour), time.Time{}
 			j = must(s.Store.UpdateJob(ctx, j))
 			if cut == "before request" {
+				// Nothing showed the add on the account: the same release again.
 				settle(t, s, j, s.NewPass().Run(ctx, j))
-				if len(sent) != 1 || sent[0] != "r001" {
+				if len(sent) != 1 || sent[0] != "r000" {
 					t.Fatal(sent)
 				}
 				return

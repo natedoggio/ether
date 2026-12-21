@@ -119,6 +119,11 @@ type Reading struct {
 	// QueueID is the queue entry the reading shows, when the provider
 	// names one; item and queue IDs are separate namespaces.
 	QueueID string
+	// Proven: an Absent reading carries the provider's own authority to
+	// prove absence (debrid.Observation.CanProveAbsence, with no row of a
+	// state Ether does not know). Only such a miss lets the same release
+	// be sent again (an unconfirmed miss); any other closes as before.
+	Proven bool
 }
 
 // Link is how strongly an item is tied to a dispatch.
@@ -253,7 +258,7 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 	}
 	if read.State == ReadAdoption {
 		if r == (Receipt{}) && d.State == DispatchPending && d.Charged && d.ItemID != "" && read.ItemID == d.ItemID &&
-			read.Item == ItemUsable && ms(d.AuthorizedAt) != 0 && ms(read.At) >= ms(d.AuthorizedAt) {
+			read.Item == ItemUsable && stamped(ms(d.AuthorizedAt)) && ms(read.At) >= ms(d.AuthorizedAt) {
 			return on(DispatchBind, false, d.ItemID, "")
 		}
 		return DispatchDecision{Action: DispatchWait}
@@ -275,7 +280,7 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 		}
 		return on(DispatchFollow, charge, r.ItemID, "")
 	}
-	if ms(d.AuthorizedAt) == 0 {
+	if !stamped(ms(d.AuthorizedAt)) {
 		// A row without an authorization time cannot show that a reading
 		// began late enough: it waits, and the caller sets the deadline.
 		return DispatchDecision{Action: DispatchWait}

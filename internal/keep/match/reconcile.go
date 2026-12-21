@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -22,53 +23,71 @@ import (
 // sends to one account, beside its one shared reading.
 const reconcileRequests = 16
 
+// reconcileReadings bounds the accounts one pass reads. Only accounts with
+// a due row that needs a reading are read, in the order of the due rows,
+// so an account's place in the configuration never strands its rows.
+const reconcileReadings = 16
+
 var errLookupBudget = errors.New("keep: the account's lookups for this pass are spent")
 
 var notQueued = debrid.IsKeepNotQueued
 
 // ReconcileSources supplies a pass's reads: debrid.Service's
-// ObserveKeepAccounts, LookupKeepItem, ReadKeepClaim, KeepAccountConfigured
-// CanResumeKeepSelection and the database clock (keep.Store.DatabaseTime).
+// ObserveKeepAccount (one account's scheduled reading, which tracks
+// incomplete HTTP successes), LookupKeepItem, ReadKeepClaim,
+// KeepAccountConfigured, CanResumeKeepSelection and the database clock
+// (keep.Store.DatabaseTime).
 type ReconcileSources struct {
 	CanResume  func(debrid.KeepClaim, string) bool
 	Configured func(providerID, kind, credentialFP string) bool
-	Observe    func(context.Context, func(context.Context) (time.Time, error)) []debrid.Observation
+	Observe    func(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) debrid.Observation
 	Lookup     func(ctx context.Context, providerID, credentialFP string, kind debrid.ItemKind, id string) debrid.KeepLookup
 	Claim      func(ctx context.Context, claimID, installID, providerID, credentialFP, hash string) (debrid.KeepClaim, bool, error)
 	Clock      func(context.Context) (time.Time, error)
 }
 
-// Accounts is one pass's view of the accounts: one reading of every
-// account, taken when the first dispatch needs it and kept, failed ones
-// included, and a request budget per account that a failed lookup spends.
-// A new pass starts a new one.
+// Accounts is one pass's view of the accounts: one reading of each
+// provider account a due dispatch needs, taken when the first such
+// dispatch needs it and kept, failed ones included (at most
+// reconcileReadings), and a request budget per account that a failed
+// lookup spends. A new pass starts a new one.
 type Accounts struct {
 	src      ReconcileSources
-	observed bool
-	readings map[account]debrid.Observation
+	readings map[string]debrid.Observation // by provider id
+	listed   int                           // readings that could send a request
 	asked    map[account]int
 }
 
 type account struct{ provider, credential string }
 
 func (s ReconcileSources) NewAccounts() *Accounts {
-	return &Accounts{src: s, readings: make(map[account]debrid.Observation), asked: make(map[account]int)}
+	return &Accounts{src: s, readings: make(map[string]debrid.Observation), asked: make(map[account]int)}
 }
 
 func accountOf(d keep.Dispatch) account { return account{d.ProviderID, d.CredentialFP} }
 
-// reading is the pass's reading of d's account; the zero Observation (no
-// authority) when the reading did not name it.
+// reading is the pass's reading of d's provider account, read on first
+// need; the zero Observation (no authority) past the pass's bound. Whether
+// it is d's account (credential, Keep account) is own's test.
 func (a *Accounts) reading(ctx context.Context, d keep.Dispatch) debrid.Observation {
-	if !a.observed {
-		a.observed = true
-		for _, o := range a.src.Observe(ctx, a.src.Clock) {
-			if o.ProviderID != "" { // not the anonymous entry past the account bound
-				a.readings[account{o.ProviderID, o.CredentialFP}] = o
-			}
-		}
+	if o, ok := a.readings[d.ProviderID]; ok {
+		return o
 	}
-	return a.readings[accountOf(d)]
+	if a.listed >= reconcileReadings {
+		return debrid.Observation{}
+	}
+	o := a.src.Observe(ctx, d.ProviderID, a.src.Clock)
+	a.readings[d.ProviderID] = o
+	if !errors.Is(o.Err, debrid.ErrUnsupported) { // no request: not counted
+		a.listed++
+	}
+	return o
+}
+
+// read reports whether the pass already holds a reading of d's provider.
+func (a *Accounts) read(d keep.Dispatch) bool {
+	_, ok := a.readings[d.ProviderID]
+	return ok
 }
 
 // spend takes one request from the account's budget.
@@ -120,7 +139,7 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 	f := find(d, ev)
 	// A by-id answer that would close (gone, failed) also looks at the
 	// reading when the pass already holds one (no request is made for it).
-	if f.verdict == readNeeded || f.verdict == present && f.finished || closes(f) && a.observed {
+	if f.verdict == readNeeded || f.verdict == present && f.finished || closes(f) && a.read(d) {
 		ev.Reading = a.reading(ctx, d)
 		// Whether the account is still the one read, as of now: Reduce reads
 		// no live state.
@@ -244,7 +263,7 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	case f.verdict == present:
 		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: f.item, ItemID: f.id, QueueID: f.queue}
 	case f.verdict == missing:
-		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: keep.ItemAbsent}
+		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: keep.ItemAbsent, Proven: f.proven}
 	}
 	return in
 }
@@ -265,6 +284,12 @@ type found struct {
 	id, queue string
 	finished  bool
 	blocked   bool // a row of a state Ether does not know carries the hash
+	// skip: a readNeeded whose recorded id now names other content; the
+	// reading decides without that id's row.
+	skip bool
+	// proven: a miss the reading proves with the provider's own authority
+	// (keep.Reading.Proven).
+	proven bool
 }
 
 // recorded is the row's item (preferred) or queue entry for the by-id lookup.
@@ -299,6 +324,10 @@ func find(d keep.Dispatch, ev Evidence) found {
 		if f.verdict != readNeeded {
 			return f
 		}
+		if f.skip && ev.Reading.ProviderID != "" {
+			kind, id := recorded(d)
+			return byHash(d, ev, kind, id)
+		}
 	}
 	if ev.Reading.ProviderID == "" {
 		// Not read, or the reading did not name the account: Reduce waits.
@@ -307,19 +336,26 @@ func find(d keep.Dispatch, ev Evidence) found {
 	return byHash(d, ev, 0, "")
 }
 
-// byID: an item named with another hash is not an answer; a queue entry
-// that a queue read cleanly did not hold may have become a torrent, so the
-// reading decides it; a provider without a lookup is read. A lookup that
-// failed (throttle, transport, budget) waits: it never falls through.
+// sameHash is the one comparison of an info hash with the row's content
+// key (case-insensitive: providers differ in case).
+func sameHash(hash string, d keep.Dispatch) bool { return strings.EqualFold(hash, d.ContentKey) }
+
+// byID: an item named with another hash says nothing of the add (the
+// reading decides without that id's row), and a queue entry that a queue
+// read cleanly did not hold may have become a torrent, so the reading
+// decides both; a provider without a lookup is read. A lookup that failed
+// (throttle, transport, budget) waits: it never falls through.
 func byID(d keep.Dispatch, ev Evidence) found {
 	kind, id := recorded(d)
 	l := ev.Lookup
 	switch {
+	case l.Answer == debrid.KeepPresent && l.Hash != "" && !sameHash(l.Hash, d):
+		return found{verdict: readNeeded, skip: true}
 	case l.Answer == debrid.KeepUnsupported, l.Answer == debrid.KeepUnknown && kind == debrid.ObservedQueue && notQueued(l.Err):
 		return found{verdict: readNeeded}
 	case l.Answer == debrid.KeepGone && kind == debrid.ObservedTorrent:
 		return found{verdict: missing, at: ev.LookupAt}
-	case l.Answer != debrid.KeepPresent || l.Hash != d.ContentKey:
+	case l.Answer != debrid.KeepPresent || !sameHash(l.Hash, d):
 		return found{}
 	}
 	f := row(debrid.ObservedItem{Kind: kind, ID: id, Hash: l.Hash, State: l.State})
@@ -379,7 +415,7 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 	}
 	best, rank := found{}, 0
 	for _, r := range o.Rows {
-		if r.Hash != d.ContentKey || skipID != "" && r.Kind == skipKind && r.ID == skipID {
+		if !sameHash(r.Hash, d) || skipID != "" && r.Kind == skipKind && r.ID == skipID {
 			continue
 		}
 		f := row(r)
@@ -412,9 +448,13 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 	if best.verdict == present {
 		return best
 	}
-	// A bounded prefix has no reliable time horizon for this dispatch.
+	// A bounded prefix has no reliable time horizon for this dispatch: only
+	// a complete, clean walk shows a miss, and only the provider's own
+	// absence authority, with no row of a state Ether does not know, proves
+	// it.
 	if o.Coverage == debrid.CoverageComplete && o.Err == nil {
-		return found{verdict: missing, at: o.At}
+		proven := o.CanProveAbsence() && !slices.ContainsFunc(o.Rows, func(r debrid.ObservedItem) bool { return r.State == debrid.ObservedUnknown })
+		return found{verdict: missing, at: o.At, proven: proven}
 	}
 	return found{at: o.At}
 }

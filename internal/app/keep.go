@@ -99,7 +99,7 @@ func (a *App) keepReconcile() *runner.Reconcile {
 		CanResume: func(claim debrid.KeepClaim, item string) bool {
 			return !a.cfg.Read().Debrid.CachedOnly && s.CanResumeKeepSelection(claim, item)
 		},
-		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccounts,
+		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccount,
 		Lookup: s.LookupKeepItem, Claim: s.ReadKeepClaim, Clock: a.keepRunner.Store.DatabaseTime,
 	}.Pass}
 }

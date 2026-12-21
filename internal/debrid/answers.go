@@ -330,7 +330,7 @@ func fileAnswerKey(hash, path string, size int64, id string) answerKey {
 
 // Allow a provider operation (45 seconds) and two one-minute list
 // refreshes before retrying an ambiguous send. A miss does not renew it.
-const keepSendWindow = 3 * time.Minute
+const keepSendWindow = core.KeepSendWindow
 const keepSendLimit = 256
 
 // The caller holds p.mu. Never evict live evidence to admit a new add.

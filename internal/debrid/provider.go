@@ -841,8 +841,14 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.retryDelay != nil {
 		*r.retryDelay = delay
 	}
-	// Scheduled Keep readings need a whole JSON body on every status,
-	// including a provider's definitive answer that an item is gone.
+	// Keep readings with whole-body tracking (observeWhole: scheduled,
+	// reconciliation, candidate review) and the scheduled reading's exact
+	// lookups need a whole JSON body on every status, including a
+	// provider's definitive answer that an item is gone.
+	// Any answer that does not show the whole list makes the reading
+	// partial: a success other than 200 (a 206, or a 204 with no body the
+	// adapter may accept as an empty list), a body cut short, past the
+	// caller's byte cap or not JSON.
 	partial, _ := ctx.Value(keepPartialKey{}).(*atomic.Bool)
 	readBody := func(limit int64) ([]byte, error) {
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))

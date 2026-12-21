@@ -16,6 +16,14 @@ import (
 // leave (keep.DispatchSendBound).
 const DebridProviderTimeout = 45 * time.Second
 
+// KeepSendWindow is how long after a Keep add request the provider layer
+// refuses another Keep add of the same hash to the same provider (debrid's
+// send window: one provider operation and two one-minute list refreshes).
+// Keep sends a release again after an unconfirmed miss only from a reading
+// begun this long, plus keep.DispatchReadAfter, after the send, so a
+// restart that loses the in-memory guard cannot send inside it.
+const KeepSendWindow = 3 * time.Minute
+
 // Release protocols (Release.Protocol).
 const (
 	ProtocolUsenet  = ""        // the zero value: an NZB from a Newznab indexer

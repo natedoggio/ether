@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -179,5 +180,95 @@ func TestKeepOrdinaryResponseParity(t *testing.T) {
 		if err != nil || status != tc.status || string(data) != tc.body || reply.status != tc.status {
 			t.Errorf("status=%d body=%q reply=%d err=%v", status, data, reply.status, err)
 		}
+	}
+}
+
+// Answers that do not show the whole list leave the scheduled reading
+// partial, as before: an empty 204 (Real-Debrid's empty account with a zero
+// count, TorBox's empty queue), an incomplete answer (a 206), also when
+// Real-Debrid's prefix stop then ends the walk, and a 200 past the byte
+// cap, whether the prefix stop ends the walk with the budget error or the
+// smaller page then completes it. None proves absence or lets an exact
+// lookup go ahead.
+func TestKeepTargetEmptyAnswers(t *testing.T) {
+	prefix := func(status int, total string) func(r *http.Request) (int, string, http.Header) {
+		big := "[" + strings.Repeat(" ", rdListPageBytes+16)
+		var rows []string
+		for i := range 100 {
+			rows = append(rows, fmt.Sprintf(`{"id":"%d","hash":"%040x","status":"downloaded"}`, i+1, i+1))
+		}
+		return func(r *http.Request) (int, string, http.Header) {
+			count := http.Header{"X-Total-Count": {total}}
+			if r.URL.Query().Get("limit") != "100" {
+				return 200, big, count
+			}
+			return status, "[" + strings.Join(rows, ",") + "]", count
+		}
+	}
+	rd := func(status int, body, count string) func(r *http.Request) (int, string, http.Header) {
+		return func(*http.Request) (int, string, http.Header) {
+			return status, body, http.Header{"X-Total-Count": {count}}
+		}
+	}
+	const (
+		complete = iota
+		partial
+		failed
+	)
+	for _, tc := range []struct {
+		name    string
+		kind    string
+		listing func(r *http.Request) (int, string, http.Header)
+		cover   int
+		budget  bool // stopped by Real-Debrid's budget
+	}{
+		{"real-debrid 200 [], count 0", config.DebridRealDebrid, rd(200, "[]", "0"), complete, false},
+		{"real-debrid 204, count 0", config.DebridRealDebrid, rd(204, "", "0"), partial, false},
+		{"real-debrid 204, count 3", config.DebridRealDebrid, rd(204, "", "3"), partial, false},
+		{"real-debrid 200 [], count 5", config.DebridRealDebrid, rd(200, "[]", "5"), partial, false},
+		{"real-debrid 206 []", config.DebridRealDebrid, rd(206, "[]", "0"), partial, false},
+		// A first page past the byte budget, then the 100-row page of an
+		// account with more rows: the clean prefix stop, then the same
+		// with the 100-row page answered 206.
+		{"real-debrid prefix stop", config.DebridRealDebrid, prefix(200, "5000"), partial, true},
+		{"real-debrid 206 page, then the prefix stop", config.DebridRealDebrid, prefix(206, "5000"), partial, true},
+		// The first page passes the byte cap and the smaller page then
+		// holds the whole account (100 of 100): still partial.
+		{"real-debrid page past the cap, then all 100 rows", config.DebridRealDebrid, prefix(200, "100"), partial, false},
+		{"torbox empty queue 204", config.DebridTorBox, func(r *http.Request) (int, string, http.Header) {
+			if r.URL.Path == tbQueuePath {
+				return 204, "", nil
+			}
+			return 200, tbList(), nil
+		}, partial, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := obsServiceH(t, []string{tc.kind}, func(_ string, r *http.Request) (int, string, http.Header) { return tc.listing(r) })
+			o := s.ObserveKeepAccount(t.Context(), "id-"+tc.kind, obsClock)
+			cover := failed
+			switch {
+			case o.Coverage == CoverageComplete && o.Err == nil:
+				cover = complete
+			case o.Coverage == CoveragePartial:
+				cover = partial
+			}
+			switch {
+			case cover != tc.cover:
+				t.Fatalf("coverage %v err %v, want %d", o.Coverage, o.Err, tc.cover)
+			case IsListBudgetStop(o.Err) != tc.budget:
+				t.Fatalf("budget stop %v (err %v), want %v", IsListBudgetStop(o.Err), o.Err, tc.budget)
+			case o.CanProveAbsence() != (cover == complete):
+				t.Fatalf("absence %v", o.CanProveAbsence())
+			case cover != complete && o.MissingLookup() != nil:
+				t.Fatal("an exact lookup may go ahead on a reading that is not complete")
+			}
+			// The candidate review's reading (KeepHeld) grades the same
+			// answers by the same rule.
+			r := s.observeKeepAccounts(t.Context(), obsClock, true)[0]
+			if r.Coverage != o.Coverage || r.CanProveAbsence() != o.CanProveAbsence() {
+				t.Fatalf("review reading coverage %v absence %v, scheduled %v %v",
+					r.Coverage, r.CanProveAbsence(), o.Coverage, o.CanProveAbsence())
+			}
+		})
 	}
 }
