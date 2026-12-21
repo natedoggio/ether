@@ -207,6 +207,14 @@ func activeJob(ctx context.Context, tx *sql.Tx, keepID int64, key core.RatingKey
 }
 
 func (s *Store) SupersedeJob(ctx context.Context, old Job, kind JobKind) (Job, error) {
+	return s.supersede(ctx, old, Job{Kind: kind, Batch: rand.Text()})
+}
+
+// supersede is SupersedeJob with the prepared successor next (kind, batch
+// and, for a pick, its reason and exact release); its keep and title are
+// old's.
+func (s *Store) supersede(ctx context.Context, old Job, next Job) (Job, error) {
+	next.KeepID, next.TitleKey = old.KeepID, old.TitleKey
 	var out Job
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		if _, err := lockKeep(ctx, tx, old.KeepID); err != nil {
@@ -221,7 +229,7 @@ func (s *Store) SupersedeJob(ctx context.Context, old Job, kind JobKind) (Job, e
  WHERE id=? AND keep_id=? AND title_key=? AND revision=? AND status IN ('queued','running','waiting')`, ms(at), old.ID, old.KeepID, old.TitleKey, old.Revision)); err != nil {
 			return err
 		}
-		out, err = st.AddJob(ctx, Job{KeepID: old.KeepID, TitleKey: old.TitleKey, Kind: kind, Batch: rand.Text()})
+		out, err = st.AddJob(ctx, next)
 		return err
 	})
 	if err == nil {

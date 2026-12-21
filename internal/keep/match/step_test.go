@@ -94,6 +94,7 @@ func fixture(t *testing.T) (Sources, keep.Job) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
 	s := keep.NewStore(db, nil)
+	testDBs.Store(s, db)
 	v := must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db}))
 	k := must(s.Add(ctx, keep.Keep{TitleKey: episode.Key, Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"}))
 	j := must(s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}))
@@ -421,8 +422,10 @@ func TestPickedSource(t *testing.T) {
 	if r := step.Run(ctx, j); r.Verdict != runner.Retry {
 		t.Fatal("invalid pick reused a cached decision")
 	}
-	j.ResumeRelease = Resume{Version: 1, Source: "different", Release: pack.ID}.encode()
-	if r := step.Run(ctx, j); r.Publish != nil || len(r.Attempts) > 0 {
+	other := pickOf(pack)
+	other.Source = "different"
+	j.ResumeRelease = other.encode()
+	if r := step.Run(ctx, j); r.Publish != nil || r.Settle != nil || r.Verdict == runner.Matched {
 		t.Fatal("substituted another source")
 	}
 }

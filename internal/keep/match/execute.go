@@ -41,7 +41,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	if len(open) != 0 {
 		// BeginDispatch admits at most one open add per title of a keep.
 		o := open[0]
-		if !o.Unreadable && o.JobID == j.ID && (o.State == keep.DispatchPending || o.State == keep.DispatchSelecting || o.State == keep.DispatchResumeReady) {
+		if o.Downloading(j.ID) {
 			r.Verdict = runner.Downloading
 			return r
 		}
@@ -55,6 +55,11 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		eligible = true
 		return !spent[rel.ID]
 	})
+	if len(d.candidates) == 0 && j.Reason == keep.ReasonPicked {
+		// Never reached (Resume.afterSearch): a pick without its row waits.
+		r.Verdict = runner.Retry
+		return r
+	}
 	if i < 0 || j.Adds >= keep.MaxAdds {
 		r.Verdict, r.ResumeRelease = runner.NoRelease, ""
 		if eligible || j.Adds >= keep.MaxAdds {
@@ -171,6 +176,9 @@ func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel deb
 	return err
 }
 
+// resume finishes the file selection of the add d. For a picked job (Run
+// checked d with Resume.dispatched) the release carries the pick's stored
+// target and its sticky private flag.
 func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.Result {
 	r := runner.Result{Coverage: j.Coverage}
 	stop := func(reason string) runner.Result {
@@ -190,7 +198,11 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 		return stop("selections spent")
 	}
 	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, InfoHash: d.ContentKey, Private: d.Private}
-	if d.Target != "" {
+	var pick Resume
+	if j.Reason == keep.ReasonPicked && json.Unmarshal([]byte(j.ResumeRelease), &pick) == nil {
+		rel.Private = rel.Private || pick.Private
+		rel.Target = pick.target()
+	} else if d.Target != "" {
 		if err := json.Unmarshal([]byte(d.Target), &rel.Target); err != nil || rel.Target == nil {
 			r.Err = runner.Permanent(errors.New("keep: invalid stored file target"))
 			return stop("invalid stored file target")

@@ -54,6 +54,10 @@ type TitleRow struct {
 	// ReviewedAt is the title's last candidate review, read with
 	// Evidence.Reviewed.
 	ReviewedAt time.Time
+	// Pick is the binding's latest picked job, active or failed, as a card
+	// shows it (pickSummary); nil without one. Read from the job row the
+	// row already reads, never from the candidate list.
+	Pick *PickSummary
 }
 
 // ErrPending is a read whose index or backfill an upgrade is still building.
@@ -377,6 +381,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 			in.Routes = append(in.Routes, FileRoute{Status: r.Status, Covers: r.Selection.Covers(b.FilePath)})
 		}
 		row.Active, in.Job = jobOutcome(latest[key{b.KeepID, b.TitleKey}], b.Revision)
+		row.Pick = pickSummary(latest[key{b.KeepID, b.TitleKey}], b.Revision)
 		row.State = StateOf(in)
 		out = append(out, row)
 	}

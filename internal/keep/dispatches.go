@@ -722,6 +722,14 @@ func (s *Store) DeferDispatch(ctx context.Context, by Settler, dispatchID string
 // the account needs, once its stamps are rewritten.
 var ErrUncheckable = errors.New("keep: the open add cannot be checked")
 
+// Downloading reports whether d is job's own add with its item known on the
+// account and not yet usable: pending, or a file selection to send or to
+// resume. The job waits on it as downloading. Every guard on a job's open
+// add asks this one question.
+func (d Dispatch) Downloading(job int64) bool {
+	return !d.Unreadable && d.JobID == job && (d.State == DispatchPending || d.State == DispatchSelecting || d.State == DispatchResumeReady)
+}
+
 // Stamped reports whether d decodes and has its authorization time: what
 // reconciliation needs to know when a reading can decide. Without it the
 // leader restamps the row first (RestampDispatch).

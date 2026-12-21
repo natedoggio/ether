@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -76,6 +75,10 @@ type Result struct {
 	// Found names the eligible release execution selected whose add did
 	// not put it on an account. Settlement records it unless spent.
 	Found string
+	// PickPrivate reports that the pass saw a picked job's release as
+	// private (the review or any sighting): resolve stores the pick as
+	// private whatever else the result carries.
+	PickPrivate bool
 	// Settle settles the step's open dispatch, in place of Publish: the
 	// runner applies it and the job's continuation (Continuation) in one
 	// transaction, keep.SettleDispatch, under the job's latest lease.
@@ -197,16 +200,6 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 	}
 }
 
-// A retry may move an exact pick's probe cursor, never its identity.
-func samePick(old, next string) bool {
-	type identity struct {
-		Version         int `json:"v"`
-		Source, Release string
-	}
-	var a, b identity
-	return json.Unmarshal([]byte(old), &a) == nil && json.Unmarshal([]byte(next), &b) == nil && a.Version == 1 && a.Source != "" && a.Release != "" && a == b
-}
-
 func resolve(j keep.Job, e event) keep.Job {
 	r := e.result
 	if len(r.Attempts) > 0 {
@@ -235,8 +228,10 @@ func resolve(j keep.Job, e event) keep.Job {
 	}
 	j.Found = r.Found != "" && !keep.Spent(j.Attempts, r.Found)
 	picked := j.Reason == keep.ReasonPicked
-	if picked && r.ResumeRelease != "" && samePick(j.ResumeRelease, r.ResumeRelease) {
-		j.ResumeRelease = r.ResumeRelease
+	if picked {
+		// A retry may move an exact pick's probe cursor, never its identity;
+		// private is sticky (keep.NextPick).
+		j.ResumeRelease = keep.NextPick(j.ResumeRelease, r.ResumeRelease, r.PickPrivate)
 	}
 	if !picked {
 		// A definitive search supersedes the previous automatic choice.
@@ -324,6 +319,14 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.WaitUntil = e.now.Add(keep.Backoff(e.now.Sub(since), e.jitter))
 		}
 	}
+	if picked && (r.Verdict == Refused || r.Verdict == Exhausted || r.Verdict == NoRelease || r.Verdict != Matched && pickSpent(j)) {
+		// A pick that cannot be had ends: refused, spent (a charged
+		// refusal, a failed send or a definite miss settled for it), out of
+		// sends, or gone from a complete search. It never moves to another
+		// release and is not searched again on a timer.
+		j.Status, j.Outcome = keep.JobFailed, keep.JobExhausted
+		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
+	}
 	j.SetSelectionStop(r.SelectionStop)
 	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
 	// A paid retry on a full account uses the normal rematch interval.
@@ -331,8 +334,15 @@ func resolve(j keep.Job, e event) keep.Job {
 	if j.Status == keep.JobParked && r.Settle != nil && r.Settle.AccountFull && j.WaitUntil.Before(e.now.Add(6*time.Hour)) {
 		j.WaitUntil = e.now.Add(6 * time.Hour)
 	}
-	if picked && j.Status == keep.JobParked {
+	if picked && (j.Status == keep.JobParked || j.Status == keep.JobFailed) {
 		j.Reason = keep.ReasonPicked
 	}
 	return j
+}
+
+// pickSpent reports whether the picked job j's release has a spent attempt
+// (keep.Spent).
+func pickSpent(j keep.Job) bool {
+	p, ok := keep.ParsePick(j.ResumeRelease)
+	return ok && keep.Spent(j.Attempts, p.Release)
 }

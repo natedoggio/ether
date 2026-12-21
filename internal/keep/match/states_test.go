@@ -271,8 +271,10 @@ func TestFoundAfterSettlement(t *testing.T) {
 		{"put back", func(t *testing.T, s *Sources, j *keep.Job) { j.Kind = keep.JobPutBack }, false, "waiting waiting awaiting-add"},
 		{"unusable pick", func(t *testing.T, s *Sources, j *keep.Job) { j.Reason, j.ResumeRelease = keep.ReasonPicked, "" }, false, "waiting waiting picked permanent"},
 		{"pick finds nothing", func(t *testing.T, s *Sources, j *keep.Job) {
-			j.Reason, j.ResumeRelease = keep.ReasonPicked, Resume{Version: 1, Source: "gone", Release: "gone"}.encode()
-		}, false, "waiting no-release picked"},
+			gone := pack
+			gone.ID, gone.IndexerID = "gone", "gone"
+			j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(gone).encode()
+		}, false, "failed exhausted picked"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()

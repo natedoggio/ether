@@ -112,6 +112,8 @@ query parameters; either gets HTTP 400 with code `invalid_request`.
 | `POST /ether/api/kept/{key}/search` | Searches again |
 | `GET /ether/api/kept/{key}/candidates` | Returns the title's last candidate review |
 | `POST /ether/api/kept/{key}/candidates` | Runs a candidate review and returns it |
+| `POST /ether/api/kept/{key}/pick` | Picks a release from the title's candidate review |
+| `DELETE /ether/api/kept/{key}/pick` | Drops the title's pick |
 
 The list accepts `limit` from 1 to 100 (default 50) and returns `next` when
 another page may follow; pass it back as `after`. With `attention=1` the
@@ -141,13 +143,22 @@ the same as `not-held/no-release` (a search found nothing).
 searching for it. A title with a bound release has `release` (`name`,
 `size`), `places` and `confirmedAt`. A release name that could carry a
 link, a credential, a hash or control characters reads `Release name
-hidden`. `places` is a list of objects such as `{"service":"Real-Debrid"}`,
+hidden`, and then `release` also has `nameHidden: true` (so a client need
+not match the text). `places` is a list of objects such as `{"service":"Real-Debrid"}`,
 one for each service with a present copy covering the file, and
 `confirmedAt` is the latest time an account read saw such a copy. A title
 whose job is active has `batch`; `batches` gives the `total`, `finished`
 and `adds` of each batch on the page, on both lists. `nextAt` is when a
 timed wait runs again; a wait that only new evidence or a Search ends has
-none, and neither has "no release found" or "adds off".
+none, and neither has "no release found" or "adds off". A title whose
+latest job for its current release is a pick (see Picking a release) has
+`pick` with `status` (`queued`, `waiting`, `pending` or `failed`), `name`
+(passed through the same rule as `release`, with `nameHidden: true` when
+it is hidden), `size` when known, and
+`outcome`: for a failed pick why it failed (`refused`, `failed`,
+`not-arrived`, `no-account`, `gone` or `sends-spent`), otherwise
+the job's outcome, for example `adds-off`. A title can be `ready` and have
+a `pick` while a replacement is being added.
 
 With `details=1` (given once, only as `1`) the owner and administrators with
 Sources manage also get `createdAt` on each keep, and on a bound title
@@ -176,7 +187,10 @@ while the title's job is queued or running, or an add for the title is
 still being confirmed. Retry needs a timed wait, which includes "no release
 found" and "adds off", and otherwise answers 409 with code `not_eligible`.
 Search also replaces a wait that only new evidence ends and starts again
-after a job has finished. Each new job has its own limit on adds.
+after a job has finished. Each new job has its own limit on adds. Retry of
+a waiting pick keeps the picked release. Search answers 409 with code
+`picked` while the title's latest job is a pick, waiting or failed; drop the
+pick first.
 
 ### Candidate reviews
 
@@ -240,8 +254,9 @@ is false and no account has it) or `unknown` (`heldIncomplete` is true
 and no account shows it, or the release has no info hash).
 `current` is true for the release the title is bound to. Names, sources
 and origins that could carry a link, a credential, a hash or control
-characters read `Release name hidden`; a hidden name also hides the
-`edition` and `group` read from it. On a `ready` list an eligible
+characters read `Release name hidden`; a row whose `name` is hidden has
+`nameHidden: true`, and a hidden name also hides the `edition` and `group`
+read from it. On a `ready` list an eligible
 release with a known source has an opaque `token`. A ruled-out release has
 `reason`, one of `resolution_below`, `resolution_above`,
 `quality_excluded`, `size`, `cam_screener`, `hardcoded_subs`,
@@ -265,6 +280,45 @@ credentials or cache claims.
 | 409 | `not_released` | `POST` for a title that is not out yet |
 | 409 | `changed` | The keep, its profile or the bound release changed during the review; nothing was stored |
 | 503 | `search_failed` | The search failed, or was incomplete and found no torrent from an indexer source, or the title could not be read from the catalogue; nothing was stored and the earlier list stays |
+| 503 | `keep_unavailable` | Keep is not available on this server, or the server is shutting down |
+| 503 | `keep_upgrading` | The upgrade that adds candidate reviews has not finished |
+| 500 | `keep_failed` | Any other failure |
+
+### Picking a release
+
+`POST /ether/api/kept/{key}/pick` takes exactly `{"token": "..."}`, a token
+of an eligible release on the title's `ready` candidate list, and returns
+`batch`. Only the owner and administrators with Sources manage can pick or
+drop a pick. The server takes the exact release (its source, release, info
+hash and file) from what the review stored; the request names nothing else.
+A pick replaces a waiting job or follows a finished one, in a batch of its
+own, and revokes every token of the list: another manager's older list can
+no longer pick. The rows stay readable. The job then looks only for that
+release. If the release is already on an account it is bound without an
+add. Otherwise it is added (one job, at most ten sends) where adds are on;
+where they are off the pick waits, kept, with outcome `adds-off`. Temporary
+errors wait on the same release. The pick fails, and never moves to another
+release, when the provider refuses the release, the add fails or does not
+arrive, the job's sends run out, or a complete search no longer lists the
+release. A search that misses some sources keeps waiting. On a title
+that is already `ready` the bound release stays bound until the picked one
+is verified and bound in its place; nothing is deleted from any account.
+
+`DELETE /ether/api/kept/{key}/pick` takes no body and returns `cleared`. It
+drops the title's pick, waiting or failed, and revokes the list's tokens. A
+title with nothing bound goes back to automatic matching with a new job; a
+bound title keeps its release and gets no job.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | A query, a key that is not a rating key, a `POST` body other than one non-empty `token`, or a `DELETE` body |
+| 400 | `kind_not_supported` | A show or season key |
+| 403 | `admins_forbidden` | An administrator without Sources manage |
+| 404 | `not_found` | The title is not kept as a film or episode |
+| 409 | `busy` | The title's job is queued or running, or an add of the title is still being confirmed |
+| 409 | `pinned` | A strict pin chooses the release |
+| 409 | `choice_stale` | The token is unknown or revoked, or the list is older than six hours or no longer matches the keep, its profile or the bound release |
+| 409 | `no_pick` | `DELETE` when the title has no pick |
 | 503 | `keep_unavailable` | Keep is not available on this server, or the server is shutting down |
 | 503 | `keep_upgrading` | The upgrade that adds candidate reviews has not finished |
 | 500 | `keep_failed` | Any other failure |

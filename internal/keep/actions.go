@@ -56,6 +56,14 @@ func SafeName(name string) string {
 	return name
 }
 
+// ShownName is SafeName(name) and whether it hides the name, so a client
+// can tell a hidden name without matching the English HiddenName text.
+// A stored name that is already HiddenName reads as hidden.
+func ShownName(name string) (string, bool) {
+	shown := SafeName(name)
+	return shown, shown == HiddenName
+}
+
 // Act replaces the title's current job with a new job in a batch of its
 // own and returns that batch. It refuses with ErrBusy while a job is queued
 // or running or any add of the title is open, and never edits a job row
@@ -81,11 +89,30 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 			return cmp.Or(err, ErrBusy)
 		}
 		cur, err := activeJob(ctx, tx, k.ID, key)
-		switch {
-		case err == nil && cur.Status != JobParked:
+		if err == nil && cur.Status != JobParked {
 			return ErrBusy
+		}
+		if a == ActionSearch && (err == nil || errors.Is(err, ErrNotFound)) {
+			// Search never drops a pick, waiting or failed: ClearPick does.
+			if _, picked, perr := st.latestPick(ctx, k.ID, key); perr != nil || picked {
+				return cmp.Or(perr, ErrPicked)
+			}
+		}
+		var current bool // cur is a pick of the current binding (latestPick)
+		if err == nil && a == ActionRetry && cur.Reason == ReasonPicked {
+			last, picked, perr := st.latestPick(ctx, k.ID, key)
+			if perr != nil {
+				return perr
+			}
+			current = picked && last.ID == cur.ID
+		}
+		switch {
 		case err == nil && a == ActionRetry && !Retryable(cur):
 			return ErrNotEligible
+		case current:
+			// Retry keeps the exact release; only its probe cursor is dropped.
+			p, _ := ParsePick(cur.ResumeRelease)
+			next, err = st.supersede(ctx, cur, Job{Kind: JobRetry, Batch: rand.Text(), Reason: ReasonPicked, ResumeRelease: p.Encode()})
 		case err == nil:
 			next, err = st.SupersedeJob(ctx, cur, JobRetry)
 		case errors.Is(err, ErrNotFound) && a == ActionRetry:

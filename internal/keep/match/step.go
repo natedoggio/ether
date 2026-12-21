@@ -71,14 +71,26 @@ type pass struct {
 	results                  map[request]decision
 	details                  map[itemKey][]debrid.KeepFile
 	detailBytes, resultBytes int
+	// bound is the vault key of the hold the current picked job's title is
+	// bound to ("" otherwise), set by Run for every job: every path that
+	// describes a payload during the run reads it (descriptor).
+	bound string
 }
 
 // Resume carries source identity across a wait. Next advances through the
 // ordered detail probes when a large account needs multiple bounded reads.
+// A picked job's record also carries the rest of its keep.Pick (content,
+// target, name, size, private) under the same JSON names; automatic
+// records leave them empty.
 type Resume struct {
 	Version    int    `json:"v"`
 	Source     string `json:"source"`
 	Release    string `json:"release"`
+	Content    string `json:"content,omitempty"`
+	Target     string `json:"target,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Size       int64  `json:"size,omitempty"`
+	Private    bool   `json:"private,omitempty"`
 	Next       int    `json:"next,omitempty"`
 	Offset     int    `json:"offset,omitempty"`
 	Prefix     string `json:"prefix,omitempty"`
@@ -110,6 +122,10 @@ type decision struct {
 	// capped marks a decision made on a share-limited search after
 	// maxShareWaits: it is never cached for another job.
 	capped bool
+	// gone marks a pick that a complete search no longer lists (Run
+	// decides it against the title's open adds); uncached marks a decision
+	// that depends on this job's own dispatch. Neither is cached.
+	gone, uncached bool
 }
 
 func (d decision) publish(ctx context.Context, tx *keep.Store, j keep.Job) error {
@@ -148,6 +164,15 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if core.ExplicitPlay(ctx) {
 		return runner.Result{Err: core.ErrSourceUnavailable}
 	}
+	// A pass that saw the picked release private says so on every exit,
+	// whatever result it returns (resolve stores it). Registered first, so
+	// it runs after the step-timeout replacement below.
+	var sawPrivate bool
+	defer func() {
+		if sawPrivate {
+			out.PickPrivate = true
+		}
+	}()
 	stepCtx, stop := context.WithTimeout(ctx, 90*time.Second)
 	// Reads carry the read-only mark. AcquireForKeep supplies its own lane.
 	ctx = core.WithIndexerPurpose(core.WithKeptBackground(stepCtx), core.IndexerPurposeKeep)
@@ -170,9 +195,26 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if err != nil {
 		return runner.Result{Err: err}
 	}
+	key := request{title: j.TitleKey, profile: k.Profile}
+	var prior Resume
+	picked := j.Reason == keep.ReasonPicked
+	key.picked = picked
+	if j.ResumeRelease != "" {
+		if json.Unmarshal([]byte(j.ResumeRelease), &prior) != nil {
+			prior = Resume{}
+		}
+	}
+	if picked {
+		if _, ok := keep.ParsePick(j.ResumeRelease); !ok {
+			// Only a new pick or Clear can replace an unusable identity: a
+			// missing or malformed source, release, content or file target.
+			return runner.Result{Err: runner.Permanent(core.ErrSourceUnavailable)}
+		}
+	}
 	// The ordinary matcher treats a torrent waiting for selection as
 	// downloading. Finish our own selection before that exit, using the
-	// original target even if the release has left the search results.
+	// original target even if the release has left the search results. A
+	// picked job selects only on its pick's add, with the pick's target.
 	if p.Add != nil || p.ResumeSelection != nil {
 		open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 		if err != nil {
@@ -186,28 +228,26 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 				core.NotePrivateHashes(ctx, []string{d.ContentKey})
 			}
 			if p.ResumeSelection != nil && j.Kind != keep.JobPutBack && j.Adds > 0 && d.JobID == j.ID && d.State == keep.DispatchResumeReady && d.Charged {
-				return p.resume(stepCtx, j, d)
+				if !picked || prior.dispatched(d) {
+					return p.resume(stepCtx, j, d)
+				}
 			}
 		}
 	}
-	key := request{title: j.TitleKey, profile: k.Profile}
-	var prior Resume
-	picked := j.Reason == keep.ReasonPicked
-	key.picked = picked
-	if j.ResumeRelease != "" {
-		if json.Unmarshal([]byte(j.ResumeRelease), &prior) != nil {
-			prior = Resume{}
-		}
-	}
-	if picked && (prior.Version != 1 || prior.Release == "" || prior.Source == "") {
-		// Only a new pick or Clear can replace an unusable identity.
-		return runner.Result{Err: runner.Permanent(core.ErrSourceUnavailable)}
-	}
+
 	if picked || prior.Prefix != "" {
 		key.choice = j.ResumeRelease
 	}
 	if !current(p.accounts) {
 		*p = *p.newPass()
+	}
+	// Picking the copy the title is bound to republishes that hold as it
+	// is (descriptor), on every path of this run.
+	p.bound = ""
+	if picked {
+		if p.bound, err = p.boundKey(ctx, j); err != nil {
+			return runner.Result{Err: err}
+		}
 	}
 	now, err := p.Store.DatabaseTime(ctx)
 	if err != nil {
@@ -234,6 +274,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 		mctx, coverage := core.WithSearchCoverage(ctx)
 		d = p.match(mctx, t, k.Profile, prior, picked, now)
+		sawPrivate = picked && d.result.PickPrivate
 		// Keep's own refusals the search met, recorded with the verdict.
 		d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
 		if ctx.Err() != nil {
@@ -242,11 +283,20 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if !current(p.accounts) {
 			return runner.Result{Verdict: runner.AccountUnreadable}
 		}
+		if d.gone {
+			var decided bool
+			if d, decided = p.gone(ctx, j, t, d, prior, now); decided {
+				return d.result
+			}
+		}
+		if picked && d.hold.VaultKey != "" && d.hold.VaultKey == p.bound {
+			d.uncached = true // it depends on the title's current binding
+		}
 		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd && j.Kind != keep.JobPutBack {
 			return p.execute(stepCtx, j, t, d, now)
 		}
 		// Cache decisions, never raw search responses, account links or payloads.
-		if d.candidates == nil && len(p.results) < 512 && d.result.Err == nil && !d.capped {
+		if d.candidates == nil && len(p.results) < 512 && d.result.Err == nil && !d.capped && !d.uncached {
 			cost := len(key.profile) + len(key.choice) + len(d.result.ResumeRelease) + len(d.hold.Name) + len(d.hold.ReleaseID)
 			for _, r := range d.routes {
 				for _, path := range r.Selection.Paths {
@@ -262,6 +312,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			}
 		}
 	}
+	sawPrivate = sawPrivate || picked && d.result.PickPrivate // a cached decision
 	r := d.result
 	if p.Add != nil && len(j.Attempts) != 0 {
 		r.Attempts = filterAttempts(r.Attempts, terminal(j))
@@ -394,16 +445,25 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		}()
 	}
 	if picked {
-		rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool {
-			return prior.Version != 1 || r.ID != prior.Release || r.IndexerID != prior.Source
-		})
+		rows, prior = prior.exact(rows)
+		// Every exit says whether the pick is private now (Run, resolve).
+		defer func() { d.result.PickPrivate = prior.Private }()
 	}
 	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool {
 		// Private torrents match as Play would use them; Usenet is unchanged.
 		return r.ID == "" || r.Protocol == core.ProtocolUsenet && r.Private || r.Protocol != core.ProtocolTorrent && r.Protocol != core.ProtocolUsenet
 	})
+	if picked {
+		if d, decided := prior.afterSearch(len(rows) != 0, searchErr, shareWait, capped); decided {
+			return d
+		}
+	}
 	var best Resume
-	if len(rows) != 0 {
+	switch {
+	case picked && len(rows) != 0:
+		// A pick's cursor always carries its whole identity.
+		best = prior.pick()
+	case len(rows) != 0:
 		best = Resume{Version: 1, Source: rows[0].IndexerID, Release: rows[0].ID}
 	}
 	var attempts []keep.Attempt
@@ -763,4 +823,148 @@ func (p *pass) describe(ctx context.Context, d *decision, r core.Release, files 
 	d.private = private
 	d.hold = keep.Hold{ReleaseID: r.ID, Protocol: core.ProtocolTorrent, ContentKey: r.InfoHash, Name: r.Name, Size: r.Size, VaultKey: string(key), VerifiedAt: now}
 	return nil
+}
+
+// pick is r's pick identity without its probe cursor or share waits.
+func (r Resume) pick() Resume {
+	return Resume{Version: r.Version, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private}
+}
+
+// exact keeps the rows of the picked release (picks) and makes each one the
+// release the review chose: its file target is the stored one, so hints
+// that changed since cannot move the file, and it is private when the pick
+// or any sighting says so. The returned record is r, private once any row
+// is (the flag is sticky).
+func (r Resume) exact(rows []core.Release) ([]core.Release, Resume) {
+	want, _ := keep.TargetKey(r.Target)
+	var out []core.Release
+	for _, row := range rows {
+		if !r.picks(row, want) {
+			continue
+		}
+		r.Private = r.Private || row.Private
+		out = append(out, row)
+	}
+	for i := range out {
+		out[i].Target = r.target()
+		out[i].Private = r.Private
+	}
+	return out, r
+}
+
+// target is a fresh copy of the pick's stored file target; nil when it is
+// empty.
+func (r Resume) target() *core.ReleaseTarget {
+	var t *core.ReleaseTarget
+	if r.Target != "" && json.Unmarshal([]byte(r.Target), &t) != nil {
+		return nil
+	}
+	return t
+}
+
+// afterSearch is the one decision a picked search leads to. With the exact
+// row present the pass goes on (decided false). Without it, a complete,
+// uncapped search is gone (Run decides it against the title's open adds);
+// anything else (a partial search, a share-capped one, an error) waits
+// with the identity and its share-wait count kept. A picked job never goes
+// on without its row, so it never executes an empty candidate list.
+func (r Resume) afterSearch(found bool, searchErr error, shareWait, capped bool) (decision, bool) {
+	kept := r.pick()
+	kept.ShareWaits = r.ShareWaits
+	switch {
+	case found:
+		return decision{}, false
+	case searchErr == nil && !capped:
+		kept.ShareWaits = 0
+		return decision{gone: true, result: runner.Result{Verdict: runner.NoRelease, ResumeRelease: kept.encode(),
+			Attempts: []keep.Attempt{{ReleaseID: r.Release, Outcome: "gone"}}}}, true
+	case capped:
+		return decision{result: runner.Result{Verdict: runner.Retry, ResumeRelease: kept.encode()}}, true
+	}
+	if shareWait {
+		kept.ShareWaits++
+	}
+	return decision{result: runner.Result{Err: searchErr, ResumeRelease: kept.encode()}}, true
+}
+
+// dispatched reports whether the add d is this pick's: the same release,
+// content and file target key.
+func (r Resume) dispatched(d keep.Dispatch) bool {
+	want, okW := keep.TargetKey(r.Target)
+	got, okG := keep.TargetKey(d.Target)
+	return okW && okG && want == got && d.ReleaseID == r.Release && d.ContentKey == r.Content
+}
+
+// boundKey is the vault key of the hold j's title is bound to, "" when
+// it is unbound.
+func (p *pass) boundKey(ctx context.Context, j keep.Job) (string, error) {
+	bindings, err := p.Store.Bindings(ctx, j.KeepID)
+	if err != nil {
+		return "", err
+	}
+	for _, b := range bindings {
+		if b.TitleKey != j.TitleKey || b.HoldID == 0 {
+			continue
+		}
+		h, err := p.Store.Hold(ctx, b.HoldID)
+		if errors.Is(err, keep.ErrNotFound) {
+			return "", nil
+		}
+		return h.VaultKey, err
+	}
+	return "", nil
+}
+
+// picks reports whether rel is the picked release: version 1, the same
+// source, release ID and normalized hash, and file target key want.
+func (r Resume) picks(rel core.Release, want string) bool {
+	return r.Version == 1 && rel.ID == r.Release && rel.IndexerID == r.Source && rel.TorrentInfoHash() == r.Content && keep.TargetKeyOf(rel.Target) == want
+}
+
+// gone decides a pick that a complete search no longer lists. With no open
+// add of the title it ends (d, NoRelease with a "gone" note). An open add
+// of another job, or one of this job that is unreadable or in another
+// state, waits as execute would (keep.ErrTitleAddOpen); this job's own
+// pending or selecting add waits for its settlement (Downloading). A
+// charged pending add whose item is known and whose stored release is the
+// pick is looked for on its account from the dispatch's own record (the
+// stored exact target); found, the returned decision binds it and Run goes
+// on to adopt it through that add.
+func (p *pass) gone(ctx context.Context, j keep.Job, t *core.Title, d decision, prior Resume, now time.Time) (decision, bool) {
+	open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
+	if err != nil {
+		return decision{result: runner.Result{Err: err}}, true
+	}
+	if len(open) == 0 {
+		return d, true
+	}
+	o := open[0]
+	if !o.Downloading(j.ID) {
+		return decision{result: runner.Result{Err: keep.ErrTitleAddOpen}}, true
+	}
+	waiting := decision{result: runner.Result{Verdict: runner.Downloading, ResumeRelease: d.result.ResumeRelease, Coverage: d.result.Coverage}}
+	if o.State != keep.DispatchPending || !o.Charged || o.ItemID == "" || o.ReleaseID != prior.Release || o.ContentKey != prior.Content {
+		return waiting, true
+	}
+	if !prior.dispatched(o) {
+		return waiting, true
+	}
+	rel := core.Release{Protocol: core.ProtocolTorrent, ID: o.ReleaseID, IndexerID: prior.Source, Name: o.ReleaseName, Size: o.ReleaseSize, InfoHash: o.ContentKey,
+		Private: o.Private || prior.Private, Target: prior.target()}
+	if !p.loaded || len(p.reload) > 0 {
+		if err := p.load(ctx, now); err != nil {
+			return waiting, true
+		}
+	}
+	budget := probes{left: maxDetails, prefix: sha256.New()}
+	budget.candidate(rel, p.accounts)
+	m, outcome, _ := p.torrent(ctx, t, rel, &budget, now)
+	if outcome != "matched" {
+		return waiting, true
+	}
+	m.binding.BoundBy = keep.BoundByPick
+	m.uncached = true
+	m.result = runner.Result{Verdict: runner.Matched, ResumeRelease: d.result.ResumeRelease, Coverage: d.result.Coverage,
+		Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: outcome}}}
+	return m, false
 }

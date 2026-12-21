@@ -39,6 +39,9 @@ var keptErrors = []struct {
 	{[]error{keep.ErrChanged}, http.StatusConflict, "changed", "This title changed while searching. Search again."},
 	{[]error{keep.ErrSearchFailed}, http.StatusServiceUnavailable, "search_failed", "The search could not be completed. Try again shortly."},
 	{[]error{keep.ErrClosing}, http.StatusServiceUnavailable, "keep_unavailable", "Keep is not available on this server."},
+	{[]error{keep.ErrChoiceStale}, http.StatusConflict, "choice_stale", "That list is out of date. Search again and choose a release."},
+	{[]error{keep.ErrNoPick}, http.StatusConflict, "no_pick", "No release was picked for this title."},
+	{[]error{keep.ErrPicked}, http.StatusConflict, "picked", "A release was picked for this title. Let Ether choose again first."},
 }
 
 // handleKept serves /api/kept. The service checks the caller: the owner
@@ -60,6 +63,8 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 	switch _, path, _ := strings.Cut(r.Pattern, " "); {
 	case path == "/api/kept/{key}/candidates":
 		out, err = h.keptCandidates(r, p)
+	case path == "/api/kept/{key}/pick":
+		out, err = h.keptPick(r, p)
 	case r.Method == http.MethodGet || r.Method == http.MethodHead:
 		out, err = h.keptRead(r, p)
 	default:
@@ -127,6 +132,34 @@ func (h *Handler) keptCandidates(r *http.Request, p keep.Principal) (any, error)
 		return s.SearchCandidates(ctx, p, key)
 	}
 	return s.Candidates(ctx, p, key)
+}
+
+// keptPick picks the release a token of the title's candidate list names
+// (POST {"token": "..."}) or clears the title's pick (DELETE, no body).
+func (h *Handler) keptPick(r *http.Request, p keep.Principal) (any, error) {
+	// Owner or Sources manage, here and again in the service.
+	if !p.Owner && !p.Role.Has("sources.manage") {
+		return nil, keep.ErrForbidden
+	}
+	key, err := keptKey(r.PathValue("key"))
+	if err != nil || len(r.URL.Query()) != 0 {
+		return nil, cmp.Or(err, errKeptInput)
+	}
+	s, ctx := h.deps.Kept, r.Context()
+	if r.Method == http.MethodDelete {
+		if !EmptyRequestBody(r) {
+			return nil, errKeptInput
+		}
+		return map[string]any{"cleared": true}, s.ClearPick(ctx, p, key)
+	}
+	var body struct {
+		Token *string `json:"token"`
+	}
+	if decodeJSON(r, &body) != nil || body.Token == nil || *body.Token == "" || len(*body.Token) > 64 {
+		return nil, errKeptInput
+	}
+	batch, err := s.Pick(ctx, p, key, *body.Token)
+	return map[string]any{"batch": batch}, err
 }
 
 // keptRead lists after the cursor "keepId:titleKey" (next), or reads one
@@ -290,6 +323,19 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 	if details {
 		keptTime(out, "interactiveSearchAt", row.ReviewedAt)
 	}
+	if pk := row.Pick; pk != nil {
+		pick := map[string]any{"status": pk.Status, "name": pk.Name}
+		if pk.NameHidden {
+			pick["nameHidden"] = true
+		}
+		if pk.Outcome != "" {
+			pick["outcome"] = pk.Outcome
+		}
+		if pk.Size > 0 {
+			pick["size"] = pk.Size
+		}
+		out["pick"] = pick
+	}
 	if details && j != nil {
 		job := map[string]any{"status": j.Status, "outcome": j.Outcome, "tried": j.Tried, "adds": j.Adds}
 		for name, v := range map[string]string{"reason": j.Reason, "coverage": j.Coverage, "selectionStop": j.SelectionStop} {
@@ -326,7 +372,12 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 			latest[route.ProviderID] = route
 		}
 	}
-	out["release"], out["places"] = map[string]any{"name": keep.SafeName(row.Hold.Name), "size": row.Hold.Size}, places
+	name, hidden := keep.ShownName(row.Hold.Name)
+	release := map[string]any{"name": name, "size": row.Hold.Size}
+	if hidden {
+		release["nameHidden"] = true
+	}
+	out["release"], out["places"] = release, places
 	keptTime(out, "confirmedAt", confirmed)
 	if !details {
 		return out

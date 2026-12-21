@@ -89,6 +89,7 @@ type Candidate struct {
 	Token       string          `json:"token,omitempty"`
 	Rank        int             `json:"rank"`
 	Name        string          `json:"name"`
+	NameHidden  bool            `json:"nameHidden,omitempty"` // Name is HiddenName (ShownName)
 	Source      string          `json:"source,omitempty"`
 	Origin      string          `json:"origin,omitempty"`
 	Size        int64           `json:"size,omitempty"`
@@ -124,6 +125,9 @@ type Choice struct {
 	Release string `json:"release"`
 	Content string `json:"content"`
 	Target  string `json:"target,omitempty"`
+	// Private is the search's private flag for the release; a pick keeps
+	// it (keep.Pick.Private).
+	Private bool `json:"private,omitempty"`
 }
 
 // storedCandidate adds what Current is computed from.
@@ -221,7 +225,7 @@ func (s Service) SearchCandidates(ctx context.Context, p Principal, key core.Rat
 		return Candidates{}, err
 	}
 	if err := s.Store.reviews.join(ctx, strconv.FormatInt(k.ID, 10)+":"+key.String(), func() error {
-		work, done, ok := s.enter()
+		work, done, ok := s.enter(context.Background())
 		if !ok {
 			return ErrClosing
 		}
@@ -233,13 +237,14 @@ func (s Service) SearchCandidates(ctx context.Context, p Principal, key core.Rat
 	return s.Candidates(ctx, p, key)
 }
 
-// enter admits a review to the server's lifetime work (Service.Work), so
-// shutdown cancels it and waits for it. Without Work it runs detached.
-func (s Service) enter() (context.Context, func(), bool) {
+// enter admits work under parent to the server's lifetime work
+// (Service.Work), so shutdown cancels it and waits for it. Without Work it
+// runs on parent.
+func (s Service) enter(parent context.Context) (context.Context, func(), bool) {
 	if s.Work == nil {
-		return context.Background(), func() {}, true
+		return parent, func() {}, true
 	}
-	return s.Work(context.Background())
+	return s.Work(parent)
 }
 
 // guarded runs fn; a panic becomes a failed search. The review runs outside
@@ -454,7 +459,7 @@ func candidateList(found core.KeepReview, held map[string]bool, complete bool) (
 		var choice *candidateChoice
 		// The matcher refuses a pick without a source for good.
 		if r.IndexerID != "" {
-			choice = &candidateChoice{Token: rand.Text(), Row: len(rows.Eligible), Choice: Choice{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.InfoHash}}
+			choice = &candidateChoice{Token: rand.Text(), Row: len(rows.Eligible), Choice: Choice{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.InfoHash, Private: r.Private}}
 			if r.Target != nil {
 				b, _ := json.Marshal(r.Target)
 				choice.Choice.Target = string(b)
@@ -525,7 +530,7 @@ func safeCandidate(c Candidate) Candidate {
 			*s = SafeName(*s)
 		}
 	}
-	if c.Name == HiddenName {
+	if c.Name, c.NameHidden = ShownName(c.Name); c.NameHidden {
 		// Free-form text parsed from a hidden name could carry the part
 		// that hid it (a URL's tail read as the group): only the parser's
 		// fixed vocabulary and numbers stay.
@@ -602,14 +607,7 @@ func (s *Store) candidates(ctx context.Context, key core.RatingKey) (Candidates,
 	out.SearchedAt, out.Profile = fromMS(checked.Int64), profile.String
 	out.PickableUntil = out.SearchedAt.Add(candidateWindow)
 	out.Partial, out.Coverage, out.HeldIncomplete, out.NonTorrents, out.Omitted = rows.Partial, rows.Coverage, rows.HeldIncomplete, rows.NonTorrents, rows.Omitted
-	switch age := now.Sub(out.SearchedAt); {
-	case keepRevision.Int64 != k.Revision || profile.String != k.Profile || bindingRevision.Int64 != revision.Int64:
-		out.State = CandidatesStale
-	case age < 0 || age >= candidateWindow:
-		out.State = CandidatesExpired
-	default:
-		out.State = CandidatesReady
-	}
+	out.State = candidateState(k, revision.Int64, candidateStamp{keepRevision, bindingRevision, profile, checked}, now)
 	tokens := map[int]string{}
 	if out.State == CandidatesReady {
 		for _, c := range choices {
@@ -632,6 +630,30 @@ func (s *Store) candidates(ctx context.Context, key core.RatingKey) (Candidates,
 	}
 	out.Eligible, out.RuledOut = view(rows.Eligible, true), view(rows.RuledOut, false)
 	return out, nil
+}
+
+// candidateStamp is what a stored list was searched under.
+type candidateStamp struct {
+	keepRevision, bindingRevision sql.NullInt64
+	profile                       sql.NullString
+	checked                       sql.NullInt64
+}
+
+// candidateState is the one rule for a stored list's state against the
+// keep and the binding revision now: stale once the keep revision, profile
+// or binding revision changed, expired from candidateWindow after the
+// search by the database clock (or with the clock behind it), else ready.
+func candidateState(k Keep, binding int64, c candidateStamp, now time.Time) string {
+	if !c.checked.Valid {
+		return CandidatesNone
+	}
+	switch age := now.Sub(fromMS(c.checked.Int64)); {
+	case c.keepRevision.Int64 != k.Revision || c.profile.String != k.Profile || c.bindingRevision.Int64 != binding:
+		return CandidatesStale
+	case age < 0 || age >= candidateWindow:
+		return CandidatesExpired
+	}
+	return CandidatesReady
 }
 
 // reviewedAt reads when each binding where (on keep_bindings b, with args)

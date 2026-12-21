@@ -44,7 +44,7 @@ func TestPickedDetailContinuation(t *testing.T) {
 	s, j := fixture(t)
 	j = leaseJob(t, s, j)
 	ctx := t.Context()
-	j.ResumeRelease = Resume{Version: 1, Source: pack.IndexerID, Release: pack.ID}.encode()
+	j.ResumeRelease = pickOf(pack).encode()
 	j.Reason = keep.ReasonPicked
 	var items []debrid.KeepItem
 	for n := range maxDetails + 1 {

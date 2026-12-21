@@ -223,7 +223,7 @@ func TestExecuteChoice(t *testing.T) {
 				}
 				if name == "pick" {
 					j.Reason = keep.ReasonPicked
-					j.ResumeRelease = Resume{Version: 1, Source: "idx", Release: rows[0].ID}.encode()
+					j.ResumeRelease = pickOf(rows[0]).encode()
 				}
 				if name != "third" {
 					want, verdict = 0, runner.Exhausted

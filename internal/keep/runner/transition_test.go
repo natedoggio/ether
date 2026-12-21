@@ -225,8 +225,9 @@ func TestResumeAfterRematch(t *testing.T) {
 }
 
 func TestResumePickedProgress(t *testing.T) {
-	j := keep.Job{Reason: keep.ReasonPicked, ResumeRelease: `{"v":1,"source":"a","release":"pick"}`}
-	for _, resume := range []string{`{"v":1,"source":"a","release":"pick","next":16,"prefix":"x"}`, `{"v":1,"source":"b","release":"pick"}`, `{"v":1,"source":"a","release":"other"}`} {
+	j := keep.Job{Reason: keep.ReasonPicked, ResumeRelease: `{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab"}`}
+	for _, resume := range []string{`{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab","next":16,"prefix":"x"}`, `{"v":1,"source":"b","release":"pick","content":"abababababababababababababababababababab"}`, `{"v":1,"source":"a","release":"other","content":"abababababababababababababababababababab"}`,
+		`{"v":1,"source":"a","release":"pick","content":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}`, `{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab","target":"{\"season\":2}"}`} {
 		got := resolve(j, event{result: Result{Verdict: Retry, ResumeRelease: resume}})
 		want := j.ResumeRelease
 		if strings.Contains(resume, "next") {
@@ -234,6 +235,48 @@ func TestResumePickedProgress(t *testing.T) {
 		}
 		if got.ResumeRelease != want || got.Reason != keep.ReasonPicked {
 			t.Errorf("got %s, want %s", got.ResumeRelease, want)
+		}
+	}
+}
+
+// A pick that is refused, spent or gone fails and keeps its reason; it
+// never parks to try again. Any other wait keeps the pick; an automatic
+// job is unchanged.
+func TestPickedFailure(t *testing.T) {
+	pick := `{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab"}`
+	for _, tc := range []struct {
+		verdict Verdict
+		picked  bool
+		want    string
+		spent   string // the picked release's last attempt note before the event
+	}{
+		{Retry, true, "failed exhausted picked", "not-arrived"}, // a definite miss settled by reconciliation
+		{Retry, true, "failed exhausted picked", "refused"},     // a charged refusal
+		{Downloading, true, "failed exhausted picked", "failed"},
+		{Matched, true, "done", "refused"},
+		{Retry, true, "waiting waiting picked", "account-full"},
+		{Retry, false, "waiting waiting", "refused"},
+		{Refused, true, "failed exhausted picked", ""},
+		{Exhausted, true, "failed exhausted picked", ""},
+		{NoRelease, true, "failed exhausted picked", ""},
+		{AddsOff, true, "waiting adds-off picked", ""},
+		{Downloading, true, "waiting downloading picked", ""},
+		{NoRelease, false, "waiting no-release", ""},
+		{Refused, false, "waiting waiting", ""},
+	} {
+		j := keep.Job{Status: keep.JobRunning, ResumeRelease: pick}
+		if tc.spent != "" {
+			j.Attempts = []keep.Attempt{{ReleaseID: "pick", Outcome: tc.spent}}
+		}
+		if tc.picked {
+			j.Reason = keep.ReasonPicked
+		}
+		got := resolve(j, event{now: time.Unix(1000, 0), result: Result{Verdict: tc.verdict, ResumeRelease: pick}})
+		if s := strings.TrimSpace(fmt.Sprint(got.Status, " ", got.Outcome, " ", got.Reason)); s != tc.want {
+			t.Errorf("%v picked %v: %s, want %s", tc.verdict, tc.picked, s, tc.want)
+		}
+		if got.Status == keep.JobFailed && (!got.WaitUntil.IsZero() || !got.RetryAt.IsZero() || got.Park != "") {
+			t.Errorf("%v: a failed pick waits: %+v", tc.verdict, got)
 		}
 	}
 }

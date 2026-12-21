@@ -163,7 +163,8 @@ func TestShareWaitsCount(t *testing.T) {
 				r := Resume{Version: 1, ShareWaits: tc.waited}
 				if tc.picked {
 					got.Reason, got.Status = keep.ReasonPicked, keep.JobParked
-					r.Source, r.Release = pack.IndexerID, pack.ID
+					r = pickOf(pack)
+					r.ShareWaits = tc.waited
 				}
 				got.ResumeRelease = r.encode()
 				j = must(s.Store.UpdateJob(t.Context(), got))

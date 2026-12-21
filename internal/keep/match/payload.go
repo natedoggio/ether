@@ -93,7 +93,11 @@ func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.Ke
 	}
 	private := r.Private || err == nil && entry.Private || core.PrivateHashSeen(r.InfoHash)
 	old, err := p.Vault.Get(ctx, key)
-	if err == nil && b.CoveredBy(old, key) && (!private || entry.Private) {
+	// A pick of the copy the title is bound to (pass.bound) keeps the
+	// record as it is when it covers the file: a privacy-only rewrite
+	// would change the record under the published binding before the pick
+	// publishes. The pick itself stays private.
+	if err == nil && b.CoveredBy(old, key) && (!private || entry.Private || p.bound != "" && string(key) == p.bound) {
 		return key, private, nil
 	}
 	if err != nil && !errors.Is(err, vault.ErrNotFound) && !errors.Is(err, vault.ErrPayloadMissing) {

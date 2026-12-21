@@ -573,7 +573,7 @@ func bindAll(_ context.Context, j keep.Job) Result {
 	}}
 }
 
-const pick = `{"v":1,"source":"index","release":"wanted"}`
+const pick = `{"v":1,"source":"index","release":"wanted","content":"abababababababababababababababababababab"}`
 
 // Idle: with nothing due the loop arms no timer, runs no statement and
 // calls no step once it has settled, whatever the stored work.

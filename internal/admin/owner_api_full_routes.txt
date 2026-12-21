@@ -331,6 +331,8 @@ POST /api/kept/{key}/retry
 POST /api/kept/{key}/search
 GET /api/kept/{key}/candidates
 POST /api/kept/{key}/candidates
+POST /api/kept/{key}/pick
+DELETE /api/kept/{key}/pick
 GET /api/releases/pins
 POST /api/releases/pins
 POST /api/releases/pins/batch

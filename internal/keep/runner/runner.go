@@ -585,6 +585,10 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 	go func() { done <- step.Run(child, input) }()
 	var err error
 	var stalePoll bool
+	// seenPrivate holds, for the whole claim, that the step saw the picked
+	// release private: every result this claim writes carries it, a retry
+	// written in place of a rolled-back one included (resolve stores it).
+	var seenPrivate bool
 	for err == nil {
 		select {
 		case <-ctx.Done():
@@ -605,6 +609,7 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 			if r.Release != nil {
 				defer r.Release()
 			}
+			seenPrivate = seenPrivate || r.PickPrivate
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -619,7 +624,7 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 				// Publication or settlement rolled back (a settlement's row is
 				// left for a later one). Retry only under the original lease and
 				// epoch so a successor can never be parked by the old worker.
-				_, err = w.advance(ctx, j, finish, Result{Verdict: Retry})
+				_, err = w.advance(ctx, j, finish, Result{Verdict: Retry, PickPrivate: seenPrivate})
 			}
 			return err
 		}
