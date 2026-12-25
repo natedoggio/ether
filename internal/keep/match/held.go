@@ -163,7 +163,7 @@ func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, now 
 	var files []debrid.KeepFile
 	_, unread := p.heldItems(ctx, r, func(it heldItem) func() bool {
 		var found decision
-		if !found.addItem(t, r, it.on, it.id, it.files, now, p.marked) || !namesEpisode(found.binding.FilePath, r.Name, t.Season, t.Episode) {
+		if !found.addItem(t, r, it.on, it.id, it.files, now, p.marked, false) || !namesEpisode(found.binding.FilePath, r.Name, t.Season, t.Episode) {
 			return nil
 		}
 		return func() bool {

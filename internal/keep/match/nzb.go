@@ -236,7 +236,7 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	case rec.NZB == nil || vault.ContentKey(rec.NZB) != key:
 		return ended(keep.NZBNotMedia) // a source's own document, not a posting
 	}
-	member, ok := chooseNZB(t, r, rec.Layout)
+	member, ok := chooseNZB(t, r, rec.Layout, p.picked)
 	if !ok {
 		// Never opened, or opened for another episode.
 		l, outcome, err := u.Layout(ctx, full, r, "", u.Playing)
@@ -248,7 +248,7 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		case err != nil:
 			return wait(err)
 		}
-		if member, ok = chooseNZB(t, r, l); !ok {
+		if member, ok = chooseNZB(t, r, l, p.picked); !ok {
 			return ended(keep.NZBWrongFile)
 		}
 		if err := p.Vault.SetLayout(ctx, key, *l); err != nil {
@@ -257,7 +257,7 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		if rec, crc, err = vault.ReadRecordFrame(ctx, p.Vault, key); err != nil {
 			return fail(err)
 		}
-		if member, ok = chooseNZB(t, r, rec.Layout); !ok {
+		if member, ok = chooseNZB(t, r, rec.Layout, p.picked); !ok {
 			return fail(keep.ErrStale) // it was written anew just now
 		}
 	}
@@ -327,7 +327,7 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 }
 
 // chooseNZB is the file of the title among those l names.
-func chooseNZB(t *core.Title, r core.Release, l *vault.Layout) (vault.Member, bool) {
+func chooseNZB(t *core.Title, r core.Release, l *vault.Layout, picked bool) (vault.Member, bool) {
 	if l == nil {
 		return vault.Member{}, false
 	}
@@ -335,7 +335,7 @@ func chooseNZB(t *core.Title, r core.Release, l *vault.Layout) (vault.Member, bo
 	for i, m := range l.Members {
 		files[i] = debrid.File{Path: m.Name, Size: m.Size}
 	}
-	f, err := debrid.KeepChooseNZB(files, r, t)
+	f, err := debrid.KeepChooseNZB(files, r, t, picked)
 	if err != nil {
 		return vault.Member{}, false
 	}

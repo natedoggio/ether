@@ -85,6 +85,8 @@ type KeepAdd struct {
 	// Title is the title the add is for: the file choice of its binding
 	// (KeepChoose) needs it. Nil chooses by the release's target alone.
 	Title *core.Title
+	// Picked says that a person picked the release for the title (KeepChoosePicked).
+	Picked bool
 	// Download allows an uncached add (the server's uncached setting,
 	// decided by the caller).
 	Download bool
@@ -557,7 +559,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if pace.spaced {
 		ctx = context.WithValue(ctx, keepOwnPaceKey{}, true)
 	}
-	choose := func(files []File) (File, error) { return KeepChoose(files, rel, req.Title) }
+	choose := func(files []File) (File, error) { return keepChooser(req.Picked)(files, rel, req.Title) }
 	if req.run != nil {
 		choose = t.chooseRestored(choose)
 		t.lastLook = func(ctx context.Context, claim string) error { return req.run.lastLook(ctx, hash, claim) }

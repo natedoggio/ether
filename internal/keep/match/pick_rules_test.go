@@ -612,7 +612,7 @@ func TestFileIdentityNotPosition(t *testing.T) {
 			for _, n := range names {
 				files = append(files, file(n))
 			}
-			got, _, ok := choose(&tc.title, tc.rel, files)
+			got, _, ok := choose(&tc.title, tc.rel, files, false)
 			if !ok || !tc.limit && got.Path != tc.want {
 				t.Errorf("%s, %s: %q %v, want %q", tc.name, order, got.Path, ok, tc.want)
 			}

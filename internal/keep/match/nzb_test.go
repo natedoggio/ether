@@ -769,7 +769,7 @@ func TestNZBFile(t *testing.T) {
 		for name := range strings.FieldsSeq(tc.files) {
 			l.Members = append(l.Members, vault.Member{Name: name, Size: 1 << 30})
 		}
-		if m, ok := chooseNZB(&tc.title, tc.r, &l); m.Name != tc.want || ok != (tc.want != "") {
+		if m, ok := chooseNZB(&tc.title, tc.r, &l, false); m.Name != tc.want || ok != (tc.want != "") {
 			t.Errorf("%s: %q", tc.name, m.Name)
 		}
 	}

@@ -606,7 +606,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	}
 	season := j.Kind == keep.JobSeason || p.repairs
 	barred := season && p.barred(j.TitleKey, j.ResumeRelease) || p.barsUpgrade(j.TitleKey, rel)
-	if why == "" && !barred && d.addItem(t, rel, a, o.ItemID, files, now, p.marked) {
+	if why == "" && !barred && d.addItem(t, rel, a, o.ItemID, files, now, p.marked, p.picked) {
 		d.binding.Story = chosenBy(d.binding.Story, rel.Target)
 		err := p.describe(ctx, &d, rel, files, now)
 		if dead = errors.Is(err, vault.ErrDead); err != nil && !dead {
@@ -622,7 +622,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched", Content: o.ContentKey}}}
 		return d, true
 	}
-	if !dead && why == "" && !barred && !unusable(t, rel, files, p.marked) {
+	if !dead && why == "" && !barred && !unusable(t, rel, files, p.marked, p.picked) {
 		return decision{}, false
 	}
 	d.result = p.failOwn(ctx, j, o)
@@ -775,6 +775,7 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 		})
 		return err
 	}
+	q.Picked = p.picked
 	q.AuthorizeSelect = func(ctx context.Context, sel debrid.KeepSelection) error {
 		return p.bindSelection(ctx, j, row.ID, sel)
 	}
@@ -896,7 +897,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 	var sent bool
 	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{Sent: &sent,
 		Restore: d.Purpose == debrid.KeepPurposeRestore,
-		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel, Title: t,
+		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel, Title: t, Picked: p.picked,
 		AllowDownload: p.Download, Content: content,
 		AuthorizeSelect: func(ctx context.Context, sel debrid.KeepSelection) error {
 			err := p.bindSelection(ctx, j, d.ID, sel)
@@ -980,7 +981,7 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 		if err == nil {
 			why, err = p.unfit(t, rel, files)
 		}
-		if err != nil || why != "" || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked) {
+		if err != nil || why != "" || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked, p.picked) {
 			if err == nil && p.up != nil && why != "" {
 				in.Unusable = keep.AttemptUnfit // proven: the add is over
 			}

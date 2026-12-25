@@ -69,6 +69,7 @@ func TestKeepAddChoosesAsBinding(t *testing.T) {
 		{"unqualified episode in a multi-season pack", episode, show, []File{{Path: "Show/E01.mkv", Size: size}, {Path: "Show/E02.mkv", Size: size}}, ""},
 		{"second copy of the episode", episode, show, []File{{Path: "A/Show.S01E02.mkv", Size: size}, {Path: "B/Show.S01E02.mkv", Size: size}}, ""},
 		{"one episode", episode, show, []File{{Path: "Show/Show.S01E01.mkv", Size: size}, {Path: "Show/Show.S01E02.mkv", Size: size}}, "Show/Show.S01E02.mkv"},
+		{"the episode in another show's folder", episode, show, []File{{Path: "Show/S01E01.mkv", Size: size}, {Path: "Harbour Lights/S01E02.mkv", Size: size}}, ""},
 		{"disc image", film, disc, []File{{Path: "The.Signal.iso", Size: size}, {Path: "info.txt", Size: 100}}, "The.Signal.iso"},
 		{"two disc images", film, disc, []File{{Path: "Disc1.iso", Size: size}, {Path: "Disc2.iso", Size: size}}, ""},
 		{"disc folder", film, disc, []File{{Path: "BDMV/STREAM/00001.m2ts", Size: size}}, ""},
