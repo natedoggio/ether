@@ -44,7 +44,7 @@ func oldLanterns() []core.Release {
 func TestSeasonForKeepLeavesOutTheOldShow(t *testing.T) {
 	s, idx := seasonService(t, oldLanterns()...)
 	episodes := []core.KeepSeasonEpisode{{Title: newLanterns(1), Profile: "1080p"}, {Title: newLanterns(2), Profile: "1080p"}}
-	got, err := s.ReviewSeasonForKeep(t.Context(), episodes)
+	got, err := reviewSeason(t.Context(), s, episodes)
 	if err != nil || len(idx.asked) != 1 {
 		t.Fatal(err, len(idx.asked))
 	}

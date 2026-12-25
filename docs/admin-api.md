@@ -968,15 +968,16 @@ episode and makes a list like a candidate review's, packs and single
 episodes, for every kept episode of that season, each by its own keep's
 profile. These routes search only when someone asks for it. The season of a
 kept show Ether also searches by itself; its lists replace the earlier ones,
-and are for each kept episode of the season that has no copy and no strict pin,
-100 at most. The two routes take the key
+and are for each kept episode of the season that has no copy and no strict pin.
+The two routes take the key
 of a kept episode, have the same access and the same rules for body and query
 as a candidate review, and leave the title's own review as it is.
 
 `POST` returns the pressed episode's list. The other kept episodes of the
-season have theirs from the same search under `GET`. It looks at the 100
-nearest to the pressed one and ranks those that are out; any other kept episode
-answers with `unranked`. A season is searched at most once in ten minutes, from
+season have theirs from the same search under `GET`. It ranks all that are out,
+those nearest to the pressed one first; any other kept episode answers with
+`unranked`. All lists of a season name 400 releases at most, so in a long one
+those with room for fewer say so in `omitted`. A season is searched at most once in ten minutes, from
 whichever of its episodes, on every server of a cluster, and whatever came of
 the search: a `POST` within that time asks nobody and returns what is stored.
 Only an episode that was kept or got another number, or whose profile or bound
@@ -989,7 +990,8 @@ query it supports: up to three by ID, four for each title the show is searched
 by, and up to four more to find out which of its categories to use. Answers are
 kept like those of Keep's other searches, up to six hours, so a later search
 can bring the same list without a request. The whole press takes at most 55
-seconds. A complete search that finds nothing is a result too: its empty lists
+seconds, and a search that Keep makes by itself five minutes: what a long season
+has not ranked by then is `unranked`. A complete search that finds nothing is a result too: its empty lists
 replace the earlier ones. A search that fails, or that is incomplete and has a
 result for no episode, stores nothing: the earlier lists and their tokens stay,
 and the press answers 503 `search_failed`.
@@ -1006,8 +1008,8 @@ The response is a candidate review's, with these fields besides:
 - `withheld`: true when the search answered but too little is known of this
   episode to rank what it found.
 - `unranked`: true when the search answered but made no list for this episode:
-  it was beyond the 100 ranked, not out, not readable in the catalogue in
-  time, still kept for another episode than its number has now, or it changed
+  there was no time left to rank it, it was not out, not readable in the
+  catalogue in time, still kept for another episode than its number has now, or it changed
   while the search ran.
 - `pack`, on a row that can hold several episodes: `seasons`, the seasons its
   name gives; `contents`; `keptEpisodes`, the numbers of the kept episodes of

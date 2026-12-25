@@ -82,7 +82,7 @@ func (h *household) term() {
 		e := h.episode[key]
 		return &core.Title{Key: key, Type: core.TypeEpisode, IDs: e.IDs, ShowTitle: "Harbour", Season: e.Season, Episode: e.Episode, Released: e.AirDate}, nil
 	}
-	svc.ReviewSeason = func(ctx context.Context, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+	svc.ReviewSeason = handedOn(func(ctx context.Context, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
 		var profiles []string
 		for _, o := range of {
 			if !slices.Contains(profiles, o.Profile) {
@@ -135,7 +135,7 @@ func (h *household) term() {
 			out = append(out, review)
 		}
 		return out, nil
-	}
+	})
 	h.s.SetSeasonSources(func(profile string) (bool, bool) { return !h.without[profile], true })
 	h.seasons = &Seasons{Store: h.s, Search: svc.SearchSeasonAuto, Bind: h.bind, AddsOn: func() bool { return h.adds }, Takers: func() []string { return []string{"cred"} }, Feeds: h.feeds,
 		Known:      func(context.Context) (bool, error) { return h.known, nil },
@@ -1759,11 +1759,11 @@ func TestNewSourceForAFurtherVersion(t *testing.T) {
 	}
 }
 
-// The limit of a search counts episodes, in however many versions they are missing.
-func TestSeasonLimitCountsEpisodes(t *testing.T) {
+// A long season is searched once, in however many versions its episodes are missing.
+func TestLongSeasonInSeveralVersions(t *testing.T) {
 	h := newHousehold(t)
 	h.offers = func(core.ListedEpisode) string { return "" }
-	h.versions(h.keep(1, maxSeasonEpisodes), threeOf...)
+	h.versions(h.keep(1, seasonPart+20), threeOf...)
 	h.work()
 	var least int
 	check(t, h.db.QueryRowContext(t.Context(), `SELECT MIN(searches) FROM keep_season_candidates`).Scan(&least))

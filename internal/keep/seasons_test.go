@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -82,7 +84,7 @@ func (f *seasonFixture) service(s *Store) {
 		return numbers, nil
 	}
 	f.svc.HeldOn = func(context.Context) (map[string][]Place, bool) { return f.held, true }
-	f.svc.ReviewSeason = func(_ context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+	f.svc.ReviewSeason = handedOn(func(_ context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
 		f.searched.Add(1)
 		var numbers []int
 		for _, e := range episodes {
@@ -93,6 +95,32 @@ func (f *seasonFixture) service(s *Store) {
 			f.before()
 		}
 		return f.review(episodes)
+	})
+}
+
+type seasonReviews = func(context.Context, []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error)
+
+// handedOn is a ReviewSeason that hands on what review gives.
+func handedOn(review seasonReviews) func(context.Context, []core.KeepSeasonEpisode, func(core.KeepSeasonReview) error) error {
+	return func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
+		found, err := review(ctx, of)
+		for _, r := range found {
+			if err == nil {
+				err = use(r)
+			}
+		}
+		return err
+	}
+}
+
+// handed is what a ReviewSeason hands on.
+func handed(review func(context.Context, []core.KeepSeasonEpisode, func(core.KeepSeasonReview) error) error) seasonReviews {
+	return func(ctx context.Context, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+		err := review(ctx, of, func(r core.KeepSeasonReview) error {
+			out = append(out, r)
+			return nil
+		})
+		return out, err
 	}
 }
 
@@ -622,25 +650,37 @@ func TestSeasonReservedByTheNumbersReadBefore(t *testing.T) {
 	}
 }
 
-// Of a season with more kept episodes than one search ranks, those nearest to
-// the one asked for have a list. The others were part of it all the same.
+// long has the season have episodes 1 to last, all kept.
+func (f *seasonFixture) long(last int) (all []int) {
+	f.Helper()
+	for n := 1; n <= last; n++ {
+		if f.titles[seasonEp(n)] == nil {
+			f.titles[seasonEp(n)] = &core.Title{Key: seasonEp(n), Type: core.TypeEpisode, Season: 1, Episode: n, Released: testEpoch.AddDate(-1, 0, 0)}
+		}
+		if f.kept[n].ID == 0 {
+			f.keep(n)
+		}
+		all = append(all, n)
+	}
+	return all
+}
+
+// One press is for all episodes of a season, also of a long one: one question, and a
+// list for each. Those nearest to the one asked for come first.
 func TestSeasonNearestEpisodes(t *testing.T) {
 	f := newSeasonFixture(t)
-	const last = maxSeasonEpisodes + 20
-	for n := 4; n <= last; n++ {
-		f.titles[seasonEp(n)] = &core.Title{Key: seasonEp(n), Type: core.TypeEpisode, Season: 1, Episode: n}
-		f.keep(n)
-	}
+	const last = seasonPart + 20
+	f.long(last)
 	f.review = func(e []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
 		for _, x := range e {
 			out = append(out, core.KeepSeasonReview{KeepReview: core.KeepReview{Eligible: []core.Release{packRow(1, x.Title.Episode, "Harbour.S01.1080p.WEB.H264-GRP")}}})
 		}
 		return out, nil
 	}
-	// Only those that are ranked are read, and only once the start is on record.
-	read, catalogue := 0, f.svc.CatalogTitle
+	// The titles are read only once the start is on record.
+	catalogue := f.svc.CatalogTitle
 	f.svc.CatalogTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
-		if read++; key != seasonEp(last) {
+		if key != seasonEp(last) {
 			var state string
 			if err := f.db.QueryRowContext(ctx, `SELECT state FROM keep_season_searches`).Scan(&state); err != nil || state != SeasonSearching {
 				t.Errorf("episode %d read before the start: %q, %v", key.Episode(), state, err)
@@ -653,18 +693,204 @@ func TestSeasonNearestEpisodes(t *testing.T) {
 	}
 	f.press(last)
 	f.svc.CatalogTitle = catalogue
-	if read > maxSeasonEpisodes {
-		t.Errorf("%d titles read", read)
+	if got := f.asked[0]; len(got) != last || slices.Min(got[:seasonPart]) != last-seasonPart+1 {
+		t.Errorf("ranked %d, first %v", len(got), got[:min(len(got), seasonPart)])
 	}
-	slices.Sort(f.asked[0])
-	if got := f.asked[0]; len(got) != maxSeasonEpisodes || got[0] != 21 {
-		t.Errorf("ranked %d, from %d", len(got), got[0])
+	for _, n := range []int{1, 20, 21, last} {
+		if got := f.press(n); f.searched.Load() != 1 || got.Unranked || len(got.Eligible) != 1 {
+			t.Errorf("%d searches, episode %d %+v", f.searched.Load(), n, got)
+		}
 	}
-	if got := f.press(20); f.searched.Load() != 1 || !got.Unranked || got.State != CandidatesNone || got.NextSearchAt.IsZero() {
-		t.Errorf("%d searches, episode 20 %+v", f.searched.Load(), got)
+}
+
+// A season of a thousand episodes is one answer within the bounds of a short one: what
+// is stored of it, and what is held while it is ranked. Every part of it gets its share of
+// the releases, and a pack that is there already is in the lists of all it is for.
+func TestSeasonOfAThousand(t *testing.T) {
+	f := newSeasonFixture(t)
+	const last = 1000
+	f.long(last)
+	f.svc.ReviewSeason = func(_ context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
+		f.searched.Add(1)
+		for _, e := range of {
+			n := e.Title.Episode
+			var r core.KeepSeasonReview
+			for i := range 3 {
+				r.Eligible = append(r.Eligible, singleRow(10*n+i, n))
+			}
+			r.Eligible = append(r.Eligible, packRow(1, n, "Harbour.S01.1080p.WEB.H264-GRP"))
+			for i := range 50 {
+				r.RuledOut = append(r.RuledOut, core.KeepRuledOut{Release: singleRow(20_000+i, n), Reason: core.KeepCamScreener})
+			}
+			if err := use(r); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	if got := f.press(21); f.searched.Load() != 1 || got.Unranked || len(got.Eligible) != 1 {
-		t.Errorf("%d searches, episode 21 %+v", f.searched.Load(), got)
+	f.press(1)
+	var releases, lists int
+	check(t, f.db.QueryRowContext(t.Context(), `SELECT LENGTH(releases) FROM keep_season_searches`).Scan(&releases))
+	check(t, f.db.QueryRowContext(t.Context(), `SELECT SUM(LENGTH(ranked)+LENGTH(choices)) FROM keep_season_candidates`).Scan(&lists))
+	if releases > maxSeasonBytes || lists > seasonPart*maxCandidateBytes {
+		t.Errorf("stored %d and %d bytes", releases, lists)
+	}
+	singles := map[int]int{}
+	for n := 1; n <= last; n += 9 {
+		got := f.read(n)
+		if got.Unranked || len(got.Eligible) == 0 || got.Eligible[len(got.Eligible)-1].Pack == nil || got.Eligible[len(got.Eligible)-1].Rank != 4 {
+			t.Fatalf("episode %d: %+v", n, got)
+		}
+		if got.Omitted != 54-len(got.Eligible)-len(got.RuledOut) {
+			t.Errorf("episode %d: %d and %d rows, %d omitted", n, len(got.Eligible), len(got.RuledOut), got.Omitted)
+		}
+		singles[(n-1)/seasonPart] += len(got.Eligible) - 1
+	}
+	for part := range last / seasonPart {
+		if singles[part] == 0 {
+			t.Errorf("part %d has no release of its own", part)
+		}
+	}
+	if f.searched.Load() != 1 {
+		t.Errorf("%d searches", f.searched.Load())
+	}
+}
+
+// What a pack has is known over all parts of a season, or not at all: one that seems to
+// lack an episode would not be got for it.
+func TestSeasonPackOverParts(t *testing.T) {
+	const whole = "Harbour.S01.1080p.WEB.H264-GRP"
+	const last = seasonPart + 20
+	named := []int{2, seasonPart + 5}
+	for _, tc := range []struct {
+		name     string
+		lists    []int                   // by the name
+		offered  func(n int) bool        // nil: for all
+		known    func(titles []int) bool // the file list is read; nil: there is none
+		full     bool                    // the first part has no room for it
+		contents string
+		has      func(n int) bool
+	}{
+		{name: "files", known: func([]int) bool { return true }, contents: PackKnown, has: func(n int) bool { return n%2 == 0 }},
+		{name: "files, offered later", offered: func(n int) bool { return n > seasonPart }, known: func([]int) bool { return true }, contents: PackKnown, has: func(n int) bool { return n > seasonPart && n%2 == 0 }},
+		{name: "files that say nothing for some", known: func(of []int) bool { return of[0] == 1 }, contents: PackUnknown},
+		{name: "no files", contents: PackUnknown},
+		{name: "no room at first", offered: func(n int) bool { return n == 1 || n > seasonPart }, known: func([]int) bool { return true }, full: true, contents: PackUnknown},
+		{name: "by its name", lists: named, known: func([]int) bool { return true }, contents: PackNamed, has: func(n int) bool { return slices.Contains(named, n) }},
+		{name: "by its name, one part", lists: []int{seasonPart + 4, seasonPart + 5}, known: func([]int) bool { return true }, contents: PackNamed, has: func(n int) bool { return n == seasonPart+4 || n == seasonPart+5 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSeasonFixture(t)
+			f.long(last)
+			f.svc.PackEpisodes = func(_ context.Context, _ []core.Release, titles []*core.Title) (has []bool, _ bool, _ error) {
+				var of []int
+				for _, x := range titles {
+					of, has = append(of, x.Episode), append(has, x.Episode%2 == 0)
+				}
+				return has, tc.known != nil && tc.known(of), nil
+			}
+			f.review = func(e []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+				for _, x := range e {
+					var r core.KeepSeasonReview
+					n := x.Title.Episode
+					for i := range 5 {
+						if tc.full && n <= seasonPart {
+							r.Eligible = append(r.Eligible, singleRow(10*n+i, n))
+						}
+					}
+					if tc.offered == nil || tc.offered(n) {
+						r.Eligible = append(r.Eligible, packRow(1, n, whole, tc.lists...))
+					} else {
+						r.RuledOut = []core.KeepRuledOut{{Release: packRow(1, n, whole, tc.lists...), Reason: core.KeepTitleMismatch}}
+					}
+					out = append(out, r)
+				}
+				return out, nil
+			}
+			f.press(1)
+			got := f.read(last)
+			rows := got.Eligible
+			if len(rows) != 1 || rows[0].Pack == nil {
+				t.Fatalf("%+v", got)
+			}
+			var want []int
+			for n := 1; n <= last && tc.has != nil; n++ {
+				if tc.has(n) {
+					want = append(want, n)
+				}
+			}
+			if p := rows[0].Pack; p.Contents != tc.contents || !slices.Equal(p.KeptEpisodes, want) {
+				t.Errorf("%+v, want %s of %v", p, tc.contents, want)
+			}
+		})
+	}
+}
+
+// notInABubble skips a test whose clock is a bubble's where the database is elsewhere.
+func notInABubble(t *testing.T) {
+	if os.Getenv(store.TestPostgresEnv) != "" {
+		t.Skip("PostgreSQL answers from outside the bubble")
+	}
+}
+
+// Accounts that never answer do not cost the other episodes of a long season their lists.
+func TestSeasonSlowAccounts(t *testing.T) {
+	notInABubble(t)
+	f := newSeasonFixture(t)
+	const last = seasonPart + 20
+	f.long(last)
+	f.svc.HeldOn = func(ctx context.Context) (map[string][]Place, bool) {
+		<-ctx.Done()
+		return nil, false
+	}
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := f.svc.SearchSeason(context.Background(), f.manager, seasonEp(1)); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, n := range []int{1, last} {
+		if got := f.read(n); got.Unranked || len(got.Eligible) == 0 || got.Eligible[0].Held != HeldUnknown || !got.HeldIncomplete {
+			t.Errorf("episode %d: %+v", n, got)
+		}
+	}
+}
+
+// A search whose time ends while it is ranked stores what it has, and the others are
+// not ranked: nothing says that there is nothing for them.
+func TestSeasonOutOfTime(t *testing.T) {
+	notInABubble(t)
+	for name, reached := range map[string]int{"in the first part": 7, "in the second": seasonPart + 7, "at once": 0} {
+		f := newAutoFixture(t)
+		all := f.long(seasonPart + 20)
+		f.svc.ReviewSeason = func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
+			core.NoteSourceAnswer(ctx, core.SourceAnswered, time.Time{})
+			for i, e := range of {
+				if i == reached {
+					<-ctx.Done()
+				}
+				r := core.KeepSeasonReview{KeepReview: core.KeepReview{Ranked: true, Eligible: []core.Release{singleRow(e.Title.Episode, e.Title.Episode)}}}
+				if i >= reached {
+					r = core.KeepSeasonReview{Err: ctx.Err()}
+				}
+				if err := use(r); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		var got SeasonSearch
+		synctest.Test(t, func(t *testing.T) {
+			got = must(searchAuto(context.Background(), f.svc, 1, missingEps(all...)))
+		})
+		if len(got.Ranked) != reached || len(got.NotRanked) != len(all)-reached {
+			t.Errorf("%s: %d ranked, %d not", name, len(got.Ranked), len(got.NotRanked))
+		}
+		for _, n := range []int{1, 7, 8, seasonPart + 7, seasonPart + 8} {
+			w, l := f.wait(n), f.read(n)
+			if had := n <= reached; w.Searches != map[bool]int{true: 1}[had] || w.Tries != map[bool]int{false: 1}[had] || had != (len(l.Eligible) == 1) {
+				t.Errorf("%s: episode %d counted %+v, list %+v", name, n, w, l)
+			}
+		}
 	}
 }
 

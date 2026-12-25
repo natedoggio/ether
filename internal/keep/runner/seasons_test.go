@@ -57,14 +57,14 @@ func (h *harness) sources(releases int) *seasonSource {
 	return src
 }
 
-func (s *seasonSource) review(ctx context.Context, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+func (s *seasonSource) review(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
 	s.searches.Add(1)
 	s.begun <- struct{}{}
 	if s.hold != nil {
 		select {
 		case <-s.hold:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
 	core.NoteSourceAnswer(ctx, core.SourceAnswered, time.Time{})
@@ -73,9 +73,11 @@ func (s *seasonSource) review(ctx context.Context, of []core.KeepSeasonEpisode) 
 		for i := range s.releases {
 			r.Eligible, r.Steps = append(r.Eligible, core.Release{ID: fmt.Sprint("r", i), Name: "Show.S01E01", IndexerID: "ix", Protocol: core.ProtocolTorrent, InfoHash: fmt.Sprintf("%040x", i+1), Size: 9}), append(r.Steps, 1)
 		}
-		out = append(out, core.KeepSeasonReview{KeepReview: r})
+		if err := use(core.KeepSeasonReview{KeepReview: r}); err != nil {
+			return err
+		}
 	}
-	return out, nil
+	return nil
 }
 
 func (s *seasonSource) sleeps() time.Duration {

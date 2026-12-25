@@ -31,9 +31,15 @@ const (
 	// seasonUnaskedStep says by version which of its sources could not be asked. Its column
 	// is there, and counts as there, before a server listens.
 	seasonUnaskedStep = 60
-	// seasonPace is the time between the starts of two of them, of any season. It
-	// is longer than seasonDeadline, so one runs at a time.
+	// seasonPace is the time between the starts of two of them, of any season. One
+	// runs at a time: whoever starts them waits for each.
 	seasonPace = 2 * time.Minute
+	// seasonAutoDeadline and seasonAutoTitles are what seasonDeadline and seasonTitles are
+	// for a person's search. Nobody waits for this one, and a season of a thousand
+	// episodes takes minutes to rank. It holds nothing meanwhile: no lock, no
+	// transaction, and the sources have answered before.
+	seasonAutoDeadline = 5 * time.Minute
+	seasonAutoTitles   = time.Minute
 	// maxSeasonTries searches in a row that rank an episode with no source's
 	// answer count as one that did.
 	maxSeasonTries = 7
@@ -185,10 +191,10 @@ type SeasonSearch struct {
 }
 
 // SearchSeasonAuto searches a season in the background once some of its missing
-// episodes are due (SeasonWait.Next), and ranks what it finds for
-// maxSeasonEpisodes at most: those due, the longest first, then the others
-// without a copy. The caller leads (Store.AsLeader) and asks for one season at a
-// time. It starts only while the season is as the caller saw it (seen, the marks
+// episodes are due (SeasonWait.Next), and ranks what it finds for all of them:
+// those due, the longest first, then the others without a copy. One that it had no
+// time for counts as one that no source answered for. The caller leads
+// (Store.AsLeader) and asks for one season at a time. It starts only while the season is as the caller saw it (seen, the marks
 // of keep_seasons), else it is ErrStale, and its end is written only by the same
 // leader. What a search did not find is no error.
 func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, number int, seen int64, missing []MissingEpisode) (SeasonSearch, error) {
@@ -203,7 +209,7 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 		return SeasonSearch{}, ErrClosing
 	}
 	defer done()
-	ctx, stop := context.WithTimeout(ctx, seasonDeadline)
+	ctx, stop := context.WithTimeout(ctx, seasonAutoDeadline)
 	defer stop()
 	season := seasonKey{show, number}
 	numbers, err := s.numbers(ctx, show)
@@ -277,8 +283,9 @@ type seasonStarts struct {
 // runs reports whether the last search still does. One of a server that
 // stopped has ended with its deadline.
 func (q seasonStarts) runs(now time.Time) bool {
+	most, _ := seasonTime(q.automatic)
 	age := now.Sub(fromMS(q.started))
-	return q.state == SeasonSearching && age >= 0 && age < seasonDeadline
+	return q.state == SeasonSearching && age >= 0 && age < most
 }
 
 // free is until when the season's searches keep one in the background from
@@ -290,7 +297,8 @@ func (q seasonStarts) free(now time.Time) (until time.Time) {
 		}
 	}
 	if q.runs(now) {
-		hold(q.started, seasonDeadline)
+		most, _ := seasonTime(q.automatic)
+		hold(q.started, most)
 	}
 	if !q.automatic {
 		hold(q.started, seasonRest)
@@ -401,23 +409,9 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 	}
 	auto.notBefore = time.Time{}
 	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.ID].Compare(due[b.keep.ID]) })
-	auto.chosen = firstEpisodes(auto.chosen, maxSeasonEpisodes)
 	// No source is asked for one beside them that is not asked for these too.
 	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !e.served || !auto.asks(e.keep.Profile) }))
 	return true, err
-}
-
-// firstEpisodes are those of the first n episodes among of, in all versions there: the
-// limits of a search count episodes, and not their versions.
-func firstEpisodes(of []seasonEpisode, n int) (out []seasonEpisode) {
-	in := map[core.RatingKey]bool{}
-	for _, e := range of {
-		if in[e.keep.TitleKey] || len(in) < n {
-			in[e.keep.TitleKey] = true
-			out = append(out, e)
-		}
-	}
-	return out
 }
 
 // hasCopySQL is whether the title of a binding b has a copy, and is not to get

@@ -50,7 +50,7 @@ func newTurning(t *testing.T, episodes, files int) *turning {
 	}
 	service := keep.Service{Store: w.Store, Season: func(t *core.Title) (int, bool) { return t.Season, true }, CatalogTitle: func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 		return epTitle(key), nil
-	}, ReviewSeason: func(ctx context.Context, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+	}, ReviewSeason: func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
 		w.searches++
 		core.NoteSourceAnswer(ctx, core.SourceAnswered, time.Time{})
 		for _, e := range of {
@@ -58,9 +58,11 @@ func newTurning(t *testing.T, episodes, files int) *turning {
 			for i := range rows {
 				rows[i].ID = fmt.Sprint(rows[i].ID, "/", e.Title.Episode)
 			}
-			out = append(out, core.KeepSeasonReview{KeepReview: core.KeepReview{Eligible: rows, Steps: steps, Ranked: true}})
+			if err := use(core.KeepSeasonReview{KeepReview: core.KeepReview{Eligible: rows, Steps: steps, Ranked: true}}); err != nil {
+				return err
+			}
 		}
-		return out, nil
+		return nil
 	}}
 	w.seasons = &keep.Seasons{Store: w.Store, Search: service.SearchSeasonAuto, AddsOn: func() bool { return true },
 		Bind: func(ctx context.Context, show int64, seen keep.SeasonSeen, content string, keeps []int64) (map[int64]keep.Filled, error) {

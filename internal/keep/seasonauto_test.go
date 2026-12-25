@@ -35,8 +35,8 @@ func newAutoFixture(t *testing.T) *autoFixture {
 
 // sources has the searches of n say what the sources of f did.
 func (f *autoFixture) sources(n *seasonFixture) {
-	review := n.svc.ReviewSeason
-	n.svc.ReviewSeason = func(ctx context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+	review := handed(n.svc.ReviewSeason)
+	n.svc.ReviewSeason = handedOn(func(ctx context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
 		f.few = append(f.few, core.FewRequests(core.WithKeptBackground(ctx)))
 		if f.why != "" {
 			core.NoteSourceAnswer(ctx, f.part, f.until, f.why)
@@ -48,7 +48,7 @@ func (f *autoFixture) sources(n *seasonFixture) {
 			found[i].Ranked = !found[i].Strict && !f.unranked
 		}
 		return found, err
-	}
+	})
 }
 
 func (f *autoFixture) auto(numbers ...int) SeasonSearch {
@@ -306,14 +306,14 @@ func TestNobodyToAskForTheSeason(t *testing.T) {
 func TestSeasonPressWithSilentSources(t *testing.T) {
 	f := newAutoFixture(t)
 	f.profile(2, "4K")
-	review := f.svc.ReviewSeason
-	f.svc.ReviewSeason = func(ctx context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+	review := handed(f.svc.ReviewSeason)
+	f.svc.ReviewSeason = handedOn(func(ctx context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
 		out, err := review(ctx, episodes)
 		for i, e := range episodes {
 			out[i].Ranked, out[i].Silent = true, e.Profile == "4K"
 		}
 		return out, err
-	}
+	})
 	f.press(1)
 	if one, two := f.wait(1), f.wait(2); one.Searches != 1 || two.Searches+two.Tries != 0 {
 		t.Errorf("counted %+v and %+v", one, two)
@@ -545,33 +545,27 @@ func TestSeasonAutoTries(t *testing.T) {
 	}
 }
 
-// More than a search ranks: the next one is for the others, and ranks those of
-// the first in the places that are left.
+// A long season is searched once for all of its episodes that are due: one question, a
+// list for each that something was found for, counted for all, and no search after it for the rest.
 func TestSeasonAutoMany(t *testing.T) {
-	f := newAutoFixture(t)
-	var all []int
-	for n := 1; n <= 120; n++ {
-		if f.titles[seasonEp(n)] == nil {
-			f.titles[seasonEp(n)] = &core.Title{Key: seasonEp(n), Type: core.TypeEpisode, Season: 1, Episode: n, Released: testEpoch.AddDate(-1, 0, 0)}
+	for name, found := range map[string]bool{"found": true, "nothing": false} {
+		f := newAutoFixture(t)
+		all := f.long(150)
+		if f.review = nothing; found {
+			f.review = f.packAndSingles
 		}
-		if n > 3 {
-			f.keep(n)
+		if got := f.auto(all...); !slices.Equal(got.Ranked, seasonEps(all...)) || len(got.NotRanked) != 0 {
+			t.Errorf("%s: %d ranked, not %v", name, len(got.Ranked), got.NotRanked)
 		}
-		all = append(all, n)
-	}
-	f.review = nothing
-	first := f.auto(all...)
-	if len(first.Ranked) != maxSeasonEpisodes || !slices.Equal(first.NotRanked, seasonEps(all[maxSeasonEpisodes:]...)) {
-		t.Fatalf("%d ranked, not %v", len(first.Ranked), first.NotRanked)
-	}
-	f.clock.db = f.clock.db.Add(seasonPace)
-	second := f.auto(all...)
-	if !slices.Equal(second.Ranked, seasonEps(all[maxSeasonEpisodes:]...)) || !slices.Equal(f.asked[1], slices.Concat(all[:2*maxSeasonEpisodes-len(all)], all[maxSeasonEpisodes:])) {
-		t.Errorf("then %v ranked for %v", second.Ranked, f.asked[1])
-	}
-	f.clock.db = f.clock.db.Add(seasonPace)
-	if third := f.auto(all...); third.Started || !third.NotBefore.Equal(testEpoch.Add(72*time.Hour)) {
-		t.Errorf("a third %+v", third)
+		for _, n := range all {
+			if w, l := f.wait(n), f.read(n); w.Searches != 1 || w.Tries != 0 || l.Unranked || (len(l.Eligible) > 0) != found {
+				t.Fatalf("%s: episode %d counted %+v, list %+v", name, n, w, l)
+			}
+		}
+		f.clock.db = f.clock.db.Add(seasonPace)
+		if again := f.auto(all...); again.Started || !again.NotBefore.Equal(testEpoch.Add(72*time.Hour)) || len(f.asked) != 1 || len(f.asked[0]) != len(all) {
+			t.Errorf("%s: another one %+v, %d questions", name, again, len(f.asked))
+		}
 	}
 }
 
@@ -591,7 +585,7 @@ func TestSeasonAutoHeldBack(t *testing.T) {
 		}, seasonRest},
 		{"a press on a server that stopped", func(f *autoFixture) { f.crash() }, seasonRest},
 		{"another in the background", func(f *autoFixture) { f.auto(1) }, seasonPace},
-		{"one on a server that stopped", func(f *autoFixture) { f.crashAuto() }, seasonPace},
+		{"one on a server that stopped", func(f *autoFixture) { f.crashAuto() }, seasonAutoDeadline},
 		{"one for another season", func(f *autoFixture) {
 			next := core.EpisodeKey(5, 2, 1)
 			must(f.svc.Keep(f.Context(), Principal{Owner: true, ID: 1}, next))
@@ -644,7 +638,7 @@ func TestSeasonAutoCrash(t *testing.T) {
 	if l := f.read(1); l.Search != SeasonSearching {
 		t.Errorf("state %s", l.Search)
 	}
-	f.clock.db = f.clock.db.Add(seasonDeadline)
+	f.clock.db = f.clock.db.Add(seasonAutoDeadline)
 	if l := f.read(1); l.Search != SeasonFailed || !l.NextSearchAt.IsZero() {
 		t.Errorf("later %+v", l)
 	}
@@ -653,7 +647,7 @@ func TestSeasonAutoCrash(t *testing.T) {
 	}
 	f = newAutoFixture(t)
 	f.crashAuto()
-	f.clock.db = f.clock.db.Add(seasonPace)
+	f.clock.db = f.clock.db.Add(seasonAutoDeadline)
 	if got := f.auto(1); !got.Started || !slices.Equal(got.Ranked, seasonEps(1)) {
 		t.Errorf("then %+v", got)
 	}
@@ -716,6 +710,16 @@ func TestSeasonPressDuringAuto(t *testing.T) {
 			}
 		}, false},
 		{"during the search", func(a *autoFixture, press func()) { a.before = press }, false},
+		{"while it is ranked", func(a *autoFixture, press func()) {
+			review := a.svc.ReviewSeason
+			a.svc.ReviewSeason = func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
+				return review(ctx, of, func(r core.KeepSeasonReview) error {
+					err := use(r)
+					press()
+					return err
+				})
+			}
+		}, false},
 	} {
 		for _, finds := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, finds %v", tc.point, finds), func(t *testing.T) {
