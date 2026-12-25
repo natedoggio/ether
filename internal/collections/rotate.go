@@ -131,11 +131,7 @@ type refreshRetry struct {
 	delay    time.Duration
 	progress int  // the most that a try came to (buildResult.progress)
 	asked    bool // an owner's queued rebuild was among the tries
-	// rests: the build was refused for what a list answered, and the wait is until its
-	// next regular time (restBuild), or until somebody chooses to build it: then what
-	// the row says of its lists is another thing than here.
-	rests     bool
-	listsRead string
+	list     bool // of a collection that is made from lists, which waits also when it is whole
 }
 
 func (s *Service) refreshWaiting(row *specRow) bool {
@@ -149,26 +145,28 @@ func (s *Service) nextRefresh(row *specRow) (refreshRetry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	retry := s.refreshRetries[row.id]
-	waits := row.partialBuild || pluginAddonID(row.spec) != ""
-	if retry.rests {
-		waits = retry.listsRead == row.listsRead
-	}
+	waits := row.partialBuild || pluginAddonID(row.spec) != "" || retry.list
 	return retry, waits && retry.spec == row.rawSpec && s.now().Before(retry.next)
 }
 
-// restBuild has a collection whose build was refused wait like one that was built.
+// restBuild has a collection whose build was refused wait for its next regular time.
 func (s *Service) restBuild(row *specRow) {
+	every, now := s.refreshEvery(row.spec), s.now()
+	next := row.lastBuilt.Add(every)
+	if !next.After(now) {
+		next = now.Add(every)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.refreshRetries == nil {
 		s.refreshRetries = make(map[int64]refreshRetry)
 	}
-	s.refreshRetries[row.id] = refreshRetry{spec: row.rawSpec, next: s.now().Add(s.refreshEvery(row.spec)), rests: true, listsRead: row.listsRead}
+	s.refreshRetries[row.id] = refreshRetry{spec: row.rawSpec, next: next, list: true}
 }
 
 func (s *Service) resting(row *specRow) bool {
 	retry, waiting := s.nextRefresh(row)
-	return waiting && retry.rests
+	return waiting && retry.list && !row.partialBuild
 }
 
 // recordRefresh spaces the next try after one that failed or was not whole. The
@@ -196,8 +194,8 @@ func (s *Service) recordRefresh(row *specRow, ms *memberSet, err error) (firstFa
 	firstFailure = retry.spec != row.rawSpec || retry.delay == 0
 	switch {
 	case firstFailure:
-		retry = refreshRetry{spec: row.rawSpec, delay: s.tick}
-	case row.partialBuild && progress > retry.progress:
+		retry = refreshRetry{spec: row.rawSpec, delay: s.tick, list: fromLists(row.spec)}
+	case (row.partialBuild || retry.list) && progress > retry.progress:
 		retry.delay = s.tick
 	default:
 		retry.delay = min(retry.delay*2, maxDelay)
@@ -293,7 +291,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		s.repairMemberTiers(ctx)
 		s.recordMembersPlain(ctx)
 	}
-	queued, err := s.queuedRebuilds(ctx)
+	queued, pressed, err := s.queuedRebuilds(ctx)
 	if err != nil {
 		s.log.Warn("collections: read rebuild queue", "err", err)
 	}
@@ -370,7 +368,8 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			noteDue(row.id, time.Time{})
 			continue
 		}
-		if retry, waiting := s.nextRefresh(row); waiting && (!forced || !row.partialBuild || retry.asked) {
+		lists := addonID == "" && fromLists(row.spec)
+		if retry, waiting := s.nextRefresh(row); waiting && (!forced || !lists && (!row.partialBuild || retry.asked)) {
 			noteDue(row.id, retry.next)
 			continue
 		}
@@ -381,7 +380,10 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		// The pass's own build does not reset the scan it is recording.
 		bctx, cancel := context.WithTimeout(context.WithValue(ctx, scanBuildKey{}, true), 5*time.Minute)
 		if forced {
-			bctx = context.WithValue(bctx, freshListContextKey{}, true) // it was edited, or somebody chose it (listsForgotten)
+			bctx = context.WithValue(bctx, freshListContextKey{}, true)
+		}
+		if pressed[row.id] {
+			bctx = WithPress(bctx)
 		}
 		ms, err := s.build(bctx, row)
 		cancel()
@@ -389,11 +391,13 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			addonBuilds[addonID]++
 		}
 		if err != nil {
-			if forced {
+			if forced && lists && ctx.Err() == nil && !errors.Is(err, errBuildSuperseded) {
+				s.leaveQueue(ctx, row) // it was tried, and waits now as any other
+			} else if forced {
 				s.noteAsked(row.id)
 			}
 			retry, waiting := s.nextRefresh(row)
-			if !waiting || !retry.rests {
+			if !waiting || !lists {
 				retry.next = time.Time{}
 			}
 			noteDue(row.id, retry.next)
@@ -403,9 +407,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			continue
 		}
 		if forced {
-			if _, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=0 WHERE id=?`, row.id); err != nil {
-				s.log.Warn("collections: clear queued rebuild", "id", row.publicID(), "err", err)
-			}
+			s.leaveQueue(ctx, row)
 		}
 		if ms == nil {
 			noteDue(row.id, time.Time{})
@@ -428,6 +430,12 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		s.recordScan(next)
 	}
 	return built
+}
+
+func (s *Service) leaveQueue(ctx context.Context, row *specRow) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=0,rebuild_pressed=0 WHERE id=?`, row.id); err != nil {
+		s.log.Warn("collections: clear queued rebuild", "id", row.publicID(), "err", err)
+	}
 }
 
 func longListTurn(row *specRow) int {

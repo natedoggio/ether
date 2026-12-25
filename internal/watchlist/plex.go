@@ -96,10 +96,15 @@ func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapsho
 		if expected >= 0 && (snapshot.Observed > expected || (n == 0 && start < expected)) {
 			return snapshot, errors.New("Plex watchlist did not match its reported total")
 		}
+		blank := 0
 		for _, item := range page.Metadata {
 			identity := item.snapshotIdentity()
-			if identity == "" || seen[identity] {
-				return snapshot, errors.New("Plex watchlist item identity is missing or repeated")
+			if identity == "" {
+				blank++
+				continue
+			}
+			if seen[identity] {
+				return snapshot, errors.New("Plex watchlist item identity is repeated")
 			}
 			seen[identity] = true
 			title, err := s.resolvePlexWatchlistItem(ctx, token, item)
@@ -110,7 +115,7 @@ func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapsho
 				snapshot.Titles = append(snapshot.Titles, *title)
 			}
 		}
-		count.Page(n, 0, false)
+		count.Page(n, blank, false)
 		if snapshot.Observed == expected || (expected < 0 && n < limit) {
 			return snapshot, snapshot.Finish("Plex watchlist", &count)
 		}

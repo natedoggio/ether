@@ -67,7 +67,7 @@ func (s *Service) applyBulkAction(ctx context.Context, row *specRow, action stri
 		if _, dynamic := etherSource(row.spec); dynamic {
 			return false, nil
 		}
-		res, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=1,lists_read=? WHERE id=?`, listsForgotten, row.id)
+		res, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=1,rebuild_pressed=1 WHERE id=?`, row.id)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n == 0 {
 				err = core.ErrNotFound
@@ -79,19 +79,21 @@ func (s *Service) applyBulkAction(ctx context.Context, row *specRow, action stri
 	}
 }
 
-func (s *Service) queuedRebuilds(ctx context.Context) (map[int64]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM collections_specs WHERE rebuild_queued=1`)
+// queuedRebuilds are the collections in the queue, and those a person put there.
+func (s *Service) queuedRebuilds(ctx context.Context) (queued, pressed map[int64]bool, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,rebuild_pressed FROM collections_specs WHERE rebuild_queued=1`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	queued := make(map[int64]bool)
+	queued, pressed = map[int64]bool{}, map[int64]bool{}
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+		var press int
+		if err := rows.Scan(&id, &press); err != nil {
+			return nil, nil, err
 		}
-		queued[id] = true
+		queued[id], pressed[id] = true, press != 0
 	}
-	return queued, rows.Err()
+	return queued, pressed, rows.Err()
 }

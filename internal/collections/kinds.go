@@ -900,6 +900,7 @@ func (g *Gather) external(refs []extRef, err error) {
 		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
 	}
 	if pending > 0 {
+		g.Res.matching = !g.Res.incomplete
 		g.keepFor("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
 	}
 }

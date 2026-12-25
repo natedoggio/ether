@@ -133,3 +133,19 @@ func TestWatchlistItemsOfNothing(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// A page with nothing on it before all have come is a break.
+func TestWatchlistPageOfNothing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("offset") == "0" {
+			_, _ = w.Write([]byte(`{"items":[{"title":"A name alone"}],"total":2}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[],"total":2}`))
+	}))
+	defer srv.Close()
+	src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+	if got, err := src.WatchlistSnapshot(t.Context(), 1); err == nil || got.Complete || got.Capped {
+		t.Errorf("%+v, %v", got, err)
+	}
+}

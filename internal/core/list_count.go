@@ -23,16 +23,15 @@ type ListCount struct {
 	page    int
 	entries int // that came, whatever they are
 	blank   int // of these, the ones with neither a title nor an id
-	hollow  int // the page that had nothing although it was announced, 0 for none
+	hollow  int // the page that had nothing although the list goes on after it, 0 for none
 	more    bool
 }
 
 // Page counts one page that was read, with what of it has neither a title nor an id. more
 // is whether the service says that another page follows.
 func (c *ListCount) Page(entries, blank int, more bool) {
-	announced := c.more || more
 	c.page++
-	if entries == 0 && c.hollow == 0 && (announced || c.Pages > 1 && c.page <= c.Pages) {
+	if entries == 0 && c.hollow == 0 && (more || c.page < c.Pages) {
 		c.hollow = c.page
 	}
 	c.entries, c.blank, c.more = c.entries+entries, c.blank+blank, more
@@ -40,7 +39,7 @@ func (c *ListCount) Page(entries, blank int, more bool) {
 
 // End is what is known of the list after the last page that was read, and why if that is
 // not all of it. A list that does not say how long it is ends where nothing says that it
-// goes on.
+// goes on, also at a page with nothing in it.
 func (c *ListCount) End() (end ListEnd, why string) {
 	switch {
 	case c.Total != nil && *c.Total == 0 && c.entries == 0:
@@ -65,7 +64,7 @@ func (c *ListCount) End() (end ListEnd, why string) {
 func (c *ListCount) Broken() string {
 	switch {
 	case c.hollow > 0:
-		return fmt.Sprintf("page %d is empty, but the list goes on there", c.hollow)
+		return fmt.Sprintf("page %d is empty, but the list goes on after it", c.hollow)
 	case c.blank > 0 && c.blank == c.entries:
 		return "none of its entries has a title or an id"
 	}

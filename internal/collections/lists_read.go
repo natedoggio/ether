@@ -11,9 +11,12 @@ import (
 )
 
 func init() {
-	// What the stored build says of its lists beside their titles (listsRead); empty
-	// for a build of an older version.
-	store.Register("collections", 39, `ALTER TABLE collections_specs ADD COLUMN lists_read TEXT NOT NULL DEFAULT '';`)
+	// lists_read is what the stored build says of its lists beside their titles
+	// (listsRead), empty for a build of an older version. rebuild_pressed says of a row
+	// with rebuild_queued that a person asked for the build, and not an edit.
+	store.Register("collections", 39, `
+		ALTER TABLE collections_specs ADD COLUMN lists_read TEXT NOT NULL DEFAULT '';
+		ALTER TABLE collections_specs ADD COLUMN rebuild_pressed INTEGER NOT NULL DEFAULT 0;`)
 }
 
 // listsRead is what a build read of the lists a collection is made from.
@@ -25,10 +28,6 @@ type listsRead struct {
 	// Had are the lists that had titles (listID).
 	Had []string `json:"had,omitempty"`
 }
-
-// listsForgotten is written when a person chooses to build a collection again: no list
-// had titles then, so whatever the next build reads is believed.
-const listsForgotten = `{"goesOn":true}`
 
 // storedListsRead reads the column. known is false for a build that does not say it.
 func storedListsRead(raw string) (l listsRead, known bool) {
@@ -52,6 +51,8 @@ type silentList struct {
 func keptElsewhere(src core.CollectionSource) bool {
 	return src.Kind != "titles" && listKinds[src.Kind]
 }
+
+func fromLists(sp core.CollectionSpec) bool { return slices.ContainsFunc(sp.Sources, keptElsewhere) }
 
 // noteList adds what one source of a collection was read as.
 func (res *buildResult) noteList(sources []core.CollectionSource, at int, r sourceResult) {

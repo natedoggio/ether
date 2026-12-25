@@ -595,7 +595,7 @@ func (s *Service) writeSpecUpdateOn(ctx context.Context, tx *sql.Tx, id int64, s
 	if !keepBuild {
 		q += `,build_hash=''`
 		if expected != nil {
-			q += `,rebuild_queued=1`
+			q += `,rebuild_queued=1,rebuild_pressed=0`
 		}
 	}
 	q += ` WHERE id=?`
@@ -731,10 +731,7 @@ func (s *Service) deleteMatchingRowTx(ctx context.Context, id int64, prunePages 
 var errIncompleteBuild = upstreamError{core.ErrSourceUnavailable}
 
 // keptBuildError is errIncompleteBuild with the reason for the owner.
-type keptBuildError struct {
-	why   string
-	rests bool // the next try is at the regular time (restBuild)
-}
+type keptBuildError struct{ why string }
 
 func (e *keptBuildError) Error() string { return "the collection keeps its titles: " + e.why }
 func (e *keptBuildError) Unwrap() error { return errIncompleteBuild }

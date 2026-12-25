@@ -286,9 +286,12 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 		if len(page.Nodes) > min(100, 500-total) {
 			return snapshot, 0, errors.New("Plex community page exceeds requested limit")
 		}
+		blank := 0
 		for _, item := range page.Nodes {
 			if item.ID == "" {
-				return snapshot, 0, errors.New("Plex community item identity missing")
+				blank++
+				unmatched++
+				continue
 			}
 			itemType := strings.ToLower(strings.TrimSpace(item.Type))
 			if itemType != "movie" && itemType != "show" {
@@ -329,7 +332,7 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 		}
 		total += len(page.Nodes)
 		snapshot.Observed = total
-		count.Page(len(page.Nodes), 0, page.PageInfo.HasNextPage)
+		count.Page(len(page.Nodes), blank, page.PageInfo.HasNextPage)
 		if !page.PageInfo.HasNextPage {
 			return snapshot, unmatched, snapshot.Finish("Plex community watchlist", &count)
 		}

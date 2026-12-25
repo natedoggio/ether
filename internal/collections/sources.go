@@ -35,6 +35,7 @@ type sourceResult struct {
 	all         bool             // the whole catalogue
 	warnings    []string
 	incomplete  bool
+	matching    bool // it is incomplete only because titles are still being matched
 	partialList string
 	keepWhy     string // see buildResult.keepWhy
 	silent      bool   // see silentList; its warning is the last one

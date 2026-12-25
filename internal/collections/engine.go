@@ -35,6 +35,7 @@ type buildResult struct {
 	warnings   []string
 	incomplete bool
 	keepWhy    string // why an incomplete build does not replace a stored one
+	matching   bool   // refusedBuildError
 	lists      listsRead
 	silent     []silentList
 	// A partial add-on list keeps the previous build on refresh.
@@ -170,7 +171,9 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 			break
 		}
 	}
+	cutOff := false
 	for i, r := range results {
+		cutOff = cutOff || r.err != nil || r.incomplete && !r.matching
 		res.incomplete = res.incomplete || r.incomplete || r.err != nil
 		res.keepWhy = firstNonEmpty(res.keepWhy, r.keepWhy)
 		res.matched += r.matched
@@ -182,7 +185,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 				res.warnings = append(res.warnings, fmt.Sprintf("%s: %v", sourceName(sp.Sources[i]), r.err))
 				continue
 			}
-			return nil, r.err
+			return nil, refusedBuildError{error: r.err}
 		}
 		res.warnings = append(res.warnings, r.warnings...)
 		res.noteList(sp.Sources, i, r)
@@ -193,6 +196,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 			res.resolved.Sources[i].Label = r.resolvedLabel
 		}
 	}
+	res.matching = res.incomplete && !cutOff
 	hasCatalog := false
 	for _, r := range results {
 		if r.all {

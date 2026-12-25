@@ -3,6 +3,7 @@ package trakt
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -162,4 +163,28 @@ func (c countedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	return resp, err
+}
+
+// hollowPage has one page come with nothing on it.
+type hollowPage struct {
+	next http.RoundTripper
+	page string
+}
+
+func (h hollowPage) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := h.next.RoundTrip(r)
+	if err == nil && r.URL.Query().Get("page") == h.page {
+		_ = resp.Body.Close()
+		resp.Body, resp.ContentLength = io.NopCloser(strings.NewReader("[]")), 2
+	}
+	return resp, err
+}
+
+// A page with nothing on it before the last one is a break.
+func TestWatchlistPageOfNothing(t *testing.T) {
+	c, _ := watchlistServer(t, watchlistFilms(250), 0)
+	c.http.Transport = hollowPage{http.DefaultTransport, "2"}
+	if got, err := c.WatchlistSnapshot(t.Context(), 1); err == nil || got.Complete || got.Capped {
+		t.Errorf("%d entries, complete %t, %v", got.Observed, got.Complete, err)
+	}
 }

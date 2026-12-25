@@ -641,6 +641,8 @@ var errBuildSuperseded = errors.New("collection changed during build")
 type refusedBuildError struct {
 	error
 	progress int
+	// matching: all that is missing are answers of TMDB, and each try gets some.
+	matching bool
 }
 
 func (e refusedBuildError) Unwrap() error { return e.error }
@@ -699,9 +701,11 @@ func (s *Service) buildWithViewerAirBudget(ctx context.Context, row *specRow, vi
 // the next read does not retry at once.
 func (s *Service) noteBuild(row *specRow, bk buildKey, ms *memberSet, err error, viewerAirBuild bool) {
 	addon := pluginAddonID(row.spec) != ""
-	if kept := (*keptBuildError)(nil); errors.As(err, &kept) && kept.rests && !addon && !row.partialBuild {
+	lists := !addon && fromLists(row.spec)
+	var refused refusedBuildError
+	if lists && !row.partialBuild && !row.lastBuilt.IsZero() && errors.As(err, &refused) && !refused.matching {
 		s.restBuild(row)
-	} else if (addon || row.partialBuild || err == nil) && !errors.Is(err, context.Canceled) {
+	} else if (addon || lists || row.partialBuild || err == nil) && !errors.Is(err, context.Canceled) {
 		firstFailure := s.recordRefresh(row, ms, err)
 		if err != nil && addon {
 			if firstFailure {
@@ -789,14 +793,17 @@ func (s *Service) evaluateBuild(ctx context.Context, row *specRow, viewerAirBuil
 	}
 	res, err := s.evaluate(ctx, row.spec, evalOptions{seed: row.spec.Name, persist: persist, prior: prior, boundAirFetch: viewerAirBuild})
 	if err != nil {
+		if errors.As(err, new(refusedBuildError)) && fromLists(row.spec) && !row.lastBuilt.IsZero() {
+			s.saveWarnings(ctx, row, []string{"The titles of the last build are kept: " + err.Error()})
+		}
 		return nil, err
 	}
 	if res.partialList != "" && (!row.lastBuilt.IsZero() || len(res.keys) == 0) {
-		return nil, refusedBuildError{&partialListError{msg: res.partialList}, res.progress()}
+		return nil, refusedBuildError{error: &partialListError{msg: res.partialList}, progress: res.progress()}
 	}
 	if why := emptied(ctx, row, res); why != "" {
 		s.saveWarnings(ctx, row, res.warnings)
-		return nil, refusedBuildError{&keptBuildError{why: why, rests: true}, res.progress()}
+		return nil, refusedBuildError{error: &keptBuildError{why: why}, progress: res.progress()}
 	}
 	// A useful partial list can seed a collection. saveBuildWithRefs checks
 	// last_built_at in the write transaction before publishing it.
@@ -838,7 +845,7 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 	unchanged := ctx.Value(scanBuildKey{}) != nil && !freshLists(ctx) && resolved == row.rawSpec &&
 		!row.lastBuilt.IsZero() && !row.partialBuild && !res.incomplete && res.partialList == "" &&
 		len(res.keys) == 0 && res.itemCount() == 0 && res.hash == row.buildHash && res.changeEpoch == 0 && res.changePos == 0 &&
-		!slices.ContainsFunc(row.spec.Sources, keptElsewhere) && // that a list is empty still is news to who reads it (ReadStoredList)
+		!fromLists(row.spec) && // that a list is empty still is news to who reads it (ReadStoredList)
 		s.storedEmptyBuildMatches(ctx, row, res.warnings)
 	changedAt := row.changedAt
 	var itemRefs []string
@@ -858,7 +865,10 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 				s.saveWarnings(ctx, row, res.warnings)
 				err = &keptBuildError{why: res.keepWhy}
 			}
-			return nil, refusedBuildError{err, res.progress()}
+			if !errors.Is(err, errIncompleteBuild) {
+				return nil, err
+			}
+			return nil, refusedBuildError{error: err, progress: res.progress(), matching: res.matching}
 		}
 		if res.changePos > 0 {
 			s.advanceDeltaConsumer(ctx, res.changeEpoch)

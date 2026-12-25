@@ -108,8 +108,30 @@ func TestSilentListAmongOthers(t *testing.T) {
 	}
 }
 
+// Titles picked by hand are all there are, also by a build of an older version, which says
+// neither how far it read nor how many members it stored.
+func TestPickedTitlesOfAnOlderBuild(t *testing.T) {
+	f := newLongListFixture(t, 3, 0)
+	id := f.create(core.CollectionSource{Kind: "titles", Keys: []string{core.MovieKey(700001).String(), core.MovieKey(700002).String()}})
+	f.mustRun(id, true)
+	if _, err := f.svc.db.ExecContext(t.Context(), `UPDATE collections_specs SET lists_read='',member_count=-1`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.svc.ReadStoredList(t.Context(), f.row(id).id); err != nil || got.Longer || !got.InOrder || len(got.Titles) != 2 {
+		t.Errorf("read as %+v, %v", got, err)
+	}
+}
+
 // A build of an older version does not say what its lists had. It warned of the empty ones.
 func TestSilentListOfAnOlderBuild(t *testing.T) {
+	f, _, id := newTraktLists(t, "a")
+	f.mustRun(id, true)
+	if _, err := f.svc.db.ExecContext(t.Context(), `UPDATE collections_specs SET lists_read=''`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.svc.ReadStoredList(t.Context(), f.row(id).id); err != nil || !got.Longer || got.InOrder {
+		t.Errorf("one list in its own order is read as %+v, %v", got, err)
+	}
 	for _, had := range []bool{true, false} {
 		f, l, id := newTraktLists(t, "a", "b")
 		if !had {
@@ -179,47 +201,108 @@ func TestSilentListOfAnEditedCollection(t *testing.T) {
 	}
 }
 
-// A build that was refused for what a list answered is tried again when the collection is
-// due, and not at every pass. An edit and a person's wish do not wait for that.
+// refusals are what a list can answer that refuses a build.
+var refusals = map[string]http.HandlerFunc{
+	"nothing": func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `[]`) },
+	"nothing that can be used": func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `[{}]`)
+	},
+	"cut off": func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Pagination-Page-Count", "2")
+		w.Header().Set("X-Has-More", "true")
+		fmt.Fprint(w, `[]`)
+	},
+	"no list":  func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `<html>`) },
+	"an error": func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "down", http.StatusBadGateway) },
+}
+
+// A build that is refused, for whatever reason, is tried again at the collection's next
+// regular time, and not at every pass. So is that of an edit, and of a press that failed:
+// then all is as it was before the press, and the owner is told why.
 func TestRefusedBuildRests(t *testing.T) {
-	f, l, id := newTraktLists(t, "a")
-	pass := func(after time.Duration) int {
-		t.Helper()
-		l.asked, f.now = 0, f.now.Add(after)
+	for _, src := range []core.CollectionSource{traktSource("a"), {Kind: "mdblist", URL: "https://mdblist.com/lists/alice/a?sort=rank&order=asc"}} {
+		for name, refuse := range refusals {
+			t.Run(src.Kind+" "+name, func(t *testing.T) {
+				f := newLongListFixture(t, 9, 0)
+				answer := func(w http.ResponseWriter, _ *http.Request) {
+					fmt.Fprint(w, `[{"type":"movie","mediatype":"movie","tmdb_id":700001,"title":"Film 1","movie":{"title":"Film 1","ids":{"tmdb":700001}}}]`)
+				}
+				asked := 0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { asked++; answer(w, r) }))
+				defer srv.Close()
+				f.svc.bases.TraktAPI, f.svc.bases.MDBList = srv.URL, srv.URL
+				id := f.create(src)
+				// passes lets the schedule run for so long, and is how often the list was asked.
+				passes := func(long time.Duration) int {
+					t.Helper()
+					asked = 0
+					for end := f.now.Add(long); f.now.Before(end); {
+						f.now = f.now.Add(15 * time.Minute)
+						f.svc.RunDue(t.Context())
+					}
+					return asked
+				}
+				if n := passes(12 * time.Hour); n != 1 {
+					t.Fatalf("built with %d questions", n)
+				}
+				had, built := f.row(id).listsRead, f.row(id).lastBuilt
+				answer = refuse
+				kept := func(what string) {
+					t.Helper()
+					f.wantStored(id, filmRange(1, 1))
+					if row := f.row(id); row.listsRead != had || !row.lastBuilt.Equal(built) || len(row.warnings) == 0 {
+						t.Errorf("%s: %s, built %v, warnings %v", what, row.listsRead, row.lastBuilt, row.warnings)
+					}
+				}
+				if n := passes(48 * time.Hour); n != 2 {
+					t.Errorf("asked %d times in two days", n)
+				}
+				kept("by the schedule")
+				if _, err := f.svc.EditMembers(t.Context(), id, []core.RatingKey{core.MovieKey(700009)}, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				if n := passes(24 * time.Hour); n > 2 {
+					t.Errorf("asked %d times in the day of an edit", n)
+				}
+				kept("after an edit")
+				if errs := f.svc.BulkAction(t.Context(), []string{id}, "rebuild"); errs[0] != nil {
+					t.Fatal(errs)
+				}
+				if f.row(id).listsRead != had {
+					t.Error("a press changed what is stored")
+				}
+				n := passes(15 * time.Minute)
+				if name == "nothing" {
+					f.wantStored(id, []int{9}) // the film that was added by hand
+					return
+				}
+				kept("after a press")
+				if more := passes(24 * time.Hour); n != 1 || more > 2 {
+					t.Errorf("asked %d times for a press, and then %d in a day", n, more)
+				}
+				// Nobody asks any more: a silent answer empties nothing.
+				answer = refusals["nothing"]
+				passes(48 * time.Hour)
+				kept("later")
+			})
+		}
+	}
+}
+
+// A long list whose titles are still being matched does not wait for its next regular time:
+// each try gets some more of them.
+func TestMatchingDoesNotRest(t *testing.T) {
+	f := newLongListFixture(t, 1, 0)
+	f.lists.films = filmRange(1, 1)
+	id := f.create(longListSources["Trakt"])
+	f.svc.RunDue(t.Context())
+	f.tmdb.films, f.lists.films = 250, filmRange(1, 250)
+	f.now = f.now.Add(25 * time.Hour)
+	for range 10 {
+		f.now = f.now.Add(time.Minute)
 		f.svc.RunDue(t.Context())
-		return l.asked
 	}
-	if pass(time.Minute) == 0 {
-		t.Fatal("never built")
-	}
-	l.films["a"] = nil
-	if pass(25*time.Hour) != 1 {
-		t.Fatalf("asked %d times when it was due", l.asked)
-	}
-	f.wantStored(id, filmRange(1, 3))
-	for range 3 {
-		if pass(time.Hour) != 0 {
-			t.Fatal("asked again before its time")
-		}
-	}
-	if pass(22*time.Hour) != 1 {
-		t.Errorf("asked %d times when it was due again", l.asked)
-	}
-	sp := f.row(id).view()
-	sp.Sort, f.now, l.asked = "title", f.now.Add(12*time.Hour), 0
-	if _, err := f.svc.UpdateSpec(t.Context(), id, sp); err != nil || l.asked != 1 {
-		t.Fatalf("asked %d times for an edit, %v", l.asked, err)
-	}
-	for range 3 {
-		if pass(time.Hour) != 0 {
-			t.Fatal("asked again after the edit")
-		}
-	}
-	f.wantStored(id, filmRange(1, 3))
-	if errs := f.svc.BulkAction(t.Context(), []string{id}, "rebuild"); errs[0] != nil || pass(time.Minute) != 1 {
-		t.Errorf("chosen by a person: asked %d times, %v", l.asked, errs)
-	}
-	f.wantStored(id, nil)
+	f.wantStored(id, filmRange(1, 250))
 }
 
 // A list that is empty still is read anew each time: whoever counts the readings without a

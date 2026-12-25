@@ -128,7 +128,7 @@ func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, err
 	goesOn := lists.GoesOn || lists.Gaps || !known && !out.ByHand
 	// By another order than the list's own, or beside another list, what lies beyond the
 	// read part can belong among the first ones. So can what is missing in a gap.
-	out.InOrder = !goesOn || sp.Sort == "source" && len(sp.Sources) == 1 && !lists.Gaps
+	out.InOrder = !goesOn || known && sp.Sort == "source" && len(sp.Sources) == 1 && !lists.Gaps
 	// The items are counted up to the collection's own limit: one that shows its first ten
 	// has them all, if those are the first ones.
 	shows := collectionReadLimit(sp)

@@ -207,3 +207,50 @@ func TestViewerAsksForAnEmptyWatchlist(t *testing.T) {
 		t.Errorf("by hand: %+v, %d titles, %v", job, count(), err)
 	}
 }
+
+// An item without an identity costs a watchlist nothing but that nothing is taken away
+// meanwhile. An empty page at its end is its end, and one before that is a break.
+func TestWatchlistWithAGap(t *testing.T) {
+	plex := func(total string, items ...string) string {
+		return fmt.Sprintf(`{"MediaContainer":{"size":%d%s,"Metadata":[%s]}}`, len(items), total, strings.Join(items, ","))
+	}
+	community := func(more, cursor string, items ...string) string {
+		return fmt.Sprintf(`{"data":{"userV2":{"watchlist":{"nodes":[%s],"pageInfo":{"hasNextPage":%s,"endCursor":"%s"}}}}}`, strings.Join(items, ","), more, cursor)
+	}
+	const film, item = `{"type":"movie","guid":"plex://movie/5d7768265af944001f1f6976","Guid":[{"id":"tmdb://1"}]}`, `{"id":"tmdb://1","type":"MOVIE"}`
+	for _, tc := range []struct {
+		name, source     string
+		pages            []string
+		complete, capped bool
+	}{
+		{"one of nothing", "plex", []string{plex(`,"totalSize":2`, film, `{"type":"movie"}`)}, false, true},
+		{"only that", "plex", []string{plex(`,"totalSize":1`, `{"type":"movie"}`)}, false, false},
+		{"nothing before the last page", "plex", []string{plex(`,"totalSize":3`, film), plex(`,"totalSize":3`)}, false, false},
+		{"one of nothing", "a friend's", []string{community("false", "", item, `{"id":"","type":"MOVIE"}`)}, false, true},
+		{"only that", "a friend's", []string{community("false", "", `{"id":""}`)}, false, false},
+		{"nothing on the last page", "a friend's", []string{community("true", "a", item), community("false", "")}, true, false},
+		{"nothing before the last page", "a friend's", []string{community("true", "a", item), community("true", "b"), community("false", "", item)}, false, false},
+	} {
+		t.Run(tc.source+" "+tc.name, func(t *testing.T) {
+			s, _, _, _, _, _ := setup(t)
+			asked := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, tc.pages[min(asked, len(tc.pages)-1)])
+				asked++
+			}))
+			defer server.Close()
+			s.o.PlexBaseURL = server.URL
+			s.o.Community = &plextv.CommunityClient{URL: server.URL, MinInterval: 1}
+			var got core.WatchlistSnapshot
+			var err error
+			if tc.source == "plex" {
+				got, err = s.plex(t.Context(), "fixture")
+			} else {
+				got, _, err = s.communitySnapshot(t.Context(), "owner", "f")
+			}
+			if got.Complete != tc.complete || got.Capped != tc.capped || (err == nil) != (tc.complete || tc.capped) || err == nil && len(got.Titles) != 1 {
+				t.Errorf("%+v, %v", got, err)
+			}
+		})
+	}
+}
