@@ -245,6 +245,8 @@ func TestImportGivesMissingTitlesTime(t *testing.T) {
 	pressed := must(svc.Keep(ctx, keeper, core.MovieKey(1000)))
 	if due := must(s.DueJobs(ctx, 5)); len(due) == 0 || due[0].KeepID != pressed.ID {
 		t.Errorf("%+v, not %d first", due, pressed.ID)
+	} else if due[0].Imported() || !due[1].Imported() {
+		t.Errorf("of an import: %t and %t", due[0].Imported(), due[1].Imported())
 	}
 	for range 10 {
 		must(turn.Store.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL WHERE status<>'done'`))

@@ -57,7 +57,8 @@ type keepKnown struct {
 
 	reads map[string]time.Time // an open add (LastKeepReading): asked for its own reading
 
-	places    int           // how many torrents it downloads at a time, 0 before an answer named that
+	places    int           // how many torrents it downloads at a time, 0 before an answer to an add named that
+	planned   int           // and by its plan (torBoxPlaces), 0 before the account was read
 	noPlace   time.Time     // until when nothing unattended is added that may download (keepWaitsForPlace)
 	placeWait time.Duration // the last wait for that (noteNoPlace)
 }

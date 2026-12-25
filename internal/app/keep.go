@@ -59,7 +59,7 @@ func (a *App) initKeep(installID string) {
 		return match.Sources{
 			Usenet: a.keepUsenet(),
 			Title:  a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, NoSources: a.resolver.KeepNobodyServes, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
-			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
+			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep, Place: a.debrid.KeepPlaceAt,
 			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.storedPrivate, StoredPrivates: storedPrivates,
 			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
 			InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },

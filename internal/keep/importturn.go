@@ -699,7 +699,7 @@ func (i *Imports) bring(ctx context.Context, r *importRow, now time.Time, room b
 			if err != nil {
 				return err
 			}
-			if _, err := st.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: rand.Text(), RetryAt: at}); err != nil {
+			if _, err := st.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: importBatch + rand.Text(), RetryAt: at}); err != nil {
 				return err
 			}
 			return st.endImport(ctx, *r)
@@ -940,3 +940,10 @@ func importedEpisodes(from []ImportEpisode, list []core.ListedEpisode) []int {
 	}
 	return out
 }
+
+// importBatch begins the batch of a job that an import made for a title that was missing.
+const importBatch = "import-"
+
+// Imported reports whether the job is of an import, which adds hundreds of titles at once:
+// nobody waits for one of them. A press on it makes another job.
+func (j Job) Imported() bool { return j.Kind == JobAdd && strings.HasPrefix(j.Batch, importBatch) }

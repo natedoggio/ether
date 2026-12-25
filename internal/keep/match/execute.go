@@ -730,8 +730,8 @@ func (p *pass) elsewhere(ctx context.Context, j keep.Job) runner.Result {
 // downloads reports whether the server starts downloads now.
 func (p *pass) downloads() bool { return p.Download != nil && p.Download() }
 
-// unattended reports whether nobody waits for what j adds: only lists want the title, or
-// the job is one that the server began by itself for a season, a lost copy or a better one.
+// unattended reports whether nobody waits for what j adds: only lists want the title, it came
+// with an import, or the job is one that the server began by itself for a season, a lost copy or a better one.
 func (p *pass) unattended(ctx context.Context, j keep.Job) (bool, error) {
 	switch j.Kind {
 	case keep.JobSeason, keep.JobPutBack:
@@ -740,6 +740,16 @@ func (p *pass) unattended(ctx context.Context, j keep.Job) (bool, error) {
 		return j.Batch == "", nil
 	case keep.JobRetry: // somebody pressed for it, whoever wants the title
 		return false, nil
+	}
+	if j.Imported() {
+		people := 0 // the import's owner, and who asked for the title besides
+		reasons, err := p.Store.Reasons(ctx, j.KeepID)
+		for _, r := range reasons {
+			if r.Reason != keep.ReasonList {
+				people++
+			}
+		}
+		return people <= 1, err
 	}
 	return p.Store.ListOnly(ctx, j.KeepID)
 }

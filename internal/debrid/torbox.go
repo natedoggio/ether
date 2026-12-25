@@ -656,7 +656,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				att.ack(claimAnswer{})
 				return nil, fmt.Errorf("torbox: unreadable create answer: %w", ErrTransport)
 			}
-			noteKeepPlaces(ctx, tbCount(out.ActiveLimit))
+			noteKeepPlaces(ctx, tbCount(out.ActiveLimit), tbID(out.QueuedID) != "")
 			tid, qid := tbID(out.TorrentID), tbID(out.QueuedID)
 			if keepSent(ctx) {
 				tid, qid = keepTBID(out.TorrentID), keepTBID(out.QueuedID)
@@ -852,7 +852,7 @@ func (p *torBox) Account(ctx context.Context) (Account, error) {
 	if err := json.Unmarshal(data, &out); err != nil {
 		return Account{}, errors.New("torbox: unexpected account response")
 	}
-	a := Account{User: out.Email, Premium: out.Plan > 0}
+	a := Account{User: out.Email, Premium: out.Plan > 0, places: torBoxPlaces[out.Plan]}
 	a.Expires, _ = time.Parse(time.RFC3339, out.Expires)
 	return a, nil
 }

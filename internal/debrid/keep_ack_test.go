@@ -36,7 +36,7 @@ type lifecycleAccount struct {
 	cached        atomic.Bool // the cache checks report the hash cached
 	adds, removes atomic.Int32
 	requests      atomic.Int32           // every provider request
-	downloading   atomic.Int32           // AllDebrid: other magnets the listing shows downloading
+	downloading   atomic.Int32           // AllDebrid, TorBox: other torrents the listing shows downloading
 	magnets       sync.Map               // AllDebrid: the answer (lookupAnswer) to "list", "item" or "files" instead of the usual one; any kind: the answer to a path
 	hash          atomic.Value           // the release's info hash; testHash when unset
 	hold          atomic.Pointer[func()] // when set, runs at the start of every provider request (and a plugin's Find and Acquire)
@@ -328,6 +328,19 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tbOK(w, `{"torrent_id":77}`)
 	case "/torrents/mylist":
 		if q.Get("id") == "" {
+			n := f.downloading.Load()
+			if n < 0 {
+				http.Error(w, "unknown", http.StatusBadGateway)
+				return
+			}
+			if n > 0 {
+				rows := []string{`{"id":900,"hash":"` + strings.Repeat("9", 40) + `","active":true,"download_state":"seeding","download_present":true,"download_finished":true}`}
+				for i := range n {
+					rows = append(rows, fmt.Sprintf(`{"id":%d,"hash":"%040x","active":true,"download_state":"downloading"}`, 1000+i, 1000+i))
+				}
+				tbOK(w, "["+strings.Join(rows, ",")+"]")
+				return
+			}
 			if f.listed.Load() {
 				tbOK(w, fmt.Sprintf(`[{"id":77,"hash":"%s","download_present":true}]`, f.cur()))
 			} else {

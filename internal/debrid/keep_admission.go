@@ -549,11 +549,9 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	}
 	leaves := req.Unattended && download && !s.keepCached(ctx, e, rel, req.Hinted)
 	if leaves {
-		if until := s.keepWaitsForPlace(ctx, e); !until.IsZero() {
+		if until := s.keepWaitsForPlace(ctx, e, true); !until.IsZero() {
 			return rcpt, keepPacedUntil(kind, until)
 		}
-	}
-	if req.Unattended {
 		pace = pace.unattended()
 	}
 	reserved, err := s.reserveKeepAdd(ctx, e, pace, download, now)
@@ -589,7 +587,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	}
 	rcpt = t.receipt(rcpt, p, err, parent.Err() != nil)
 	memory.answered(rcpt, s.now())
-	if until := memory.notePlaces(t, s.now()); !until.IsZero() && errors.Is(err, errKeepPaced) {
+	if until := memory.notePlaces(t, err, s.now()); !until.IsZero() && errors.Is(err, errKeepPaced) {
 		err = keepPacedUntil(kind, until)
 	}
 	if KeepHeld(err) {
