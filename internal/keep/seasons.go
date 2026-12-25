@@ -51,14 +51,9 @@ const (
 	// seasonTitles is the part of it for reading the titles to rank.
 	seasonTitles = 10 * time.Second
 	// seasonPart is for how many episodes the answer of a search is ranked before their
-	// lists are made and the next ones follow. All lists of a longer season have together
-	// the room that this many have.
+	// lists are made and the next ones follow.
 	seasonPart = 100
-	// seasonHeld is how long the lists of a part wait for the reading of the accounts
-	// while other episodes are still to be ranked. Without it they say that it is not known
-	// what is there.
-	seasonHeld = 10 * time.Second
-	// The releases that all lists of a search name, however many episodes there are.
+	// The releases that the lists of a part name and those of no part before it did.
 	maxSeasonReleases = 400
 	maxSeasonBytes    = 512 << 10
 )
@@ -150,7 +145,6 @@ type seasonRow struct {
 	Release string          `json:"release,omitempty"`
 	Reason  core.KeepReason `json:"reason,omitempty"`
 	Step    int             `json:"step,omitempty"` // of its quality for the profile (core.KeepReview.Steps)
-	Rank    int             `json:"rank,omitempty"` // if it is not that of its place: there was no room for one before it
 }
 
 // seasonRanked is the ranked column. An empty column is no list. Its keep,
@@ -201,6 +195,7 @@ type seasonEpisode struct {
 	reached bool // the search was ranked for it, be it with nothing found
 	silent  bool // no source answered that its profile may use
 	lacked  bool // nothing was found for it, and a source was missing
+	late    bool // the time of the search was over before it was ranked for it
 }
 
 // SeasonCandidates reads the episode's list from its season's last search. It
@@ -319,16 +314,20 @@ func (s Service) runSeason(ctx context.Context, season seasonKey, id string, epi
 	if auto != nil {
 		sources = core.WithFewRequests(sources)
 	}
-	lists := seasonLists{Service: s, of: len(episodes)}
+	var lists seasonLists
 	var said []core.KeepSeasonReview // without their releases
-	held, coverage, failed := s.searchAndRead(sources, func(ctx context.Context, read func(time.Duration) holdings) error {
+	work, stop := context.WithCancel(sources)
+	defer stop()
+	held, coverage, failed := s.searchAndRead(work, func(ctx context.Context) error {
+		ended := false
+		defer func() {
+			if !ended {
+				stop() // nobody needs the accounts any more
+			}
+		}()
 		var part []core.KeepSeasonReview
 		add := func() error {
-			of, wait := episodes[len(said)-len(part):len(said)], seasonHeld
-			if len(said) == len(episodes) {
-				wait = 0 // nobody else waits for it
-			}
-			err := lists.add(ctx, of, part, read(wait))
+			err := lists.add(episodes[len(said)-len(part):len(said)], part)
 			part = nil
 			return err
 		}
@@ -336,8 +335,11 @@ func (s Service) runSeason(ctx context.Context, season seasonKey, id string, epi
 			if len(said) == len(episodes) {
 				return errors.New("more episodes were ranked than there are")
 			}
-			if !r.Ranked && ctx.Err() != nil {
-				return errSeasonTime
+			if over := ctx.Err(); over != nil && !r.Ranked {
+				if errors.Is(over, context.DeadlineExceeded) {
+					return errSeasonTime
+				}
+				return over
 			}
 			e := &episodes[len(said)]
 			e.reached, e.silent = r.Ranked, r.Silent
@@ -350,13 +352,17 @@ func (s Service) runSeason(ctx context.Context, season seasonKey, id string, epi
 			return nil
 		})
 		if errors.Is(err, errSeasonTime) && len(said) > 0 {
-			err = nil // the others are next time's
+			err = nil
+			for i := range episodes[len(said):] {
+				episodes[len(said)+i].late = true // it is next time's
+			}
 		} else if err == nil && len(said) != len(episodes) {
 			err = errors.New("not every episode was ranked")
 		}
 		if err == nil && len(part) > 0 {
 			err = add()
 		}
+		ended = err == nil
 		return err
 	})
 	if failed != nil {
@@ -372,7 +378,7 @@ func (s Service) runSeason(ctx context.Context, season seasonKey, id string, epi
 			// It says nothing of what there is, so the last lists stay.
 			failed = fmt.Errorf("%w: no source could be asked", ErrSearchFailed)
 		} else {
-			end.releases, failed = lists.end(held, coverage)
+			end.releases, failed = s.seasonReleases(ctx, &lists, held, coverage)
 		}
 	}
 	if failed != nil {
@@ -443,8 +449,13 @@ func (s Service) rankedTitle(ctx context.Context, season seasonKey, key core.Rat
 
 // seasonOffer is a pack as it was ranked for one of the episodes.
 type seasonOffer struct {
-	release core.Release
-	title   *core.Title
+	target *core.ReleaseTarget
+	title  *core.Title
+}
+
+// several reports whether a release is of several episodes.
+func several(info core.ReleaseInfo) bool {
+	return info.FullSeason || len(info.Episodes) > 1 || len(info.AbsoluteEpisodes) > 1
 }
 
 // packNumber is the number r's file for its episode has, as the ranking settled
@@ -458,29 +469,27 @@ func packNumber(r core.Release) (core.EpisodeNumber, bool) {
 	return core.EpisodeNumber{Season: t.Season, Episode: t.Episode}, true
 }
 
-// packOf describes a release of several episodes; nil for any other. It has a
+// packOf describes a release of several episodes. It has a
 // kept episode only when it is offered for it and its name lists the file that
 // the ranking chose, or else a stored file list has that file. A name that
 // says only the season proves none, and neither does a release that was ruled
 // out: it can be of another show.
 func (s Service) packOf(ctx context.Context, r core.Release, on []Place, offers []seasonOffer) *Pack {
-	info := r.Info
-	if !info.FullSeason && len(info.Episodes) < 2 && len(info.AbsoluteEpisodes) < 2 {
-		return nil
-	}
-	p := &Pack{Seasons: append([]int{}, info.Seasons...), Contents: PackUnknown, KeptEpisodes: []int{}, Accounts: append([]Place{}, on...)}
+	info, p := r.Info, unknownPack(r.Info)
+	p.Accounts = append(p.Accounts, on...)
 	lists := len(info.Episodes) > 1 && len(info.Seasons) == 1 && info.Cour == 0 && !info.CourRelative
 	var rows []core.Release
 	var titles []*core.Title
 	for _, o := range offers {
-		n, ok := packNumber(o.release)
+		r.Target = o.target
+		n, ok := packNumber(r)
 		if !ok {
 			continue
 		}
 		if lists && info.Seasons[0] == n.Season && slices.Contains(info.Episodes, n.Episode) {
 			p.Contents, p.KeptEpisodes = PackNamed, append(p.KeptEpisodes, o.title.Episode)
 		}
-		rows, titles = append(rows, o.release), append(titles, o.title)
+		rows, titles = append(rows, r), append(titles, o.title)
 	}
 	if p.Contents == PackUnknown && len(rows) > 0 && s.PackEpisodes != nil && ctx.Err() == nil {
 		if has, known, err := s.PackEpisodes(ctx, rows, titles); err == nil && known {
@@ -497,6 +506,10 @@ func (s Service) packOf(ctx context.Context, r core.Release, on []Place, offers 
 	return p
 }
 
+func unknownPack(info core.ReleaseInfo) *Pack {
+	return &Pack{Seasons: append([]int{}, info.Seasons...), Contents: PackUnknown, KeptEpisodes: []int{}, Accounts: []Place{}}
+}
+
 // packID is a release's own ID, before any episode's.
 func packID(r core.Release) string {
 	if r.Target != nil && r.Target.PackID != "" {
@@ -506,21 +519,16 @@ func packID(r core.Release) string {
 }
 
 // seasonLists makes the lists of a search, of one part of its episodes after the other
-// (add), and the releases that they name, each once (end). Rows are taken by rank across
+// (add), and the releases that they name, each once. Rows are taken by rank across
 // the episodes of a part, so a season with more than fits loses the last rows of each,
-// never one episode's whole list. Of the room for the releases each part gets what is its
-// share by the number of its episodes, and what those before it left. One that is there
-// already takes none: a pack is in the lists of all that it is for. So of a season in
-// several parts packs find room first.
+// never one episode's whole list. Each part has the same room for its releases. One that
+// is there already takes none of it.
 type seasonLists struct {
-	Service
-	of, done int // episodes: of the search, and with their lists
-	out      seasonReleases
-	index    map[string]int  // of out.Releases, by their id
-	offered  map[string]bool // a part before was offered it
-	bytes    int             // of out
-	saved    map[string]bool // holdings.saved, of the NZBs asked about so far
-	asked    map[string]bool // these, by their id
+	releases []seasonRelease
+	index    map[string]int           // of releases, by their id
+	private  map[string]bool          // by id, for whichever episode a source said so
+	offers   map[string][]seasonOffer // of the releases of several episodes, by id
+	packs    map[string]core.Release  // those of them and of the NZBs that are in releases, by id
 	answered bool
 	none     error // why an episode has no list
 }
@@ -530,12 +538,10 @@ func (*seasonLists) id(r core.Release) string {
 	return r.IndexerID + "\x00" + packID(r) + "\x00" + r.TorrentInfoHash()
 }
 
-func (l *seasonLists) add(ctx context.Context, episodes []seasonEpisode, found []core.KeepSeasonReview, held holdings) error {
+func (l *seasonLists) add(episodes []seasonEpisode, found []core.KeepSeasonReview) error {
 	if l.index == nil {
-		l.index, l.offered, l.saved, l.asked = map[string]int{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
-		l.bytes = 1 << 10 // what end writes beside them
+		l.index, l.private, l.offers, l.packs = map[string]int{}, map[string]bool{}, map[string][]seasonOffer{}, map[string]core.Release{}
 	}
-	l.done += len(episodes)
 	lists, choices := make([]*seasonRanked, len(episodes)), make([][]seasonChoice, len(episodes))
 	for i, e := range episodes {
 		r := found[i]
@@ -557,78 +563,48 @@ func (l *seasonLists) add(ctx context.Context, episodes []seasonEpisode, found [
 		lists[i].Partial, lists[i].NonTorrents, lists[i].Omitted, lists[i].Found = partial, r.NonTorrents, r.Unlisted, len(r.Eligible)
 	}
 
-	offers, private, best := map[string][]seasonOffer{}, map[string]bool{}, map[string]int{}
 	for i, r := range found {
-		for n, e := range r.Eligible {
-			if first, ok := best[l.id(e)]; !ok || n < first {
-				best[l.id(e)] = n
+		for _, e := range r.Eligible {
+			id := l.id(e)
+			l.private[id] = l.private[id] || e.Private
+			if several(e.Info) {
+				l.offers[id] = append(l.offers[id], seasonOffer{e.Target, episodes[i].title})
 			}
-			offers[l.id(e)] = append(offers[l.id(e)], seasonOffer{e, episodes[i].title})
-			private[l.id(e)] = private[l.id(e)] || e.Private
 		}
 		for _, o := range r.RuledOut {
-			private[l.id(o.Release)] = private[l.id(o.Release)] || o.Release.Private
+			id := l.id(o.Release)
+			l.private[id] = l.private[id] || o.Release.Private
 		}
 	}
-	var nzbs []core.Release // each once, as the list names it
-	for _, r := range found {
-		for _, row := range reviewRows(r.KeepReview) {
-			if row.ID = packID(row); row.Protocol == core.ProtocolUsenet && !l.asked[l.id(row)] {
-				l.asked[l.id(row)], nzbs = true, append(nzbs, row)
-			}
-		}
-	}
-	maps.Copy(l.saved, l.savedNZBs(ctx, nzbs))
-	held.saved = l.saved
-
-	share := func(most int) int { return most * l.done / l.of }
-	room := byteRoom(share(maxSeasonBytes) - l.bytes)
-	for id, n := range l.index {
-		r := &l.out.Releases[n]
-		r.Private = r.Private || private[id]
-	}
-	l.joinPacks(ctx, offers, &room)
+	room, most := byteRoom(maxSeasonBytes), len(l.releases)+maxSeasonReleases
+	room.fits(seasonReleases{Releases: []seasonRelease{}})
 	store := func(r core.Release) (int, bool) {
-		key := l.id(r)
-		if n, ok := l.index[key]; ok {
+		id := l.id(r)
+		if n, ok := l.index[id]; ok {
 			return n, true
 		}
-		if len(l.out.Releases) >= share(maxSeasonReleases) || room < 0 {
+		if len(l.releases) >= most || room < 0 {
 			return 0, false
 		}
 		r.ID = packID(r)
-		c := seasonRelease{storedCandidate: describe(r, held), Indexer: r.IndexerID, Private: private[key], Language: r.SourceLanguage}
+		c := seasonRelease{storedCandidate: describe(r, holdings{}), Indexer: r.IndexerID, Private: l.private[id], Language: r.SourceLanguage}
 		if c.Name != r.Name {
 			c.Raw = r.Name
 		}
-		if c.Pack = l.packOf(ctx, r, held.on[c.Content], offers[key]); c.Pack != nil && l.offered[key] {
-			// It had no room when it was offered to others, of whom this says nothing.
-			c.Pack.Contents, c.Pack.KeptEpisodes = PackUnknown, []int{}
+		if several(r.Info) {
+			c.Pack = unknownPack(r.Info)
 		}
-		before := room
 		if !room.fits(c) {
 			return 0, false
 		}
-		l.bytes += int(before - room)
-		l.index[key] = len(l.out.Releases)
-		l.out.Releases = append(l.out.Releases, c)
-		return l.index[key], true
-	}
-	if l.of > seasonPart {
-		// The best single of each episode would take all of the room, and what is for many of
-		// them would find none. That comes first, in half of it.
-		several := slices.Collect(maps.Keys(offers))
-		slices.SortFunc(several, func(a, b string) int {
-			return cmp.Or(cmp.Compare(len(offers[b]), len(offers[a])), cmp.Compare(best[a], best[b]), cmp.Compare(a, b))
-		})
-		for _, id := range several[:min(len(several), (share(maxSeasonReleases)-len(l.out.Releases))/2)] {
-			if len(offers[id]) > 1 {
-				store(offers[id][0].release)
-			}
+		if c.Pack != nil || r.Protocol == core.ProtocolUsenet {
+			l.packs[id] = r
 		}
+		l.index[id] = len(l.releases)
+		l.releases = append(l.releases, c)
+		return l.index[id], true
 	}
-	most := maxCandidateBytes * seasonPart / max(l.of, seasonPart) // for each list
-	rooms := slices.Repeat([]byteRoom{byteRoom(most)}, len(episodes))
+	rooms := slices.Repeat([]byteRoom{maxCandidateBytes}, len(episodes))
 	each := func(most int, rows func(int) int, add func(i, n int) bool) {
 		full := make([]bool, len(episodes))
 		for n := range most {
@@ -639,20 +615,10 @@ func (l *seasonLists) add(ctx context.Context, episodes []seasonEpisode, found [
 			}
 		}
 	}
-	// A release that finds no room does not end a list: those after it can be there already.
-	rank := func(n, place int) int {
-		if n == place {
-			return 0
-		}
-		return n + 1
-	}
 	each(maxEligible, func(i int) int { return len(found[i].Eligible) }, func(i, n int) bool {
 		list, r := lists[i], found[i].Eligible[n]
 		at, ok := store(r)
-		if !ok {
-			return true
-		}
-		row, choice := seasonRow{Row: at, Release: r.ID, Rank: rank(n, len(list.Eligible))}, seasonChoice{Token: rand.Text(), Row: len(list.Eligible)}
+		row, choice := seasonRow{Row: at, Release: r.ID}, seasonChoice{Token: rand.Text(), Row: len(list.Eligible)}
 		if steps := found[i].Steps; n < len(steps) {
 			row.Step = steps[n]
 		}
@@ -660,12 +626,12 @@ func (l *seasonLists) add(ctx context.Context, episodes []seasonEpisode, found [
 			b, _ := json.Marshal(r.Target)
 			choice.Target = string(b)
 		}
-		if !rooms[i].fits(row) || !rooms[i].fits(choice) {
+		if !ok || !rooms[i].fits(row) || !rooms[i].fits(choice) {
 			return false
 		}
 		list.Eligible = append(list.Eligible, row)
 		// A release nobody could add has no token: no source, or no hash.
-		if (Pick{Version: 1, Protocol: l.out.Releases[at].Protocol, Source: r.IndexerID, Release: r.ID, Content: r.InfoHash, Target: choice.Target}).usable() {
+		if (Pick{Version: 1, Protocol: l.releases[at].Protocol, Source: r.IndexerID, Release: r.ID, Content: r.InfoHash, Target: choice.Target}).usable() {
 			choices[i] = append(choices[i], choice)
 		}
 		return true
@@ -673,22 +639,13 @@ func (l *seasonLists) add(ctx context.Context, episodes []seasonEpisode, found [
 	each(maxRuledOut, func(i int) int { return len(found[i].RuledOut) }, func(i, n int) bool {
 		list, o := lists[i], found[i].RuledOut[n]
 		at, ok := store(o.Release)
-		if !ok {
-			return true
-		}
-		row := seasonRow{Row: at, Release: o.Release.ID, Reason: o.Reason.Known(), Rank: rank(n, len(list.RuledOut))}
-		if row.Rank > 0 {
-			row.Rank += list.Found
-		}
-		if !rooms[i].fits(row) {
+		row := seasonRow{Row: at, Release: o.Release.ID, Reason: o.Reason.Known()}
+		if !ok || !rooms[i].fits(row) {
 			return false
 		}
 		list.RuledOut = append(list.RuledOut, row)
 		return true
 	})
-	for id := range offers {
-		l.offered[id] = true
-	}
 	for i, l := range lists {
 		if l == nil {
 			continue
@@ -696,7 +653,7 @@ func (l *seasonLists) add(ctx context.Context, episodes []seasonEpisode, found [
 		if !l.Withheld {
 			l.Omitted += len(found[i].Eligible) - len(l.Eligible) + len(found[i].RuledOut) - len(l.RuledOut)
 		}
-		ranked, chosen, err := fitList(most, l, &l.Eligible, &l.RuledOut, &l.Omitted, append([]seasonChoice{}, choices[i]...))
+		ranked, chosen, err := fitList(l, &l.Eligible, &l.RuledOut, &l.Omitted, append([]seasonChoice{}, choices[i]...))
 		if err != nil {
 			return err
 		}
@@ -705,62 +662,24 @@ func (l *seasonLists) add(ctx context.Context, episodes []seasonEpisode, found [
 	return nil
 }
 
-// joinPacks has the packs that are there already tell of the episodes of another part,
-// whose offers these are. If there is no room for that, nothing is known of the pack any more:
-// one that seems to lack an episode is not got for it (Pack.lacks).
-func (l *seasonLists) joinPacks(ctx context.Context, offers map[string][]seasonOffer, room *byteRoom) {
-	for _, id := range slices.SortedFunc(maps.Keys(l.index), func(a, b string) int { return cmp.Compare(l.index[a], l.index[b]) }) {
-		r := &l.out.Releases[l.index[id]]
-		if r.Pack == nil || len(offers[id]) == 0 {
-			continue
-		}
-		more := l.packOf(ctx, offers[id][0].release, r.Pack.Accounts, offers[id])
-		if l.offered[id] {
-			more = r.Pack.with(more)
-		}
-		size := func(p *Pack) byteRoom {
-			b, _ := json.Marshal(p)
-			return byteRoom(len(b))
-		}
-		if grows := size(more) - size(r.Pack); grows <= max(*room, 0) {
-			*room -= grows
-			l.bytes += int(grows)
-		} else {
-			more.Contents, more.KeptEpisodes = PackUnknown, []int{}
-		}
-		r.Pack = more
-	}
-}
-
-// with is what is known of a pack by p and by what more says for other episodes, as if
-// both had been asked at once (packOf): what its name lists goes before a file list, and
-// a file list that says nothing for some says nothing for anyone.
-func (p *Pack) with(more *Pack) *Pack {
-	out := *p
-	switch {
-	case p.Contents == more.Contents && p.Contents != PackUnknown:
-		out.KeptEpisodes = slices.Concat(p.KeptEpisodes, more.KeptEpisodes)
-		slices.Sort(out.KeptEpisodes)
-		out.KeptEpisodes = slices.Compact(out.KeptEpisodes)
-	case p.Contents == PackNamed:
-	case more.Contents == PackNamed:
-		out.Contents, out.KeptEpisodes = more.Contents, more.KeptEpisodes
-	default:
-		out.Contents, out.KeptEpisodes = PackUnknown, []int{}
-	}
-	return &out
-}
-
-// end is the releases as they are stored. It fails when no episode has a result.
-func (l *seasonLists) end(held holdings, coverage string) (string, error) {
+// seasonReleases is the releases of l as they are stored, with what is there of them and
+// what the packs among them have. It fails when no episode has a result.
+func (s Service) seasonReleases(ctx context.Context, l *seasonLists, held holdings, coverage string) (string, error) {
 	if !l.answered {
 		return "", l.none
 	}
-	l.out.Coverage, l.out.HeldIncomplete = coverage, !held.complete
-	if l.out.Releases == nil {
-		l.out.Releases = []seasonRelease{}
+	end, _ := ctx.Deadline()
+	reads, stop := context.WithDeadline(ctx, end.Add(-reviewSave/2))
+	defer stop()
+	held.saved = s.savedNZBs(reads, slices.Collect(maps.Values(l.packs)))
+	for id, n := range l.index {
+		c := &l.releases[n]
+		c.Private, c.Held = l.private[id], held.of(c.Protocol, c.Release, c.Content)
+		if c.Pack != nil {
+			c.Pack = s.packOf(reads, l.packs[id], held.on[c.Content], l.offers[id])
+		}
 	}
-	raw, err := json.Marshal(l.out)
+	raw, err := json.Marshal(seasonReleases{Coverage: coverage, HeldIncomplete: !held.complete, Releases: append([]seasonRelease{}, l.releases...)})
 	return string(raw), err
 }
 
@@ -1085,18 +1004,18 @@ func (e seasonEnd) all() []seasonEpisode {
 
 func (e seasonEnd) answered() bool { return e.answers != nil && e.answers.Answered() }
 
-// ownAnswers are the answers by profile of a search for asks that found found. For one
-// profile they are all that there are.
+// ownAnswers are the answers by profile of a search for asks that found found. If it was
+// for one profile they are all that there are.
 func ownAnswers(asks []core.KeepSeasonEpisode, found []core.KeepSeasonReview, all *core.SourceAnswers) map[string]*core.SourceAnswers {
+	mixed := slices.ContainsFunc(asks, func(a core.KeepSeasonEpisode) bool { return a.Profile != asks[0].Profile })
 	own := map[string]*core.SourceAnswers{}
 	for i, r := range found {
-		if profile := asks[i].Profile; r.Ranked && (own[profile] == nil || r.Answers != nil) {
-			own[profile] = cmp.Or(r.Answers, all)
-		}
-	}
-	if len(own) == 1 {
-		for profile := range own {
+		switch profile := asks[i].Profile; {
+		case !r.Ranked:
+		case !mixed:
 			own[profile] = all
+		case own[profile] == nil || r.Answers != nil:
+			own[profile] = cmp.Or(r.Answers, all)
 		}
 	}
 	return own
@@ -1183,6 +1102,11 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 					return err
 				}
 			}
+			if counts {
+				if err := st.loseLists(ctx, season, end); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET ranked='',choices='[]' WHERE show_key=? AND season=?`, season.show, season.season); err != nil {
 				return err
 			}
@@ -1221,6 +1145,21 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 		s.wake(ctx)
 	}
 	return err
+}
+
+// loseLists has the last search not count for the episodes that end came too late to and
+// whose lists go: nothing is left that they could be got from.
+func (s *Store) loseLists(ctx context.Context, season seasonKey, end seasonEnd) error {
+	for _, e := range end.episodes {
+		if !e.late {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=searches-1,searched_at=0 WHERE keep_id=? AND show_key=? AND season=? AND ranked<>'' AND searches>0`,
+			e.keep.ID, season.show, season.season); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // noteUnasked notes for all episodes with a profile of whose sources end could ask none
@@ -1340,7 +1279,7 @@ func (r *seasonRecord) list() (l storedList, withheld, ok bool, err error) {
 				return nil, false
 			}
 			c := stored.storedCandidate
-			c.Release, c.Rank, c.Reason = e.Release, cmp.Or(e.Rank, first+i), e.Reason
+			c.Release, c.Rank, c.Reason = e.Release, first+i, e.Reason
 			out = append(out, c)
 		}
 		return out, true

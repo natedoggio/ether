@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -73,6 +74,27 @@ func reviewSeason(ctx context.Context, s interface {
 		return nil
 	})
 	return out, err
+}
+
+// A search in the background ranks no further while a Play starts.
+func TestSeasonReviewsWaitForAPlay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &Service{now: time.Now}
+		for _, tc := range []struct{ plays, time, waits time.Duration }{{0, time.Minute, 0}, {3 * time.Second, time.Minute, 3 * time.Second}, {3 * time.Second, time.Second, time.Second}} {
+			began := time.Now()
+			ctx, stop := context.WithTimeout(t.Context(), tc.time)
+			if tc.plays > 0 {
+				s.plays.now.Store(1)
+				time.AfterFunc(tc.plays, func() { s.plays.now.Store(0) })
+			}
+			s.playsFirst(ctx)
+			if took := time.Since(began); took != tc.waits {
+				t.Errorf("%+v: waited %s", tc, took)
+			}
+			stop()
+			time.Sleep(time.Minute)
+		}
+	})
 }
 
 // Each review is handed on before the next episode is ranked, and whoever takes them

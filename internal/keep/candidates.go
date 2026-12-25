@@ -341,7 +341,7 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 		return ErrNotReleased
 	}
 	var found core.KeepReview
-	held, coverage, err := s.searchAndRead(ctx, func(ctx context.Context, _ func(time.Duration) holdings) (err error) {
+	held, coverage, err := s.searchAndRead(ctx, func(ctx context.Context) (err error) {
 		found, err = s.Review(ctx, t, k.Profile)
 		return err
 	})
@@ -399,32 +399,25 @@ func beforeSave(ctx context.Context) (context.Context, context.CancelFunc) {
 // searchAndRead runs search and beside it one reading of the accounts. Both
 // have until reviewSave before ctx's deadline: what was found by then is still
 // stored. The reading is joined however the search ends, a panic included, so
-// it never runs on after the call. search can wait for it with read, which ends it after so
-// long, unless that is zero. coverage names the kinds of the sources that refused Keep.
-func (s Service) searchAndRead(ctx context.Context, search func(ctx context.Context, read func(time.Duration) holdings) error) (held holdings, coverage string, err error) {
+// it never runs on after the call, and it has no longer than beside a person's search.
+// coverage names the kinds of the sources
+// that refused Keep.
+func (s Service) searchAndRead(ctx context.Context, search func(context.Context) error) (held holdings, coverage string, err error) {
 	ctx, stop := beforeSave(ctx)
 	defer stop()
 	var wg sync.WaitGroup
-	reading, enough := context.WithCancel(ctx)
-	defer enough()
 	if s.HeldOn != nil {
 		wg.Go(func() {
 			_ = guarded(func() error {
+				reading, enough := context.WithTimeout(ctx, seasonDeadline-reviewSave)
+				defer enough()
 				held.on, held.complete = s.HeldOn(reading)
 				return nil
 			})
 		})
 	}
 	sctx, missed := core.WithSearchCoverage(ctx)
-	err = guarded(func() error {
-		return search(sctx, func(most time.Duration) holdings {
-			if most > 0 {
-				defer time.AfterFunc(most, enough).Stop()
-			}
-			wg.Wait()
-			return held
-		})
-	})
+	err = guarded(func() error { return search(sctx) })
 	wg.Wait()
 	return held, strings.Join(missed.KeepCoverage(), ","), err
 }
@@ -490,13 +483,13 @@ func reviewOutcome(found core.KeepReview, err error) (partial bool, _ error) {
 
 // fitCandidates encodes the two columns of a title's own list (fitList).
 func fitCandidates(rows *candidateRows, choices []candidateChoice) ([]byte, []byte, error) {
-	return fitList(maxCandidateBytes, rows, &rows.Eligible, &rows.RuledOut, &rows.Omitted, choices)
+	return fitList(rows, &rows.Eligible, &rows.RuledOut, &rows.Omitted, choices)
 }
 
 // fitList encodes a list and its choices, dropping rows from the end (ruled
 // out first, then eligible with their choices) until the whole stored row
-// fits most bytes, and counts what it drops.
-func fitList[R any, C interface{ row() int }](most int, list any, eligible, ruledOut *[]R, omitted *int, choices []C) ([]byte, []byte, error) {
+// fits maxCandidateBytes, and counts what it drops.
+func fitList[R any, C interface{ row() int }](list any, eligible, ruledOut *[]R, omitted *int, choices []C) ([]byte, []byte, error) {
 	for {
 		rawRows, err := json.Marshal(list)
 		if err != nil {
@@ -506,7 +499,7 @@ func fitList[R any, C interface{ row() int }](most int, list any, eligible, rule
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(rawRows)+len(rawChoices) <= most {
+		if len(rawRows)+len(rawChoices) <= maxCandidateBytes {
 			return rawRows, rawChoices, nil
 		}
 		switch {
@@ -517,7 +510,7 @@ func fitList[R any, C interface{ row() int }](most int, list any, eligible, rule
 			*eligible = (*eligible)[:last]
 			choices = slices.DeleteFunc(choices, func(c C) bool { return c.row() == last })
 		default:
-			return nil, nil, fmt.Errorf("keep: an empty candidate list exceeds %d bytes", most)
+			return nil, nil, fmt.Errorf("keep: an empty candidate list exceeds %d bytes", maxCandidateBytes)
 		}
 		*omitted++
 	}
@@ -604,26 +597,31 @@ func describe(r core.Release, held holdings) storedCandidate {
 	if r.Origin != nil {
 		c.Origin = SafeName(r.Origin.Label)
 	}
-	c.Held = HeldUnknown
-	stored, looked := held.saved[r.ID]
-	switch on := held.on[c.Content]; {
-	case r.Protocol == core.ProtocolUsenet:
+	if r.Protocol == core.ProtocolUsenet {
 		c.Protocol = UsenetProtocol
-		if stored {
-			c.Held = HeldYes
-		} else if looked {
-			c.Held = HeldNone
-		}
-	case c.Content == "":
-	case slices.ContainsFunc(on, func(p Place) bool { return p.Finished }):
-		c.Held = HeldYes
-	case len(on) > 0:
-		c.Held = HeldPending
-	case held.complete:
-		c.Held = HeldNone
 	}
+	c.Held = held.of(c.Protocol, c.Release, c.Content)
 	c.Candidate = safeCandidate(c.Candidate)
 	return c
+}
+
+// of is what is there of a release with this ID and this info hash.
+func (h holdings) of(protocol, id, content string) string {
+	stored, looked := h.saved[id]
+	switch on := h.on[content]; {
+	case protocol == UsenetProtocol && stored:
+		return HeldYes
+	case protocol == UsenetProtocol && looked:
+		return HeldNone
+	case protocol == UsenetProtocol || content == "":
+	case slices.ContainsFunc(on, func(p Place) bool { return p.Finished }):
+		return HeldYes
+	case len(on) > 0:
+		return HeldPending
+	case h.complete:
+		return HeldNone
+	}
+	return HeldUnknown
 }
 
 // safeCandidate passes every text of c through SafeName and bounds its

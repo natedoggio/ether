@@ -1772,6 +1772,32 @@ func TestLongSeasonInSeveralVersions(t *testing.T) {
 	}
 }
 
+// A long season takes the better release of each episode, as a short one does, and not a
+// pack of a lower quality that has them all.
+func TestLongSeasonTakesTheBetterReleases(t *testing.T) {
+	for _, last := range []int{20, 10 * seasonPart} {
+		h := newHousehold(t)
+		h.offers = func(e core.ListedEpisode) string { return fmt.Sprintf("e%d:2 pack:1*", e.Episode) }
+		h.keep(1, last)
+		for range 12 {
+			if _, _, err := h.seasons.Next(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var raw string
+		check(t, h.db.QueryRowContext(t.Context(), `SELECT leads FROM keep_seasons`).Scan(&raw))
+		leads := listOf[seasonLead](raw)
+		for _, l := range leads {
+			if h.names[l.Content] == "pack" {
+				t.Errorf("season of %d: the pack for %d", last, len(l.Keeps))
+			}
+		}
+		if len(leads) == 0 {
+			t.Errorf("season of %d: nothing is got", last)
+		}
+	}
+}
+
 // A copy that a further version lost is looked for by that version, and by the season of
 // its episode as that of the first.
 func TestSeasonsOfFurtherVersions(t *testing.T) {

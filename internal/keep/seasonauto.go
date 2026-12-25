@@ -37,7 +37,7 @@ const (
 	// seasonAutoDeadline and seasonAutoTitles are what seasonDeadline and seasonTitles are
 	// for a person's search. Nobody waits for this one, and a season of a thousand
 	// episodes takes minutes to rank. It holds nothing meanwhile: no lock, no
-	// transaction, and the sources have answered before.
+	// transaction, and the sources have answered before. A Play goes first.
 	seasonAutoDeadline = 5 * time.Minute
 	seasonAutoTitles   = time.Minute
 	// maxSeasonTries searches in a row that rank an episode with no source's

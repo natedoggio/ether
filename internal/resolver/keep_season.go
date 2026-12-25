@@ -53,6 +53,9 @@ func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepS
 	var ended error
 	err := s.seasonForKeep(ctx, episodes[0].Title, profiles, func(ctx context.Context, rank seasonRank) {
 		for _, e := range episodes {
+			if core.FewRequests(ctx) {
+				s.playsFirst(ctx)
+			}
 			var r core.KeepSeasonReview
 			r.Eligible, r.Err = rank(ctx, e.Title, e.Profile, &r.KeepReview)
 			if ended = use(r); ended != nil {
@@ -61,6 +64,18 @@ func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepS
 		}
 	})
 	return cmp.Or(err, ended)
+}
+
+// playsFirst waits while a Play starts here: ranking a long season takes minutes of one
+// core, and nobody waits for one in the background.
+func (s *Service) playsFirst(ctx context.Context) {
+	for s.PlayStarts() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // SearchSeasonForKeep is SearchForKeep with a season search of one source: how
