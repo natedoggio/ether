@@ -269,9 +269,10 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	} else if !ok {
 		return ended(keep.AttemptUnfit)
 	}
-	if lost, err := p.Store.LostNZB(ctx, key, member.Name, u.Set()); err != nil {
+	lost, here, err := p.Store.LostNZB(ctx, key, member.Name, u.Set())
+	if err != nil {
 		return fail(err)
-	} else if lost {
+	} else if here {
 		return ended(keep.NZBIncomplete)
 	}
 	over, err := u.Turn.choose(ctx)
@@ -294,6 +295,8 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		return decision{}, nil, nzbEnd{until: p.now.Add(nzbAgain), all: true} // no provider answers
 	case neverTold(got.Why) == "":
 		return wait(got.Why) // a provider is locked, slow or full, or somebody plays
+	case lost:
+		return ended(keep.NZBIncomplete) // without a proof it stays that
 	case !accept:
 		return ended(keep.NZBUnproven)
 	}

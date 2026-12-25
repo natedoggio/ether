@@ -82,6 +82,13 @@ func (s *Store) writeRoute(ctx context.Context, r Route, claimID *string, told .
 		if err != nil {
 			return err
 		}
+		if r.ProviderID == UsenetProvider {
+			if known, err := s.WithTx(tx).applied(ctx, "keep", nzbCheckStep); err != nil {
+				return err
+			} else if known {
+				return s.WithTx(tx).boundNZB(ctx, r, string(selection), now, told...)
+			}
+		}
 		// Ready reads a route's status and selection: a new route, or one
 		// whose status or (supplied) selection changes, is evidence. The
 		// row is locked, so a concurrent change cannot hide behind it.
@@ -110,9 +117,6 @@ ON CONFLICT(hold_id,provider_id,account_fp,item_id) DO UPDATE SET
  selection=CASE WHEN excluded.selection='{}' THEN keep_routes.selection ELSE excluded.selection END,
  next_due=CASE WHEN excluded.status='present' THEN keep_routes.next_due END,
  status=excluded.status,misses=0,first_miss_at=NULL,seen_at=excluded.seen_at,updated_at=excluded.updated_at`+erase, r.HoldID, r.ProviderID, r.AccountFP, r.ItemID, string(selection), r.Origin, r.Status, ms(r.SeenAt), ms(now), claimID)
-		if err == nil && r.ProviderID == UsenetProvider {
-			err = s.WithTx(tx).boundNZB(ctx, r, now)
-		}
 		if err != nil || h.Protocol != "torrent" {
 			return err
 		}

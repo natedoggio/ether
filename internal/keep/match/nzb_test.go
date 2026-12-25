@@ -920,6 +920,45 @@ func TestUnprovenIsTold(t *testing.T) {
 	}
 }
 
+// A file that was lost is not taken for another title without proof, also on providers that
+// it was never asked of, and the title that lost it does not get it back by that.
+func TestLostNZBIsNotTakenWithoutProof(t *testing.T) {
+	for why, want := range map[error]string{core.ErrCopyProviderContradicts: "b", nil: "a"} {
+		ctx := t.Context()
+		s, j := execution(t)
+		n := usenet(t, &s, map[string]upload{})
+		rows := []core.Release{nzbRow("a", 1080)}
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+		first := follow(t, s, j)
+		state := func(at int) keep.State {
+			page := must(s.Store.Page(ctx, 0, 9, keep.Evidence{Configured: map[string]string{keep.UsenetProvider: n.set}}))
+			return page.Keeps[at].Rows[0].State
+		}
+		if bound(t, s, first) != "a" || state(0).Kind != keep.Ready {
+			t.Fatal(first, state(0))
+		}
+		now := must(s.Store.DatabaseTime(ctx))
+		s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+		for range 2 {
+			now = now.Add(40 * 24 * time.Hour)
+			check(t, s.Store.WriteNZBCheck(ctx, nextCheck(t, s, "set"), "set", keep.NZBResult{Answer: keep.NZBGone, Whole: true, Article: &keep.NZBArticle{ID: "x"}}, 1))
+		}
+		if got := state(0); got.Kind != keep.NeedsYou {
+			t.Fatal(got)
+		}
+		n.set, n.uploads["a"] = "new", upload{why: why}
+		lost := state(0)
+		rows = append(rows, nzbRow("b", 720))
+		second := follow(t, s, sibling(t, &s))
+		if got := bound(t, s, second); got != want {
+			t.Errorf("%v: bound to %q, want %q: %+v", why, got, want, second)
+		}
+		if got := state(0); why != nil && got != lost || why == nil && got.Kind != keep.Ready {
+			t.Errorf("%v: the first title: %s, was %s", why, got, lost)
+		}
+	}
+}
+
 // arrives is an account that takes every torrent at once.
 func arrives(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 	return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, authorize(ctx, id, q)
