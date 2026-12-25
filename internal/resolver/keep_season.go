@@ -37,24 +37,51 @@ func seasonRequest(t *core.Title) core.SearchRequest {
 
 // ReviewSeasonForKeep sends one season search for the kept episodes of one
 // season and ranks its rows, packs and single episodes, for each of them as
-// SearchForKeep would. The reviews come in the order of the episodes. The
+// SearchForKeep would. use is given the reviews one by one, in the order of the
+// episodes, and none is held here after that: of a long season they are too large to
+// be there all at once. An error of use ends the ranking and is returned. Any other
 // error is a failure of the whole search; what one episode lacks is in its own
 // review.
-func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
 	if len(episodes) == 0 {
-		return nil, core.ErrNotFound
+		return core.ErrNotFound
 	}
-	out := make([]core.KeepSeasonReview, len(episodes))
 	profiles := make([]string, len(episodes))
 	for i, e := range episodes {
 		profiles[i] = e.Profile
 	}
+	var ended error
 	err := s.seasonForKeep(ctx, episodes[0].Title, profiles, func(ctx context.Context, rank seasonRank) {
-		for i, e := range episodes {
-			out[i].Eligible, out[i].Err = rank(ctx, e.Title, e.Profile, &out[i].KeepReview)
+		left := playsFirstFor
+		for _, e := range episodes {
+			if core.FewRequests(ctx) {
+				s.playsFirst(ctx, &left)
+			}
+			var r core.KeepSeasonReview
+			r.Eligible, r.Err = rank(ctx, e.Title, e.Profile, &r.KeepReview)
+			if ended = use(r); ended != nil {
+				return
+			}
 		}
 	})
-	return out, err
+	return cmp.Or(err, ended)
+}
+
+// playsFirstFor is how long a search in the background waits for Plays in all. Where somebody
+// always starts one it goes on after that beside them: other shows wait for it.
+const playsFirstFor = 30 * time.Second
+
+// playsFirst waits while a Play starts here, and takes that off left: ranking a long season
+// takes minutes of one core, and nobody waits for one in the background.
+func (s *Service) playsFirst(ctx context.Context, left *time.Duration) {
+	const step = 100 * time.Millisecond
+	for ; *left > 0 && s.PlayStarts(); *left -= step {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(step):
+		}
+	}
 }
 
 // SearchSeasonForKeep is SearchForKeep with a season search of one source: how

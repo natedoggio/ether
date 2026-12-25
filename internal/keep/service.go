@@ -98,13 +98,14 @@ type Service struct {
 	Compare func(core.RatingKey)
 	// Season and ReviewSeason serve a season search (seasons.go) besides those:
 	// the season an episode can be searched by, and one search ranked for each
-	// kept episode. EpisodeNumbers has the number of each stored episode in the
+	// kept episode, in their order, whose review use is given; its error ends that.
+	// EpisodeNumbers has the number of each stored episode in the
 	// order the show is set to, without a request, which its key need not say;
 	// without it the keys count. PackEpisodes reads a stored file list: rows are one torrent
 	// as it was ranked for each of titles; optional. Without Season or
 	// ReviewSeason a season search fails.
 	Season         func(*core.Title) (int, bool)
-	ReviewSeason   func(context.Context, []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error)
+	ReviewSeason   func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error
 	EpisodeNumbers func(ctx context.Context, show core.RatingKey) (map[core.RatingKey]core.EpisodeNumber, error)
 	PackEpisodes   func(ctx context.Context, rows []core.Release, titles []*core.Title) (has []bool, known bool, err error)
 	// Target is where a copy with that release name is with what its profile upgrades to; optional.

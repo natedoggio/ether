@@ -285,7 +285,7 @@ func TestFedRowsAreJudgedAsSearched(t *testing.T) {
 				return s, idx
 			}
 			searched, _ := with()
-			want, err := searched.ReviewSeasonForKeep(t.Context(), asked("1080p", title))
+			want, err := reviewSeason(t.Context(), searched, asked("1080p", title))
 			if err != nil || len(want) != 1 || want[0].Err != nil {
 				t.Fatalf("%+v, %v", want, err)
 			}
@@ -320,7 +320,7 @@ func TestFedRowOfAnUnknownYear(t *testing.T) {
 	if got := fed(); got.Err != nil || !slices.Equal(names(got.Eligible), []string{plain.Name}) || questions != 0 {
 		t.Errorf("before a search: %v, %v, %d questions", names(got.Eligible), got.Err, questions)
 	}
-	if _, err := s.ReviewSeasonForKeep(t.Context(), asked("1080p", title)); err != nil || questions != 1 {
+	if _, err := reviewSeason(t.Context(), s, asked("1080p", title)); err != nil || questions != 1 {
 		t.Fatalf("%d questions, %v", questions, err)
 	}
 	if got := fed(); got.Err != nil || len(got.Eligible) != 2 || questions != 1 {

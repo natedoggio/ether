@@ -187,7 +187,7 @@ func TestSearchesAskWhoMayServe(t *testing.T) {
 		{"Keep's search", false, func(ctx context.Context, h *sourceHouse) { _, _ = h.SearchForKeep(ctx, matrixTitle(), "1080p") }},
 		{"Keep's review", false, func(ctx context.Context, h *sourceHouse) { _, _ = h.ReviewForKeep(ctx, matrixTitle(), "1080p") }},
 		{"Keep's season search", false, func(ctx context.Context, h *sourceHouse) {
-			_, _ = h.ReviewSeasonForKeep(ctx, []core.KeepSeasonEpisode{{Title: lanternEpisode(1, 2), Profile: "1080p"}})
+			_, _ = reviewSeason(ctx, h, []core.KeepSeasonEpisode{{Title: lanternEpisode(1, 2), Profile: "1080p"}})
 		}},
 	}
 	settings := []struct {
@@ -776,7 +776,7 @@ func TestSeasonWithoutASourceThatIsNotAllowed(t *testing.T) {
 				p.Sources = sources("", "gone")
 			}
 		})
-		out, err := h.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"},
+		out, err := reviewSeason(t.Context(), h, []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"},
 			{Title: lanternEpisode(2, 2), Profile: "4K"}, {Title: lanternEpisode(2, 3), Profile: "nobody's"}})
 		if err != nil || len(out) != 3 || h.whom() != "tor vip" {
 			t.Fatal(out, err)
@@ -808,7 +808,7 @@ func TestSeasonSourcesAreReadOnce(t *testing.T) {
 		e := lanternEpisode(2, 1)
 		e.ShowIDs.TMDB = 77
 		h.down = "vip"
-		out, err := h.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: e, Profile: "1080p"}})
+		out, err := reviewSeason(t.Context(), h, []core.KeepSeasonEpisode{{Title: e, Profile: "1080p"}})
 		if whom := h.whom(); err != nil || len(out) != 1 || whom != "vip" || !errors.Is(out[0].Err, core.ErrSourceUnavailable) {
 			t.Errorf("%s: asked %q, %v, %+v", change, whom, err, out)
 		}

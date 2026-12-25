@@ -196,11 +196,11 @@ func TestKeptSeasonCandidates(t *testing.T) {
 		return map[string][]keep.Place{keptHash: {{Account: "removed since", Finished: true}, {Account: "deb-1", Finished: true}}}, true
 	}
 	searched := 0
-	f.svc.ReviewSeason = func(_ context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+	f.svc.ReviewSeason = func(_ context.Context, _ []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
 		searched++
 		pack := candidateRelease("rel-pack", "Harbour.S01.1080p", keptHash)
 		pack.Info = core.ReleaseInfo{Seasons: []int{1}, FullSeason: true}
-		return []core.KeepSeasonReview{{KeepReview: core.KeepReview{Eligible: []core.Release{pack}}}}, nil
+		return use(core.KeepSeasonReview{KeepReview: core.KeepReview{Eligible: []core.Release{pack}}})
 	}
 	path := "/" + episode.String() + "/season-candidates"
 	for _, method := range []string{"GET", "POST"} {

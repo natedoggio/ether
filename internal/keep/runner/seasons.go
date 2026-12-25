@@ -14,8 +14,9 @@ import (
 
 // Seasons is what the leader needs to get kept shows the episodes they miss
 // (keep.Seasons). It has a loop of its own beside the jobs': a search and the
-// reading of a torrent take up to a minute and a half, and nobody who presses
-// waits for them.
+// reading of a torrent take up to a minute and a half, the search of a season of many
+// hundred episodes up to five, and nobody who presses waits for them. All else that a show
+// needs of this loop does.
 type Seasons struct {
 	// Term makes what a term works with, on the leader's store.
 	Term func(*keep.Store) *keep.Seasons

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -64,6 +65,69 @@ func names(rows []core.Release) []string {
 	return out
 }
 
+// reviewSeason is what ReviewSeasonForKeep hands on.
+func reviewSeason(ctx context.Context, s interface {
+	ReviewSeasonForKeep(context.Context, []core.KeepSeasonEpisode, func(core.KeepSeasonReview) error) error
+}, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+	err := s.ReviewSeasonForKeep(ctx, of, func(r core.KeepSeasonReview) error {
+		out = append(out, r)
+		return nil
+	})
+	return out, err
+}
+
+// A search in the background ranks no further while a Play starts.
+func TestSeasonReviewsWaitForAPlay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &Service{now: time.Now}
+		for _, tc := range []struct{ plays, time, waits time.Duration }{
+			{0, time.Minute, 0},
+			{2950 * time.Millisecond, time.Minute, 3 * time.Second},
+			{3 * time.Second, time.Second, time.Second},
+			{time.Hour, 5 * time.Minute, playsFirstFor}, // somebody always starts one
+		} {
+			began := time.Now()
+			ctx, stop := context.WithTimeout(t.Context(), tc.time)
+			if tc.plays > 0 {
+				s.plays.now.Store(1)
+				time.AfterFunc(tc.plays, func() { s.plays.now.Store(0) })
+			}
+			left := playsFirstFor
+			for range 3 { // episodes
+				s.playsFirst(ctx, &left)
+			}
+			if took := time.Since(began); took != tc.waits {
+				t.Errorf("%+v: waited %s", tc, took)
+			}
+			stop()
+			time.Sleep(time.Hour)
+		}
+	})
+}
+
+// Each review is handed on before the next episode is ranked, and whoever takes them
+// can end that.
+func TestSeasonReviewsOneByOne(t *testing.T) {
+	s, _ := seasonService(t, lanternRow("pack", "Paper.Lanterns.S02.1080p.WEB-DL.H264-GRP", 2000))
+	var asks []core.KeepSeasonEpisode
+	for n := range 3 {
+		asks = append(asks, core.KeepSeasonEpisode{Title: lanternEpisode(2, n+1), Profile: "1080p"})
+	}
+	enough, taken := errors.New("enough"), 0
+	err := s.ReviewSeasonForKeep(t.Context(), asks, func(r core.KeepSeasonReview) error {
+		if taken++; len(r.Eligible) != 1 || r.Err != nil {
+			t.Errorf("%+v", r)
+		}
+		if taken == 2 {
+			return enough
+		}
+		return nil
+	})
+	if taken != 2 || !errors.Is(err, enough) {
+		t.Errorf("%d taken, %v", taken, err)
+	}
+}
+
 // One season search is one request without anything of an episode, whichever
 // episode asks, and gives every episode its own list: the packs of the season
 // with that episode's target, and its singles, but no other's.
@@ -76,7 +140,7 @@ func TestReviewSeasonForKeep(t *testing.T) {
 	three := lanternRow("single003", "Paper.Lanterns.S02E03.1080p.WEB-DL.H264-GRP", 2000)
 	s, idx := seasonService(t, wrong, pack, part, several, one, three)
 	episodes := []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}, {Title: lanternEpisode(2, 3), Profile: "1080p"}, {Title: lanternEpisode(2, 4), Profile: "deleted"}}
-	got, err := s.ReviewSeasonForKeep(t.Context(), episodes)
+	got, err := reviewSeason(t.Context(), s, episodes)
 	if err != nil || len(got) != 3 {
 		t.Fatal(got, err)
 	}
@@ -127,7 +191,7 @@ func TestReviewSeasonForKeep(t *testing.T) {
 	}
 
 	// The same question from any episode of the season.
-	if _, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 9), Profile: "1080p"}}); err != nil {
+	if _, err := reviewSeason(t.Context(), s, []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 9), Profile: "1080p"}}); err != nil {
 		t.Fatal(err)
 	}
 	q := idx.asked[0]
@@ -159,12 +223,12 @@ func TestKeepSeasonRefusals(t *testing.T) {
 		if _, ok := s.KeepSeason(title); ok {
 			t.Errorf("%s: has a season to ask for", name)
 		}
-		if _, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: title, Profile: "1080p"}}); !errors.Is(err, core.ErrNotFound) {
+		if _, err := reviewSeason(t.Context(), s, []core.KeepSeasonEpisode{{Title: title, Profile: "1080p"}}); !errors.Is(err, core.ErrNotFound) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	// Nor is a season asked for with a profile that is gone.
-	got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "gone"}})
+	got, err := reviewSeason(t.Context(), s, []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "gone"}})
 	if err != nil || !errors.Is(got[0].Err, ErrUnknownProfile) {
 		t.Error(got, err)
 	}
@@ -186,7 +250,7 @@ func TestReviewSeasonVerdicts(t *testing.T) {
 	episodes := []core.KeepSeasonEpisode{{Title: first, Profile: "1080p"}, {Title: second, Profile: "1080p"}}
 	verdicts := func(s *Service) (out []core.KeepReviewVerdict) {
 		t.Helper()
-		got, err := s.ReviewSeasonForKeep(t.Context(), episodes)
+		got, err := reviewSeason(t.Context(), s, episodes)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -255,7 +319,7 @@ func TestReviewSeasonUsenet(t *testing.T) {
 	}
 	for _, on := range []bool{false, true} {
 		s.keepUsenet, s.keepMayFetch = func() bool { return on }, func(core.Release) bool { return true }
-		got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
+		got, err := reviewSeason(t.Context(), s, []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
 		if err != nil || got[0].Err != nil {
 			t.Fatal(on, got, err)
 		}
@@ -307,7 +371,7 @@ func TestSeasonRankingIsTheEpisodesOwn(t *testing.T) {
 					episodes = append(episodes, core.KeepSeasonEpisode{Title: tc.title(2, n), Profile: profile})
 				}
 			}
-			got, err := s.ReviewSeasonForKeep(t.Context(), episodes)
+			got, err := reviewSeason(t.Context(), s, episodes)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -341,7 +405,7 @@ func TestSeasonRowsNameNoFile(t *testing.T) {
 		pack.MagnetURL = "magnet:?xt=urn:btih:" + pack.InfoHash
 		s, _ := seasonService(t, pack)
 		for _, n := range []int{1, 3} {
-			got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, n), Profile: "1080p"}})
+			got, err := reviewSeason(t.Context(), s, []core.KeepSeasonEpisode{{Title: lanternEpisode(2, n), Profile: "1080p"}})
 			if err != nil || len(got[0].Eligible) != 1 {
 				t.Fatal(name, got, err)
 			}
@@ -386,7 +450,7 @@ func TestSeasonPickAsksItsSource(t *testing.T) {
 	if _, err := s.SearchForKeep(t.Context(), dated, "1080p"); err != nil || idx.ended != 1 {
 		t.Errorf("an ordinary search ended %d times, %v", idx.ended, err)
 	}
-	if _, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}}); err != nil || len(asked) != 2 {
+	if _, err := reviewSeason(t.Context(), s, []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}}); err != nil || len(asked) != 2 {
 		t.Errorf("a press asked %v, %v", asked, err)
 	}
 }
@@ -417,7 +481,7 @@ func TestSeasonSearchLeavesPlaysNumbers(t *testing.T) {
 		for n := 1; n <= 2; n++ {
 			episodes = append(episodes, core.KeepSeasonEpisode{Title: lanternEpisode(2, n), Profile: "1080p"})
 		}
-		got, err := s.ReviewSeasonForKeep(t.Context(), episodes)
+		got, err := reviewSeason(t.Context(), s, episodes)
 		if err != nil || len(got[0].Eligible) != 1 || len(got[1].Eligible) != 1 {
 			t.Fatal(from, got, err)
 		}
@@ -452,7 +516,7 @@ func TestSeasonPickRefusedBySource(t *testing.T) {
 				t.Errorf("%s, %s: %v", kind, name, err)
 			}
 		}
-		got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
+		got, err := reviewSeason(t.Context(), s, []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
 		if err != nil || got[0].Err != nil {
 			t.Errorf("%s: a press %v, %+v", kind, err, got)
 		}
@@ -473,7 +537,7 @@ func TestSeasonAddonSizes(t *testing.T) {
 		r.FileName, r.Info = "Pilot.mkv", releaseparse.Parse(r.Name)
 	}
 	s, _ := seasonService(t, pack, part, single, whole)
-	got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
+	got, err := reviewSeason(t.Context(), s, []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
 	if err != nil || len(got[0].Eligible) != 4 {
 		t.Fatal(got, err)
 	}
@@ -492,7 +556,7 @@ func TestReviewSteps(t *testing.T) {
 		lanternRow("low", "Paper.Lanterns.S02.720p.WEB-DL.H264-GRP", 9000),
 		lanternRow("pack", "Paper.Lanterns.S02.1080p.WEB-DL.H264-GRP", 20000),
 		lanternRow("one", "Paper.Lanterns.S02E01.1080p.BluRay.H264-GRP", 4000))
-	got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
+	got, err := reviewSeason(t.Context(), s, []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
 	if err != nil || len(got) != 1 || len(got[0].Steps) != len(got[0].Eligible) {
 		t.Fatalf("%+v, %v", got, err)
 	}

@@ -399,7 +399,8 @@ func beforeSave(ctx context.Context) (context.Context, context.CancelFunc) {
 // searchAndRead runs search and beside it one reading of the accounts. Both
 // have until reviewSave before ctx's deadline: what was found by then is still
 // stored. The reading is joined however the search ends, a panic included, so
-// it never runs on after the call. coverage names the kinds of the sources
+// it never runs on after the call, and it has no longer than beside a person's search.
+// coverage names the kinds of the sources
 // that refused Keep.
 func (s Service) searchAndRead(ctx context.Context, search func(context.Context) error) (held holdings, coverage string, err error) {
 	ctx, stop := beforeSave(ctx)
@@ -408,7 +409,9 @@ func (s Service) searchAndRead(ctx context.Context, search func(context.Context)
 	if s.HeldOn != nil {
 		wg.Go(func() {
 			_ = guarded(func() error {
-				held.on, held.complete = s.HeldOn(ctx)
+				reading, enough := context.WithTimeout(ctx, seasonDeadline-reviewSave)
+				defer enough()
+				held.on, held.complete = s.HeldOn(reading)
 				return nil
 			})
 		})
@@ -449,13 +452,15 @@ func (s Service) savedNZBs(ctx context.Context, rows []core.Release) map[string]
 	if len(rows) == 0 || s.SavedNZBs == nil {
 		return nil
 	}
-	saved, err := s.SavedNZBs(ctx, rows)
-	if err != nil || len(saved) != len(rows) {
-		return nil
-	}
 	out := make(map[string]bool, len(rows))
-	for i, r := range rows {
-		out[r.ID] = saved[i]
+	for some := range slices.Chunk(rows, 1000) { // a statement has several parameters for each
+		saved, err := s.SavedNZBs(ctx, some)
+		if err != nil || len(saved) != len(some) {
+			return nil
+		}
+		for i, r := range some {
+			out[r.ID] = saved[i]
+		}
 	}
 	return out
 }
@@ -594,26 +599,31 @@ func describe(r core.Release, held holdings) storedCandidate {
 	if r.Origin != nil {
 		c.Origin = SafeName(r.Origin.Label)
 	}
-	c.Held = HeldUnknown
-	stored, looked := held.saved[r.ID]
-	switch on := held.on[c.Content]; {
-	case r.Protocol == core.ProtocolUsenet:
+	if r.Protocol == core.ProtocolUsenet {
 		c.Protocol = UsenetProtocol
-		if stored {
-			c.Held = HeldYes
-		} else if looked {
-			c.Held = HeldNone
-		}
-	case c.Content == "":
-	case slices.ContainsFunc(on, func(p Place) bool { return p.Finished }):
-		c.Held = HeldYes
-	case len(on) > 0:
-		c.Held = HeldPending
-	case held.complete:
-		c.Held = HeldNone
 	}
+	c.Held = held.of(c.Protocol, c.Release, c.Content)
 	c.Candidate = safeCandidate(c.Candidate)
 	return c
+}
+
+// of is what is there of a release with this ID and this info hash.
+func (h holdings) of(protocol, id, content string) string {
+	stored, looked := h.saved[id]
+	switch on := h.on[content]; {
+	case protocol == UsenetProtocol && stored:
+		return HeldYes
+	case protocol == UsenetProtocol && looked:
+		return HeldNone
+	case protocol == UsenetProtocol || content == "":
+	case slices.ContainsFunc(on, func(p Place) bool { return p.Finished }):
+		return HeldYes
+	case len(on) > 0:
+		return HeldPending
+	case h.complete:
+		return HeldNone
+	}
+	return HeldUnknown
 }
 
 // safeCandidate passes every text of c through SafeName and bounds its

@@ -41,7 +41,7 @@ func newTurnWorld(t *testing.T, seasons ...int) *turnWorld {
 	w.offers = func(season, n int) core.KeepReview {
 		return core.KeepReview{Eligible: []core.Release{packRow(1, n, "Harbour.S01.1080p.WEB.H264-GRP"), singleRow(10+n, n)}, Steps: []int{2, 2}}
 	}
-	w.svc.ReviewSeason = func(ctx context.Context, episodes []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+	w.svc.ReviewSeason = handedOn(func(ctx context.Context, episodes []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
 		core.NoteSourceAnswer(ctx, w.answer, time.Time{})
 		var numbers []int
 		for _, e := range episodes {
@@ -52,7 +52,7 @@ func newTurnWorld(t *testing.T, seasons ...int) *turnWorld {
 		}
 		w.asked = append(w.asked, numbers)
 		return out, nil
-	}
+	})
 	w.pass(50)
 	return w
 }

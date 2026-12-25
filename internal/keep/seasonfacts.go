@@ -328,11 +328,11 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 		f.private[r.Content] = f.private[r.Content] || r.Private
 		f.onAccount[r.Content] = f.onAccount[r.Content] || fresh && r.Held == HeldYes
 	}
-	at := map[int64]*missingEpisode{}
+	at, ids := map[int64]*missingEpisode{}, []int64{}
 	for i := range f.missing {
-		at[f.missing[i].KeepID] = &f.missing[i]
+		at[f.missing[i].KeepID], ids = &f.missing[i], append(ids, f.missing[i].KeepID)
 	}
-	return s.each(ctx, `SELECT keep_id,ranked,choices FROM keep_season_candidates WHERE show_key=? AND season=? AND ranked<>''`, func(rows *sql.Rows) error {
+	offers := func(rows *sql.Rows) error {
 		var id int64
 		var ranked, choices string
 		if err := rows.Scan(&id, &ranked, &choices); err != nil {
@@ -342,7 +342,10 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 		if e == nil {
 			return nil
 		}
-		var list seasonRanked
+		var list struct {
+			seasonRanked
+			RuledOut json.RawMessage `json:"ruledOut"` // nothing is got from it
+		}
 		var chosen []seasonChoice
 		if json.Unmarshal([]byte(ranked), &list) != nil || json.Unmarshal([]byte(choices), &chosen) != nil || list.Keep != e.KeepRevision || list.Binding != e.revision || list.Profile != e.Profile || EpisodeOf(list.Episode).Other(e.About) {
 			return nil
@@ -372,5 +375,8 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 			e.offers = append(e.offers, o)
 		}
 		return nil
-	}, season.show, season.season)
+	}
+	return inChunks(ids, func(in string, args []any) error {
+		return s.each(ctx, `SELECT keep_id,ranked,choices FROM keep_season_candidates WHERE show_key=? AND season=? AND ranked<>'' AND keep_id`+in, offers, append([]any{season.show, season.season}, args...)...)
+	})
 }

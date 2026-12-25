@@ -82,7 +82,7 @@ func (h *household) term() {
 		e := h.episode[key]
 		return &core.Title{Key: key, Type: core.TypeEpisode, IDs: e.IDs, ShowTitle: "Harbour", Season: e.Season, Episode: e.Episode, Released: e.AirDate}, nil
 	}
-	svc.ReviewSeason = func(ctx context.Context, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+	svc.ReviewSeason = handedOn(func(ctx context.Context, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
 		var profiles []string
 		for _, o := range of {
 			if !slices.Contains(profiles, o.Profile) {
@@ -135,7 +135,7 @@ func (h *household) term() {
 			out = append(out, review)
 		}
 		return out, nil
-	}
+	})
 	h.s.SetSeasonSources(func(profile string) (bool, bool) { return !h.without[profile], true })
 	h.seasons = &Seasons{Store: h.s, Search: svc.SearchSeasonAuto, Bind: h.bind, AddsOn: func() bool { return h.adds }, Takers: func() []string { return []string{"cred"} }, Feeds: h.feeds,
 		Known:      func(context.Context) (bool, error) { return h.known, nil },
@@ -1759,16 +1759,42 @@ func TestNewSourceForAFurtherVersion(t *testing.T) {
 	}
 }
 
-// The limit of a search counts episodes, in however many versions they are missing.
-func TestSeasonLimitCountsEpisodes(t *testing.T) {
+// A long season is searched once, in however many versions its episodes are missing.
+func TestLongSeasonInSeveralVersions(t *testing.T) {
 	h := newHousehold(t)
 	h.offers = func(core.ListedEpisode) string { return "" }
-	h.versions(h.keep(1, maxSeasonEpisodes), threeOf...)
+	h.versions(h.keep(1, seasonPart+20), threeOf...)
 	h.work()
 	var least int
 	check(t, h.db.QueryRowContext(t.Context(), `SELECT MIN(searches) FROM keep_season_candidates`).Scan(&least))
 	if len(h.searches) != 1 || least != 1 {
 		t.Errorf("%d searches, the least for %d", len(h.searches), least)
+	}
+}
+
+// A long season takes the better release of each episode, as a short one does, and not a
+// pack of a lower quality that has them all.
+func TestLongSeasonTakesTheBetterReleases(t *testing.T) {
+	for _, last := range []int{20, 10 * seasonPart} {
+		h := newHousehold(t)
+		h.offers = func(e core.ListedEpisode) string { return fmt.Sprintf("e%d:2 pack:1*", e.Episode) }
+		h.keep(1, last)
+		for range 12 {
+			if _, _, err := h.seasons.Next(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var raw string
+		check(t, h.db.QueryRowContext(t.Context(), `SELECT leads FROM keep_seasons`).Scan(&raw))
+		leads := listOf[seasonLead](raw)
+		for _, l := range leads {
+			if h.names[l.Content] == "pack" {
+				t.Errorf("season of %d: the pack for %d", last, len(l.Keeps))
+			}
+		}
+		if len(leads) == 0 {
+			t.Errorf("season of %d: nothing is got", last)
+		}
 	}
 }
 

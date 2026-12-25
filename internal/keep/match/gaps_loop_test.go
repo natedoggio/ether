@@ -295,7 +295,7 @@ func TestSeasonOfAPausedSource(t *testing.T) {
 		for n := 1; ; n++ {
 			before := sources.count("three")
 			ctx, answers := core.WithSourceAnswers(core.WithFewRequests(t.Context()))
-			_, err := res.ReviewSeasonForKeep(ctx, []core.KeepSeasonEpisode{episode(n)})
+			err := res.ReviewSeasonForKeep(ctx, []core.KeepSeasonEpisode{episode(n)}, func(core.KeepSeasonReview) error { return nil })
 			check(t, err)
 			if unasked, held, until := answers.Unasked(); unasked {
 				if !held || !until.IsZero() || sources.count("three") != before || n < 3 {
