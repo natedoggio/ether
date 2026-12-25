@@ -183,17 +183,10 @@ func (k *keepKnown) gone(id string, at time.Time) {
 // and leaves everything as it was. One that stopped at Ether's own limit
 // replaces what it covers (beyond). A reading Ether itself held back is as if it
 // had not been made, and one without a time (no clock, no authority) is nobody's
-// but its caller's. Whoever is behind the key counts first in any case.
+// but its caller's.
 func (k *keepKnown) took(p Provider, o Observation, began, now time.Time) *keepSnapshot {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if o.AccountFP != "" && k.account != o.AccountFP {
-		if k.account != "" { // another user's now: nothing of the first is left
-			k.last, k.changes, k.page = nil, nil, keepPage{began: began}
-			k.whole, k.want, k.seek, k.reads = keepTry{}, nil, keepTry{}, nil
-		}
-		k.account = o.AccountFP
-	}
 	switch {
 	case o.held || o.At.IsZero() && !o.reach.ended:
 		return nil
@@ -381,6 +374,30 @@ func (k *keepKnown) items(hash string, seen ...ObservedItem) (out []ObservedItem
 }
 
 // user is the account's, as far as Ether has met it.
+// belongs notes whom the service names as the user behind the key, asked at the given time
+// or later. If it is another than before, nothing that was read or learned of the first is
+// left at once, whatever becomes of the reading that asked.
+func (k *keepKnown) belongs(user string, at time.Time) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if user == "" || k.account == user {
+		return
+	}
+	if k.account != "" {
+		k.last, k.changes, k.page = nil, nil, keepPage{began: at}
+		k.whole, k.want, k.seek, k.reads = keepTry{}, nil, keepTry{}, nil
+		k.places, k.planned, k.noPlace, k.placeWait = 0, 0, time.Time{}, 0
+	}
+	k.account = user
+}
+
+// isUser reports that the service has named no other user than this one, as far as either is
+// known.
+func (k *keepKnown) isUser(user string) bool {
+	now := k.user()
+	return user == "" || now == "" || now == user
+}
+
 func (k *keepKnown) user() string {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -517,19 +534,20 @@ func (s *Service) keepInventory(ctx context.Context, e *entry, cfg config.Debrid
 	if err != nil { // what is not written down is not used
 		o.Rows, o.Err = nil, err
 	} else {
-		o.Rows, o.AccountFP = k.items("", own...), cmp.Or(o.AccountFP, k.user())
+		o.of(cmp.Or(o.AccountFP, k.user())) // before the rows: they may be another's by then
+		o.Rows = k.items("", own...)
 	}
 	inv := o.inventory()
 	inv.Due = due
 	inv.Left, inv.NoAdds = inv.Err != nil && k.left(e.p, inv.Err, s.now()), !s.keepAdds.enabled(keepClass(cfg.Kind))
 	inv.State = func(ctx context.Context, hash, id string) KeepLookup {
-		return s.keepState(ctx, e, cfg.ID, hash, id)
+		return s.keepState(ctx, e, o.Current, hash, id)
 	}
 	inv.Files = func(ctx context.Context, hash, id string) ([]KeepFile, error) {
 		out, err := o.Files(ctx, hash, id)
 		if errors.Is(err, ErrGone) || errors.Is(err, ErrListIncomplete) && !errors.Is(err, ErrFilesIncomplete) {
 			// The item may have ended since it was listed.
-			switch l := s.keepState(ctx, e, cfg.ID, hash, id); {
+			switch l := s.keepState(ctx, e, o.Current, hash, id); {
 			case l.Ended(hash):
 				return nil, ErrGone
 			case errors.Is(l.Err, ErrKeepRequestsSpent):
@@ -543,7 +561,8 @@ func (s *Service) keepInventory(ctx context.Context, e *entry, cfg config.Debrid
 
 // take makes o the view of an earlier reading.
 func (o *Observation) take(r Observation) {
-	o.AccountFP, o.At, o.Coverage, o.Rows, o.Err, o.QueueRead, o.whole = r.AccountFP, r.At, r.Coverage, r.Rows, r.Err, r.QueueRead, r.whole
+	o.of(r.AccountFP)
+	o.At, o.Coverage, o.Rows, o.Err, o.QueueRead, o.whole = r.At, r.Coverage, r.Rows, r.Err, r.QueueRead, r.whole
 }
 
 func (k *keepKnown) lastReading() *keepSnapshot {
@@ -567,13 +586,13 @@ func noteKeepReading(ctx context.Context, e *entry, o Observation, taken *keepSn
 }
 
 // keepState is KeepInventory.State on e.
-func (s *Service) keepState(ctx context.Context, e *entry, provider, hash, id string) KeepLookup {
+func (s *Service) keepState(ctx context.Context, e *entry, current func() bool, hash, id string) KeepLookup {
 	kind := ObservedTorrent
 	id, queued := strings.CutPrefix(id, keepQueuedPrefix)
 	if queued {
 		kind = ObservedQueue
 	}
-	if s.entryByID(provider) != e {
+	if !current() {
 		return KeepLookup{Kind: kind, Err: errKeepLookupAccount}
 	}
 	k := e.keepKnown()

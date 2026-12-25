@@ -480,7 +480,7 @@ func (r *AccountRestore) public(ctx context.Context, hash string) error {
 // sameAccount asks the provider whose account this is.
 func (r *AccountRestore) sameAccount() error {
 	return r.s.readForKeep(r.ctx, r.e, r.current, func(ctx context.Context) error {
-		account, err := keepAccountNow(ctx, r.e)
+		account, err := r.s.keepAccountNow(ctx, r.e)
 		if err != nil {
 			return err
 		}
