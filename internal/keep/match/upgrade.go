@@ -97,7 +97,7 @@ func (p *pass) unfit(t *core.Title, r core.Release, files []debrid.KeepFile) (st
 	if p.up == nil {
 		return "", nil
 	}
-	f, _, ok := choose(t, r, files)
+	f, _, ok := choose(t, r, files, p.picked)
 	if !ok {
 		return "", nil
 	}

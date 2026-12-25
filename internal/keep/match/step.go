@@ -148,6 +148,7 @@ type pass struct {
 	job      keep.Job
 	repairs  bool       // it puts a lost copy back (keep.Job.Repairs),
 	repair   Resume     // this one
+	picked   bool       // a person picked its release for the title, or the lost one
 	up       *upgrading // of an upgrade, nil for any other job
 	imports  bool       // it has no job: an import looks for the copy a server knows (Finder),
 	size     int64      // of this size, if the server says one,
@@ -374,6 +375,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if p.repairs, p.repair, p.anyLost, p.lost = repairs, (Resume{}), nil, (Resume{}); repairs {
 		p.repair = prior
 	}
+	p.picked = picked && j.Kind != keep.JobSeason || repairs && prior.By == keep.BoundByPick
 	if p.up, err = p.readUpgrade(ctx, j, k.Profile); err != nil {
 		return runner.Result{Err: err}
 	}
@@ -1429,7 +1431,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				}
 				continue
 			}
-			if d.addItem(t, r, a, it.ID, files, now, p.marked) && len(d.routes) == 1 {
+			if d.addItem(t, r, a, it.ID, files, now, p.marked, p.picked) && len(d.routes) == 1 {
 				payload = files
 			}
 		}
@@ -1480,11 +1482,11 @@ func (p *pass) owns(a debrid.KeepInventory, hash, id string) bool {
 	return p.own != nil && p.own.Owns(keep.Claim{}, item, queue) && p.own.ContentKey == hash && p.own.ProviderID == a.ProviderID && p.own.AccountFP == a.Fingerprint
 }
 
-func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time, marked keep.Marked) bool {
+func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time, marked keep.Marked, picked bool) bool {
 	if len(files) == 0 {
 		return false
 	}
-	choice, selection, ok := choose(t, r, files)
+	choice, selection, ok := choose(t, r, files, picked)
 	if !ok || !marked.Allows(r.TorrentInfoHash(), choice.Path) {
 		return false
 	}

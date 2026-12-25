@@ -173,7 +173,7 @@ func (s Sources) bindEpisodes(ctx context.Context, show int64, seen keep.SeasonS
 		var rest []want
 		for _, w := range open {
 			f := &found{want: w}
-			if !f.addItem(w.title, w.row, it.on, it.id, it.files, now, keep.Marked{}) || namedOtherwise(f.binding.FilePath, w.title, w.row, it.files) {
+			if !f.addItem(w.title, w.row, it.on, it.id, it.files, now, keep.Marked{}, false) || namedOtherwise(f.binding.FilePath, w.title, w.row, it.files) {
 				rest = append(rest, w)
 				continue
 			}
