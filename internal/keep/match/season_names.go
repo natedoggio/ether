@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -56,8 +57,12 @@ var (
 	// "Part 4" is one only if nothing else is.
 	rePartName = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:Part|Pt)[ ._-]*\d`)
 	// S01E03, S01E03-E05, S01E03E04 or 1x03, wherever it stands.
-	reOwnNumber  = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:S(\d{1,4})[ ._-]*E(\d{1,4})(?:-?E(\d{1,4}))?|(\d{1,2})x(\d{1,3}))(?:$|[^\pL\pN])`)
-	reNumberName = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:S\d+[ ._-]*E\d|\d{1,2}x\d{1,3}(?:$|[^\pL\pN])|(?:S|E|EP|Seasons?|Episodes?)[ ._-]*\d)|\s-\s*\d{1,4}(?:v\d)?(?:$|[^\pL\pN])`)
+	reOwnNumber = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:S(\d{1,4})[ ._-]*E(\d{1,4})(?:-?E(\d{1,4}))?|(\d{1,2})x(\d{1,3}))(?:$|[^\pL\pN])`)
+	// "Season 1", "S01", "Disc 2", "01": one word at most, and a number.
+	reNumberFolder = regexp.MustCompile(`^\pL*[ ._-]*\d+$`)
+	// The whole name of a folder beside the seasons, like "Season 0".
+	reExtraFolder = regexp.MustCompile(`(?i)^(?:Specials?|Extras?|OVAs?)$`)
+	reNumberName  = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:S\d+[ ._-]*E\d|\d{1,2}x\d{1,3}(?:$|[^\pL\pN])|(?:S|E|EP|Seasons?|Episodes?)[ ._-]*\d)|\s-\s*\d{1,4}(?:v\d)?(?:$|[^\pL\pN])`)
 )
 
 // showNamed is the show a file's own name says before its number, "" when it
@@ -114,16 +119,18 @@ func anotherNumber(file string, t *core.Title, target *core.ReleaseTarget) bool 
 // anotherShow reports whether file is named as another show's: by a name that is
 // neither the release's nor one the catalogue knows, while another file of the
 // torrent has a different one. A torrent whose files all have one unknown name
-// has the show's under a name nobody listed.
+// has the show's under a name nobody listed. One whose name says no show goes by its
+// folders (inAnotherFolder).
 func anotherShow(file string, t *core.Title, r core.Release, files []debrid.KeepFile) bool {
-	name := showNamed(file)
-	if name == "" {
-		return false
-	}
-	known := []string{releaseparse.Parse(r.Name).Title, showNamed(r.Name), t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle, t.SeasonTitle}
-	known = append(known, t.ShowAlternativeTitles...)
+	known := append([]string{t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle, t.SeasonTitle}, t.ShowAlternativeTitles...)
 	if r.Target != nil {
 		known = append(known, r.Target.ShowTitles...)
+	}
+	listed := len(known)
+	known = append(known, releaseparse.Parse(r.Name).Title, showNamed(r.Name))
+	name := showNamed(file)
+	if name == "" {
+		return inAnotherFolder(file, files, known[:listed], known)
 	}
 	is := func(name string) func(string) bool {
 		return func(title string) bool { return title != "" && releaseparse.TitlesMatch(name, title) }
@@ -132,4 +139,58 @@ func anotherShow(file string, t *core.Title, r core.Release, files []debrid.Keep
 		other := showNamed(f.Path)
 		return other != "" && !is(name)(other)
 	})
+}
+
+// inAnotherFolder reports whether file, whose name says no show, lies in another show's
+// folder: where its path and that of another video part, that one goes on with a folder of
+// the wanted show and file with one of something else. No less is a proof, for the folders
+// of one show have all kinds of names. What lies anywhere below the show's own folder is
+// the show's.
+func inAnotherFolder(file string, files []debrid.KeepFile, listed, known []string) bool {
+	wanted := func(folder string) bool { return beginsWithTitle(folder, known) }
+	own := foldersOf(file)
+	return slices.ContainsFunc(files, func(f debrid.KeepFile) bool {
+		other, n := foldersOf(f.Path), 0
+		for n < min(len(own), len(other)) && own[n] == other[n] {
+			n++
+		}
+		if n == len(own) || n == len(other) || !nzb.IsVideoExt(strings.TrimPrefix(path.Ext(f.Path), ".")) {
+			return false
+		}
+		// A folder over both is often called as the release, which can name both shows.
+		return wanted(other[n]) && saysMore(own[n]) && !slices.ContainsFunc(own[n:], wanted) &&
+			!slices.ContainsFunc(own[:n], func(folder string) bool { return titled(releaseparse.Parse(folder).Title, listed) })
+	})
+}
+
+// foldersOf are the folders in the path of file, from the top.
+func foldersOf(file string) []string {
+	parts := strings.Split(strings.Trim(strings.ReplaceAll(file, "\\", "/"), "/"), "/")
+	return parts[:len(parts)-1]
+}
+
+func titled(name string, titles []string) bool {
+	return slices.ContainsFunc(titles, func(title string) bool { return title != "" && releaseparse.TitlesMatch(name, title) })
+}
+
+// beginsWithTitle reports whether a folder's name is one of the titles, or begins with one
+// at the end of a word.
+func beginsWithTitle(folder string, titles []string) bool {
+	words := strings.FieldsFunc(folder[len(reGroupName.FindString(folder)):], func(r rune) bool { return strings.ContainsRune(" ._-()[]", r) })
+	for n := range words {
+		if titled(strings.Join(words[:n+1], " "), titles) {
+			return true
+		}
+	}
+	return false
+}
+
+// saysMore reports whether a folder's name has more in it than a season, a disc or a number.
+// "Specials" alone is a season.
+func saysMore(folder string) bool {
+	if reNumberFolder.MatchString(folder) || reExtraFolder.MatchString(folder) {
+		return false
+	}
+	p := releaseparse.Parse(folder)
+	return len(p.Seasons) == 0 || len(releaseparse.Parse(p.Title).Seasons) == 0 && strings.IndexFunc(p.Title, unicode.IsNumber) != 0
 }
