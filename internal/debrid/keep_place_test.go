@@ -3,7 +3,10 @@ package debrid
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,9 +15,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// What nobody waits for leaves one download place of an account free, wherever it is known
-// how many there are and how many are taken. A service that has a count and does not say it
-// has no place. A person's add and a cached one are never held back for that, nor is anything
+// What nobody waits for leaves one download place of an account free. If nobody knows how many
+// there are it goes while nothing downloads there (TorBox), and a service that does not say
+// its count has no place. A person's add and a cached one are never held back for that, nor is anything
 // on an account with one place.
 func TestKeepLeavesAPlace(t *testing.T) {
 	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox} {
@@ -59,7 +62,7 @@ func TestKeepLeavesAPlace(t *testing.T) {
 						}
 						adds := f.adds.Load()
 						name := fmt.Sprintf("%s, %d of %d free, unattended %t, cached %t", kind, free, places, unattended, cached)
-						waits := unattended && !cached && (places > 1 && free <= 1 || kind == config.DebridRealDebrid && places == 0) || kind == config.DebridAllDebrid && free == 0
+						waits := unattended && !cached && (places > 1 && free <= 1 || places == 0 && (kind == config.DebridRealDebrid || active > 0)) || kind == config.DebridAllDebrid && free == 0
 						err := add(1)
 						if sent := f.adds.Load() - adds; waits != (sent == 0) || waits != errors.Is(err, errKeepPaced) || !waits && err != nil {
 							t.Errorf("%s: sent %d, %v", name, sent, err)
@@ -90,6 +93,88 @@ func TestKeepLeavesAPlace(t *testing.T) {
 						}
 					}
 				}
+			}
+		}
+	}
+}
+
+// A count that is not whole is none: a row that cannot be read or is in a state that nobody
+// knows, a list with more behind its first page, an answer without a number. Where nobody
+// knows how many places there are, one download is as many as may be. What a person waits for
+// goes on whatever the count is.
+func TestKeepCountsPlacesWhole(t *testing.T) {
+	rows := func(n int, row string) (out []string) {
+		for i := range n {
+			out = append(out, fmt.Sprintf(row, 2000+i, 2000+i))
+		}
+		return out
+	}
+	const (
+		tbDone, tbMoves, tbOdd = `{"id":%d,"hash":"%040x","download_state":"cached","download_present":true,"download_finished":true}`, `{"id":%d,"hash":"%040x","download_state":"downloading"}`, `{"id":%d,"hash":"%040x","download_state":"new state"}`
+		adDone, adMoves, adOdd = `{"id":%d,"hash":"%040x","statusCode":4}`, `{"id":%d,"hash":"%040x","statusCode":1}`, `{"id":%d,"hash":"%040x","statusCode":99}`
+		rd, tb, ad             = config.DebridRealDebrid, config.DebridTorBox, config.DebridAllDebrid
+	)
+	for _, tc := range []struct {
+		kind, name string
+		plan       int // TorBox: the places of the plan, 0 for one that nobody knows
+		rows       []string
+		count      string // Real-Debrid's answer
+		waits      bool
+	}{
+		{kind: rd, name: "both numbers", count: `{"nb":1,"limit":3}`},
+		{kind: rd, name: "how many there are alone", count: `{"limit":3}`, waits: true},
+		{kind: rd, name: "how many are taken alone", count: `{"nb":1}`, waits: true},
+		{kind: rd, name: "no number", count: `{"nb":"1","limit":"3"}`, waits: true},
+		{kind: rd, name: "a list", count: `[]`, waits: true},
+		{kind: tb, name: "one downloads", plan: 3, rows: rows(1, tbMoves)},
+		{kind: tb, name: "and a row cannot be read", plan: 3, rows: append(rows(1, tbMoves), `5`), waits: true},
+		{kind: tb, name: "and a row is empty", plan: 3, rows: append(rows(1, tbMoves), `null`), waits: true},
+		{kind: tb, name: "and one is in a state nobody knows", plan: 3, rows: append(rows(1, tbMoves), rows(1, tbOdd)...), waits: true},
+		{kind: tb, name: "and one says its state as a number", plan: 3, rows: append(rows(1, tbMoves), `{"id":7,"hash":"`+keepHash(7)+`","download_state":3}`), waits: true},
+		{kind: tb, name: "many are there", plan: 3, rows: append(rows(1500, tbDone), rows(1, tbMoves)...)},
+		{kind: tb, name: "two download behind the first page", plan: 3, rows: append(rows(1500, tbDone), rows(2, tbMoves)...), waits: true},
+		{kind: tb, name: "a row behind the first page cannot be read", plan: 3, rows: append(rows(1500, tbDone), `5`), waits: true},
+		{kind: tb, name: "a plan nobody knows", rows: rows(3, tbDone)},
+		{kind: tb, name: "a plan nobody knows, and one downloads", rows: rows(1, tbMoves), waits: true},
+		{kind: ad, name: "one is left", rows: rows(keepADActiveShare-2, adMoves)},
+		{kind: ad, name: "one is left and done ones", rows: append(rows(keepADActiveShare-2, adMoves), rows(2, adDone)...)},
+		{kind: ad, name: "and one is in a state nobody knows", rows: append(rows(keepADActiveShare-2, adMoves), rows(1, adOdd)...), waits: true},
+	} {
+		start := func() (*lifecycleAccount, *Service) {
+			f := newLifecycle(t, tc.kind, "ready")
+			f.hash.Store(keepHash(1))
+			intercept(t, f, func(w http.ResponseWriter, r *http.Request) bool {
+				q := r.URL.Query()
+				switch {
+				case q.Get("id") != "" || r.Method != http.MethodGet:
+					return false
+				case r.URL.Path == "/torrents/activeCount":
+					fmt.Fprint(w, tc.count)
+				case r.URL.Path == "/torrents/mylist":
+					from, _ := strconv.Atoi(q.Get("offset"))
+					most, _ := strconv.Atoi(q.Get("limit"))
+					from = min(from, len(tc.rows))
+					tbOK(w, "["+strings.Join(tc.rows[from:min(from+most, len(tc.rows))], ",")+"]")
+				case r.URL.Path == "/v4.1/magnet/status":
+					fmt.Fprintf(w, `{"status":"success","data":{"magnets":[%s]}}`, strings.Join(tc.rows, ","))
+				default:
+					return false
+				}
+				return true
+			})
+			s := keepAll(f.service(store.OpenTest(t), nil))
+			s.active()[0].keepKnown().notePlan(tc.plan)
+			return f, s
+		}
+		_, s := start()
+		if at := s.KeepPlaceAt(t.Context(), "account"); at.IsZero() == tc.waits {
+			t.Errorf("%s, %s: no place until %s", tc.kind, tc.name, at)
+		}
+		for _, unattended := range []bool{true, false} {
+			f, s := start()
+			_, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(1), Name: "Film"}, Download: true, Unattended: unattended}))
+			if waits := tc.waits && unattended; waits != (f.adds.Load() == 0) || waits != errors.Is(err, errKeepPaced) || !waits && err != nil {
+				t.Errorf("%s, %s, unattended %t: %d adds, %v", tc.kind, tc.name, unattended, f.adds.Load(), err)
 			}
 		}
 	}
