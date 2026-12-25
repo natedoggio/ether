@@ -58,13 +58,16 @@ func TestKeptNZBPlays(t *testing.T) {
 		gone   bool
 		change func(w *keptWorld, h *keep.Held)
 		fell   string
+		silent bool
+		notes  string // of the open: "" that it opened, "-" for none
 	}{
 		{name: "alone in its posting"},
 		{name: "beside a bigger one", pack: true},
 		{name: "in a posting marked as dead", dead: true},
-		{name: "an article is missing", gone: true, fell: "open"},
-		{name: "the file is another now", fell: "proof", change: func(w *keptWorld, h *keep.Held) { h.PayloadCRC++ }},
-		{name: "without Usenet providers", fell: "account", change: func(w *keptWorld, h *keep.Held) { h.Routes[0].CredentialFP = "none" }},
+		{name: "an article is missing", gone: true, fell: "open", notes: "gone"},
+		{name: "the providers do not answer", silent: true, fell: "open", notes: "-"},
+		{name: "the file is another now", fell: "proof", notes: "-", change: func(w *keptWorld, h *keep.Held) { h.PayloadCRC++ }},
+		{name: "without Usenet providers", fell: "account", notes: "-", change: func(w *keptWorld, h *keep.Held) { h.Routes[0].CredentialFP = "none" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newKeptWorld(t, filmSetup())
@@ -88,9 +91,18 @@ func TestKeptNZBPlays(t *testing.T) {
 			s.keptCredentials = func() map[string]string { return map[string]string{keep.UsenetProvider: "set"} }
 			if s.health = (fakeHealth{}); tc.gone {
 				s.health = fakeHealth{unhealthy: map[string]bool{"one@x": true}}
+			} else if tc.silent {
+				s.health = unansweredHealth{}
 			}
 			res, err := w.play(s, w.ctx, webCaps(), nil)
 			status := s.KeptPlayStatus()
+			note := []string{fmt.Sprintf("%d/%d:%s", held.KeepID, held.BindingRevision, tc.notes)}
+			if tc.notes == "-" {
+				note = nil
+			}
+			if !slices.Equal(w.notes, note) || len(w.heard) != 1 && tc.fell != "proof" && tc.fell != "account" {
+				t.Errorf("noted %q after %d opens, want %q", w.notes, len(w.heard), note)
+			}
 			if tc.fell != "" {
 				if status["served"] != int64(0) || status["fellThrough"].(map[string]int64)[tc.fell] != 1 {
 					t.Errorf("%v", status)
@@ -144,6 +156,13 @@ func TestKeptNZBBeforeHomeRelease(t *testing.T) {
 			t.Errorf("kept %v, plays %v: %v", kept, plays, keptSignature(s, res, err))
 		}
 	}
+}
+
+// unansweredHealth has no answer.
+type unansweredHealth struct{}
+
+func (unansweredHealth) Check(context.Context, []byte) (bool, error) {
+	return false, core.ErrSourceUnavailable
 }
 
 // memberHealth finds what it is told to is broken, by the file a payload names, and so

@@ -442,7 +442,8 @@ func keptNZBFrom(ctx context.Context, rel core.Release) (file string, ok bool) {
 }
 
 // openKeptNZB is the document to play the bound file from, once the sample that any
-// play begins with is there. Nothing is searched or downloaded for it.
+// play begins with is there. Nothing is searched or downloaded for it. s.keptOpen hears
+// of the open as of any other (openKept).
 func (s *Service) openKeptNZB(ctx context.Context, ranked []candidate, held keep.Held, trace *Trace) (payload []byte, ok bool) {
 	remaining := playStartDeadline
 	if deadline, ok := core.DebridPlaybackDeadline(ctx); ok {
@@ -450,9 +451,14 @@ func (s *Service) openKeptNZB(ctx context.Context, ranked []candidate, held keep
 	}
 	octx, cancel := context.WithTimeout(ctx, max(0, min(remaining/2, keptNZBCap)))
 	defer cancel()
+	ended := func(string) {}
+	if s.keptOpen != nil {
+		ended = s.keptOpen(held)
+	}
 	s.kept.opens.Add(1)
 	i, payload, err := s.validateCandidates(octx, ranked[:1], trace, 1)
 	if i == 0 && err == nil {
+		ended("")
 		return payload, true
 	}
 	reason := "unavailable"
@@ -461,6 +467,9 @@ func (s *Service) openKeptNZB(ctx context.Context, ranked []candidate, held keep
 		reason = "gone" // Keep hears of it with the file's mark (fileFailed)
 	}
 	s.kept.openFailed[reason].Add(1)
+	if keptNoted[reason] {
+		ended(reason)
+	}
 	return nil, false
 }
 
