@@ -80,7 +80,7 @@ func reviewSeason(ctx context.Context, s interface {
 func TestSeasonReviewsWaitForAPlay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Service{now: time.Now}
-		for _, tc := range []struct{ plays, time, waits time.Duration }{{0, time.Minute, 0}, {3 * time.Second, time.Minute, 3 * time.Second}, {3 * time.Second, time.Second, time.Second}} {
+		for _, tc := range []struct{ plays, time, waits time.Duration }{{0, time.Minute, 0}, {2950 * time.Millisecond, time.Minute, 3 * time.Second}, {3 * time.Second, time.Second, time.Second}} {
 			began := time.Now()
 			ctx, stop := context.WithTimeout(t.Context(), tc.time)
 			if tc.plays > 0 {

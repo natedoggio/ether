@@ -976,8 +976,8 @@ as a candidate review, and leave the title's own review as it is.
 `POST` returns the pressed episode's list. The other kept episodes of the
 season have theirs from the same search under `GET`. It ranks all that are out,
 those nearest to the pressed one first; any other kept episode answers with
-`unranked`. All lists of a season name 400 releases at most, so in a long one
-those with room for fewer say so in `omitted`. A season is searched at most once in ten minutes, from
+`unranked`. The lists name 400 releases at most for each 100 episodes, and
+say in `omitted` what they left out. A season is searched at most once in ten minutes, from
 whichever of its episodes, on every server of a cluster, and whatever came of
 the search: a `POST` within that time asks nobody and returns what is stored.
 Only an episode that was kept or got another number, or whose profile or bound
@@ -991,7 +991,7 @@ by, and up to four more to find out which of its categories to use. Answers are
 kept like those of Keep's other searches, up to six hours, so a later search
 can bring the same list without a request. The whole press takes at most 55
 seconds, and a search that Keep makes by itself five minutes: what a long season
-has not ranked by then is `unranked`. A complete search that finds nothing is a result too: its empty lists
+has not ranked by then is `unranked`, and its search by Keep itself is due again. A complete search that finds nothing is a result too: its empty lists
 replace the earlier ones. A search that fails, or that is incomplete and has a
 result for no episode, stores nothing: the earlier lists and their tokens stay,
 and the press answers 503 `search_failed`.
