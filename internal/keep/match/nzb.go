@@ -332,7 +332,7 @@ func neverTold(why error) string {
 	if errors.Is(why, core.ErrCopyProviderContradicts) {
 		return keep.NZBUnproven // every other article was found
 	}
-	for _, never := range []error{core.ErrCopyArticleUncertain, core.ErrCopyPartUnlisted, core.ErrCopyArticleUnusable, core.ErrCopyClaimsUnread} {
+	for _, never := range []error{core.ErrCopyArticleUncertain, core.ErrCopyPartUnlisted, core.ErrCopyArticleUnusable} {
 		if errors.Is(why, never) {
 			return keep.NZBIncomplete
 		}
