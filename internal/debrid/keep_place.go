@@ -100,12 +100,10 @@ func (p *realDebrid) activeCount(ctx context.Context) (places, active int, err e
 		return 0, 0, err
 	}
 	if out.Nb == nil || out.Limit == nil {
-		return 0, 0, errKeepNoCount
+		return 0, 0, fmt.Errorf("debrid: the count of downloads has no number: %w", ErrTransport)
 	}
 	return *out.Limit, *out.Nb, nil
 }
-
-var errKeepNoCount = fmt.Errorf("debrid: the count of downloads has no number: %w", ErrTransport)
 
 // downloading is how many torrents the account downloads now, by one reading of its newest
 // ones, whoever began them.
