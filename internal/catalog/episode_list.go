@@ -22,6 +22,16 @@ import (
 // are read in one snapshot: a season that is written meanwhile is seen as it
 // was before or as it is after, never half of each.
 func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
+	return c.storedEpisodeList(ctx, show, true)
+}
+
+// PlainEpisodeList is StoredEpisodeList without the episodes of other orders that are
+// the same (Same), which cost more than all the rest.
+func (c *Catalog) PlainEpisodeList(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
+	return c.storedEpisodeList(ctx, show, false)
+}
+
+func (c *Catalog) storedEpisodeList(ctx context.Context, show core.RatingKey, same bool) (core.EpisodeList, error) {
 	if show.Kind() != core.KindShow {
 		return core.EpisodeList{}, core.ErrNotFound
 	}
@@ -44,7 +54,7 @@ func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (c
 		return core.EpisodeList{}, err
 	}
 	defer tx.Rollback()
-	return c.readEpisodeList(ctx, tx, t, out)
+	return c.readEpisodeList(ctx, tx, t, out, same)
 }
 
 // LoadSeasons loads those of a show's seasons that were never published, in the
@@ -145,7 +155,7 @@ func (c *Catalog) beginEpisodeList(ctx context.Context) (*sql.Tx, error) {
 
 // readEpisodeList adds the seasons and the episodes to a list, read from db
 // alone.
-func (c *Catalog) readEpisodeList(ctx context.Context, db identityQueryDB, t *core.Title, out core.EpisodeList) (core.EpisodeList, error) {
+func (c *Catalog) readEpisodeList(ctx context.Context, db identityQueryDB, t *core.Title, out core.EpisodeList, same bool) (core.EpisodeList, error) {
 	counts, listed, err := c.seasonCounts(ctx, db, t, out.Order)
 	if err != nil {
 		return core.EpisodeList{}, err
@@ -164,7 +174,9 @@ func (c *Catalog) readEpisodeList(ctx context.Context, db identityQueryDB, t *co
 		stored[e.Season]++
 	}
 	out.Seasons = listedSeasons(counts, stored)
-	out.Same, err = c.sameEpisodes(ctx, db, t, out.Order)
+	if same {
+		out.Same, err = c.sameEpisodes(ctx, db, t, out.Order)
+	}
 	return out, err
 }
 

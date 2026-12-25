@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -595,4 +596,35 @@ func TestLibraryChangeWakesKeptShows(t *testing.T) {
 	call("PATCH", path, `{"rules":[]}`, true)
 	call("PATCH", path, `{"metadataSource":""}`, true)
 	call("DELETE", path, "", true)
+}
+
+// An order whose seasons are known and none of its episodes says by whom the show is
+// numbered now, and nothing of an episode: what is kept waits, and is marked after a day.
+func TestOrderWithoutEpisodesIsNoLayout(t *testing.T) {
+	a := newKeptApp(t)
+	first := []orderedEpisode{{11, "Arrival", "2020-01-01"}, {12, "Harbour", "2020-01-08"}}
+	show := a.tmdb(81, "Signal", first)
+	k := a.keep(core.EpisodeKey(81, 1, 1), "Signal.S01E01.1080p")
+	a.ordered(show.Key, []orderedEpisode{{7011, "Arrival", "2020-01-01"}, {7012, "Harbour", "2020-01-08"}})
+	full, err := a.catalog.StoredEpisodeList(t.Context(), show.Key)
+	if err != nil || len(full.Same) != 2 {
+		t.Fatalf("the list has %+v, %v", full, err)
+	}
+	plain, err := a.catalog.PlainEpisodeList(t.Context(), show.Key)
+	if full.Same = nil; err != nil || !reflect.DeepEqual(plain, full) {
+		t.Errorf("without the other orders %+v, want %+v, %v", plain, full, err)
+	}
+	if _, err := a.db.ExecContext(t.Context(), `DELETE FROM catalog_order_episodes WHERE show_key=?`, int64(show.Key)); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := a.keptCatalogue().Show(t.Context(), show.Key); err != nil || l.By != core.MetadataTVDB || len(l.Episodes) != 0 || l.All {
+		t.Fatalf("%+v, %v", l, err)
+	}
+	a.looks()
+	a.want("an hour later", k, k.TitleKey, false)
+	if _, err := a.db.ExecContext(t.Context(), `UPDATE keep_bindings SET renumbered_at=renumbered_at+?`, (24 * time.Hour).Milliseconds()); err != nil {
+		t.Fatal(err)
+	}
+	a.looks()
+	a.want("a day later", k, k.TitleKey, true)
 }

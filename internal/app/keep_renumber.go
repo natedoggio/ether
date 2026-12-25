@@ -28,9 +28,9 @@ func (a *App) keptCatalogue() keep.Catalogue {
 		Show: func(ctx context.Context, show core.RatingKey) (keep.Layout, error) {
 			l, err := a.catalog.StoredLayout(ctx, show)
 			if errors.Is(err, core.ErrNotFound) {
-				err = nil // it has nothing of the show, so nothing is told
+				return keep.Layout{}, nil // it has nothing of the show, so nothing is told
 			}
-			if err != nil || len(l.Episodes) == 0 {
+			if err != nil {
 				return keep.Layout{}, err
 			}
 			out := keep.Layout{By: l.Order.Normalized().Source, Episodes: make(map[core.RatingKey]keep.Story, len(l.Episodes)), Whole: map[int]bool{}, All: l.All, Keyed: l.Keyed, Same: l.Same}

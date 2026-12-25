@@ -3,7 +3,9 @@ package keep
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -678,6 +680,9 @@ func TestOpenForADay(t *testing.T) {
 	if held := len(must(w.s.HeldCopies(ctx, []int64{k.ID}))); held != 1 {
 		t.Fatalf("%d copies", held)
 	}
+	w.exec(`CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
+ pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`)
+	w.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,due) SELECT keep_id,hold_id,'a','gone',1,1,0 FROM keep_bindings WHERE keep_id=?`, k.ID)
 	w.tvdb(numbered(1, 2, 3), false)
 	expect := func(name string, marked bool, kept int, next time.Duration) {
 		t.Helper()
@@ -692,6 +697,19 @@ func TestOpenForADay(t *testing.T) {
 		if held := len(must(w.s.HeldCopies(ctx, []int64{k.ID}))); held != 0 {
 			t.Errorf("%s: something better is looked for", name)
 		}
+		if lost := must(w.s.lostTitles(ctx, []int64{k.ID}))[k.ID]; lost == nil || lost.bar != lossRenumbered {
+			t.Errorf("%s: the lost copy is replaced: %+v", name, lost)
+		}
+		// What the season misses: an open copy is one, a marked one is none.
+		st := seasonState{seasonKey: seasonKey{w.show.TitleKey, 1}, known: []int64{int64(k.TitleKey), int64(sxe(1, 3))}, misses: 1}
+		f := seasonFacts{now: w.clock.db}
+		check(t, w.s.readMissing(ctx, &st, must(w.s.readShow(ctx, w.show.ID)), &f))
+		if held := st.misses == 0; held == marked {
+			t.Errorf("%s: the season has a copy of it: %t", name, held)
+		}
+	}
+	if lost := must(w.s.lostTitles(ctx, []int64{k.ID}))[k.ID]; lost == nil || lost.bar == lossRenumbered {
+		t.Fatalf("before: %+v", lost)
 	}
 	expect("at first", false, 0, SecondLook)
 	w.clock.db = w.clock.db.Add(SecondLook)
@@ -702,5 +720,128 @@ func TestOpenForADay(t *testing.T) {
 	w.pass(20)
 	if about, marked, err := w.s.About(ctx, k.ID, k.TitleKey); err != nil || marked || about.id() != "tvdb:9001" {
 		t.Errorf("proven: kept for %s, marked %t, %v", about.id(), marked, err)
+	}
+}
+
+// While an episode is open the show's list is the one before, and what the show wants
+// goes by that for all: for one that has its new id already, at its key, and for one that
+// goes to another key, which it does only with the new list. What a person says meanwhile
+// is said of the episode as the list has it, and nothing older wins over it.
+func TestWantsWhileOpen(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 4)
+	w.unproven = map[int64]bool{1004: true}
+	ctx := t.Context()
+	w.pass(20)
+	w.hold(sxe(1, 1), sxe(1, 2), sxe(1, 3), sxe(1, 4))
+	stays, first, second := w.find(sxe(1, 1)), w.find(sxe(1, 2)), w.find(sxe(1, 3))
+	w.choose(sxe(1, 2), choiceOn)
+	w.tvdb(numbered(1, 2, 3, 4), true)
+	w.at(sxe(1, 2)).IDs.TVDB, w.at(sxe(1, 3)).IDs.TVDB = 9003, 9002 // they changed places
+	expect := func(name string, want bool, keeps ...Keep) {
+		t.Helper()
+		for _, k := range keeps {
+			if got := must(w.s.wanted(ctx, k.ID)); got != want {
+				t.Errorf("%s: %d is wanted: %t", name, k.TitleKey.Episode(), got)
+			}
+		}
+	}
+	for _, step := range []func(){func() {}, w.follow, func() { w.pass(20) }, w.follow, func() { w.pass(20) }} {
+		step()
+		if a, b := must(w.s.Get(ctx, first.ID)).TitleKey, must(w.s.Get(ctx, second.ID)).TitleKey; a != sxe(1, 2) || b != sxe(1, 3) {
+			t.Fatalf("they went to %v and %v before the list is there", a, b)
+		}
+		expect("open", true, stays, first, second)
+	}
+	if about, _, err := w.s.About(ctx, stays.ID, stays.TitleKey); err != nil || about.id() != "tvdb:9001" {
+		t.Errorf("proven, and at its key: %s, %v", about.id(), err)
+	}
+	// Off, for the one that has its new id and for one that will go.
+	off := func(key core.RatingKey, id string) {
+		t.Helper()
+		svc := Service{Store: w.s, Episodes: w.episodes}
+		must(svc.ChooseEpisode(ctx, actor(2, "sources.manage"), w.show.TitleKey, key, id, false))
+	}
+	off(sxe(1, 3), "tvdb:9002")
+	if said := w.said(); said["tmdb:1002"] != choiceOff || said["tvdb:9002"] != "" {
+		t.Errorf("said %v", said)
+	}
+	w.exec(`INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,'tmdb:1001','off')`, w.show.ID)
+	expect("off", false, stays)
+	w.exec(`DELETE FROM keep_show_choices WHERE episode='tmdb:1001'`)
+	// A narrower policy.
+	w.exec(`UPDATE keep_titles SET monitor=?,looks=looks+1 WHERE id=?`, string(must(json.Marshal(ShowPolicy{Policy: Policy{Seasons: []int{2}}}))), w.show.ID)
+	expect("narrowed", false, stays, second)
+	w.exec(`UPDATE keep_titles SET monitor=?,looks=looks+1 WHERE id=?`, string(must(json.Marshal(ShowPolicy{Policy: Policy{All: true}}))), w.show.ID)
+	expect("widened", true, stays, second)
+	// The last one is marked: all go, and the list with them.
+	w.clock.db = w.clock.db.Add(SecondLook)
+	w.pass(20)
+	if got := must(w.s.Get(ctx, second.ID)).TitleKey; got != sxe(1, 2) {
+		t.Errorf("it is at %v", got)
+	}
+	if said := w.said(); said["tvdb:9002"] != choiceOff || len(said) != 1 {
+		t.Errorf("in the end said %v", said)
+	}
+}
+
+// Another order of which only the seasons are known is not loaded: the show keeps its
+// list and everything of it, and who has no proof within a day is marked.
+func TestOrderWithoutEpisodes(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	ctx := t.Context()
+	w.pass(20)
+	w.hold(sxe(1, 1))
+	held, empty := w.find(sxe(1, 1)), w.find(sxe(1, 2))
+	before := w.members()
+	w.tvdb(nil, false)
+	expect := func(name string, marked bool) {
+		t.Helper()
+		w.pass(20)
+		_, is, err := w.s.About(ctx, held.ID, held.TitleKey)
+		if sh := must(w.s.readShow(ctx, w.show.ID)); err != nil || is != marked || sh.by != core.MetadataTMDB || !maps.Equal(w.members(), before) || w.keptFor("tmdb:1001", "tmdb:1002") != 2 {
+			t.Errorf("%s: marked %t, by %s, %v, %v", name, is, sh.by, w.members(), err)
+		}
+	}
+	expect("at first", false)
+	w.clock.db = w.clock.db.Add(SecondLook)
+	expect("an hour later", false)
+	if !must(w.s.wanted(ctx, held.ID)) || !must(w.s.wanted(ctx, empty.ID)) {
+		t.Error("open, and nobody wants them")
+	}
+	w.clock.db = w.clock.db.Add(openMost - SecondLook)
+	expect("a day later", true)
+	w.tvdb(numbered(1, 2), true)
+	w.pass(20)
+	if w.keptFor("tvdb:9001", "tvdb:9002") != 2 {
+		t.Errorf("loaded: %s", w.all())
+	}
+}
+
+// Nobody pays for other orders whose show never had one: its pass compares nothing. It
+// does while something of the show can be of another one.
+func TestPassComparesOnlyAfterASwitch(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	w.tvdb(numbered(1, 2), true)
+	expect := func(name string, want int) {
+		t.Helper()
+		w.compared = 0
+		check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
+		w.pass(20)
+		if w.compared != want {
+			t.Errorf("%s: compared %d times", name, w.compared)
+		}
+	}
+	w.pass(20)
+	w.choose(sxe(1, 2), choiceOff)
+	expect("in one order from the start", 0)
+	w.unproven = map[int64]bool{1002: true}
+	w.tmdb([]int64{1001, 1002}, nil)
+	expect("another order", 1)
+	expect("a choice nobody can tell the episode of", 1)
+	w.unproven = nil
+	expect("which is proven now", 1)
+	expect("all is told", 0)
+	if said := w.said(); said["tmdb:1002"] != choiceOff {
+		t.Errorf("said %v", said)
 	}
 }

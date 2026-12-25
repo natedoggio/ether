@@ -47,13 +47,19 @@ func TestPairEpisodes(t *testing.T) {
 		was, now list
 		want     string // the letters that are proven
 		part     bool   // the first season of was is not whole
-		unloaded bool   // that of now is not
+		partial  bool   // the second one of was is not
+		unloaded bool   // the first season of now is not whole
+		missing  bool   // another one of now is not
 		bonus    bool   // the specials of now are not
 	}{
 		// By title.
 		{name: "one title, two days apart, a third and more", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15 Storm"}, now: list{"b s1e1 2020-01-10 Harbour!", "a s1e2 2020-01-02 The Home", "c s1e3 2020-01-18 Storm"}, want: "ab"},
 		{name: "a list that is not whole", was: list{"a s1e1 2020-01-01 Home"}, now: list{"a s1e1 2020-01-01 Home"}, unloaded: true},
 		{name: "the other list is not whole", was: list{"a s1e1 2020-01-01 Home"}, now: list{"a s1e1 2020-01-01 Home"}, part: true},
+		{name: "another season of the old list is not whole", was: list{"a s1e1 2020-01-01 Home"}, now: list{"a s1e1 2020-01-02 Home"}, want: "a", partial: true},
+		{name: "another season of the new list is not whole", was: list{"a s1e1 2020-01-01 Home"}, now: list{"a s1e1 2020-01-02 Home"}, missing: true},
+		{name: "ordinals", was: list{"a s1e4 2020-01-01 4th Episode", "b s1e5 2020-01-02 Episode 5th"}, now: list{"b s1e4 2020-01-01 4th Episode", "c s1e5 2020-01-02 Episode 5th"}},
+		{name: "a word for episode that nobody knows", was: list{"a s1e1 2020-01-01 1. r\u00e9sz", "b s1e2 2020-01-02 2. r\u00e9sz", "c s1e3 2020-01-03 Jakso 3", "d s1e4 2020-01-04 Jakso 4"}, now: list{"b s1e1 2020-01-02 1. r\u00e9sz", "c s1e2 2020-01-03 2. r\u00e9sz", "d s1e3 2020-01-04 Jakso 3", "e s1e4 2020-01-05 Jakso 4"}},
 		{name: "a name and numbers", was: list{"a s1e1 2020-01-01 The One With Two Parts", "b s1e2 2020-01-08 4 Days Out"}, now: list{"b s1e1 2020-01-08 4 Days Out", "a s1e2 2020-01-01 The One With Two Parts"}, want: "ab"},
 		{name: "no name", was: list{"a s1e1 2020-01-01 Pilot", "b s1e2 2020-01-08 Episode I", "c s1e3 2020-01-15 To Be Confirmed", "d s1e4 2020-01-22 Kapitel Eins", "e s1e5 2020-01-29 \u7b2c\u4e00\u8a71", "f s1e6 2020-02-05 Part 2", "g s1e7 2020-02-12 Season Finale"},
 			now: list{"b s1e1 2020-01-01 Pilot", "a s1e2 2020-01-08 Episode I", "d s1e3 2020-01-15 To Be Confirmed", "c s1e4 2020-01-22 Kapitel Eins", "f s1e5 2020-01-29 \u7b2c\u4e00\u8a71", "e s1e6 2020-02-05 Part 2", "x s1e7 2020-02-19 Season Finale"}},
@@ -90,7 +96,11 @@ func TestPairEpisodes(t *testing.T) {
 		{name: "all on one day, one of another name", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "c s1e3 2020-01-01 Storm"}, now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 The Port", "c s1e3 2020-01-01 Storm"}, want: "ac"},
 		{name: "all on one day, two languages", was: weekly(1, day, 0, 8, 'a', "Folge"), now: weekly(1, day, 0, 8, 'a', "Episode")},
 		{name: "all on one day, numbers, and two changed places", was: numbers(day, 0, 6, 'a'), now: list{"b s1e1 2020-01-01 Episode 1", "a s1e2 2020-01-01 Episode 2", "c s1e3 2020-01-01 Episode 3", "d s1e4 2020-01-01 Episode 4", "e s1e5 2020-01-01 Episode 5", "f s1e6 2020-01-01 Episode 6"}},
-		{name: "parts written in three ways", was: list{"a s1e1 2020-01-01 Exile, Part 1", "b s1e2 2020-01-01 Exile: Part II", "c s1e3 2020-01-01 Exile Pt. 3"}, now: list{"a s1e1 2020-01-01 Exile (1)", "b s1e2 2020-01-01 Exile (2)", "c s1e3 2020-01-01 Exile (3)"}, want: "abc"},
+		{name: "parts written in three ways", was: list{"a s1e1 2020-01-01 Exile, Part 1", "b s1e2 2020-01-01 Exile: Part II", "c s1e3 2020-01-01 Exile Pt. 3"}, now: list{"a s1e1 2020-01-01 Exile (1)", "b s1e2 2020-01-01 Exile (2)", "c s1e3 2020-01-01 Exile (3)"}},
+		{name: "a word that nobody knows, on one day, and two changed places", was: list{"a s1e1 2020-01-01 1. r\u00e9sz", "b s1e2 2020-01-01 2. r\u00e9sz", "c s1e3 2020-01-08 3. r\u00e9sz"}, now: list{"b s1e1 2020-01-01 1. r\u00e9sz", "a s1e2 2020-01-01 2. r\u00e9sz", "c s1e3 2020-01-08 3. r\u00e9sz"}, want: "c"},
+		{name: "one title twice on one day", was: list{"a s1e1 2020-01-01 Open Stage", "b s1e2 2020-01-01 Open Stage", "c s1e3 2020-01-08 Home"}, now: list{"b s1e1 2020-01-01 Open Stage", "a s1e2 2020-01-01 Open Stage", "c s1e3 2020-01-08 Home"}, want: "c"},
+		{name: "a number twice", was: weekly(1, day, 7, 4, 'a', ""), now: join(weekly(1, day, 7, 4, 'a', ""), list{"x s1e2 2020-02-20"})},
+		{name: "another season of the new list is not loaded, which can have one of these", was: weekly(1, day, 7, 4, 'a', "Port"), now: join(weekly(1, day, 7, 3, 'a', "Port"), list{"x s1e4 2020-01-22 Recap"}), missing: true},
 		{name: "a title of every week", was: weekly(1, day, 7, 4, 'a', "#Folge"), now: list{"a s1e1 2020-01-01 Open Stage", "b s1e2 2020-01-08 Open Stage", "c s1e3 2020-01-15 Open Stage", "d s1e4 2020-01-22 Open Stage"}, want: "abcd"},
 
 		// What speaks against it.
@@ -117,6 +127,8 @@ func TestPairEpisodes(t *testing.T) {
 		{name: "more at the end, two names", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15 Folge 3"}, now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15 Episode 3", "x s1e4 -"}, want: "abc"},
 		{name: "more at the end of the old list", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15", "d s1e4 2020-01-22"}, now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15"}, want: "abc"},
 		{name: "more at the end, one name", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08", "c s1e3 2020-01-15"}, now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08", "c s1e3 2020-01-15", "x s1e4 2020-01-22"}, want: "a"},
+		{name: "one more at the end of each", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15", "x s1e5 2020-01-29"}, now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15", "y s1e4 2020-01-22"}, want: "ab"},
+		{name: "one more at the end, which is another one's", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15", "d s2e1 2021-01-01 Storm"}, now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15", "x s1e4 2020-05-01 Storm", "y s2e1 2021-01-01 Return"}, want: "ab"},
 		{name: "one more between", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "d s1e4 2020-01-22"}, now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15", "d s1e4 2020-01-22"}, want: "ab"},
 	} {
 		read := func(l list) (out []factEpisode, letters string) {
@@ -138,7 +150,7 @@ func TestPairEpisodes(t *testing.T) {
 		was, a := read(tc.was)
 		now, b := read(tc.now)
 		got := map[byte]byte{}
-		for i, j := range pairEpisodes(factList{was, map[int]bool{0: true, 1: !tc.part, 2: true}, !tc.part}, factList{now, map[int]bool{0: !tc.bonus, 1: !tc.unloaded, 2: true}, !tc.unloaded}) {
+		for i, j := range pairEpisodes(factList{was, map[int]bool{0: true, 1: !tc.part, 2: !tc.partial}, !tc.part && !tc.partial}, factList{now, map[int]bool{0: !tc.bonus, 1: !tc.unloaded, 2: true}, !tc.unloaded && !tc.missing}) {
 			got[a[i]] = b[j]
 		}
 		want := map[byte]byte{}

@@ -148,11 +148,17 @@ type showKeep struct {
 	none    bool // it does not stand for its profile's version
 }
 
-// foreign reports whether the keep has the id of another provider than the one that
-// numbers the show, so that it is still to be told who it is there. TMDB's specials
-// keep theirs.
-func (k showKeep) foreign(by core.MetadataSourceID) bool {
-	return k.about.Known() && k.about.By != by && !(k.about.By == core.MetadataTMDB && !k.key.Allocated() && k.key.Season() == 0)
+// foreignTo is whether what is kept at a key has the id of another provider than the one
+// that numbers the show, so that it is still to be told who it is there. TMDB's specials
+// that are shown beside the list keep theirs.
+func foreignTo(list *core.EpisodeList) func(key core.RatingKey, about Story) bool {
+	by, beside := list.Order.Normalized().Source, map[core.RatingKey]bool{}
+	for _, e := range list.Episodes {
+		beside[e.Key] = e.Beside
+	}
+	return func(key core.RatingKey, about Story) bool {
+		return about.Known() && about.By != by && !(about.By == core.MetadataTMDB && beside[key])
+	}
 }
 
 // follows reports whether an episode is kept in the show's versions.
@@ -458,9 +464,8 @@ func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisod
 	return s.reconcile(ctx, id, episodes, nil, pages)
 }
 
-// comparison compares what is kept of a show with the catalogue (Follower.follow), and
-// says when it has to be done again, 0 for never, and whether a row is open until then.
-type comparison func(ctx context.Context, show core.RatingKey) (wait time.Duration, open bool, err error)
+// comparison compares what is kept of a show with the catalogue (Follower.follow).
+type comparison func(ctx context.Context, show core.RatingKey) (compared, error)
 
 func (s *Store) reconcile(ctx context.Context, id int64, episodes ShowEpisodes, compare comparison, pages int) (used int, done bool, err error) {
 	sh := showRow{looks: math.MaxInt64} // whatever they are, if it cannot be read
@@ -481,6 +486,26 @@ func (s *Store) reconcile(ctx context.Context, id int64, episodes ShowEpisodes, 
 	return used, later == nil && n > 0, errors.Join(err, later)
 }
 
+// toCompare reports whether something of a show can be about another episode by now: its
+// list is of another order, or a keep, or what was said of an episode, has the id of
+// another provider, or a keep is marked. Where nobody ever chose another order none is.
+func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]string, keeps []showKeep) bool {
+	by, foreign := list.Order.Normalized().Source, foreignTo(list)
+	if sh.by != by || slices.ContainsFunc(keeps, func(k showKeep) bool { return k.marked || foreign(k.key, k.about) }) {
+		return true
+	}
+	known := map[string]bool{}
+	for _, r := range stored {
+		known[r.who()] = true
+	}
+	for who := range choices {
+		if about := parseStory(who, ""); about.Known() && about.By != by && !known[who] {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, episodes ShowEpisodes, compare comparison, pages int) (used int, done bool, err error) {
 	var sh showRow
 	var stored map[core.RatingKey]memberRow
@@ -488,9 +513,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 	var keeps []showKeep
 	var now time.Time
 	var list *core.EpisodeList
-	var by core.MetadataSourceID
-	var again time.Duration // what is kept is compared again then
-	var open bool
+	var last compared
 	for {
 		stored, choices, list = map[core.RatingKey]memberRow{}, map[string]string{}, nil
 		if err := s.snapshot(ctx, func(st *Store) (err error) {
@@ -512,30 +535,33 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			return 0, false, err
 		}
 		*read = sh
-		if sh.kept {
-			switch l, err := episodes(ctx, sh.key); {
-			case errors.Is(err, core.ErrNotFound):
-			case err != nil:
-				return 0, false, err
-			default:
-				if list = sh.today(&l); list != nil {
-					by = list.Order.Normalized().Source
-				}
-			}
-		}
-		if compare == nil || list == nil || sh.by == by && !slices.ContainsFunc(keeps, func(k showKeep) bool { return k.marked || k.foreign(by) }) {
+		if !sh.kept {
 			break
 		}
-		if again, open, err = compare(ctx, sh.key); err != nil {
+		l, err := episodes(ctx, sh.key)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return 0, false, err
+		}
+		if err == nil {
+			list = sh.today(&l)
+		}
+		if compare == nil {
+			l.Same = append(l.Same, last.same...)
+			break
+		}
+		if err != nil || l.Show != sh.key || !sh.toCompare(&l, stored, choices, keeps) {
+			break
+		}
+		if last, err = compare(ctx, sh.key); err != nil {
 			return 0, false, err
 		}
 		compare = nil // and all is read again
 	}
-	if open && sh.kept {
+	if last.open && sh.kept {
 		// Nobody knows yet who an episode is in this order. All stays as it is: what the
 		// pass would do by the new list could be to that one.
 		return 0, true, s.showTx(ctx, sh, func(st *Store) error {
-			at := now.Add(cmp.Or(again, showLookEvery))
+			at := now.Add(cmp.Or(last.wait, showLookEvery))
 			return changed(st.db.ExecContext(ctx, `UPDATE keep_titles SET look_at=? WHERE id=? AND looks=?`, ms(at), sh.id, sh.looks))
 		})
 	}
@@ -620,8 +646,8 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		if !p.next.IsZero() && p.next.Before(at) {
 			at = p.next
 		}
-		if again > 0 {
-			at = earliest(at, now.Add(again))
+		if last.wait > 0 {
+			at = earliest(at, now.Add(last.wait))
 		}
 		st.touchShow(sh.id)
 		// A rank follows a press on the show, but not one that comes beside the start

@@ -311,7 +311,13 @@ func TestShowUpdatesLoadAnotherOrder(t *testing.T) {
 	turn("known there", "load 1 [1]")
 	must(s.db.ExecContext(ctx, `UPDATE keep_titles SET title_key=? WHERE id=?`, core.EpisodeKey(1, 0, 1), one.ID))
 	must(s.db.ExecContext(ctx, `UPDATE keep_bindings SET title_key=?,story='tmdb:11' WHERE keep_id=?`, core.EpisodeKey(1, 0, 1), one.ID))
-	turn("TMDB's special", "load 1 [1]")
+	turn("TMDB's special, at the key of another in this order", "load 1 [1 2 3 0]")
+	l.Episodes = []core.ListedEpisode{{Key: core.EpisodeKey(1, 0, 1), Episode: 1, IDs: core.IDs{TMDB: 11}, Beside: true}}
+	w.lists[k.TitleKey] = l
+	turn("TMDB's special, shown beside", "load 1 [1]")
+	own := must(s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 2, 1), Profile: "HD"}, owner))
+	must(s.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:12' WHERE keep_id=?`, own.ID))
+	turn("a person's own", "load 1 [1 2 3]")
 }
 
 // Another order for a library is one for any of its shows: all that are kept have their

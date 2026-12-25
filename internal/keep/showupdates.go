@@ -172,17 +172,18 @@ func (u *ShowUpdates) turn(ctx context.Context, st *showUpdate, now time.Time) (
 			return true, failed, nil
 		}
 	}
-	keeps, err := s.readShowKeeps(ctx, sh.id)
+	rows, err := s.rowsOf(ctx, st.key, Layout{}) // whoever keeps them
 	if err != nil {
 		return asked, nil, err
 	}
+	of := foreignTo(&list)
+	foreign := func(r keptRow) bool { return of(r.key, r.story) }
 	seasons := unloaded(sh.policy.Policy, list)
-	by := list.Order.Normalized().Source
-	if slices.ContainsFunc(keeps, func(k showKeep) bool { return k.foreign(by) }) {
+	if slices.ContainsFunc(rows, foreign) {
 		// Which episodes these are in the show's new order, all of it tells.
 		seasons = nil
 		for _, l := range list.Seasons {
-			if !l.Whole && (l.Season > 0 || slices.ContainsFunc(keeps, func(k showKeep) bool { return k.foreign(by) && k.key.Season() == 0 })) {
+			if !l.Whole && (l.Season > 0 || slices.ContainsFunc(rows, func(r keptRow) bool { return foreign(r) && r.special() })) {
 				seasons = append(seasons, l.Season)
 			}
 		}

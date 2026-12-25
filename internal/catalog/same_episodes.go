@@ -191,13 +191,11 @@ func (c *Catalog) factList(ctx context.Context, db identityQueryDB, show *core.T
 	return l, nil
 }
 
-// has reports whether all episodes are there that one of the season could be mistaken
-// for: the specials, or all the others.
-func (l factList) has(season int) bool {
-	if season == 0 {
-		return l.whole[0]
-	}
-	return l.all
+// tells reports whether two lists have what a proof needs for an episode of a season of
+// the old one: all of that season, and in the new list, where it could be any, all regular
+// ones. Of the specials all in both. A season that is not loaded can have the very episode.
+func tells(was, now factList, season int) bool {
+	return was.whole[season] && (now.all || season == 0) && (now.whole[0] || season != 0)
 }
 
 // pairEpisodes finds which episode of now each one of was is, by one of two proofs
@@ -221,20 +219,11 @@ func pairEpisodes(was, now factList) map[int]int {
 const maxAirGap = 2
 
 // byTitle proves an episode by a title with a name in it (hasName), which is the same in
-// both lists and there once in each, also if the number of a part at its end is left
-// out: a story in two parts can be one episode in the other list. Both lists have to be all
-// there. Specials are of the same day.
+// both lists and there once in each without its numbers (withoutNumbers): a story in two
+// parts can be one episode in the other list, and a word that nobody knows here can be
+// that for "episode". Specials are of the same day.
 func byTitle(was, now factList) map[int]int {
-	titles := func(l factList) map[string][]int {
-		out := map[string][]int{}
-		for i, e := range l.episodes {
-			if e.title != "" {
-				out[withoutPart(e.title)] = append(out[withoutPart(e.title)], i)
-			}
-		}
-		return out
-	}
-	old, new, out := titles(was), titles(now), map[int]int{}
+	old, new, out := titlesOf(was, withoutNumbers), titlesOf(now, withoutNumbers), map[int]int{}
 	for title, i := range old {
 		j := new[title]
 		if len(i) != 1 || len(j) != 1 {
@@ -244,7 +233,7 @@ func byTitle(was, now factList) map[int]int {
 		if a.season == 0 {
 			gap = 0
 		}
-		if a.title == b.title && hasName(a.title) && (a.season == 0) == (b.season == 0) && was.has(a.season) && now.has(b.season) &&
+		if a.title == b.title && hasName(a.title) && (a.season == 0) == (b.season == 0) && tells(was, now, a.season) &&
 			a.day != 0 && b.day != 0 && max(a.day-b.day, b.day-a.day) <= gap {
 			out[i[0]] = j[0]
 		}
@@ -252,27 +241,29 @@ func byTitle(was, now factList) map[int]int {
 	return out
 }
 
-// bySeason proves the episodes of regular seasons that both lists have alike: whole, with
+// bySeason proves the episodes of regular seasons that both lists have alike, with
 // the same numbers on the same days, three at least. All may be one day earlier, or later,
 // if no two of the season are that close: else each would be taken for its neighbour. One
 // list may have more at the end, of a season that goes on, if two are proven by title
 // at their numbers. Nothing may say that it is not alike: no episode of it is proven to be
-// at another place (named), and none has at its number another title than here, which is
-// one of some other episode.
+// at another place (named), and none has at its number another title than here, or none
+// there, which is one of some other episode.
 //
 // Then each is the one with its number, if it is alone on its day, or has the same title
-// there, with a name in it.
+// there, with a name in it that no other has on the day, whatever their numbers are.
 func bySeason(was, now factList, named map[int]int) map[int]int {
 	from := map[int]int{}
 	for i, j := range named {
 		from[j] = i
 	}
-	oldTitles, newTitles := titlesOf(was), titlesOf(now)
+	whole := func(title string) string { return title }
+	oldTitles, newTitles := titlesOf(was, whole), titlesOf(now, whole)
+	oldNames, newNames := titlesOf(was, withoutNumbers), titlesOf(now, withoutNumbers)
 	oldDays, newDays := daysOf(was), daysOf(now)
 	new, out := numbersOf(now), map[int]int{}
 	for season, a := range numbersOf(was) {
 		b := new[season]
-		if season == 0 || !was.whole[season] || !now.whole[season] || a[0] < 0 || len(b) == 0 || b[0] < 0 {
+		if season == 0 || !tells(was, now, season) || a[0] < 0 || len(b) == 0 || b[0] < 0 {
 			continue
 		}
 		pairs, proven, last := map[int]int{}, 0, 0
@@ -298,23 +289,26 @@ func bySeason(was, now factList, named map[int]int) map[int]int {
 		if between || only[0] > 0 && only[1] > 0 || only[0]+only[1] > 0 && proven < 2 {
 			continue
 		}
-		for _, i := range a {
+		against := false
+		for number, i := range a {
+			j, there := b[number]
 			at, is := named[i]
-			if j, there := pairs[i]; is && (!there || at != j) {
-				pairs = nil
-			}
+			title := was.episodes[i].title
+			against = against || is && (!there || at != j) || (!there || now.episodes[j].title != title) && hasName(title) && len(newTitles[title]) > 0
 		}
-		for i, j := range pairs {
-			e, o := was.episodes[i], now.episodes[j]
+		for number, j := range b {
+			i, there := a[number]
 			by, is := from[j]
-			if is && by != i || e.title != o.title && (hasName(e.title) && len(newTitles[e.title]) > 0 || hasName(o.title) && len(oldTitles[o.title]) > 0) {
-				pairs = nil
-				break
-			}
+			title := now.episodes[j].title
+			against = against || is && (!there || by != i) || (!there || was.episodes[i].title != title) && hasName(title) && len(oldTitles[title]) > 0
+		}
+		if against {
+			continue
 		}
 		for i, j := range pairs {
 			e, o := was.episodes[i], now.episodes[j]
-			if oldDays[e.day] == 1 && newDays[o.day] == 1 || e.title == o.title && hasName(e.title) {
+			name := withoutNumbers(e.title)
+			if oldDays[e.day] == 1 && newDays[o.day] == 1 || e.title == o.title && hasName(e.title) && was.on(e.day, oldNames[name]) == 1 && now.on(o.day, newNames[name]) == 1 {
 				out[i] = j
 			}
 		}
@@ -363,12 +357,23 @@ func numbersOf(l factList) map[int]map[int]int {
 	return out
 }
 
-func titlesOf(l factList) map[string][]int {
+// titlesOf finds the episodes of a list by what of their titles counts.
+func titlesOf(l factList, counts func(string) string) map[string][]int {
 	out := map[string][]int{}
 	for i, e := range l.episodes {
-		out[e.title] = append(out[e.title], i)
+		out[counts(e.title)] = append(out[counts(e.title)], i)
 	}
 	return out
+}
+
+// on counts those of some episodes that are of a day.
+func (l factList) on(day int64, episodes []int) (n int) {
+	for _, i := range episodes {
+		if l.episodes[i].day == day {
+			n++
+		}
+	}
+	return n
 }
 
 // daysOf counts the episodes and specials of each day.
@@ -408,13 +413,9 @@ var partNumbers = []string{
 	"one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
 }
 
-// withoutPart is a title without the numbers at its end.
-func withoutPart(title string) string {
-	fields := strings.Fields(title)
-	for len(fields) > 1 && (isNumber(fields[len(fields)-1]) || partWords[fields[len(fields)-1]]) {
-		fields = fields[:len(fields)-1]
-	}
-	return strings.Join(fields, " ")
+// withoutNumbers is a title without any number in it, and without the words for a part.
+func withoutNumbers(title string) string {
+	return strings.Join(slices.DeleteFunc(strings.Fields(title), func(word string) bool { return isNumber(word) || partWords[word] }), " ")
 }
 
 // hasName reports whether a title says more than which number an episode has, or what
@@ -424,14 +425,16 @@ func hasName(title string) bool {
 	return slices.ContainsFunc(strings.Fields(title), func(word string) bool { return !isNumber(word) && !labelWords[word] && !partWords[word] })
 }
 
-// isNumber reports whether a word of a title is a number, in digits, in words, or in
-// Roman, Chinese or Japanese ones, also with the word for an episode that is written
-// together with it.
+// isNumber reports whether a word of a title is a number, in digits, also with what makes
+// it an ordinal ("4th"), in words, or in Roman, Chinese or Japanese ones, also with the
+// word for an episode that is written together with it.
 func isNumber(word string) bool {
-	return numberWords[word] || romanNumber.MatchString(word) || strings.TrimFunc(word, func(r rune) bool {
+	return numberWords[word] || romanNumber.MatchString(word) || ordinal.MatchString(word) || strings.TrimFunc(word, func(r rune) bool {
 		return unicode.IsDigit(r) || strings.ContainsRune(hanNumbers, r)
 	}) == ""
 }
+
+var ordinal = regexp.MustCompile(`^[0-9]+\pL{1,4}$`)
 
 var romanNumber = regexp.MustCompile(`^x{0,3}(ix|iv|v?i{0,3})$`)
 
@@ -451,7 +454,7 @@ func words(list string) map[string]bool {
 var (
 	// numberWords count in the languages that most lists are in.
 	numberWords = words(`zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty
-first second third fourth fifth sixth seventh eighth ninth tenth 1st 2nd 3rd
+first second third fourth fifth sixth seventh eighth ninth tenth
 eins zwei drei vier funf fuenf fünf sechs sieben acht neun zehn elf zwolf zwoelf zwölf erste zweite dritte
 un une deux trois quatre cinq sept huit neuf dix onze douze premier premiere première deuxieme deuxième
 uno una dos tres cuatro cinco seis siete ocho nueve diez primero segundo tercero

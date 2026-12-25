@@ -554,7 +554,7 @@ func TestStoredEpisodeListIsOneSnapshot(t *testing.T) {
 	}
 	read := func(db identityQueryDB, change func()) core.EpisodeList {
 		t.Helper()
-		l, err := c.readEpisodeList(t.Context(), &between{db, change}, title, core.EpisodeList{Show: show, Order: tmdbAired})
+		l, err := c.readEpisodeList(t.Context(), &between{db, change}, title, core.EpisodeList{Show: show, Order: tmdbAired}, true)
 		if err != nil {
 			t.Fatal(err)
 		}

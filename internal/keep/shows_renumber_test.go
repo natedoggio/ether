@@ -36,6 +36,7 @@ func (w *showWorld) follower() Follower {
 			return out, nil
 		},
 		Show: func(context.Context, core.RatingKey) (Layout, error) {
+			w.compared++
 			l := Layout{By: w.list.Order.Normalized().Source, Episodes: map[core.RatingKey]Story{}, Whole: map[int]bool{}, Keyed: w.list.Order.Normalized().Source == core.MetadataTMDB, Same: w.same()}
 			for _, e := range w.list.Episodes {
 				l.Episodes[e.Key] = w.story(e)

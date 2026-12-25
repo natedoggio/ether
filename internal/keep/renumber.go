@@ -200,12 +200,23 @@ type Follower struct {
 	Store     *Store
 	Catalogue Catalogue
 	loads     bool // what is not loaded is asked for
+	passes    bool // the show's pass goes on after it, and writes the show's list
+}
+
+// compared is what a comparison of a show came to.
+type compared struct {
+	wait time.Duration // when to look again; 0 for never
+	// open: a row has the id of another provider's order, and is neither proven to be an
+	// episode of this one nor marked yet.
+	open bool
+	same []core.SameEpisode // Layout.Same
 }
 
 // ReconcileShow is Store.ReconcileShow, which has what is kept of the show compared
 // first where that can be about another episode by now. Follower alone gives a kept
 // episode another id, and the pass goes by what it left; it waits while a row is open.
 func (f Follower) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisodes, pages int) (used int, done bool, err error) {
+	f.passes = true
 	return f.Store.reconcile(ctx, id, episodes, f.follow, pages)
 }
 
@@ -380,8 +391,8 @@ func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Du
 	wait, err = f.compare(ctx, rows, stories)
 	for _, key := range keys {
 		if key.Kind() == core.KindShow {
-			again, _, e := f.follow(ctx, key)
-			wait, err = sooner(wait, again), errors.Join(err, e)
+			c, e := f.follow(ctx, key)
+			wait, err = sooner(wait, c.wait), errors.Join(err, e)
 		}
 	}
 	return wait, err
@@ -434,8 +445,8 @@ func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.
 	}
 	slices.Sort(differ)
 	for _, show := range slices.Compact(differ) {
-		again, _, e := f.follow(ctx, show)
-		wait, err = sooner(wait, again), errors.Join(err, e)
+		c, e := f.follow(ctx, show)
+		wait, err = sooner(wait, c.wait), errors.Join(err, e)
 	}
 	return wait, err
 }
@@ -502,21 +513,24 @@ func (s *Store) rowsOf(ctx context.Context, show core.RatingKey, l Layout) ([]ke
 	return append(rows, numbered...), err
 }
 
-// follow brings the kept rows of a show to where their episodes are. wait is
-// when to look again. open says that a row has the id of another provider's order, and
-// that it is neither proven who that is in this one nor marked yet.
+// follow brings the kept rows of a show to where their episodes are.
 //
 // Each move is proven by itself, so what cannot leave holds up only what
 // would take its place. All that go go in one transaction.
-func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Duration, open bool, err error) {
+//
+// While the list of a kept show is still the one of the order before, nobody goes: a row
+// is found in it by its place (showEpisodes.works). They go in the show's pass, right
+// before that writes the new list, which it does once no row is open.
+func (f Follower) follow(ctx context.Context, show core.RatingKey) (c compared, err error) {
+	c = compared{wait: RetrySoon, open: true} // for each error
 	s := f.Store
 	l, err := f.Catalogue.Show(ctx, show)
 	if err != nil {
-		return RetrySoon, true, err
+		return c, err
 	}
 	rows, err := s.rowsOf(ctx, show, l)
 	if err != nil {
-		return RetrySoon, true, err
+		return c, err
 	}
 	busy := map[int64]bool{}
 	if err := s.each(ctx, busySQL, func(rows *sql.Rows) error {
@@ -525,11 +539,11 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Du
 		busy[id] = true
 		return err
 	}); err != nil {
-		return RetrySoon, true, err
+		return c, err
 	}
 	clock, err := s.DatabaseTime(ctx) // the second look can be another node's
 	if err != nil {
-		return RetrySoon, true, err
+		return c, err
 	}
 	now, places, steps := ms(clock), l.places(), make([]step, len(rows))
 	if f.loads && !l.All && slices.ContainsFunc(rows, func(r keptRow) bool {
@@ -542,9 +556,10 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Du
 		steps[i].running = busy[r.keep]
 	}
 	if err := s.stayForWork(ctx, steps); err != nil {
-		return RetrySoon, true, err
+		return c, err
 	}
 	arrange(steps, now)
+	wait, open := time.Duration(0), false
 	for _, m := range steps {
 		unknown := l.By != "" && m.at <= 0 && l.foreign(m.to, m.now)
 		open = open || unknown
@@ -556,18 +571,33 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Du
 			wait = sooner(wait, max(time.Duration(now0(m.at, now, openMost))*time.Millisecond, RetrySoon))
 		}
 	}
+	held := false
+	if goes := func(m step) bool { return m.to != m.key }; (open || !f.passes) && slices.ContainsFunc(steps, goes) {
+		sh, err := s.findShow(ctx, show)
+		if err != nil {
+			return c, err
+		}
+		if held = sh.kept && sh.by != "" && sh.by != l.By; held {
+			for i, m := range steps {
+				if goes(m) {
+					steps[i].remain()
+				}
+			}
+		}
+	}
 	steps = slices.DeleteFunc(steps, func(m step) bool { return !m.changes() })
 	if err := s.apply(ctx, steps, clock); errors.Is(err, ErrStale) { // changed since it was read
-		return RetrySoon, true, nil
+		return c, nil
 	} else if err != nil {
-		return RetrySoon, true, err
+		return c, err
 	}
-	if slices.ContainsFunc(steps, func(m step) bool { return m.touches() || m.at != m.seen }) {
+	c = compared{wait, open, l.Same}
+	if held && !f.passes || slices.ContainsFunc(steps, func(m step) bool { return m.touches() || m.at != m.seen }) {
 		// Some have made room for others the show wants, or one is not right
 		// that the show may let go of: before a second look marks any.
-		return wait, open, s.LookAt(ctx, show)
+		return c, s.LookAt(ctx, show)
 	}
-	return wait, open, nil
+	return c, nil
 }
 
 // busySQL reads the running jobs, of which there are few, from an index that

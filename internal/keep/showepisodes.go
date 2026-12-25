@@ -140,8 +140,8 @@ func (e *showEpisodes) choice(r memberRow) *bool {
 // at its key now (About), if that is its first place and no other title is kept
 // for it, for any other its own. One with a copy that nobody can tell the
 // episode of gets none; where nobody has ids the key tells it. While a show goes over to
-// another order, a keep can have its id in the one before, or already in the new one: its
-// work goes on.
+// another order, its list is the one before and what it wants goes by that, also for a
+// keep that has its new id already: until the list is written each is at its old key.
 func (e *showEpisodes) works(p Policy, k showKeep, elsewhere func(Story) (bool, error)) (bool, error) {
 	if k.marked {
 		r, there := e.members[k.key]
@@ -153,7 +153,11 @@ func (e *showEpisodes) works(p Policy, k showKeep, elsewhere func(Story) (bool, 
 	}
 	r, there, certain := e.find(k)
 	if !there && k.about.Known() && k.about.By != e.by {
-		return true, nil // it is told first who it is in the other order (Follower)
+		// It has its id in the new order, and is at its place in the list before.
+		if r, there = e.members[k.key]; !there {
+			return true, nil // Follower tells first who it is
+		}
+		return e.wants(p, r), nil
 	}
 	return there && (certain || r.id == "" || !k.held) && e.wants(p, r), nil
 }
@@ -231,7 +235,8 @@ func (s *Store) readAbout(ctx context.Context, sh showRow, keeps []showKeep) (*s
 	for _, k := range keeps {
 		if k.about.Known() && !k.marked {
 			ids = append(ids, k.about.id())
-		} else {
+		}
+		if !k.about.Known() || k.marked || k.about.By != sh.by {
 			keys = append(keys, k.key)
 		}
 	}
@@ -581,8 +586,10 @@ func (s *Store) unseen(ctx context.Context, sh showRow, list core.EpisodeList, k
 	t := sh.with(list, stored, choices)
 	r, there, _ = t.find(k)
 	now = r.id
-	if was, ok := stored[r.key]; there && ok && t.renamed[was.who()] == r.who() {
-		r = was
+	for _, was := range stored { // it can have been at another key
+		if there && t.renamed[was.who()] == now && now != "" {
+			return now, was, there, nil
+		}
 	}
 	return now, r, there, nil
 }

@@ -232,6 +232,7 @@ func TestUpgradeIsPermitted(t *testing.T) {
 			w.exec(`INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'p','{}',1)`, core.MovieKey(1))
 		}, false, false},
 		{"kept for another episode", func(w *readyWorld) { w.exec(`UPDATE keep_bindings SET renumbered_at=1,renumbered_revision=revision`) }, false, false},
+		{"at its first look", func(w *readyWorld) { w.exec(`UPDATE keep_bindings SET renumbered_at=-1,renumbered_revision=revision`) }, false, false},
 		{"let go", func(w *readyWorld) { w.exec(`UPDATE keep_bindings SET hold_id=NULL`) }, false, false},
 		{"its list wants it no more", func(w *readyWorld) { w.exec(`UPDATE keep_reasons SET reason='left',source='1'`) }, false, false},
 		{"unkept", func(w *readyWorld) {

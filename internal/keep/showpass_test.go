@@ -31,6 +31,8 @@ type showWorld struct {
 	// unproven are the episodes, by their TMDB ids, whose id at the other provider
 	// nobody can tell.
 	unproven map[int64]bool
+	// compared counts how often the show was compared with the catalogue.
+	compared int
 }
 
 const showNumber = 9
@@ -481,14 +483,15 @@ func TestReconcileWithoutTheList(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		break_ func(*showWorld)
+		again  time.Duration // for what is kept by the ids of the order before, sooner
 	}{
-		{"not in the catalogue", func(w *showWorld) { w.failing = core.ErrNotFound }},
+		{"not in the catalogue", func(w *showWorld) { w.failing = core.ErrNotFound }, showLookEvery},
 		{"nothing loaded in the order it is in now", func(w *showWorld) {
 			w.list = core.EpisodeList{Show: w.show.TitleKey, Order: core.EpisodeOrder{Source: core.MetadataTVDB}}
-		}},
+		}, SecondLook},
 		{"another show there", func(w *showWorld) {
 			w.list = core.EpisodeList{Show: core.ShowKey(77), Listed: true, Seasons: []core.ListedSeason{{Season: 1, Count: 1, Whole: true}}, Episodes: []core.ListedEpisode{{Key: core.EpisodeKey(77, 1, 1), Season: 1, Episode: 1, AirDate: day(1)}}}
-		}},
+		}, showLookEvery},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newShowWorld(t, Policy{All: true}, 2, 1)
@@ -499,7 +502,7 @@ func TestReconcileWithoutTheList(t *testing.T) {
 			before := w.all()
 			check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
 			w.pass(20)
-			if at, _ := w.lookAt(); w.all() != before || at != ms(w.clock.db.Add(showLookEvery)) {
+			if at, _ := w.lookAt(); w.all() != before || at != ms(w.clock.db.Add(tc.again)) {
 				t.Errorf("looks again at %v, left\n%s\nwant\n%s", fromMS(at), w.all(), before)
 			}
 			w.edit(Policy{Seasons: []int{2}}, `{"seasons":"all","future":false}`)

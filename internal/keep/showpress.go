@@ -211,12 +211,16 @@ func (s *Store) lettingGo(ctx context.Context, sh showRow, wishes map[Reason]Pol
 }
 
 // today is the list as the show's pass goes by it: none if a link was followed to
-// another show, or if nothing was ever loaded of this one in the order it is in.
+// another show, or if nothing was ever loaded of this one in the order it is in. Another
+// order than the show had is not loaded before it has an episode of its own.
 func (sh showRow) today(list *core.EpisodeList) *core.EpisodeList {
-	if list != nil && list.Show == sh.key && len(list.Seasons)+len(list.Episodes) > 0 {
-		return list
+	if list == nil || list.Show != sh.key || len(list.Seasons)+len(list.Episodes) == 0 {
+		return nil
 	}
-	return nil
+	if sh.by != "" && sh.by != list.Order.Normalized().Source && !slices.ContainsFunc(list.Episodes, func(e core.ListedEpisode) bool { return !e.Beside }) {
+		return nil
+	}
+	return list
 }
 
 func (s *Store) readWishes(ctx context.Context, out *KeptShow, sh showRow, p Principal) error {
