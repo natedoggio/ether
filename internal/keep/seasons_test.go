@@ -43,6 +43,11 @@ type seasonFixture struct {
 	// catalogue runs when a press reads the show's order.
 	catalogue func()
 	held      map[string][]Place
+	// order numbers the titles, if it is not TMDB, and same are its episodes that are
+	// proven to be some of another order (follow).
+	order  core.MetadataSourceID
+	same   []core.SameEpisode
+	notAll bool // not all of it is there
 }
 
 func seasonEp(n int) core.RatingKey { return core.EpisodeKey(5, 1, n) }

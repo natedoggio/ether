@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -175,5 +176,42 @@ func TestCompareOneShow(t *testing.T) {
 	}
 	if keys, all := l.take(); all || len(keys) != 0 {
 		t.Errorf("%d keys are left", len(keys))
+	}
+}
+
+// While one show wants another look, an order that is not all there is not loaded again and
+// again for what is marked in it: once a day, and each time for what is still open.
+func TestOrderIsLoadedOnceADayForAMarkedOne(t *testing.T) {
+	for _, marked := range []bool{true, false} {
+		h := newHarness(t)
+		ctx := t.Context()
+		h.catalogued()(2, 77)
+		loads, show := 0, h.titles.Show
+		h.titles.Show = func(ctx context.Context, key core.RatingKey) (keep.Layout, error) {
+			l, err := show(ctx, key)
+			if key == core.ShowKey(1) {
+				l = keep.Layout{By: core.MetadataTVDB, Episodes: map[core.RatingKey]keep.Story{core.EpisodeKey(1, 1, 1): {By: core.MetadataTVDB, ID: 9}}}
+			}
+			return l, err
+		}
+		h.titles.Load = func(core.RatingKey) { loads++ }
+		k := h.episode(1, "tmdb:5")
+		if marked {
+			must(h.db.ExecContext(ctx, `UPDATE keep_bindings SET renumbered_at=1,renumbered_revision=revision WHERE keep_id=?`, k.ID))
+		}
+		other := must(h.view.Add(ctx, keep.Keep{TitleKey: core.EpisodeKey(2, 1, 1)}, reason)) // it is nowhere: a second look
+		must(h.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:6' WHERE keep_id=?`, other.ID))
+		h.start()
+		s := h.settle()
+		var got []int
+		for range 3 {
+			h.elapse(s)
+			s = h.settle()
+			got = append(got, loads)
+		}
+		if want := []int{1, 1, 2}; marked != slices.Equal(got, want) {
+			t.Errorf("marked %t: loaded %v", marked, got)
+		}
+		h.stop()
 	}
 }
