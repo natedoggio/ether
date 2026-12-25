@@ -1462,7 +1462,7 @@ SELECT 'd'||CAST(id AS TEXT),'p','torbox','a','c','h'||CAST(id AS TEXT),'add',id
 		bulk("history moves", "keep_history_title", historySQL),
 		{"jobs that waited", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest|keep_jobs_parked", waitingSQL + ` IN (?,?)`, []any{11, 12}},
 		{"titles with work", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest", workingSQL + ` IN (?,?)`, []any{11, 12}},
-		{"jobs that end", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest", activeSQL + ` IN (?,?)`, []any{11, 12}},
+		{"jobs that end", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest", workingSQL + ` IN (?,?)`, []any{11, 12}},
 	})
 }
 

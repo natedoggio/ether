@@ -591,8 +591,8 @@ func TestPickOfACopyFromElsewhere(t *testing.T) {
 
 // A release that waits to be got for an episode goes along when that gets the new
 // order's id, and has its turn; also one that has failed, for it can be tried again. One
-// that is for another episode does not. While nobody can tell who the episode is, it stays
-// as it is, and ends with the mark.
+// that is for another episode does not, and ends with the mark. While nobody can tell who
+// the episode is, it stays as it is, marked or not.
 func TestWaitingPickGoesAlong(t *testing.T) {
 	for _, tc := range []struct {
 		name, picked, status string
@@ -604,7 +604,8 @@ func TestWaitingPickGoesAlong(t *testing.T) {
 		{"for it, the walk first", "tmdb:1001", "waiting", false, "tvdb:9001", "queued", "queued", true},
 		{"for it, failed", "tmdb:1001", "failed", false, "tvdb:9001", "failed", "failed", false},
 		{"for another", "tmdb:1999", "waiting", false, "tmdb:1999", "queued", "queued", false},
-		{"no proof", "tmdb:1001", "waiting", true, "tmdb:1001", "waiting", "cancelled", false},
+		{"no proof", "tmdb:1001", "waiting", true, "tmdb:1001", "waiting", "waiting", false},
+		{"for another, no proof", "tmdb:1999", "waiting", true, "tmdb:1999", "waiting", "cancelled", false},
 	} {
 		w := newShowWorld(t, Policy{All: true}, 2)
 		w.unproven = map[int64]bool{1001: tc.unproven}
@@ -1059,6 +1060,101 @@ func TestPlacesOfProvenEpisodes(t *testing.T) {
 		l := Layout{By: core.MetadataTVDB, Episodes: map[core.RatingKey]Story{key: tc.at}, Same: []core.SameEpisode{{By: was.By, ID: was.ID, Is: 9001, Key: key}}}
 		if got := l.places()[was.id()].times; got != tc.want {
 			t.Errorf("%s: it is there %d times, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A release that a person picked and that is still waited for does not end with the mark:
+// it rests, with a copy of its episode or without, and is shown as picked and waiting.
+// It keeps nobody at its place, and goes on once it is told who the episode is, or the
+// first order is back. Else it ends by a person alone.
+func TestPickRestsWhileMarked(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		for _, end := range []string{"proven", "proven elsewhere", "back", "gone, and back", "cleared", "off"} {
+			name := fmt.Sprintf("held %t, %s", held, end)
+			w := newShowWorld(t, Policy{Seasons: []int{1}}, 2)
+			ctx := t.Context()
+			w.pass(20)
+			k := w.find(sxe(1, 1))
+			if held {
+				w.hold(sxe(1, 1))
+			}
+			w.hold(sxe(1, 2))
+			pick := Pick{Version: 1, Source: "idx", Release: "r", Content: hashB, Name: "A.Show.S01E01", Episode: "tmdb:1001"}
+			j := must(w.s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobRetry, Reason: ReasonPicked, ResumeRelease: pick.Encode()}))
+			w.exec(`UPDATE keep_jobs SET status='waiting',outcome='waiting',due_at=? WHERE id=?`, ms(w.clock.db.Add(9*time.Hour)), j.ID)
+			due := func() (yes bool, episode string) {
+				j := must(w.s.Job(ctx, j.ID))
+				p, _ := ParsePick(j.ResumeRelease)
+				var at sql.NullInt64
+				check(t, w.db.QueryRowContext(ctx, `SELECT due_at FROM keep_jobs WHERE id=?`, j.ID).Scan(&at))
+				return j.Status == JobParked && at.Valid && at.Int64 <= ms(w.clock.db), p.Episode
+			}
+			w.unproven = map[int64]bool{1001: true}
+			w.tvdb(numbered(1, 2), true)
+			switch end {
+			case "proven elsewhere":
+				w.at(sxe(1, 1)).IDs.TVDB, w.at(sxe(1, 2)).IDs.TVDB = 9002, 9001
+			case "gone, and back":
+				w.tvdb(map[core.RatingKey]int{sxe(1, 2): 1}, true)
+			}
+			w.pass(20)
+			w.clock.db = w.clock.db.Add(SecondLook + time.Minute)
+			w.pass(20)
+			w.pass(20)
+			w.follow()
+			about, marked, err := w.s.About(ctx, k.ID, k.TitleKey)
+			if err != nil || !marked || about.id() != "tmdb:1001" {
+				t.Fatalf("%s: kept for %s, marked %t, %v", name, about.id(), marked, err)
+			}
+			rows, _, err := w.s.readRows(ctx, Evidence{}, oneBinding, k.ID, int64(k.TitleKey))
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("%s: %d rows, %v", name, len(rows), err)
+			}
+			row := rows[0]
+			if d, _ := due(); d || must(w.s.Job(ctx, j.ID)).Status != JobParked || !must(w.s.wanted(ctx, k.ID)) || row.Pick == nil || row.Pick.Status != PickWaiting || row.Warning != "renumbered" || row.State.Need != NeedRenumbered {
+				t.Errorf("%s: marked, and the pick is %s, due %t: %+v, %q, %v", name, must(w.s.Job(ctx, j.ID)).Status, d, row.Pick, row.Warning, row.State)
+			}
+			var need string
+			check(t, w.db.QueryRowContext(ctx, `SELECT job_need FROM keep_bindings WHERE keep_id=?`, k.ID).Scan(&need))
+			if need != "renumbered" {
+				t.Errorf("%s: it asks for %q", name, need)
+			}
+			svc := Service{Store: w.s, Episodes: w.episodes}
+			who, at := "tvdb:9001", sxe(1, 1)
+			switch end {
+			case "back", "gone, and back":
+				w.unproven = nil
+				w.tmdb([]int64{1001, 1002}, nil)
+				who = "tmdb:1001"
+			case "cleared":
+				check(t, svc.ClearPick(ctx, keeper, k.TitleKey))
+			case "off":
+				must(svc.ChooseEpisode(ctx, keeper, w.show.TitleKey, k.TitleKey, "tmdb:1001", false))
+			case "proven elsewhere":
+				at = sxe(1, 2)
+				fallthrough
+			default:
+				w.unproven = nil
+			}
+			check(t, w.s.LookAt(ctx, w.show.TitleKey))
+			w.pass(20)
+			w.pass(20)
+			if end == "cleared" || end == "off" {
+				if j, err := w.s.Job(ctx, j.ID); err == nil && j.active() {
+					t.Errorf("%s: a person ended it, and it is %s", name, j.Status)
+				}
+				continue
+			}
+			if d, episode := due(); !d || episode != who {
+				t.Errorf("%s: the pick for %s is due %t", name, episode, d)
+			}
+			if about, marked, err := w.s.About(ctx, k.ID, at); err != nil || marked || about.id() != who {
+				t.Errorf("%s: in the end kept for %s, marked %t, %v", name, about.id(), marked, err)
+			}
+			if jobs := must(w.s.readIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id=? AND status IN ('queued','running','waiting')`, k.ID)); !slices.Equal(jobs, []int64{j.ID}) {
+				t.Errorf("%s: active jobs %v", name, jobs)
+			}
 		}
 	}
 }
