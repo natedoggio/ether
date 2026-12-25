@@ -48,7 +48,10 @@ type StoredList struct {
 	Longer bool
 	// InOrder: what is not in Titles comes after all that is.
 	InOrder bool
-	ByHand  bool // every title is picked by hand
+	// Gaps: not all of what Ether reads of a list came, or a build of an older version does
+	// not say it, and nobody knows what is missing where.
+	Gaps   bool
+	ByHand bool // every title is picked by hand
 }
 
 // listKinds are the sources that are lists somebody keeps.
@@ -125,10 +128,11 @@ func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, err
 	out.Origin, out.ByHand = listOrigin(sp.Sources)
 	lists, known := storedListsRead(read)
 	// A build of an older version does not say how far it read, nor how many members it has.
-	goesOn := lists.GoesOn || lists.Gaps || !known && !out.ByHand
+	out.Gaps = lists.Gaps || !known && !out.ByHand
+	goesOn := lists.GoesOn || out.Gaps
 	// By another order than the list's own, or beside another list, what lies beyond the
 	// read part can belong among the first ones. So can what is missing in a gap.
-	out.InOrder = !goesOn || known && sp.Sort == "source" && len(sp.Sources) == 1 && !lists.Gaps
+	out.InOrder = !goesOn || known && sp.Sort == "source" && len(sp.Sources) == 1 && !out.Gaps
 	// The items are counted up to the collection's own limit: one that shows its first ten
 	// has them all, if those are the first ones.
 	shows := collectionReadLimit(sp)

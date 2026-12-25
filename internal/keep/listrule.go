@@ -69,11 +69,14 @@ func (s ListStamp) unread() bool {
 	return slices.Contains(slices.Collect(maps.Values(s)), "")
 }
 
-// absent is what a reading with news says of a title that is not in it. In one that is
-// longer it is not missing, unless only the first ones count and all of them were read:
-// in the list's own order, for by another one the rest can have some of them.
-func (in ListReading) absent(news listNews, first int) listNews {
-	if in.Longer && (!in.InOrder || first == 0 || first > len(in.Titles)) {
+// absent is what a reading with news says of a title that is not among those that count:
+// it is not in the reading, or in it (on) and behind the first ones. While the reading has
+// a gap that is no news of any title, for nobody knows what is missing where. In one that
+// is longer a title is not missing, unless only the first ones count and all of them were
+// read: in the list's own order, for by another one the rest can have some of them. One
+// that is in it behind the first ones is behind them also with the rest.
+func (in ListReading) absent(news listNews, first int, on bool) listNews {
+	if in.Gaps || !on && in.Longer && (!in.InOrder || first == 0 || first > len(in.Titles)) {
 		return listSame
 	}
 	return news

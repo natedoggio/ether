@@ -154,6 +154,8 @@ type ListReading struct {
 	// Longer: it goes on after Titles, and nobody knows with what (absent). InOrder: what
 	// is there comes after all of them.
 	Longer, InOrder bool
+	// Gaps: some of what is on it is missing, and nobody knows where (absent).
+	Gaps bool
 	// Here: nothing of it comes from outside, so that it can be old and right.
 	Here bool
 }
@@ -364,10 +366,7 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Ti
 		f := listFacts{state: t.state, on: on, counts: on && counts(place), imports: imports, asks: asks, now: l.Now, back: t.times == listWasGone, left: left[key]}
 		// What is kept is missing also while it is only not among the first ones.
 		var away missing
-		news := news
-		if !on {
-			news = in.absent(news, l.First)
-		}
+		news := in.absent(news, l.First, on)
 		if !on || !f.counts && t.state == ListKept {
 			away = t.missing.after(news, at)
 			// What is not there at the beginning is added when it comes.

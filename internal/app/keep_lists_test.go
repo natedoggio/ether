@@ -173,6 +173,14 @@ func TestKeptLists(t *testing.T) {
 			t.Errorf("%s: %+v", lists, got)
 		}
 	}
+	for lists, gaps := range map[string]bool{`{"gaps":true}`: true, ``: true, `{"goesOn":true}`: false} {
+		if _, err := db.ExecContext(ctx, `UPDATE collections_specs SET lists_read=? WHERE id=?`, lists, id); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(picked, true, film, other); got.Gaps != gaps || !got.Longer || got.InOrder == gaps {
+			t.Errorf("%q: %+v", lists, got)
+		}
+	}
 	kind(`"traktList"`, `"titles"`)
 
 	looked(watched, func() error {
