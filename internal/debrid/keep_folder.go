@@ -27,8 +27,8 @@ var (
 	// "Part 4" is one only if nothing else is.
 	rePartName   = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:Part|Pt)[ ._-]*\d`)
 	reNumberName = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:S\d+[ ._-]*E\d|\d{1,2}x\d{1,3}(?:$|[^\pL\pN])|(?:S|E|EP|Seasons?|Episodes?)[ ._-]*\d)|\s-\s*\d{1,4}(?:v\d)?(?:$|[^\pL\pN])`)
-	// "Season 1", "S01", "Disc 2", "01": one word at most, and a number.
-	reNumberFolder = regexp.MustCompile(`^\pL*[ ._-]*\d+$`)
+	// One word at most, and a number.
+	reNumberFolder = regexp.MustCompile(`^(\pL*)[ ._-]*\d+$`)
 	// The whole name of a folder beside the seasons, like "Season 0".
 	reExtraFolder = regexp.MustCompile(`(?i)^(?:Specials?|Extras?|OVAs?)$`)
 )
@@ -112,9 +112,13 @@ func beginsWithTitle(folder string, titles []string) bool {
 }
 
 // saysMore reports whether a folder's name has more in it than a season, a disc or a number.
-// "Specials" alone is a season.
+// "Season 1", "S01", "Disc 2" and "01" have not; any other word before a number is a name
+// ("Station 19"). "Specials" alone is a season.
 func saysMore(folder string) bool {
-	if reNumberFolder.MatchString(folder) || reExtraFolder.MatchString(folder) {
+	if m := reNumberFolder.FindStringSubmatch(folder); m != nil {
+		return m[1] != "" && !releaseparse.CountsParts(m[1])
+	}
+	if reExtraFolder.MatchString(folder) {
 		return false
 	}
 	p := releaseparse.Parse(folder)

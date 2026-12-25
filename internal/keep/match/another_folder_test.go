@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -38,9 +39,10 @@ func TestAnotherShowsFolder(t *testing.T) {
 		return must(w.Store.UpdateJob(w.Context(), j))
 	}
 	for _, way := range []struct {
-		name string
-		run  func(w *seasonShow) keep.Job
-		pick bool
+		name  string
+		run   func(w *seasonShow) keep.Job
+		pick  bool
+		shows string // of the title, which has no other release
 	}{
 		{name: "a pack that another episode has", run: func(w *seasonShow) keep.Job {
 			w.holds()
@@ -51,7 +53,7 @@ func TestAnotherShowsFolder(t *testing.T) {
 			}
 			return j
 		}},
-		{name: "a single episode, there already", run: func(w *seasonShow) keep.Job {
+		{name: "a single episode, there already", shows: "needs-you/nothing-added", run: func(w *seasonShow) keep.Job {
 			finds(w, fixtureHash)
 			w.answers("", core.ErrSourceUnavailable)
 			return w.run(w.NewPass(), w.job(4))
@@ -68,7 +70,7 @@ func TestAnotherShowsFolder(t *testing.T) {
 			w.answers(debrid.KeepReady, nil)
 			return w.run(w.NewPass(), w.job(4))
 		}},
-		{name: "a season's job", run: func(w *seasonShow) keep.Job { return w.run(w.NewPass(), w.give(4, fixtureHash)) }},
+		{name: "a season's job", shows: "not-held/no-release", run: func(w *seasonShow) keep.Job { return w.run(w.NewPass(), w.give(4, fixtureHash)) }},
 		{name: "the rest of a season", run: func(w *seasonShow) keep.Job {
 			w.holds()
 			if got := must(w.bindAll(6)); got[4] != keep.FilledAbsent {
@@ -87,7 +89,7 @@ func TestAnotherShowsFolder(t *testing.T) {
 			return w.run(w.NewPass(), w.arrives(w.run(w.NewPass(), pick(w, hash)), hash))
 		}},
 	} {
-		for _, folder := range []string{"Harbour Lights"} {
+		for _, folder := range []string{"Harbour Lights", "Station 19"} {
 			t.Run(way.name+"/"+folder, func(t *testing.T) {
 				w := newSeasonShow(t, 6, 6)
 				w.files = files(folder)
@@ -95,10 +97,20 @@ func TestAnotherShowsFolder(t *testing.T) {
 				if b := w.binding(j); (b.HoldID != 0) != way.pick || way.pick && b.FilePath != folder+"/S01E04.mkv" {
 					t.Fatalf("binding %+v, job %+v", b, j)
 				}
+				if way.shows == "" {
+					return
+				}
+				for _, k := range must(w.Store.Page(t.Context(), 0, 1000, keep.Evidence{Configured: map[string]string{}})).Keeps {
+					for _, r := range k.Rows {
+						if r.TitleKey == j.TitleKey && (fmt.Sprint(r.State) != way.shows || len(j.Attempts) != 1 || j.Attempts[0].Outcome != keep.WrongFile || j.Adds != 0) {
+							t.Errorf("shows %s, job %+v", r.State, j)
+						}
+					}
+				}
 			})
 		}
 	}
-	for _, folder := range []string{"Harbour Lights", "Signal"} {
+	for _, folder := range []string{"Harbour Lights", "Station 19", "Signal"} {
 		mine, title := folder == "Signal", epTitle(core.EpisodeKey(2, 1, 4))
 		s, _ := fixture(t)
 		var list []vault.TorrentFile
