@@ -392,6 +392,22 @@ func TestReconcileKeepsWhatWasHeld(t *testing.T) {
 	w.wants("its own off", "s1e1 s2e2")
 }
 
+// Whoever wants only what is to come gets no episode that is out already, of which the
+// catalogue has no date, also once a release of one is found. In a show that goes on
+// nothing says that they are out before.
+func TestReconcileNewOnlyWithoutDates(t *testing.T) {
+	for ended, want := range map[bool]string{true: "", false: "s1e2 s2e1"} {
+		w := newShowWorld(t, Policy{Future: true, Since: day(10).AddDate(1, 0, 0)}, 2, 1)
+		w.list.Ended = ended
+		w.at(sxe(1, 2)).AirDate, w.at(sxe(2, 1)).AirDate = time.Time{}, time.Time{}
+		w.at(sxe(2, 1)).PlayableAt = day(20).AddDate(1, 0, 0)
+		w.clock.db = day(25).AddDate(1, 0, 0)
+		check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
+		w.pass(20)
+		w.wants(fmt.Sprint("ended ", ended), want)
+	}
+}
+
 // A narrowing does not wait for keeps that have not followed their episodes yet:
 // it is asked of the episodes, wherever they are, and is in force no longer
 // than for one pass.

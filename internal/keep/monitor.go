@@ -54,8 +54,9 @@ func Monitored(p Policy, m Member) (bool, Clause) {
 		return false, BySeason
 	}
 	// Most dates are whole days: what is dated the day of Since may be out
-	// only later that day.
-	return m.AirsAt.IsZero() || !m.AirsAt.Before(p.Since.UTC().Truncate(24*time.Hour)), ByFuture
+	// only later that day. What is out and has no date is not to come, and a
+	// release of it that is found later does not make it new.
+	return !m.Out && (m.AirsAt.IsZero() || !m.AirsAt.Before(p.Since.UTC().Truncate(24*time.Hour))), ByFuture
 }
 
 // chooses reports whether the policy keeps the season as a whole.
