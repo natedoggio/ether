@@ -130,7 +130,7 @@ func TestPickedTitlesOfAnOlderBuild(t *testing.T) {
 	if _, err := f.svc.db.ExecContext(t.Context(), `UPDATE collections_specs SET lists_read='',member_count=-1`); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := f.svc.ReadStoredList(t.Context(), f.row(id).id); err != nil || got.Longer || !got.InOrder || len(got.Titles) != 2 {
+	if got, err := f.svc.ReadStoredList(t.Context(), f.row(id).id); err != nil || got.Longer || got.Gaps || !got.InOrder || len(got.Titles) != 2 {
 		t.Errorf("read as %+v, %v", got, err)
 	}
 }
@@ -142,7 +142,7 @@ func TestSilentListOfAnOlderBuild(t *testing.T) {
 	if _, err := f.svc.db.ExecContext(t.Context(), `UPDATE collections_specs SET lists_read=''`); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := f.svc.ReadStoredList(t.Context(), f.row(id).id); err != nil || !got.Longer || got.InOrder {
+	if got, err := f.svc.ReadStoredList(t.Context(), f.row(id).id); err != nil || !got.Longer || !got.Gaps || got.InOrder {
 		t.Errorf("one list in its own order is read as %+v, %v", got, err)
 	}
 	for _, had := range []bool{true, false} {
@@ -449,7 +449,7 @@ func TestListWithAGap(t *testing.T) {
 		f.svc.RunDue(t.Context())
 		f.wantStored(id, tc.films)
 		got, err := f.svc.ReadStoredList(t.Context(), f.row(id).id)
-		if err != nil || got.Partial || got.Longer == tc.sure || got.InOrder != tc.sure || (len(f.row(id).warnings) == 0) != tc.sure {
+		if err != nil || got.Partial || got.Longer == tc.sure || got.Gaps == tc.sure || got.InOrder != tc.sure || (len(f.row(id).warnings) == 0) != tc.sure {
 			t.Errorf("%+v: read as %+v, warnings %v, %v", tc, got, f.row(id).warnings, err)
 		}
 	}
@@ -490,7 +490,7 @@ func TestStoredListThatIsLonger(t *testing.T) {
 				f.mustRun(made.ID, true)
 				row := f.row(made.ID)
 				got, err := f.svc.ReadStoredList(t.Context(), row.id)
-				if err != nil || got.Longer != tc.longer || got.InOrder != tc.inOrder || got.Partial || len(got.Titles) == 0 {
+				if err != nil || got.Longer != tc.longer || got.InOrder != tc.inOrder || got.Gaps || got.Partial || len(got.Titles) == 0 {
 					t.Errorf("%+v: longer %t, in order %t, partial %t, %d titles, %v", tc, got.Longer, got.InOrder, got.Partial, len(got.Titles), err)
 				}
 				if tc.limit == 0 && row.itemCount != len(got.Titles) {

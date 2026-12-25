@@ -409,7 +409,7 @@ func (s *Store) takeInAsks(ctx context.Context, l AskList, in ListReading, lookA
 		f := listFacts{state: t.state, on: on, counts: on, imports: imports, now: true}
 		next := titleOnList{key: key, place: t.place}
 		if !on {
-			news := in.absent(news, 0)
+			news := in.absent(news, 0, false)
 			next.missing = t.missing.after(news, at)
 			f.gone = news == listAnew && next.long(at)
 		}

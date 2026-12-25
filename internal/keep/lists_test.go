@@ -966,21 +966,29 @@ func TestListTitleGone(t *testing.T) {
 // can be behind them. It only is not among the first ones, if those were all read.
 func TestListLongerThanItsReading(t *testing.T) {
 	film := core.MovieKey(1)
+	third := []core.RatingKey{core.MovieKey(2), core.MovieKey(3), film}
 	for _, c := range []struct {
 		name    string
 		choice  ListChoice
 		longer  bool
 		inOrder bool
+		gaps    bool
 		has     []core.RatingKey // then
 		want    ListState
 	}{
-		{"all of it was read", ListChoice{}, false, true, films(2, 4), ""},
-		{"it goes on", ListChoice{}, true, true, films(2, 4), ListKept},
-		{"the first three, all of it read", ListChoice{First: 3}, false, true, films(2, 4), ""},
-		{"the first three, and it goes on", ListChoice{First: 3}, true, true, films(2, 4), ""},
-		{"the first three by another order, and it goes on", ListChoice{First: 3}, true, false, films(2, 4), ListKept},
-		{"the first four, and it goes on after them", ListChoice{First: 4}, true, true, films(2, 4), ""},
-		{"the first five, and it goes on after four", ListChoice{First: 5}, true, true, films(2, 4), ListKept},
+		{"all of it was read", ListChoice{}, false, true, false, films(2, 4), ""},
+		{"it goes on", ListChoice{}, true, true, false, films(2, 4), ListKept},
+		{"the first three, all of it read", ListChoice{First: 3}, false, true, false, films(2, 4), ""},
+		{"the first three, and it goes on", ListChoice{First: 3}, true, true, false, films(2, 4), ""},
+		{"the first three by another order, and it goes on", ListChoice{First: 3}, true, false, false, films(2, 4), ListKept},
+		{"the first four, and it goes on after them", ListChoice{First: 4}, true, true, false, films(2, 4), ""},
+		{"the first five, and it goes on after four", ListChoice{First: 5}, true, true, false, films(2, 4), ListKept},
+		{"it has a gap", ListChoice{}, true, false, true, films(2, 4), ListKept},
+		{"the first two, and it is the third now", ListChoice{First: 2}, false, true, false, third, ListBeyond},
+		{"the first two, it is the third, and the list goes on", ListChoice{First: 2}, true, true, false, third, ListBeyond},
+		{"the first two by another order, it is the third, and the list goes on", ListChoice{First: 2}, true, false, false, third, ListBeyond},
+		{"the first two, it is the third, and the list has a gap", ListChoice{First: 2}, true, false, true, third, ListKept},
+		{"the first two, it is away, and the list has a gap", ListChoice{First: 2}, true, false, true, films(2, 4), ListKept},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newListsWorld(t, c.choice, films(1, 3)...)
@@ -991,7 +999,7 @@ func TestListLongerThanItsReading(t *testing.T) {
 			read := w.feeder.Read
 			w.feeder.Read = func(ctx context.Context, source string) (ListReading, error) {
 				in, err := read(ctx, source)
-				in.Longer, in.InOrder = c.longer, c.inOrder
+				in.Longer, in.InOrder, in.Gaps = c.longer, c.inOrder, c.gaps
 				return in, err
 			}
 			for n := range listGoneReadings + 1 {
