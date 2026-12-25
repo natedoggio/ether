@@ -235,11 +235,8 @@ func (s Sources) askNZB(ctx context.Context, rec *vault.Record, ask NZBAsk, set 
 		return keep.NZBThere, got, nil
 	case got.Verdict == core.CopyMissing:
 		return keep.NZBGone, got, nil
-	}
-	for _, never := range []error{core.ErrCopyProviderContradicts, core.ErrCopyArticleUncertain, core.ErrCopyPartUnlisted, core.ErrCopyArticleUnusable, core.ErrCopyClaimsUnread} {
-		if errors.Is(got.Why, never) {
-			return keep.NZBUnsure, got, nil // it would be the same tomorrow
-		}
+	case neverTold(got.Why) != "":
+		return keep.NZBUnsure, got, nil
 	}
 	return keep.NZBSilent, got, nil
 }
