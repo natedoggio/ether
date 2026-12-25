@@ -217,3 +217,53 @@ func TestSeasonTurnFromAFeed(t *testing.T) {
 		}
 	}
 }
+
+// While an account has no place free but the one that is left for people, a season's leads
+// wait a day each and end. That is no try of the season's: with a place it goes on at once.
+func TestSeasonTurnWithoutAPlace(t *testing.T) {
+	w := newTurning(t, 30, 30)
+	ctx, now, free := t.Context(), executionTime, false
+	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+	w.found = func(ep int) ([]core.Release, []int) {
+		r := packFor(ep, rankedHash(ep))
+		r.Name, r.Target = fmt.Sprintf("Signal.S01E%02d.1080p.WEB-DL.H264-GRP", ep), &core.ReleaseTarget{Season: 1, Episode: ep}
+		r.Info = core.ReleaseInfo{Seasons: []int{1}, Episodes: []int{ep}}
+		return []core.Release{r}, []int{1}
+	}
+	w.Offered = func(_ context.Context, title *core.Title, _ string, rel core.Release) ([]core.Release, error) {
+		rel.Target = &core.ReleaseTarget{Season: 1, Episode: title.Episode}
+		return []core.Release{rel}, nil
+	}
+	files := map[string][]debrid.KeepFile{}
+	for ep := range 30 {
+		files[rankedHash(ep+1)] = w.files[ep : ep+1]
+	}
+	w.account.Files = func(_ context.Context, hash, _ string) ([]debrid.KeepFile, error) { return files[hash], nil }
+	items, add := map[string][]debrid.KeepItem{}, w.Add
+	w.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		if !free {
+			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, until(now.Add(10*time.Minute), core.ErrWaitingForSlot)
+		}
+		r, err := add(ctx, id, q)
+		r.ItemID = "item " + q.Release.InfoHash
+		items[q.Release.InfoHash] = []debrid.KeepItem{{ID: r.ItemID, State: debrid.ObservedFinished}}
+		w.account.Items = items
+		return r, err
+	}
+	leads := func() (n int) {
+		check(t, dbOf(w.Store).QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_jobs WHERE kind=?`, keep.JobSeason).Scan(&n))
+		return n
+	}
+	for now.Before(executionTime.Add(60 * time.Hour)) {
+		w.turns()
+		now = now.Add(time.Hour)
+	}
+	if n := leads(); n <= 10 || len(w.sent) != 0 {
+		t.Fatalf("%d leads, sent %v", n, w.sent)
+	}
+	free = true
+	w.turns()
+	if got := w.holding(); len(got) != 30 || len(w.sent) != 30 || w.searches != 1 {
+		t.Errorf("with a place holds %v after %d searches, sent %d", got, w.searches, len(w.sent))
+	}
+}

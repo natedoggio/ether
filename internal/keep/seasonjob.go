@@ -34,9 +34,9 @@ const (
 	EndNothing SeasonEnd = ""        // of no release and no account: cancelled, taken over, its title not out or gone
 	EndRelease SeasonEnd = "release" // it is refused, dead or did not arrive: not again for the season
 	EndAccount SeasonEnd = "account" // no account took it, or one did not get it done: not again before a time
-	// EndNoRoom: a full account was not asked for it, and no other took it. That
-	// says nothing of the release before that has room, and is no try of the
-	// season's.
+	// EndNoRoom: a full account was not asked for it, and no other took it, or it was
+	// not sent for want of a free place for as long as it may wait. That says nothing
+	// of the release before there is room, and is no try of the season's.
 	EndNoRoom SeasonEnd = "no-room"
 	// EndEpisode: it is nothing for this episode, whose rules do not take it, or
 	// which has no file in it. Another one may have it. If the torrent is on an

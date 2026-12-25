@@ -20,6 +20,9 @@ func TestSeasonJobVerdicts(t *testing.T) {
 	note := func(outcome, account string) []keep.Attempt {
 		return []keep.Attempt{{ReleaseID: "pack", Content: hash, Outcome: outcome, Account: account}}
 	}
+	until := func(d time.Duration, why error) error {
+		return &core.SourceCooldownError{Until: now.Add(d), Cause: why}
+	}
 	for _, tc := range []struct {
 		name   string
 		result Result
@@ -28,6 +31,7 @@ func TestSeasonJobVerdicts(t *testing.T) {
 		want   string // without an open add, a minute after it was made
 		end    keep.SeasonEnd
 		late   keep.SeasonEnd // a day after it was made, if it was still waiting
+		until  time.Time      // and until when, with EndNoRoom
 	}{
 		{name: "matched", result: Result{Verdict: Matched}, want: "done "},
 		{name: "somebody else's download", result: Result{Verdict: Downloading}, want: "waiting downloading", late: keep.EndAccount},
@@ -41,7 +45,14 @@ func TestSeasonJobVerdicts(t *testing.T) {
 		{name: "no answer", result: Result{Err: core.ErrSourceUnavailable}, want: "waiting waiting", late: keep.EndAccount},
 		{name: "adds off", result: Result{Verdict: AddsOff}, want: "waiting adds-off", late: keep.EndAccount},
 		{name: "account unreadable", result: Result{Verdict: AccountUnreadable}, want: "waiting waiting", late: keep.EndAccount},
-		{name: "account full before the send", result: Result{WaitProviderID: "rd", WaitAccountFP: "acct"}, want: "waiting waiting", late: keep.EndAccount},
+		{name: "account full before the send", result: Result{WaitProviderID: "rd", WaitAccountFP: "acct"}, want: "waiting waiting", late: keep.EndNoRoom},
+		{name: "account full until then", result: Result{WaitProviderID: "rd", WaitAccountFP: "acct", Err: until(time.Hour, core.ErrDownloadLimit)}, want: "waiting waiting", late: keep.EndNoRoom, until: now.Add(time.Hour)},
+		{name: "account paused for long", result: Result{WaitProviderID: "rd", WaitAccountFP: "acct", Err: until(48*time.Hour, core.ErrDownloadPaused)}, want: "waiting waiting", late: keep.EndNoRoom, until: now.Add(keep.HeldFor)},
+		{name: "no place", result: Result{Err: until(10*time.Minute, core.ErrWaitingForSlot)}, want: "waiting waiting", late: keep.EndNoRoom, until: now.Add(10 * time.Minute)},
+		{name: "no place, nobody says until when", result: Result{Err: fmt.Errorf("adds are paced: %w", core.ErrWaitingForSlot)}, want: "waiting waiting", late: keep.EndNoRoom, until: now},
+		{name: "account unreadable for want of a turn", result: Result{Verdict: AccountUnreadable, Err: core.ErrWaitingForSlot}, want: "waiting waiting", late: keep.EndAccount},
+		{name: "no place now, sent before", adds: 1, had: note("failed", "acct"), result: Result{Err: core.ErrWaitingForSlot}, want: "failed no-release", end: keep.EndAccount},
+		{name: "refused, no place elsewhere", result: Result{Verdict: Refused, Attempts: note("refused", ""), Err: core.ErrWaitingForSlot}, want: "failed no-release", end: keep.EndRelease},
 		{name: "health not known", result: Result{Verdict: Unverified}, want: "waiting waiting", late: keep.EndAccount},
 		{name: "a trial that would stay", result: Result{Verdict: Unverified, SelectionStop: keep.StopTrial, StopUntil: now.Add(6 * time.Hour)}, want: "waiting selection-stopped", late: keep.EndAccount},
 		{name: "a stop without a time", result: Result{Verdict: Unverified, SelectionStop: keep.StopAddsOff}, want: "waiting selection-stopped", late: keep.EndAccount},
@@ -79,8 +90,8 @@ func TestSeasonJobVerdicts(t *testing.T) {
 				if s := fmt.Sprint(got.Status, " ", got.Outcome); s != want {
 					t.Fatalf("%q, want %q: %+v", s, want, got)
 				}
-				if what, _ := got.SeasonEnd(); what != end {
-					t.Errorf("about %q, want %q", what, end)
+				if what, until := got.SeasonEnd(); what != end || !tc.until.IsZero() && got.Status == keep.JobFailed && !until.Equal(tc.until) {
+					t.Errorf("about %q until %s, want %q, %s", what, until, end, tc.until)
 				}
 				last := made.Add(keep.SeasonJobWait)
 				if got.Status == keep.JobParked && (got.Park != "" || got.WaitUntil.After(last) || got.RetryAt.After(last)) {
@@ -104,17 +115,24 @@ func TestSeasonJobClaimedTooLate(t *testing.T) {
 		kind   keep.JobKind
 		age    time.Duration
 		adding bool
+		job    keep.Job
 		want   keep.JobStatus
+		end    keep.SeasonEnd
+		until  time.Time
 	}{
-		{"in time", keep.JobSeason, keep.SeasonJobWait - time.Second, false, keep.JobRunning},
-		{"too late", keep.JobSeason, keep.SeasonJobWait, false, keep.JobFailed},
-		{"its add open", keep.JobSeason, 9 * keep.SeasonJobWait, true, keep.JobRunning},
-		{"an ordinary one", keep.JobAdd, 9 * keep.SeasonJobWait, false, keep.JobRunning},
+		{"in time", keep.JobSeason, keep.SeasonJobWait - time.Second, false, keep.Job{}, keep.JobRunning, "", time.Time{}},
+		{"too late", keep.JobSeason, keep.SeasonJobWait, false, keep.Job{}, keep.JobFailed, keep.EndAccount, now.Add(keep.HeldFor)},
+		{"too late, it waited for a place", keep.JobSeason, keep.SeasonJobWait, false, keep.Job{Reason: keep.ReasonWaitingForSlot, RetryAt: now.Add(-time.Minute)}, keep.JobFailed, keep.EndNoRoom, now},
+		{"too late, it waited for a full account", keep.JobSeason, keep.SeasonJobWait, false, keep.Job{WaitAccountFP: "acct"}, keep.JobFailed, keep.EndNoRoom, now},
+		{"too late, it waited for a place and had sent", keep.JobSeason, keep.SeasonJobWait, false, keep.Job{Reason: keep.ReasonWaitingForSlot, Adds: 1}, keep.JobFailed, keep.EndAccount, now.Add(keep.HeldFor)},
+		{"its add open", keep.JobSeason, 9 * keep.SeasonJobWait, true, keep.Job{}, keep.JobRunning, "", time.Time{}},
+		{"an ordinary one", keep.JobAdd, 9 * keep.SeasonJobWait, false, keep.Job{}, keep.JobRunning, "", time.Time{}},
 	} {
-		j := keep.Job{ID: 1, Kind: tc.kind, Status: keep.JobQueued, ResumeRelease: release, CreatedAt: now.Add(-tc.age)}
+		j := tc.job
+		j.ID, j.Kind, j.Status, j.ResumeRelease, j.CreatedAt = 1, tc.kind, keep.JobQueued, release, now.Add(-tc.age)
 		got, ok := transition(j, event{action: claim, node: "a", now: now, current: true, adding: tc.adding})
 		what, until := got.SeasonEnd()
-		if over := tc.want == keep.JobFailed; !ok || got.Status != tc.want || over != (what == keep.EndAccount && until.Equal(now.Add(keep.HeldFor)) && got.OwnerNode == "") {
+		if over := tc.want == keep.JobFailed; !ok || got.Status != tc.want || over != (got.OwnerNode == "") || what != tc.end || !until.Equal(tc.until) {
 			t.Errorf("%s: %+v", tc.name, got)
 		}
 	}

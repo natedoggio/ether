@@ -173,8 +173,11 @@ func TestSeasonJob(t *testing.T) {
 		}, want: "waiting waiting"},
 		{name: "adds off", err: debrid.ErrKeepAddsOff, want: "waiting adds-off", note: "not-held"},
 		{name: "the account full", outcome: debrid.KeepRejected, err: core.ErrDownloadLimit, want: "failed no-release", sent: 1, end: keep.EndNoRoom, until: executionTime.Add(keep.HeldFor)},
-		{name: "the account cannot be read", setup: func(w *seasonShow) {
+		{name: "the account has no turn for its list", setup: func(w *seasonShow) {
 			w.account.Err = core.ErrWaitingForSlot
+		}, want: "waiting waiting", note: "unreadable"},
+		{name: "the account cannot be read", setup: func(w *seasonShow) {
+			w.account.Err = core.ErrSourceUnavailable
 		}, want: "waiting waiting", note: "unreadable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -216,9 +219,13 @@ func TestSeasonJob(t *testing.T) {
 				if j.WaitUntil.After(late) {
 					t.Errorf("not looked at before %s", j.WaitUntil)
 				}
+				want, most := keep.EndAccount, late.Add(keep.HeldFor)
+				if j.Reason == keep.ReasonWaitingForSlot {
+					want, most = keep.EndNoRoom, late // nobody says until when
+				}
 				j = w.run(w.NewPass(), j)
-				if end, until := j.SeasonEnd(); end != keep.EndAccount || !until.After(late) {
-					t.Errorf("then %+v", j)
+				if end, until := j.SeasonEnd(); end != want || !until.Equal(most) {
+					t.Errorf("then about %q until %s: %+v", end, until, j)
 				}
 			}
 			if warned, _, err := w.Store.Attention(t.Context()); err != nil || warned {
