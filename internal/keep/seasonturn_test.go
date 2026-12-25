@@ -75,29 +75,43 @@ func TestSeasonsAsked(t *testing.T) {
 }
 
 // What a person changes of a show starts its seasons over; the counts of the
-// searches only when more is wanted, or another profile, than before.
+// searches only when more is wanted, or another profile, than before. When more is
+// wanted it is only the seasons that this is of: the others stay as they are.
 func TestSeasonsStartOver(t *testing.T) {
 	off, on, other := false, true, "4K"
+	const none, turn, all = "", "turn", "turn and searches" // what a season forgets
+	policy := func(p Policy) func(*showWorld) { return func(w *showWorld) { w.change(ShowEdit{Policy: &p}) } }
 	for _, tc := range []struct {
-		name        string
-		before      func(*showWorld)
-		change      func(*showWorld)
-		anew, count bool // what was read and counted is forgotten, and the searches
+		name          string
+		before        func(*showWorld)
+		change        func(*showWorld)
+		first, second string // seasons 1, which the show keeps at first, and 2
 	}{
-		{"another profile", nil, func(w *showWorld) { w.change(ShowEdit{Profile: &other}) }, true, true},
-		{"more seasons", nil, func(w *showWorld) { w.change(ShowEdit{Policy: &Policy{All: true}}) }, true, true},
-		{"fewer seasons", nil, func(w *showWorld) { w.change(ShowEdit{Policy: &Policy{}}) }, false, false},
-		{"no feeds", nil, func(w *showWorld) { w.change(ShowEdit{Feeds: &off}) }, false, false},
-		{"nothing by itself", nil, func(w *showWorld) { w.change(ShowEdit{Auto: &off}) }, false, false},
-		{"by itself again", func(w *showWorld) { w.change(ShowEdit{Auto: &off}) }, func(w *showWorld) { w.change(ShowEdit{Auto: &on}) }, true, true},
+		{"another profile", nil, func(w *showWorld) { w.change(ShowEdit{Profile: &other}) }, all, all},
+		{"another profile and more seasons", nil, func(w *showWorld) { w.change(ShowEdit{Profile: &other, Policy: &Policy{All: true}}) }, all, all},
+		{"one more season", nil, policy(Policy{Seasons: []int{1, 2}}), none, all},
+		{"one more season, which is another one", nil, policy(Policy{Seasons: []int{1, 3}}), none, none},
+		{"another season instead", nil, policy(Policy{Seasons: []int{2}}), none, all},
+		{"all seasons", nil, policy(Policy{All: true}), none, all},
+		{"all seasons, by a press", nil, func(w *showWorld) {
+			svc := Service{Store: w.s, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }}
+			must(svc.KeepShow(w.t.Context(), keeper, w.show.TitleKey, nil))
+		}, none, all},
+		{"what is to come", nil, policy(Policy{Seasons: []int{1}, Future: true}), none, all},
+		{"what is to come, from earlier on", policy(Policy{Seasons: []int{1}, Future: true, Since: day(9)}), policy(Policy{Seasons: []int{1}, Future: true, Since: day(8)}), none, all},
+		{"the specials", nil, policy(Policy{Seasons: []int{1}, Specials: true}), none, none},
+		{"fewer seasons", nil, policy(Policy{}), none, none},
+		{"no feeds", nil, func(w *showWorld) { w.change(ShowEdit{Feeds: &off}) }, none, none},
+		{"nothing by itself", nil, func(w *showWorld) { w.change(ShowEdit{Auto: &off}) }, none, none},
+		{"by itself again", func(w *showWorld) { w.change(ShowEdit{Auto: &off}) }, func(w *showWorld) { w.change(ShowEdit{Auto: &on}) }, all, all},
 		{"left, and back as it was", func(w *showWorld) {
 			w.exec(`UPDATE keep_reasons SET reason=?,source='1' WHERE keep_id=?`, ReasonLeft, w.show.ID)
 		}, func(w *showWorld) {
 			svc := Service{Store: w.s, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }}
 			must(svc.KeepShow(w.t.Context(), keeper, w.show.TitleKey, &Policy{Seasons: []int{1}}))
-		}, true, true},
-		{"an episode on", nil, func(w *showWorld) { w.choose(sxe(2, 1), choiceOn) }, true, false},
-		{"an episode off", nil, func(w *showWorld) { w.choose(sxe(1, 1), choiceOff) }, false, false},
+		}, all, all},
+		{"an episode on", nil, func(w *showWorld) { w.choose(sxe(2, 1), choiceOn) }, none, turn},
+		{"an episode off", nil, func(w *showWorld) { w.choose(sxe(1, 1), choiceOff) }, none, none},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newShowWorld(t, Policy{Seasons: []int{1}}, 2, 2)
@@ -105,24 +119,29 @@ func TestSeasonsStartOver(t *testing.T) {
 			if tc.before != nil {
 				tc.before(w)
 			}
-			k := w.find(sxe(1, 2))
-			w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,searches,searched_at,tries,tried_at) VALUES(?,?,?,1,1,1,'HD',3,5,1,6)`, k.ID, k.TitleKey, w.show.TitleKey)
-			w.exec(`UPDATE keep_seasons SET look_at=NULL,waits='release',searched_at=5,misses=10,rests_until=?,reads='[{"content":"h","until":9}]',sends=?`, ms(w.clock.db.Add(time.Hour)),
-				`[{"content":"a","refused":true,"keeps":[1],"keepsUntil":9},{"content":"b","until":7,"account":true}]`)
-			marks := must(w.s.readSeason(t.Context(), seasonKey{w.show.TitleKey, 1})).marks
+			ctx, keeps := t.Context(), map[int]int64{1: w.find(sxe(1, 2)).ID, 2: must(w.s.Add(t.Context(), Keep{TitleKey: sxe(2, 2), Profile: "HD"}, owner)).ID}
+			marks := map[int]int64{}
+			for season, keep := range keeps {
+				w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,searches,searched_at,tries,tried_at) VALUES(?,?,?,?,1,1,'HD',3,5,1,6)`, keep, sxe(season, 2), w.show.TitleKey, season)
+				w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state) VALUES(?,?,'a',1,?)`, w.show.TitleKey, season, SeasonDone)
+				w.exec(`INSERT INTO keep_seasons(show_key,season) VALUES(?,?) ON CONFLICT DO NOTHING`, w.show.TitleKey, season)
+				w.exec(`UPDATE keep_seasons SET look_at=NULL,waits='release',searched_at=5,misses=10,rests_until=?,reads='[{"content":"h","until":9}]',sends=? WHERE season=?`, ms(w.clock.db.Add(time.Hour)),
+					`[{"content":"a","refused":true,"keeps":[1],"keepsUntil":9},{"content":"b","until":7,"account":true}]`, season)
+				marks[season] = must(w.s.readSeason(ctx, seasonKey{w.show.TitleKey, season})).marks
+			}
 			w.clock.db = w.clock.db.Add(time.Hour)
 			tc.change(w)
-			st := must(w.s.readSeason(t.Context(), seasonKey{w.show.TitleKey, 1}))
-			if anew := len(st.reads) == 0; anew != tc.anew || (st.misses == 0) != anew || st.rests.IsZero() != anew || (len(st.sends[0].Keeps) == 0) != anew || st.searched.IsZero() != tc.count {
-				t.Errorf("%+v", st)
-			}
-			if st.marks == marks || !st.lookAt.Equal(w.clock.db) || !st.sends[0].Refused || st.sends[1].Until != 7 {
-				t.Errorf("not looked at again, or too much forgotten: %+v", st)
-			}
-			w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state) VALUES(?,1,'a',1,?)`, w.show.TitleKey, SeasonDone)
-			wait := must(w.s.SeasonWaits(t.Context(), w.show.TitleKey, 1))
-			if got := wait[k.ID]; (got == SeasonWait{}) != tc.count {
-				t.Errorf("counts %+v", got)
+			for season, want := range map[int]string{1: tc.first, 2: tc.second} {
+				st := must(w.s.readSeason(ctx, seasonKey{w.show.TitleKey, season}))
+				if anew := len(st.reads) == 0; anew != (want != none) || (st.misses == 0) != anew || st.rests.IsZero() != anew || (len(st.sends[0].Keeps) == 0) != anew || st.searched.IsZero() != (want == all) {
+					t.Errorf("season %d, want %q forgotten: %+v", season, want, st)
+				}
+				if st.marks == marks[season] || !st.lookAt.Equal(w.clock.db) || !st.sends[0].Refused || st.sends[1].Until != 7 {
+					t.Errorf("season %d not looked at again, or too much forgotten: %+v", season, st)
+				}
+				if got := must(w.s.SeasonWaits(ctx, w.show.TitleKey, season))[keeps[season]]; (got == SeasonWait{}) != (want == all) {
+					t.Errorf("season %d, want %q forgotten: counts %+v", season, want, got)
+				}
 			}
 		})
 	}
