@@ -427,7 +427,7 @@ func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, can
 				return nil, readErr
 			}
 			if keepSent(ctx) {
-				if held.active >= keepADActiveShare {
+				if keepLeavesNoPlace(ctx, keepADActiveShare, held.active) || held.active >= keepADActiveShare {
 					// Keep adds nothing that could take one of the rest.
 					return nil, keepPacedUntil("alldebrid", p.opts.Now().Add(time.Minute))
 				}

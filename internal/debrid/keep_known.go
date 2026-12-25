@@ -56,6 +56,10 @@ type keepKnown struct {
 	seek keepTry
 
 	reads map[string]time.Time // an open add (LastKeepReading): asked for its own reading
+
+	places    int           // how many torrents it downloads at a time, 0 before an answer named that
+	noPlace   time.Time     // until when nothing unattended is added that may download (keepWaitsForPlace)
+	placeWait time.Duration // the last wait for that (noteNoPlace)
 }
 
 // keepSnapshot is a reading as it was. known are its rows and those beyond them

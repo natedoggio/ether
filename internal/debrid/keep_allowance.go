@@ -46,6 +46,8 @@ type keepPace struct {
 //	AllDebrid: Play's add pacing; Keep adds only while fewer than 15 of
 //	the 30 active magnets the provider allows are downloading
 //	(keepADActiveShare).
+//	What nobody waits for leaves one of TorBox's downloads an hour, and of
+//	whatever an account downloads at a time one place (keep_place.go).
 const (
 	keepTorBoxAddsPerMinute   = 80
 	keepTorBoxUncachedShare   = 30
@@ -69,6 +71,14 @@ func keepPaceFor(kind string, hinted bool) (keepPace, bool) {
 		return keepPace{}, true
 	}
 	return keepPace{}, false // unmeasured: Debrid-Link, Premiumize, Debridge, Torrin, plugins
+}
+
+// unattended is the pace of an add that nobody waits for: it leaves one download of the hour.
+func (p keepPace) unattended() keepPace {
+	if p.uncachedShare > 1 {
+		p.uncachedShare, p.uncachedTotal = p.uncachedShare-1, p.uncachedTotal-1
+	}
+	return p
 }
 
 // ErrKeepUnmeasured is a provider kind without sourced numbers for Keep.

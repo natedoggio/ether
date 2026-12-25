@@ -97,6 +97,9 @@ type KeepAdd struct {
 	Content func(context.Context) (KeepContent, error)
 	// Hinted is a release a cache-hint source listed as cached here.
 	Hinted bool
+	// Unattended is an add that nobody waits for. One that may download leaves a place of
+	// the account free for people (keepPlaceFor).
+	Unattended bool
 	// Backup is a second copy of a title already held on another account.
 	Backup bool
 	// Sends is how many adds the job already sent, backups included.
@@ -269,6 +272,11 @@ type keepTicket struct {
 	allow                          func() bool // the permission now; nil: it was decided once
 	content                        func(context.Context) (KeepContent, error)
 	removes                        func() bool // an uncached item of a cached-only add is removed again, now
+
+	leavesPlace bool // it may download and nobody waits for it (keep_place.go)
+	// What the account said of its places, under mu.
+	places         int
+	place, noPlace bool
 
 	// The mutation boundary (keep_receipt.go), under mu.
 	authorize       func(context.Context, KeepDispatch) error
@@ -539,6 +547,15 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if s.closing() {
 		return rcpt, errKeepClosed
 	}
+	leaves := req.Unattended && download && !s.keepCached(ctx, e, rel, req.Hinted)
+	if leaves {
+		if until := s.keepWaitsForPlace(ctx, e); !until.IsZero() {
+			return rcpt, keepPacedUntil(kind, until)
+		}
+	}
+	if req.Unattended {
+		pace = pace.unattended()
+	}
 	reserved, err := s.reserveKeepAdd(ctx, e, pace, download, now)
 	if err != nil {
 		return rcpt, err
@@ -546,7 +563,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	t := newKeepTicket(providerID, rcpt.CredentialFP, hash, e.api, !download)
 	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = class, req.Purpose, &s.keepAdds, req.Recheck, e.playWaiting, s.keepBeforeSend
 	t.authorize, t.authorizeSelect = req.Authorize, req.AuthorizeSelect
-	t.closing = s.keepEntryClosing(providerID, e)
+	t.closing, t.leavesPlace = s.keepEntryClosing(providerID, e), leaves
 	t.private, t.allow, t.content, t.known = base.Private, req.AllowDownload, req.Content, known
 	parent := ctx
 	// Once admitted, the ticket decides the lane: the add is Keep work for
@@ -572,6 +589,9 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	}
 	rcpt = t.receipt(rcpt, p, err, parent.Err() != nil)
 	memory.answered(rcpt, s.now())
+	if until := memory.notePlaces(t, s.now()); !until.IsZero() && errors.Is(err, errKeepPaced) {
+		err = keepPacedUntil(kind, until)
+	}
 	if KeepHeld(err) {
 		memory.missed(hash)
 	}
