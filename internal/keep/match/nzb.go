@@ -75,14 +75,14 @@ type nzbEnd struct {
 	outcome string    // what became of it (keep.NZBRefused and the others)
 	until   time.Time // without an outcome: when it may be tried again
 	// undecided: this round said nothing of the release. nzbRounds of them
-	// put it behind the others of its quality.
+	// put it behind the others.
 	undecided bool
 	all       bool  // the wait is for every NZB, and no round
 	err       error // the step failed, and nothing is said
 }
 
 // nzbRounds is how often a release may leave open whether it can be had
-// before the others of its quality, and then all others, go first.
+// before all others go first.
 const nzbRounds = 3
 
 // nzbs reports whether Keep takes Usenet copies here now.

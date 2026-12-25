@@ -13,9 +13,10 @@ const (
 	NZBUnclear    = "unclear"          // the download was cut short; it is not made twice
 )
 
-// NZBUnproven notes, in a job's attempts only, an NZB that is put behind the
-// others of its quality: its provider denies articles it serves, so no check
-// can prove it, or several rounds said nothing of it. Nothing waits for it.
+// NZBUnproven notes, in a job's attempts only, an NZB that is put behind all
+// others, also those of a lesser quality: its provider denies articles it
+// serves, so no check can prove it, or several rounds said nothing of it.
+// Nothing waits for it.
 const NZBUnproven = "unproven"
 
 // NZBFlag is how many NZBs a job tries in vain before its title asks for the

@@ -240,6 +240,7 @@ func TestNZBWalk(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name    string
+		asked   [2]int // searches, and NZBs of which every article was asked for
 		rows    []core.Release
 		uploads map[string]upload
 		add     func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error)
@@ -248,44 +249,52 @@ func TestNZBWalk(t *testing.T) {
 		tried   string
 		waits   time.Time
 	}{
-		{name: "the best one", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, fetched: "a", bound: "a", tried: "a matched"},
+		{name: "the best one", asked: [2]int{1, 1}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, fetched: "a", bound: "a", tried: "a matched"},
 		{
-			name: "bad ones", rows: []core.Release{nzbRow("a", 2160), nzbRow("b", 1080), nzbRow("c", 1080), nzbRow("d", 1080), nzbRow("e", 1080), nzbRow("f", 720)},
+			name: "bad ones", asked: [2]int{6, 3}, rows: []core.Release{nzbRow("a", 2160), nzbRow("b", 1080), nzbRow("c", 1080), nzbRow("d", 1080), nzbRow("e", 1080), nzbRow("f", 720)},
 			uploads: map[string]upload{"a": refused(core.KeepFetchRefused), "b": {verdict: core.CopyMissing}, "c": {files: "Signal.S01E03.mkv"}, "d": {layout: keep.NZBNotMedia}, "e": {why: core.ErrCopyArticleUncertain}},
 			fetched: "a b c d e f", bound: "f", tried: "a no-nzb, b articles-missing, c wrong-file, d not-media, e articles-missing, f matched",
 		},
 		{
-			name: "NZBs that cannot be used", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080), nzbRow("c", 1080), nzbRow("d", 1080)},
+			name: "NZBs that cannot be used", asked: [2]int{4, 1}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080), nzbRow("c", 1080), nzbRow("d", 1080)},
 			uploads: map[string]upload{"a": refused(core.KeepFetchUnusable), "b": refused(core.KeepFetchIncomplete), "c": refused(core.KeepFetchUnclear)},
 			fetched: "a b c d", bound: "d", tried: "a not-media, b articles-missing, c unclear, d matched",
 		},
-		{name: "never from here", rows: []core.Release{nzbRow("a", 2160), nzbRow("b", 720)}, uploads: map[string]upload{"a": {refuse: fetchError{end: core.KeepFetchNever}}}, fetched: "a b", bound: "b", tried: "a refused, b matched"},
-		{name: "torrent first", rows: []core.Release{torrentRow(0, 1080), nzbRow("a", 1080)}, add: arrives, bound: "r000", tried: "r000 arrived"},
-		{name: "NZB first", rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 1080)}, add: arrives, fetched: "a", bound: "a", tried: "a matched"},
-		{name: "no account takes torrents", rows: []core.Release{torrentRow(0, 2160), torrentRow(1, 2160), nzbRow("a", 1080)}, add: noAdds, fetched: "a", bound: "a", tried: "a matched"},
-		{name: "day used, nothing alike", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 720), torrentRow(0, 720)}, uploads: map[string]upload{"a": used}, fetched: "a", tried: "a held", waits: day},
-		{name: "day used, another indexer", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 720), nzbRow("c", 1080)}, uploads: map[string]upload{"a": used}, fetched: "a c", bound: "c", tried: "a held, c matched"},
-		{name: "day used, a torrent", rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 1080)}, uploads: map[string]upload{"a": used}, add: arrives, fetched: "a", bound: "r000", tried: "a held, r000 arrived"},
-		{name: "provider locked, another NZB", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, uploads: map[string]upload{"a": locked}, fetched: "a b", bound: "b", tried: "a held, b matched"},
-		{name: "provider locked, a lesser NZB", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 720)}, uploads: map[string]upload{"a": locked}, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
-		{name: "provider locked, a torrent", rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 1080)}, uploads: map[string]upload{"a": locked}, add: arrives, fetched: "a", bound: "r000", tried: "a held, r000 arrived"},
-		{name: "asked to wait", rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": again(core.KeepFetchLater, true)}, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
-		{name: "not sent", rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": again(core.KeepFetchLater, false)}, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
-		{name: "provider locked, a lesser torrent", rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, uploads: map[string]upload{"a": locked}, add: arrives, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
-		{name: "cannot be proven, another", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080), nzbRow("c", 720)}, uploads: map[string]upload{"a": denies}, fetched: "a b", bound: "b", tried: "a unproven, b matched"},
-		{name: "cannot be proven, only one", rows: []core.Release{nzbRow("a", 1080), nzbRow("c", 720)}, uploads: map[string]upload{"a": denies}, fetched: "a", bound: "a", tried: "a unproven, a matched"},
-		{name: "cannot be proven, the last", rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": denies}, fetched: "a", bound: "a", tried: "a unproven, a matched"},
-		{name: "cannot be proven, a torrent nobody takes", rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 1080), nzbRow("c", 720)}, uploads: map[string]upload{"a": denies}, add: noAdds, fetched: "a", bound: "a", tried: "a unproven, a matched"},
-		{name: "cannot be proven, another one after a lesser", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 720), nzbRow("c", 1080)}, uploads: map[string]upload{"a": denies}, fetched: "a c", bound: "c", tried: "a unproven, c matched"},
-		{name: "cannot be proven, another waits for its day", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, uploads: map[string]upload{"a": denies, "b": used}, fetched: "a b", tried: "a unproven, b held", waits: day},
-		{name: "claims could not all be read", rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, uploads: map[string]upload{"a": {why: core.ErrCopyClaimsUnread}}, add: arrives, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
-		{name: "list exhausted", rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": {verdict: core.CopyMissing}}, fetched: "a", tried: "a articles-missing", waits: executionTime.Add(24 * time.Hour)},
+		{name: "never from here", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 2160), nzbRow("b", 720)}, uploads: map[string]upload{"a": {refuse: fetchError{end: core.KeepFetchNever}}}, fetched: "a b", bound: "b", tried: "a refused, b matched"},
+		{name: "torrent first", asked: [2]int{1, 0}, rows: []core.Release{torrentRow(0, 1080), nzbRow("a", 1080)}, add: arrives, bound: "r000", tried: "r000 arrived"},
+		{name: "NZB first", asked: [2]int{1, 1}, rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 1080)}, add: arrives, fetched: "a", bound: "a", tried: "a matched"},
+		{name: "no account takes torrents", asked: [2]int{1, 1}, rows: []core.Release{torrentRow(0, 2160), torrentRow(1, 2160), nzbRow("a", 1080)}, add: noAdds, fetched: "a", bound: "a", tried: "a matched"},
+		{name: "day used, nothing alike", asked: [2]int{2, 0}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 720), torrentRow(0, 720)}, uploads: map[string]upload{"a": used}, fetched: "a", tried: "a held", waits: day},
+		{name: "day used, another indexer", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 720), nzbRow("c", 1080)}, uploads: map[string]upload{"a": used}, fetched: "a c", bound: "c", tried: "a held, c matched"},
+		{name: "day used, a torrent", asked: [2]int{2, 0}, rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 1080)}, uploads: map[string]upload{"a": used}, add: arrives, fetched: "a", bound: "r000", tried: "a held, r000 arrived"},
+		{name: "provider locked, another NZB", asked: [2]int{2, 2}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, uploads: map[string]upload{"a": locked}, fetched: "a b", bound: "b", tried: "a held, b matched"},
+		{name: "provider locked, a lesser NZB", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 720)}, uploads: map[string]upload{"a": locked}, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
+		{name: "provider locked, a torrent", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 1080)}, uploads: map[string]upload{"a": locked}, add: arrives, fetched: "a", bound: "r000", tried: "a held, r000 arrived"},
+		{name: "asked to wait", asked: [2]int{2, 0}, rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": again(core.KeepFetchLater, true)}, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
+		{name: "not sent", asked: [2]int{2, 0}, rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": again(core.KeepFetchLater, false)}, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
+		{name: "provider locked, a lesser torrent", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, uploads: map[string]upload{"a": locked}, add: arrives, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
+		{name: "cannot be proven, another", asked: [2]int{2, 2}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080), nzbRow("c", 720)}, uploads: map[string]upload{"a": denies}, fetched: "a b", bound: "b", tried: "a unproven, b matched"},
+		{name: "cannot be proven, a lesser one can", asked: [2]int{2, 2}, rows: []core.Release{nzbRow("a", 1080), nzbRow("c", 720)}, uploads: map[string]upload{"a": denies}, fetched: "a c", bound: "c", tried: "a unproven, c matched"},
+		{name: "cannot be proven, a lesser torrent", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, uploads: map[string]upload{"a": denies}, add: arrives, fetched: "a", bound: "r000", tried: "a unproven, r000 arrived"},
+		{name: "cannot be proven, a lesser one is missing", asked: [2]int{3, 3}, rows: []core.Release{nzbRow("a", 1080), nzbRow("c", 720)}, uploads: map[string]upload{"a": denies, "c": {verdict: core.CopyMissing}}, fetched: "a c", bound: "a", tried: "a unproven, c articles-missing, a matched"},
+		{name: "none can be proven", asked: [2]int{3, 3}, rows: []core.Release{nzbRow("a", 1080), nzbRow("c", 720)}, uploads: map[string]upload{"a": denies, "c": denies}, fetched: "a c", bound: "a", tried: "a unproven, c unproven, a matched"},
+		{name: "cannot be proven, a lesser one waits for its day", asked: [2]int{3, 1}, rows: []core.Release{nzbRow("a", 1080), nzbRow("c", 720)}, uploads: map[string]upload{"a": denies, "c": used}, fetched: "a c", tried: "a unproven, c held", waits: day},
+		{name: "cannot be proven, the last", asked: [2]int{2, 2}, rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": denies}, fetched: "a", bound: "a", tried: "a unproven, a matched"},
+		{name: "cannot be proven, a torrent nobody takes", asked: [2]int{2, 2}, rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 1080), torrentRow(1, 720)}, uploads: map[string]upload{"a": denies}, add: noAdds, fetched: "a", bound: "a", tried: "a unproven, a matched"},
+		{name: "cannot be proven, another one after a lesser", asked: [2]int{2, 2}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 720), nzbRow("c", 1080)}, uploads: map[string]upload{"a": denies}, fetched: "a c", bound: "c", tried: "a unproven, c matched"},
+		{name: "cannot be proven, another waits for its day", asked: [2]int{3, 1}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, uploads: map[string]upload{"a": denies, "b": used}, fetched: "a b", tried: "a unproven, b held", waits: day},
+		{name: "claims could not all be read", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, uploads: map[string]upload{"a": {why: core.ErrCopyClaimsUnread}}, add: arrives, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
+		{name: "list exhausted", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": {verdict: core.CopyMissing}}, fetched: "a", tried: "a articles-missing", waits: executionTime.Add(24 * time.Hour)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
 			n := usenet(t, &s, tc.uploads)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return slices.Clone(tc.rows), nil }
+			searches := 0
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				searches++
+				return slices.Clone(tc.rows), nil
+			}
 			if tc.add != nil {
 				s.Add = tc.add
 			}
@@ -295,6 +304,9 @@ func TestNZBWalk(t *testing.T) {
 			}
 			if got := tried(j); got != tc.tried {
 				t.Errorf("tried %q, want %q", got, tc.tried)
+			}
+			if got := [2]int{searches, n.checked}; got != tc.asked {
+				t.Errorf("searched and checked %v times, want %v", got, tc.asked)
 			}
 			if got := bound(t, s, j); got != tc.bound || (tc.bound != "") != (j.Status == keep.JobDone) {
 				t.Errorf("bound to %q, want %q: %+v", got, tc.bound, j)
@@ -966,7 +978,7 @@ func arrives(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepRecei
 
 // The third round itself puts a release behind for a day: it is not asked a
 // fourth time before a lesser quality goes. One whose provider contradicts
-// itself is had without proof at once.
+// itself is behind at once.
 func TestBehindBeginsWithTheThirdRound(t *testing.T) {
 	for _, tc := range []struct {
 		why   error
@@ -974,7 +986,7 @@ func TestBehindBeginsWithTheThirdRound(t *testing.T) {
 		want  string
 	}{
 		{errors.New("locked"), nzbRounds, "r000"},
-		{core.ErrCopyProviderContradicts, 2, "a"},
+		{core.ErrCopyProviderContradicts, 1, "r000"},
 	} {
 		s, j := execution(t)
 		n := usenet(t, &s, map[string]upload{"a": {why: tc.why}})
