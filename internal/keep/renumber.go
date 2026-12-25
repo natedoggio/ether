@@ -196,13 +196,18 @@ func (l Layout) places() map[string]place {
 			out[s.id()] = place{key, out[s.id()].times + 1}
 		}
 	}
-	for _, e := range l.Same {
-		if l.Episodes[e.Key].is(e) && e.ID != 0 && e.By != l.By {
+	for _, e := range l.proven() {
+		if e.ID != 0 && e.By != l.By {
 			who := Story{By: e.By, ID: e.ID}.id()
 			out[who] = place{e.Key, out[who].times + 1}
 		}
 	}
 	return out
+}
+
+// proven are the episodes of other orders whose own is at its key here (Story.is).
+func (l Layout) proven() []core.SameEpisode {
+	return slices.DeleteFunc(slices.Clone(l.Same), func(e core.SameEpisode) bool { return !l.Episodes[e.Key].is(e) })
 }
 
 // Follower has the kept episodes follow their episodes.
@@ -224,7 +229,7 @@ type compared struct {
 	// episode of this one nor marked yet.
 	open bool
 	by   core.MetadataSourceID // Layout.By
-	same []core.SameEpisode    // Layout.Same
+	same []core.SameEpisode    // Layout.proven
 }
 
 // ReconcileShow is Store.ReconcileShow, which has what is kept of the show compared
@@ -606,7 +611,7 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (c compared, 
 	} else if err != nil {
 		return c, err
 	}
-	c = compared{wait, open, l.By, l.Same}
+	c = compared{wait, open, l.By, l.proven()}
 	if held && !f.passes || slices.ContainsFunc(steps, func(m step) bool { return m.touches() || m.at != m.seen }) {
 		// Some have made room for others the show wants, or one is not right
 		// that the show may let go of: before a second look marks any.
