@@ -48,8 +48,11 @@ var keptFallNames = [keptFalls]string{"pinned", "playing", "local", "profile", "
 // keptIdentity counts an open refused by the identity or executable check.
 const keptIdentity = "identity"
 
-// keptNoted classifies every outcome of a kept open (debrid.HeldOpenReasons
-// and keptIdentity): true when it says something about the recorded copy
+// keptUnusable is a kept NZB whose file is broken, or is no video after all.
+const keptUnusable = "unusable"
+
+// keptNoted classifies every outcome of a kept open (debrid.HeldOpenReasons,
+// keptIdentity and keptUnusable): true when it says something about the recorded copy
 // itself (not there, not as recorded, not usable, not this title's, or
 // refused by the account), so a failed open leaves a note on the binding
 // revision. Time, an unsupported kind, the account's key and anything else
@@ -57,7 +60,7 @@ const keptIdentity = "identity"
 // say nothing about the copy and leave none.
 var keptNoted = map[string]bool{
 	"gone": true, "file-missing": true, "other-item": true, "not-ready": true, "not-selected": true, "ambiguous": true,
-	"not-chosen": true, "wrong-file": true, "refused": true, "link": true, keptIdentity: true,
+	"not-chosen": true, "wrong-file": true, "refused": true, "link": true, keptIdentity: true, keptUnusable: true,
 	"time": false, "unsupported": false, "auth": false, "unavailable": false,
 }
 
@@ -66,12 +69,12 @@ var keptNoted = map[string]bool{
 type keptStats struct {
 	misses, hits, served, opens atomic.Int64
 	fell                        [keptFalls]atomic.Int64
-	openFailed                  map[string]*atomic.Int64 // by debrid.HeldOpenReasons and keptIdentity; fixed at New
+	openFailed                  map[string]*atomic.Int64 // by keptNoted; fixed at New
 }
 
 func newKeptOpenCounters() map[string]*atomic.Int64 {
-	out := map[string]*atomic.Int64{keptIdentity: {}}
-	for _, r := range debrid.HeldOpenReasons {
+	out := map[string]*atomic.Int64{}
+	for r := range keptNoted {
 		out[r] = &atomic.Int64{}
 	}
 	return out
@@ -462,9 +465,13 @@ func (s *Service) openKeptNZB(ctx context.Context, ranked []candidate, held keep
 		return payload, true
 	}
 	reason := "unavailable"
-	at := trace.Candidates[ranked[0].trace]
-	if errors.Is(at.err, core.ErrArticleMissing) || err == nil && at.err == nil && at.HealthChecked && !at.Healthy {
+	switch at := trace.Candidates[ranked[0].trace]; {
+	case errors.Is(at.err, core.ErrArticleMissing) || err == nil && at.err == nil && at.HealthChecked && !at.Healthy:
 		reason = "gone" // Keep hears of it with the file's mark (fileFailed)
+	case errors.Is(at.err, core.ErrArticleCorrupt), errors.Is(at.err, core.ErrNotMediaFile):
+		reason = keptUnusable
+	case octx.Err() != nil:
+		reason = "time"
 	}
 	s.kept.openFailed[reason].Add(1)
 	if keptNoted[reason] {

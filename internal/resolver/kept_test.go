@@ -1013,10 +1013,10 @@ func TestKeptReleasePrivateIsTheLibrarys(t *testing.T) {
 func TestKeptNoteReasons(t *testing.T) {
 	want := map[string]bool{
 		"gone": true, "file-missing": true, "other-item": true, "not-ready": true, "not-selected": true, "ambiguous": true,
-		"not-chosen": true, "wrong-file": true, "refused": true, "link": true, keptIdentity: true,
+		"not-chosen": true, "wrong-file": true, "refused": true, "link": true, keptIdentity: true, keptUnusable: true,
 		"time": false, "unsupported": false, "auth": false, "unavailable": false,
 	}
-	for _, r := range append(slices.Clone(debrid.HeldOpenReasons), keptIdentity) {
+	for _, r := range append(slices.Clone(debrid.HeldOpenReasons), keptIdentity, keptUnusable) {
 		w, ok := want[r]
 		if !ok {
 			t.Errorf("open reason %q has no class here: classify it", r)
@@ -1025,8 +1025,8 @@ func TestKeptNoteReasons(t *testing.T) {
 			t.Errorf("%q: notes %v (classified %v), want %v", r, got, ok, w)
 		}
 	}
-	if len(keptNoted) != len(debrid.HeldOpenReasons)+1 {
-		t.Errorf("keptNoted classifies %d reasons, the open has %d", len(keptNoted), len(debrid.HeldOpenReasons)+1)
+	if len(keptNoted) != len(debrid.HeldOpenReasons)+2 {
+		t.Errorf("keptNoted classifies %d reasons, the open has %d", len(keptNoted), len(debrid.HeldOpenReasons)+2)
 	}
 }
 

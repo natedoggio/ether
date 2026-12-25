@@ -67,12 +67,14 @@ const (
 type NZBAnswer uint8
 
 const (
-	NZBSilent   NZBAnswer = iota // the providers did not answer all that was asked
-	NZBThere                     // every article asked for is there
-	NZBUnsure                    // no check can prove it whole or gone: what was known stays as it is
-	NZBGone                      // an article of it is at no provider
-	NZBTroubled                  // so it is, and other posts are missing too
-	NZBUnread                    // the stored NZB cannot be read
+	NZBSilent NZBAnswer = iota // the providers did not answer all that was asked
+	NZBThere                   // every article asked for is there
+	// NZBUnsure: no check can prove it whole or gone. That is no word about the copy, so
+	// what was known of it stays as it is, but the providers answered and the NZB was read.
+	NZBUnsure
+	NZBGone     // an article of it is at no provider
+	NZBTroubled // so it is, and other posts are missing too
+	NZBUnread   // the stored NZB cannot be read
 )
 
 // Why a kept NZB is not known to be whole (NZBState.Why).
@@ -107,6 +109,9 @@ type NZBState struct {
 	// says otherwise.
 	Trouble int64 `json:"trouble,omitempty"`
 	Unread  int64 `json:"unread,omitempty"`
+	// Missed is since when the set that the file was last found on lacks an article, while
+	// another set is the one that was asked last (first_miss_at is of that one).
+	Missed int64 `json:"missed,omitempty"`
 }
 
 func (s NZBState) encode() string {
@@ -145,13 +150,25 @@ type NZBCheck struct {
 	KeptAt    time.Time
 	State     NZBState
 
-	missed  time.Time // an article was missing, on Asked
+	missed  time.Time // an article was missing, on Asked (NZBState.Missed)
 	updated int64
 }
 
 // Second reports whether an article of the file was missing the last time, on set:
 // the next answer decides.
-func (c NZBCheck) Second(set string) bool { return c.Asked == set && !c.missed.IsZero() }
+func (c NZBCheck) Second(set string) bool { return !c.missedOn(set).IsZero() }
+
+// missedOn is since when an article of the file is missing on set: a miss counts for the
+// providers that it was found on alone.
+func (c NZBCheck) missedOn(set string) time.Time {
+	switch set {
+	case c.Asked:
+		return c.missed
+	case c.Set:
+		return fromMS(c.State.Missed)
+	}
+	return time.Time{}
+}
 
 // NZBResult is what a look found.
 type NZBResult struct {
@@ -191,21 +208,33 @@ func NextNZBLook(now, posted time.Time, spread float64) time.Time {
 
 // next is the one rule for that.
 func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) nzbNext {
-	n := nzbNext{set: c.Set, asked: set, status: c.Status, seen: c.SeenAt, missed: c.missed, state: c.State}
-	if c.Asked != set { // what another set lacked says nothing of this one
-		n.missed, n.state.Trouble, n.state.Waits = time.Time{}, 0, 0
+	n := nzbNext{set: c.Set, asked: set, status: c.Status, seen: c.SeenAt, missed: c.missedOn(set), state: c.State}
+	if n.state.Missed = 0; c.Asked != set { // what another set lacked says nothing of this one
+		n.state.Trouble, n.state.Waits = 0, 0
 	}
-	if r.Answer == NZBThere || r.Answer == NZBGone {
-		n.state.Trouble = 0
+	if set != c.Set {
+		n.state.Missed = ms(c.missedOn(c.Set))
 	}
 	if r.Answer == NZBThere || r.Answer == NZBUnsure || r.Answer == NZBGone {
+		n.state.Trouble = 0
+	}
+	if r.Answer != NZBSilent && r.Answer != NZBUnread { // the NZB was read
+		if since := n.state.Unread; since != 0 {
+			// Whoever found it missing since then could not read it, and no more.
+			if ms(n.missed) >= since {
+				n.missed = time.Time{}
+			}
+			if n.state.Missed >= since {
+				n.state.Missed = 0
+			}
+		}
 		if n.state.Unread = 0; n.state.Why == NZBWhyUnread {
 			n.state.Why = ""
 		}
 	}
 	past := func(since int64, d time.Duration) bool { return since != 0 && !now.Before(fromMS(since).Add(d)) }
-	wait := func(why string) nzbNext {
-		n.due = now.Add(min(nzbWait<<min(n.state.Waits, 10), nzbWaitMost))
+	wait := func(why string, most time.Duration) nzbNext {
+		n.due = now.Add(min(nzbWait<<min(n.state.Waits, 11), most))
 		// Not past the time from which the answer counts.
 		for since, d := range map[int64]time.Duration{n.state.Trouble: nzbTrouble, n.state.Unread: nzbUnread} {
 			if end := fromMS(since).Add(d); since != 0 && end.After(now) {
@@ -223,7 +252,7 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 		n.state.Whole, n.state.Why, n.state.Waits = true, why, 0
 		switch {
 		case c.Status == RouteGone, again, !n.missed.IsZero() && !now.Before(n.missed.Add(nzbMissAgain)):
-			n.set, n.status, n.due = set, RouteGone, now.Add(nzbLostAgain)
+			n.set, n.status, n.state.Missed, n.due = set, RouteGone, 0, now.Add(nzbLostAgain)
 			if n.missed.IsZero() {
 				n.missed = now
 			}
@@ -237,13 +266,16 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 	switch r.Answer {
 	case NZBUnsure:
 		n.state.Round++
-		if c.Status == RouteGone || c.Set != set || !n.missed.IsZero() || n.state.Trouble != 0 || r.Proof != nil {
-			return wait(NZBWhyUnproven) // what is open stays open
+		next := NextNZBLook(now, r.Posted, spread)
+		if c.Status == RouteGone || c.Set != set || !n.missed.IsZero() || r.Proof != nil {
+			// What is open stays open. It will hardly be told soon, so the waits have no
+			// end at a day: each look asks for every article.
+			return wait(NZBWhyUnproven, next.Sub(now))
 		}
-		n.state.Waits, n.state.Why, n.due = 0, NZBWhyUnproven, NextNZBLook(now, r.Posted, spread)
+		n.state.Waits, n.state.Why, n.due = 0, NZBWhyUnproven, next
 		return n
 	case NZBThere:
-		n.set, n.seen, n.state.Waits, n.due = set, now, 0, NextNZBLook(now, r.Posted, spread)
+		n.set, n.seen, n.state.Waits, n.state.Missed, n.due = set, now, 0, 0, NextNZBLook(now, r.Posted, spread)
 		if n.state.Round++; r.Whole {
 			n.status, n.missed = RoutePresent, time.Time{}
 			n.state.Whole, n.state.Article, n.state.Why = false, nil, ""
@@ -261,15 +293,15 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 			return gone(NZBWhyMissing, true)
 		}
 		n.state.Trouble = cmp.Or(n.state.Trouble, ms(now))
-		return wait(NZBWhyTrouble)
+		return wait(NZBWhyTrouble, nzbWaitMost)
 	case NZBUnread:
 		if past(n.state.Unread, nzbUnread) {
 			return gone(NZBWhyUnread, false)
 		}
 		n.state.Unread = cmp.Or(n.state.Unread, ms(now))
-		return wait(NZBWhyUnread)
+		return wait(NZBWhyUnread, nzbWaitMost)
 	}
-	return wait(cmp.Or(n.state.Why, NZBWhySilent))
+	return wait(cmp.Or(n.state.Why, NZBWhySilent), nzbWaitMost)
 }
 
 // NZBItem is the item of the route to a file of a kept NZB. A posting has no item.
@@ -698,14 +730,18 @@ func (s *Store) nzbCopies(ctx context.Context, holds []int64, set string) (map[i
 			if err := rows.Scan(&hold, &item, &on, &asked, &status, &seen, &checked, &missed, &state, &due); err != nil {
 				return err
 			}
-			c := NZBCopy{CheckedAt: fromMS(checked), Next: fromMS(due), Why: parseNZBState(state).Why, missed: missed.Valid && asked == set, gone: status == RouteGone}
+			was := NZBCheck{Set: on, Asked: asked, State: parseNZBState(state), missed: fromMS(missed.Int64)}
+			c := NZBCopy{CheckedAt: fromMS(checked), Next: fromMS(due), Why: was.State.Why, missed: was.Second(set), gone: status == RouteGone}
 			c.Moved = status == RoutePresent && on != set && !c.missed
 			if on == set {
 				c.SeenAt = fromMS(seen)
 			}
 			c.unconfirmed = c.missed && status == RoutePresent || on != set
-			if on != set && asked != set {
+			if asked != set && (on != set || c.missed) {
 				c.Why, c.Next = NZBWhyProviders, time.Time{} // in its turn, which comes before any other
+				if on == set {
+					c.Why = NZBWhyMissing
+				}
 			}
 			if out[hold] == nil {
 				out[hold] = map[string]NZBCopy{}

@@ -315,8 +315,8 @@ otherwise now. The stored NZB can still play. It has `check` with `reason`
 look came to nothing: `provider-trouble`, `unproven`, `unreadable`, `no-answer`) and `at`, when it was last
 asked for, and `nextAt`, when it is asked for again (not known after a change of the
 providers: all copies are asked for one after another). It has no `places`. A `ready`
-copy from Usenet has `check` only with the reason `unproven`: a provider contradicts
-itself about its articles, so nobody could prove that it is whole. `status` is the
+copy from Usenet has `check` only with the reason `unproven`: no check could prove
+that it is whole. `status` is the
 state in one word: `ready`; `problem` for every `needs-you` state, and for
 `not-held/looking` when no job is working on it; `downloading`; `looking` for
 `not-held/looking` and `not-held/looking-another`; and `waiting` for the
@@ -454,7 +454,8 @@ a `pick` while a replacement is being added. A title whose kept copy did
 not open at Play has
 `openFailed` with `reason` (why the open failed: `gone`, `file-missing`,
 `other-item`, `not-ready`, `not-selected`, `ambiguous`, `not-chosen`,
-`wrong-file`, `refused`, `link` or `identity`), `at` (when that reason was first
+`wrong-file`, `refused`, `link`, `identity` or `unusable`, a file from Usenet that is
+broken or no video), `at` (when that reason was first
 seen for the title's current release), and `picked: true`
 when the release was picked by hand; such a title is also on the attention
 list. It goes when a kept play of the same release opens, or when the

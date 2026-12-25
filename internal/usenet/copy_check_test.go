@@ -754,6 +754,43 @@ func TestCopyCheckTakesUnreadClaimsBack(t *testing.T) {
 	}
 }
 
+// Two articles that a provider claims and does not have, one of them taken on its word
+// twice. A provider that was not asked for them yet is, before the check ends, and one that
+// cannot be asked now is why it stays unclear.
+func TestCopyCheckClaimsThatFailTwice(t *testing.T) {
+	ids := numbered("a", 4*copyCheckWindow)
+	late, mid := ids[len(ids)-1], ids[copyCheckWindow+copyCheckWindow/2]
+	real := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == late || id == mid })
+	liar, onlyLate := copyStore{has: real, claims: []string{mid, late}}, copyStore{has: []string{late}}
+	quota := func(cmd, id string, nth int) *nntptest.Fault {
+		if id == late {
+			return nil
+		}
+		return &nntptest.Fault{Code: 502, Text: "download quota used up, retry after 600 seconds"}
+	}
+	for _, tc := range []struct {
+		name   string
+		stores []copyStore
+		want   core.CopyVerdict
+	}{
+		{"alone, each tried by its body", []copyStore{liar}, core.CopyMissing},
+		{"a backup that has everything", []copyStore{liar, {has: ids, backfill: true}}, core.CopyOK},
+		{"a backup that lacks it too", []copyStore{liar, {has: onlyLate.has, backfill: true}}, core.CopyMissing}, // each of them by its body
+		{"another that has everything", []copyStore{liar, {has: ids}}, core.CopyOK},
+		{"a third that has everything", []copyStore{liar, onlyLate, {has: ids}}, core.CopyOK},
+		{"a third that is locked", []copyStore{liar, onlyLate, {locked: true}}, core.CopyUnclear},
+		{"another over its quota", []copyStore{liar, {has: ids, fault: quota}}, core.CopyUnclear},
+	} {
+		f, _ := copyFetcher(t, tc.stores, nil)
+		check := core.CopyCheck{Articles: copyArticles(ids...)}
+		check.Articles[len(ids)-1].Body = true
+		got := f.CheckCopy(t.Context(), check)
+		if got.Verdict != tc.want || errors.Is(got.Why, core.ErrCopyClaimsUnread) || (got.Why == nil) != (tc.want != core.CopyUnclear) {
+			t.Errorf("%s: %v, why %v", tc.name, got.Verdict, got.Why)
+		}
+	}
+}
+
 // An article that may belong to something else decides nothing: with it gone
 // the check goes on, and stays unclear unless a sure one is gone.
 func TestCopyCheckDoubtfulArticle(t *testing.T) {

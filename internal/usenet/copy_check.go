@@ -35,7 +35,8 @@ import (
 //   - A "yes" that another provider contradicts is confirmed by a body read,
 //     and so is every "yes" of a provider caught claiming a missing body. What
 //     was taken on such a provider's word before is asked again, once; when
-//     that word fails a second time the check is unclear.
+//     that word fails a second time only the other providers are asked for it,
+//     and without one that has it the check is unclear.
 //   - It uses what playback learned about the providers and teaches playback
 //     nothing: no miss is cached, and no STAT trust, pipeline depth or tier
 //     rotation changes. The circuit breaker hears only what a provider says
@@ -85,7 +86,8 @@ type copyCheck struct {
 	single map[*pool]bool
 	unread map[*pool][]*copyArticle
 	again  []*copyArticle
-	// stuck: an article was taken on a word that failed twice.
+	// stuck: an article was taken on a word that failed twice, and no other
+	// provider can be asked for it.
 	stuck    bool
 	progress int   // counts what was learned
 	why      error // the first reason an answer is lacking
@@ -121,7 +123,7 @@ type copyListing struct {
 
 type copyNo struct {
 	proven bool // the body was refused, not only the STAT
-	broken bool // it has the article, and nobody can read it
+	broken bool // it has the article, and nobody can read it, or its word for it failed twice
 	at     time.Time
 	conn   *Conn // the one that said so
 }
@@ -198,7 +200,7 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 		case c.yield:
 			res.Why = errPlaybackCheckDeferred
 		case c.stuck:
-			res.Why = core.ErrCopyClaimsUnread
+			res.Why = cmp.Or(c.why, core.ErrCopyClaimsUnread)
 		case hole >= 0:
 			res.Why = cmp.Or(c.why, c.bad, core.ErrCopyArticleUncertain)
 		case rest:
@@ -346,14 +348,23 @@ func (c *copyCheck) trust(p *pool, arts []copyAsk) {
 }
 
 // caught notes a claim of p that did not hold. What rests on its word alone
-// is asked again, each article once.
+// is asked again, each article once, and then of the other providers.
 func (c *copyCheck) caught(p *pool) {
 	c.held[p], c.doubt[p] = 0, true
 	for _, a := range c.unread[p] {
 		a.present = false
 		if a.retaken {
-			c.stuck = true
-			continue
+			// No word of p for it counts any more, so nobody can prove it gone.
+			a.unclear = true
+			for _, l := range a.listings {
+				if l.no[p] == nil {
+					l.no[p] = &copyNo{broken: true}
+				}
+			}
+			if c.next(a) == nil {
+				c.stuck = true
+				continue
+			}
 		}
 		a.waiting, a.retaken = true, true
 		c.again = append(c.again, a)

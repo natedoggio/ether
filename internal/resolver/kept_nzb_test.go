@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -58,14 +59,19 @@ func TestKeptNZBPlays(t *testing.T) {
 		gone   bool
 		change func(w *keptWorld, h *keep.Held)
 		fell   string
-		silent bool
+		answer error  // of the check, which else goes by gone
+		leaves bool   // the viewer, while it is checked
 		notes  string // of the open: "" that it opened, "-" for none
 	}{
 		{name: "alone in its posting"},
 		{name: "beside a bigger one", pack: true},
 		{name: "in a posting marked as dead", dead: true},
 		{name: "an article is missing", gone: true, fell: "open", notes: "gone"},
-		{name: "the providers do not answer", silent: true, fell: "open", notes: "-"},
+		{name: "the providers do not answer", answer: core.ErrSourceUnavailable, fell: "open", notes: "-"},
+		{name: "an article is broken", answer: core.ErrArticleCorrupt, fell: "open", notes: "unusable"},
+		{name: "the file is something else", answer: core.ErrNotMediaFile, fell: "open", notes: "unusable"},
+		{name: "out of time", answer: context.DeadlineExceeded, fell: "open", notes: "-"},
+		{name: "the viewer leaves", leaves: true, answer: context.Canceled, fell: "open", notes: "-"},
 		{name: "the file is another now", fell: "proof", notes: "-", change: func(w *keptWorld, h *keep.Held) { h.PayloadCRC++ }},
 		{name: "without Usenet providers", fell: "account", notes: "-", change: func(w *keptWorld, h *keep.Held) { h.Routes[0].CredentialFP = "none" }},
 	} {
@@ -89,12 +95,19 @@ func TestKeptNZBPlays(t *testing.T) {
 				o.KeptMissing = func(h keep.Held) { told = append(told, h.FilePath) }
 			})
 			s.keptCredentials = func() map[string]string { return map[string]string{keep.UsenetProvider: "set"} }
+			ctx, leave := context.WithCancel(w.ctx)
+			defer leave()
 			if s.health = (fakeHealth{}); tc.gone {
 				s.health = fakeHealth{unhealthy: map[string]bool{"one@x": true}}
-			} else if tc.silent {
-				s.health = unansweredHealth{}
+			} else if tc.answer != nil {
+				s.health = answeredHealth(func() error {
+					if tc.leaves {
+						leave()
+					}
+					return tc.answer
+				})
 			}
-			res, err := w.play(s, w.ctx, webCaps(), nil)
+			res, err := w.play(s, ctx, webCaps(), nil)
 			status := s.KeptPlayStatus()
 			note := []string{fmt.Sprintf("%d/%d:%s", held.KeepID, held.BindingRevision, tc.notes)}
 			if tc.notes == "-" {
@@ -107,7 +120,7 @@ func TestKeptNZBPlays(t *testing.T) {
 				if status["served"] != int64(0) || status["fellThrough"].(map[string]int64)[tc.fell] != 1 {
 					t.Errorf("%v", status)
 				}
-				if tc.gone != (len(told) == 1 && told[0] == keptFilmPath) {
+				if missed := tc.gone || errors.Is(tc.answer, core.ErrArticleCorrupt); missed != (len(told) == 1 && told[0] == keptFilmPath) {
 					t.Errorf("told of %q", told)
 				}
 				if res != nil && vault.KeyOf(res.Release) == vault.Key(held.VaultKey) && tc.gone {
@@ -158,12 +171,10 @@ func TestKeptNZBBeforeHomeRelease(t *testing.T) {
 	}
 }
 
-// unansweredHealth has no answer.
-type unansweredHealth struct{}
+// answeredHealth finds nothing whole, for the reason it is given.
+type answeredHealth func() error
 
-func (unansweredHealth) Check(context.Context, []byte) (bool, error) {
-	return false, core.ErrSourceUnavailable
-}
+func (h answeredHealth) Check(context.Context, []byte) (bool, error) { return false, h() }
 
 // memberHealth finds what it is told to is broken, by the file a payload names, and so
 // any payload that names none.

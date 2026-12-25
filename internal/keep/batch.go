@@ -730,7 +730,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 			// Its description in the vault counts as the article that is missing.
 			c.Moved = c.Moved && in.Payload
 			changed := !described && !c.gone
-			if changed && !c.unconfirmed {
+			if changed && !c.unconfirmed && c.Why != NZBWhyUnproven {
 				c.Why = NZBWhyChanged
 			}
 			row.NZB, in.Unconfirmed = &c, c.unconfirmed || changed
