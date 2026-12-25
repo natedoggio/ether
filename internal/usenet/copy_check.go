@@ -36,8 +36,9 @@ import (
 //     and so is every "yes" of a provider caught claiming a missing body. What
 //     was taken on such a provider's word before is asked again, once; when
 //     that word fails a second time the other providers are asked for it, and
-//     only bodies count: one that is served, or refused by every provider.
-//     With no other provider to ask the check is unclear.
+//     only bodies count: one that is served, or refused by every provider,
+//     also by that one and by those that denied it to a STAT. Where no more
+//     bodies may be read of a provider that is not known now.
 //   - It uses what playback learned about the providers and teaches playback
 //     nothing: no miss is cached, and no STAT trust, pipeline depth or tier
 //     rotation changes. The circuit breaker hears only what a provider says
@@ -88,9 +89,7 @@ type copyCheck struct {
 	single map[*pool]bool
 	unread map[*pool][]*copyArticle
 	again  []*copyArticle
-	// stuck: an article was taken on a word that failed twice, and no other
-	// provider can be asked for it.
-	stuck    bool
+
 	progress int   // counts what was learned
 	why      error // the first reason an answer is lacking
 	bad      error // an article nobody can be asked for
@@ -116,6 +115,7 @@ type copyArticle struct {
 	denied   bool // for one reason only: who denies it denies what it serves
 	waiting  bool // in copyCheck.again
 	retaken  bool // was in it before
+	spent    bool // a provider whose word for it failed twice may not be read any more
 }
 
 type copyListing struct {
@@ -165,7 +165,7 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 			a.waiting = false
 		}
 		c.window(ctx, win, first)
-		if c.stuck || slices.ContainsFunc(win, open) {
+		if slices.ContainsFunc(win, open) {
 			break
 		}
 		if queue = queue[n:]; len(queue) == 0 {
@@ -203,12 +203,12 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 			res.Why = ctx.Err()
 		case c.yield:
 			res.Why = errPlaybackCheckDeferred
-		case c.stuck:
-			res.Why = cmp.Or(c.why, core.ErrCopyClaimsUnread)
 		case hole >= 0:
 			res.Why = cmp.Or(c.why, c.bad, core.ErrCopyArticleUncertain)
 		case rest:
 			res.Why = core.ErrCopyProviderContradicts
+		case slices.ContainsFunc(arts, func(a *copyArticle) bool { return a.spent && !a.present }):
+			res.Why = cmp.Or(c.why, core.ErrCopyClaimsUnread)
 		default:
 			res.Why = cmp.Or(c.why, c.bad, core.ErrCopyClaimsUnread)
 		}
@@ -352,7 +352,7 @@ func (c *copyCheck) trust(p *pool, arts []copyAsk) {
 }
 
 // caught notes a claim of p that did not hold. What rests on its word alone
-// is asked again, each article once, and then of the other providers.
+// is asked again, each article once, and then of the other providers and by body.
 func (c *copyCheck) caught(p *pool) {
 	c.held[p], c.doubt[p] = 0, true
 	for _, a := range c.unread[p] {
@@ -363,10 +363,6 @@ func (c *copyCheck) caught(p *pool) {
 				if l.no[p] == nil {
 					l.no[p] = &copyNo{claimed: true}
 				}
-			}
-			if c.next(a) == nil {
-				c.stuck = true
-				continue
 			}
 		}
 		a.waiting, a.retaken = true, true
@@ -379,7 +375,7 @@ func (c *copyCheck) caught(p *pool) {
 // article that decides the check.
 func (c *copyCheck) window(ctx context.Context, arts []*copyArticle, first bool) {
 	over := func() bool {
-		return c.stuck || c.yield || ctx.Err() != nil || slices.ContainsFunc(arts, c.settles)
+		return c.yield || ctx.Err() != nil || slices.ContainsFunc(arts, c.settles)
 	}
 	for before := -1; before != c.progress; {
 		before = c.progress
@@ -422,7 +418,7 @@ func (c *copyCheck) prove(ctx context.Context, a *copyArticle) {
 				continue
 			}
 			if c.served[p] >= copyDenialsServed {
-				a.unclear, a.denied = true, a.denied || !n.claimed
+				a.unclear, a.denied, a.spent = true, a.denied || !n.claimed, a.spent || n.claimed
 				continue // another provider may still serve it
 			}
 			if c.wait(ctx, n.at.Add(copySecondLook)) != nil || c.halted(ctx) {
@@ -569,7 +565,7 @@ func (c *copyCheck) stat(ctx context.Context, p *pool, arts []copyAsk, thin bool
 // confirm checks p's claims to have arts by reading bodies: every one if all
 // is set, otherwise until enough in a row held.
 func (c *copyCheck) confirm(ctx context.Context, p *pool, arts []copyAsk, all bool) {
-	for len(arts) > 0 && !c.down[p] && !c.stuck && !c.halted(ctx) {
+	for len(arts) > 0 && !c.down[p] && !c.halted(ctx) {
 		n := min(c.conns(p), len(arts))
 		if !all && c.held[p] >= copyClaimsHeld {
 			n = 1

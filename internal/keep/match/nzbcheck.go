@@ -235,7 +235,7 @@ func (s Sources) askNZB(ctx context.Context, rec *vault.Record, ask NZBAsk, set 
 		return keep.NZBThere, got, nil
 	case got.Verdict == core.CopyMissing:
 		return keep.NZBGone, got, nil
-	case neverTold(got.Why) != "":
+	case neverTold(got.Why) != "", errors.Is(got.Why, core.ErrCopyClaimsUnread):
 		return keep.NZBUnsure, got, nil
 	}
 	return keep.NZBSilent, got, nil

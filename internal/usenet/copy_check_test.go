@@ -812,6 +812,105 @@ func TestCopyCheckClaimsThatFailTwice(t *testing.T) {
 	}
 }
 
+// Before the check gives up on an article, each provider is tried by body for it: the one
+// whose claims failed twice, and one that only denied it to a STAT. What the limits of the
+// check leave open is not known now, which is no word about the copy.
+func TestCopyCheckTriesFailedClaimsByBody(t *testing.T) {
+	ids := numbered("a", 4*copyCheckWindow)
+	without := func(ids []string, out ...string) []string {
+		return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(out, id) })
+	}
+	// The primary denies the first ones, so the second provider is read for them until it
+	// is believed, before it comes to hidden. It is caught with late, where a body is always
+	// read, and borne out by as many more. So hidden is taken on its word twice, the second
+	// time with one read of the three left, until other gives it away.
+	hidden, other, late := ids[copyClaimsHeld+2], ids[2*copyCheckWindow+copyCheckWindow/2], ids[len(ids)-1]
+	denied := append(slices.Clone(ids[:copyClaimsHeld+3]), other)
+	spent := ids[3*copyCheckWindow:][:copyDenialsServed] // denied by both, served by the second
+	primary := copyStore{has: ids, fault: refuses("STAT", 0, denied...)}
+	second := copyStore{has: without(ids, hidden, other, late), claims: []string{hidden, other, late}}
+	lacks := func(st copyStore, ids ...string) copyStore {
+		st.has, st.claims = without(st.has, ids...), without(st.claims, ids...)
+		return st
+	}
+	var caught atomic.Bool
+	tells := second
+	tells.fault = func(cmd, id string, _ int) *nntptest.Fault {
+		if cmd == "BODY" && id == other {
+			caught.Store(true)
+		}
+		return nil
+	}
+	serves := copyStore{has: without(ids, other, late), claims: []string{other, late}}
+	full := second
+	full.fault = refuses("STAT", 0, spent...)
+	for _, tc := range []struct {
+		name   string
+		stores []copyStore
+		play   bool // somebody plays once the word failed twice
+		want   core.CopyVerdict
+		why    error
+		bodies []int // read of hidden at each provider
+	}{
+		{"the one that denied it has it", []copyStore{primary, second}, false, core.CopyOK, nil, []int{1, 0}},
+		{"the one that claimed it has it", []copyStore{lacks(primary, hidden), serves}, false, core.CopyOK, nil, []int{1, 1}},
+		{"nobody has it", []copyStore{lacks(primary, hidden), second}, false, core.CopyMissing, nil, []int{1, 1}},
+		{"no more bodies may be read", []copyStore{lacks(primary, append(slices.Clone(spent), hidden)...), full}, false, core.CopyUnclear, core.ErrCopyClaimsUnread, []int{1, 0}},
+		{"somebody plays", []copyStore{primary, tells}, true, core.CopyUnclear, core.ErrPlaybackFirst, []int{0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, logs := copyFetcher(t, tc.stores, nil)
+			check := core.CopyCheck{Articles: copyArticles(ids...), Playing: func() bool { return tc.play && caught.Load() }}
+			check.Articles[len(ids)-1].Body = true
+			// A repost nobody can be asked for says nothing where the article itself is there.
+			check.Articles[0].IDs = append(check.Articles[0].IDs, "")
+			got := f.CheckCopy(t.Context(), check)
+			if got.Verdict != tc.want || !errors.Is(got.Why, tc.why) || tc.want == core.CopyMissing && got.Missing != slices.Index(ids, hidden) {
+				t.Errorf("got %+v, want %v (%v)", got, tc.want, tc.why)
+			}
+			for i, want := range tc.bodies {
+				if n := len(logs[i].asked("BODY " + hidden)); n != want {
+					t.Errorf("%d bodies of it read from provider %d, want %d", n, i, want)
+				}
+			}
+		})
+	}
+}
+
+// The same with one provider alone: what gives it away may belong to something else, so
+// that the article it claimed twice is what the check comes down to.
+func TestCopyCheckTriesFailedClaimsOfOneProvider(t *testing.T) {
+	ids := numbered("a", 4*copyCheckWindow)
+	other, late := copyCheckWindow+copyCheckWindow/2, len(ids)-1
+	// The first article changes places with one in the middle that is read, so the others
+	// are tried from the second one on.
+	for _, tc := range []struct {
+		name   string
+		hidden int // is claimed and not there
+		want   core.CopyVerdict
+		why    error
+		bodies int // read of it
+	}{
+		{"among the first that are read", copyDenialsServed, core.CopyMissing, nil, 1},
+		{"after as many as may be read", copyDenialsServed + 1, core.CopyUnclear, core.ErrCopyArticleUncertain, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := []string{ids[tc.hidden], ids[other], ids[late]}
+			has := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(claims, id) })
+			f, logs := copyFetcher(t, []copyStore{{has: has, claims: claims}}, nil)
+			check := core.CopyCheck{Articles: copyArticles(ids...)}
+			check.Articles[other].Doubtful, check.Articles[late].Doubtful, check.Articles[late].Body = true, true, true
+			got := f.CheckCopy(t.Context(), check)
+			if got.Verdict != tc.want || !errors.Is(got.Why, tc.why) || tc.want == core.CopyMissing && got.Missing != tc.hidden {
+				t.Errorf("got %+v, want %v (%v)", got, tc.want, tc.why)
+			}
+			if n := len(logs[0].asked("BODY " + ids[tc.hidden])); n != tc.bodies {
+				t.Errorf("%d bodies of it read, want %d", n, tc.bodies)
+			}
+		})
+	}
+}
+
 // An article that may belong to something else decides nothing: with it gone
 // the check goes on, and stays unclear unless a sure one is gone.
 func TestCopyCheckDoubtfulArticle(t *testing.T) {

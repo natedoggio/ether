@@ -14,9 +14,10 @@ var ErrCopyArticleUncertain = errors.New("a missing article may not belong to th
 // article of the copy was found.
 var ErrCopyProviderContradicts = errors.New("a Usenet provider contradicts its own answers about this copy")
 
-// ErrCopyClaimsUnread leaves a check unclear: a provider claims articles and
-// does not deliver them, also when they are asked for again.
-var ErrCopyClaimsUnread = errors.New("a Usenet provider does not deliver articles it claims to have")
+// ErrCopyClaimsUnread leaves a check unclear: the word of a provider for its
+// articles failed twice, and the check may not read all of them to know better.
+// It says nothing of the copy.
+var ErrCopyClaimsUnread = errors.New("a Usenet provider does not deliver articles it claims to have, and not all of them could be read")
 
 // ErrCopyPartUnlisted leaves a check unclear: the posting does not list a part
 // that may belong to the copy, so nobody can be asked for it.

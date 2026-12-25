@@ -278,7 +278,7 @@ func TestNZBWalk(t *testing.T) {
 		{name: "cannot be proven, a torrent nobody takes", rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 1080), nzbRow("c", 720)}, uploads: map[string]upload{"a": denies}, add: noAdds, fetched: "a", bound: "a", tried: "a unproven, a matched"},
 		{name: "cannot be proven, another one after a lesser", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 720), nzbRow("c", 1080)}, uploads: map[string]upload{"a": denies}, fetched: "a c", bound: "c", tried: "a unproven, c matched"},
 		{name: "cannot be proven, another waits for its day", rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, uploads: map[string]upload{"a": denies, "b": used}, fetched: "a b", tried: "a unproven, b held", waits: day},
-		{name: "claims are not delivered", rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, uploads: map[string]upload{"a": {why: core.ErrCopyClaimsUnread}}, add: arrives, fetched: "a", bound: "r000", tried: "a articles-missing, r000 arrived"},
+		{name: "claims could not all be read", rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, uploads: map[string]upload{"a": {why: core.ErrCopyClaimsUnread}}, add: arrives, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
 		{name: "list exhausted", rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": {verdict: core.CopyMissing}}, fetched: "a", tried: "a articles-missing", waits: executionTime.Add(24 * time.Hour)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -509,6 +509,7 @@ func TestNZBUndecidedHasAnEnd(t *testing.T) {
 		slow bool
 	}{
 		{"a provider is locked", upload{why: errors.New("locked")}, false},
+		{"claims could not all be read", upload{why: core.ErrCopyClaimsUnread}, false},
 		{"always asked to wait", upload{refuse: fetchError{sent: true, end: core.KeepFetchLater}}, false},
 		{"out of time", upload{}, true},
 	} {
@@ -789,7 +790,7 @@ func TestPickedNZB(t *testing.T) {
 		{"cannot be proven", upload{why: core.ErrCopyProviderContradicts}, keep.JobDone, "", false},
 		{"day used", upload{refuse: fetchError{end: core.KeepFetchDay, until: executionTime.Add(time.Hour)}}, keep.JobParked, "waiting waiting", false},
 		{"provider locked", upload{why: errors.New("locked")}, keep.JobParked, "waiting waiting", false},
-		{"claims are not delivered", upload{why: core.ErrCopyClaimsUnread}, keep.JobFailed, "failed articles-missing", false},
+		{"claims could not all be read", upload{why: core.ErrCopyClaimsUnread}, keep.JobParked, "waiting waiting", false},
 		{"gone", upload{verdict: core.CopyMissing}, keep.JobFailed, "failed articles-missing", false},
 		{"refused", upload{refuse: fetchError{sent: true, end: core.KeepFetchRefused}}, keep.JobFailed, "failed no-nzb", false},
 		{"wrong", upload{files: "Signal.S01E09.mkv"}, keep.JobFailed, "failed wrong-file", false},
@@ -884,7 +885,7 @@ func TestNZBNeverTold(t *testing.T) {
 		core.ErrCopyArticleUncertain:    keep.NZBIncomplete,
 		core.ErrCopyPartUnlisted:        keep.NZBIncomplete,
 		core.ErrCopyArticleUnusable:     keep.NZBIncomplete,
-		core.ErrCopyClaimsUnread:        keep.NZBIncomplete,
+		core.ErrCopyClaimsUnread:        "",
 		core.ErrPlaybackFirst:           "",
 		core.ErrSourceUnavailable:       "",
 		nil:                             "",
