@@ -180,13 +180,19 @@ func TestKeepPlaceAt(t *testing.T) {
 // from what an add's answer names. An add refused or queued for want of a place says that
 // there is none, also where nobody knows how many there are.
 func TestKeepLearnsTorBoxPlaces(t *testing.T) {
-	f := newLifecycle(t, config.DebridTorBox, "ready")
-	s := keepAll(f.service(store.OpenTest(t), nil))
-	k := s.active()[0].keepKnown()
-	f.magnets.Store("/user/me", lookupAnswer{200, `{"success":true,"data":{"email":"owner","plan":3}}`})
-	f.magnets.Store("/queued/getqueued", lookupAnswer{200, `{"success":true,"data":[]}`})
-	if s.ObserveKeepAccount(t.Context(), "account", nil); k.placesNamed() != 5 {
-		t.Errorf("by its plan %d places", k.placesNamed())
+	for plan, want := range map[string]int{
+		`"plan":0`: 1, `"plan":1`: 3, `"plan":3`: 5, `"plan":2,"additional_concurrent_slots":0`: 10, `"plan":1,"additional_concurrent_slots":4`: 7,
+		`"plan":1,"additional_concurrent_slots":null`: 3, `"plan":1,"additional_concurrent_slots":"many"`: 3, `"plan":1,"additional_concurrent_slots":{}`: 3,
+		`"plan":9,"additional_concurrent_slots":4`: 0,
+	} {
+		f := newLifecycle(t, config.DebridTorBox, "ready")
+		s := keepAll(f.service(store.OpenTest(t), nil))
+		f.magnets.Store("/user/me", lookupAnswer{200, `{"success":true,"data":{"email":"owner",` + plan + `}}`})
+		f.magnets.Store("/queued/getqueued", lookupAnswer{200, `{"success":true,"data":[]}`})
+		o := s.ObserveKeepAccount(t.Context(), "account", nil)
+		if places := s.active()[0].keepKnown().placesNamed(); places != want || o.AccountFP == "" {
+			t.Errorf("%s: %d places, want %d; %v", plan, places, want, o.Err)
+		}
 	}
 	for _, answer := range []lookupAnswer{
 		{400, `{"success":false,"error":"ACTIVE_LIMIT","detail":"active limit reached"}`},

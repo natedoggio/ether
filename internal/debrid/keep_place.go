@@ -130,7 +130,8 @@ func (p *allDebrid) downloading(ctx context.Context) (active int, err error) {
 	return held.active, err
 }
 
-// torBoxPlaces are how many downloads run at a time by the plan (/user/me).
+// torBoxPlaces are how many downloads run at a time by the plan (/user/me), without those
+// that were bought besides.
 var torBoxPlaces = map[int]int{0: 1, 1: 3, 2: 10, 3: 5}
 
 // noteKeepPlaces has a Keep add's answer say how many torrents the account may download at
