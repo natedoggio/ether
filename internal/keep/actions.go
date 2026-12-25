@@ -337,6 +337,13 @@ func (s Service) episodeAt(ctx context.Context, key core.RatingKey) (at Catalogu
 	if at.Show = showOf(key, at, false); s.StoredTitle == nil || key.Kind() != core.KindEpisode {
 		return at, false, nil
 	}
+	if key.Allocated() {
+		shows, err := s.Store.givenTo(ctx, []core.RatingKey{key})
+		if err != nil {
+			return at, false, err
+		}
+		at.Show = shows[key]
+	}
 	t, err := s.StoredTitle(ctx, key)
 	switch {
 	case errors.Is(err, core.ErrNotFound) || err == nil && t == nil:
@@ -346,7 +353,7 @@ func (s Service) episodeAt(ctx context.Context, key core.RatingKey) (at Catalogu
 	case t.Key != key:
 		return at, true, nil
 	}
-	at.Show = showOf(key, CatalogueStory{Show: t.ShowKey}, true)
+	at.Show = cmp.Or(t.ShowKey, at.Show)
 	at.Story = StoryOf(t)
 	return at, false, nil
 }

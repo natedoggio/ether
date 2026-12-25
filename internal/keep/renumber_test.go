@@ -171,14 +171,14 @@ func TestJudge(t *testing.T) {
 	}
 
 	// A key that another provider's order gives says nothing of its season.
-	l := Layout{Episodes: show{a: tale(1, 4, 1)}, Whole: map[int]bool{1: true, 4: false}}
+	l := Layout{By: core.MetadataTMDB, Episodes: show{a: tale(1, 4, 1)}, Whole: map[int]bool{1: true, 4: false}}
 	for key, want := range map[core.RatingKey]bool{a: false, core.EpisodeKey(1, 1, 9): false} {
-		if got := l.whole(key); got != want {
+		if got := l.whole(keptRow{key: key}); got != want {
 			t.Errorf("%d: whole %v", key, got)
 		}
 	}
 	l.Whole[4] = true
-	if !l.whole(a) || !l.whole(b) || (Layout{}).whole(a) {
+	if !l.whole(keptRow{key: a}) || !l.whole(keptRow{key: b}) || (Layout{}).whole(keptRow{key: a}) {
 		t.Error("a whole show is not, or nothing is")
 	}
 }
@@ -1459,4 +1459,73 @@ SELECT 'd'||CAST(id AS TEXT),'p','torbox','a','c','h'||CAST(id AS TEXT),'add',id
 		{"titles with work", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest", workingSQL + ` IN (?,?)`, []any{11, 12}},
 		{"jobs that end", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest", activeSQL + ` IN (?,?)`, []any{11, 12}},
 	})
+}
+
+// In another provider's order a key does not say its season, so one that is gone from
+// it is gone only from a show that is all there. The specials, of which nobody counts
+// those of two providers together, keep nothing back but themselves.
+func TestGoneFromAnotherOrder(t *testing.T) {
+	const now, hour = int64(1_900_000_000_000), int64(3_600_000)
+	given := core.RatingKey(core.AllocatedEpisodeBase + 7)
+	at := func(id int64, season, episode int) Story {
+		return Story{By: core.MetadataTVDB, ID: id, Season: season, Episode: episode}
+	}
+	for _, tc := range []struct {
+		name   string
+		key    core.RatingKey
+		story  Story
+		whole  map[int]bool
+		marked bool
+	}{
+		{"the specials are not counted", ep(5), at(9, 1, 5), map[int]bool{0: false, 1: true, 2: true}, true},
+		{"by a key that was given out", given, at(9, 1, 5), map[int]bool{0: false, 1: true, 2: true}, true},
+		{"without a number", ep(5), at(9, 0, 0), map[int]bool{0: false, 1: true}, true},
+		{"no specials at all", ep(5), at(9, 1, 5), map[int]bool{1: true}, true},
+		{"another season is not all there", ep(5), at(9, 1, 5), map[int]bool{0: false, 1: true, 2: false}, false},
+		{"only specials are there", ep(5), at(9, 1, 5), map[int]bool{0: true}, false},
+		{"a special", ep(5), at(9, 0, 5), map[int]bool{0: false, 1: true, 2: true}, false},
+		{"a special by its key", core.EpisodeKey(1, 0, 5), at(9, 0, 0), map[int]bool{0: false, 1: true}, false},
+		{"a special of a season that is counted", ep(5), at(9, 0, 5), map[int]bool{0: true, 1: true}, true},
+	} {
+		l := Layout{By: core.MetadataTVDB, Episodes: map[core.RatingKey]Story{ep(1): at(1, 1, 1)}, Whole: tc.whole}
+		m := keptRow{key: tc.key, story: tc.story, hold: 1, seen: -(now - hour)}.judge(l, l.places(), now)
+		if m.to != tc.key || (m.at == now) != tc.marked {
+			t.Errorf("%s: at %d, want it marked: %t", tc.name, m.at, tc.marked)
+		}
+	}
+}
+
+// A key that was given out says nothing of its show, and once its episode is gone the
+// catalogue does not either: who got it does. What is kept there is marked, or goes to
+// where its episode is, as with any other.
+func TestGoneFromAGivenKey(t *testing.T) {
+	own, _ := core.AllocatedKey(core.KindShow, 3)
+	for _, show := range []core.RatingKey{core.ShowKey(1), own} {
+		w := newTellWorld(t)
+		ctx := t.Context()
+		given := core.RatingKey(core.AllocatedEpisodeBase + 7)
+		must(w.db.ExecContext(ctx, `INSERT INTO catalog_allocated_child(key,show_key,parent_key,kind,season,episode) VALUES(?,?,0,?,2,3)`, given, show, core.KindEpisode))
+		k := w.ready(given, 1, tale(30, 2, 3))
+		at := func() (key core.RatingKey, marked bool) {
+			key = must(w.s.Get(ctx, k.ID)).TitleKey
+			_, marked, err := w.s.About(ctx, k.ID, key)
+			check(t, err)
+			return key, marked
+		}
+		episodes := map[core.RatingKey]Story{ep(1): tale(10, 2, 1)}
+		w.shows[show] = episodes
+		w.twice()
+		if key, marked := at(); key != given || !marked {
+			t.Errorf("show %d: gone it is at %d, marked %t", show, key, marked)
+		}
+		service, _ := w.service()
+		if is, _, err := service.episodeAt(ctx, given); err != nil || is.Show != show {
+			t.Errorf("a press finds show %d, %v", is.Show, err)
+		}
+		episodes[ep(2)] = tale(30, 2, 2)
+		w.check()
+		if key, marked := at(); key != ep(2) || marked {
+			t.Errorf("show %d: back it is at %d, marked %t", show, key, marked)
+		}
+	}
 }

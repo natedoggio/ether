@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -120,21 +121,38 @@ type Layout struct {
 	Keyed bool
 }
 
-// whole reports whether the season that has the key, or would, is whole.
-func (l Layout) whole(key core.RatingKey) bool {
-	at, there := l.Episodes[key]
+// whole reports whether the season is whole that has the episode of a row, or would.
+// Where nobody can say which one would, all regular ones have to be.
+//
+// The specials count for one of them alone. Where two providers' are shown together
+// nobody counts them, so one that is gone is never known to be.
+func (l Layout) whole(r keptRow) bool {
+	at, there := l.Episodes[r.key]
 	switch {
 	case there:
 		return l.Whole[at.Season]
-	case l.Keyed:
-		return l.Whole[key.Season()]
+	case l.Keyed && !r.key.Allocated():
+		return l.Whole[r.key.Season()]
+	case r.special() && !l.Whole[0]:
+		return false
 	}
-	for _, whole := range l.Whole {
-		if !whole {
+	regular := false
+	for season, whole := range l.Whole {
+		if season > 0 && !whole {
 			return false
 		}
+		regular = regular || season > 0
 	}
-	return len(l.Whole) > 0
+	return regular
+}
+
+// special reports whether a row is known to be for a special: by the number its file
+// was chosen by, or without one by its key.
+func (r keptRow) special() bool {
+	if r.story.Season != 0 || r.story.Episode != 0 {
+		return r.story.Season == 0
+	}
+	return !r.key.Allocated() && r.key.Season() == 0
 }
 
 // place is where an episode is, and how often the show has it.
@@ -319,7 +337,7 @@ func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Du
 // it is that one: the key can be another's by now.
 func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.RatingKey]CatalogueStory) (wait time.Duration, err error) {
 	var learned []step
-	var differ []core.RatingKey
+	var differ, given []core.RatingKey
 	titles := map[int64]Story{}
 	for _, r := range rows {
 		if r.story.Known() {
@@ -337,18 +355,25 @@ func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.
 			if m := r.learns(is); m.changes() {
 				learned = append(learned, m)
 			}
-		case there && at.By != r.story.By, told && same && r.seen == 0:
+		case at.By != "" && at.By != r.story.By, told && same && r.seen == 0:
 		case showOf(r.key, at, there) != 0:
 			differ = append(differ, showOf(r.key, at, there))
+		default:
+			given = append(given, r.key)
 		}
 	}
+	shows, err := f.Store.givenTo(ctx, given)
+	if err != nil {
+		wait = RetrySoon
+	}
+	differ = slices.AppendSeq(differ, maps.Values(shows))
 	if len(learned) > 0 {
 		clock, e := f.Store.DatabaseTime(ctx)
-		if err = e; err == nil {
-			err = f.Store.apply(ctx, learned, clock)
+		if e == nil {
+			e = f.Store.apply(ctx, learned, clock)
 		}
-		if err != nil {
-			wait = RetrySoon
+		if e != nil {
+			wait, err = RetrySoon, errors.Join(err, e)
 		}
 	}
 	slices.Sort(differ)
@@ -373,7 +398,7 @@ func (f Follower) stories(ctx context.Context, rows []keptRow) (map[core.RatingK
 }
 
 // showOf is the show of an episode's key; 0 for a key the catalogue does not
-// have and that does not say it.
+// have and that does not say it (givenTo).
 func showOf(key core.RatingKey, at CatalogueStory, there bool) core.RatingKey {
 	if there && at.Show != 0 {
 		return at.Show
@@ -381,14 +406,37 @@ func showOf(key core.RatingKey, at CatalogueStory, there bool) core.RatingKey {
 	return key.Parent().Parent()
 }
 
-// rowsOf reads what is kept of a show: under the keys it has, and under its
-// numbers the ones it does not have any more.
+// givenTo are the shows of episodes whose keys were given out, also of one that the
+// catalogue does not have any more: who got the key stays written down.
+func (s *Store) givenTo(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.RatingKey, error) {
+	keys = slices.DeleteFunc(slices.Clone(keys), func(key core.RatingKey) bool { return !key.Allocated() })
+	out := map[core.RatingKey]core.RatingKey{}
+	return out, inChunks(keys, func(in string, args []any) error {
+		return s.each(ctx, `SELECT key,show_key FROM catalog_allocated_child WHERE show_key<>0 AND key`+in, func(rows *sql.Rows) error {
+			var key, show core.RatingKey
+			err := rows.Scan(&key, &show)
+			out[key] = show
+			return err
+		}, args...)
+	})
+}
+
+// rowsOf reads what is kept of a show: under the keys it has or had, those that were
+// given out for it, and those of its numbers.
 func (s *Store) rowsOf(ctx context.Context, show core.RatingKey, l Layout) ([]keptRow, error) {
 	var own []core.RatingKey
 	for key := range l.Episodes {
 		if key.Allocated() {
 			own = append(own, key)
 		}
+	}
+	if err := s.each(ctx, `SELECT key FROM catalog_allocated_child WHERE show_key=? AND kind=?`, func(rows *sql.Rows) error {
+		var key core.RatingKey
+		err := rows.Scan(&key)
+		own = append(own, key)
+		return err
+	}, show, core.KindEpisode); err != nil {
+		return nil, err
 	}
 	rows, err := s.rowsAt(ctx, own)
 	if err != nil || show.Allocated() {
@@ -520,7 +568,7 @@ func (r keptRow) judge(l Layout, places map[int64]place, now int64) step {
 		return m
 	}
 	at, there := l.Episodes[r.key]
-	m.marks = l.whole(r.key)
+	m.marks = l.whole(r)
 	found := places[r.story.ID]
 	switch same, _ := at.Same(r.story); {
 	case same:
@@ -529,7 +577,7 @@ func (r keptRow) judge(l Layout, places map[int64]place, now int64) step {
 		m.to, m.at, m.by = found.key, 0, 0
 	default:
 		m.by = 0
-		if m.at = max(r.seen, 0); r.story.Other(at) || !there && l.whole(r.key) {
+		if m.at = max(r.seen, 0); r.story.Other(at) || !there && m.marks {
 			m.late(now)
 		}
 	}
