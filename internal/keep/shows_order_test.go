@@ -44,6 +44,13 @@ func (w *showWorld) keptFor(ids ...string) (n int) {
 	return n
 }
 
+// pins makes the table of the pins, which is not Keep's.
+func (w *showWorld) pins() {
+	w.t.Helper()
+	w.exec(`CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
+ pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`)
+}
+
 // late is the comparison with its second look: what is not right is marked.
 func (w *showWorld) late() {
 	w.t.Helper()
@@ -683,8 +690,7 @@ func TestOpenForADay(t *testing.T) {
 	if held := len(must(w.s.HeldCopies(ctx, []int64{k.ID}))); held != 1 {
 		t.Fatalf("%d copies", held)
 	}
-	w.exec(`CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
- pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`)
+	w.pins()
 	w.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,due) SELECT keep_id,hold_id,'a','gone',1,1,0 FROM keep_bindings WHERE keep_id=?`, k.ID)
 	w.tvdb(numbered(1, 2, 3), false)
 	expect := func(name string, marked bool, kept int, next time.Duration) {
@@ -1073,6 +1079,7 @@ func TestPickRestsWhileMarked(t *testing.T) {
 		for _, end := range []string{"proven", "proven elsewhere", "back", "gone, and back", "cleared", "off"} {
 			name := fmt.Sprintf("held %t, %s", held, end)
 			w := newShowWorld(t, Policy{Seasons: []int{1}}, 2)
+			w.pins()
 			ctx := t.Context()
 			w.pass(20)
 			k := w.find(sxe(1, 1))
