@@ -157,7 +157,7 @@ func allowed(err error) (bool, error) {
 // upgradable is the one rule for whether the title of j, which is wanted, may get a
 // better copy: when the job is made and claimed, before a send, and when a copy is
 // bound. The title is Ready by its own copy (replaceable), nobody chose that by hand, no strict pin
-// says which it has to be, and the title is kept for the episode at its key. An add of
+// says which it has to be, and the title is kept for the episode at its key, as far as anybody knows. An add of
 // j that is open is followed whatever has become of the copy meanwhile. Whether the
 // profile replaces copies is asked with the comparison, for this runs in the
 // database's transactions. nil, or why it may not.
@@ -178,7 +178,7 @@ func (s *Store) upgradable(ctx context.Context, j Job) error {
 			return frozen
 		}
 	}
-	if _, marked, err := s.About(ctx, j.KeepID, j.TitleKey); err != nil || marked {
+	if _, seen, err := s.about(ctx, j.KeepID, j.TitleKey); err != nil || seen != 0 {
 		return cmp.Or(err, ErrRenumbered)
 	}
 	if c.BoundBy == BoundByPick {

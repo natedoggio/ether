@@ -201,6 +201,15 @@ func listedSeasons(counts map[int]seasonCount, stored map[int]int) []core.Listed
 // seasonCounts is what is known of the seasons of a show in an order, and
 // whether they are all it has; nil for an order that was never loaded.
 func (c *Catalog) seasonCounts(ctx context.Context, db identityQueryDB, show *core.Title, order core.EpisodeOrder) (counts map[int]seasonCount, listed bool, err error) {
+	counts, listed, err = c.ownSeasonCounts(ctx, db, show, order)
+	if counts != nil && addsSpecials(show, order) {
+		counts[0] = seasonCount{} // nobody counts both
+	}
+	return counts, listed, err
+}
+
+// ownSeasonCounts is seasonCounts without what is added of TMDB's.
+func (c *Catalog) ownSeasonCounts(ctx context.Context, db identityQueryDB, show *core.Title, order core.EpisodeOrder) (counts map[int]seasonCount, listed bool, err error) {
 	counts = map[int]seasonCount{}
 	if !providerLayout(show, order) {
 		listed, err = c.canonicalSeasonCounts(ctx, db, show.Key, counts)
@@ -212,9 +221,6 @@ func (c *Catalog) seasonCounts(ctx context.Context, db identityQueryDB, show *co
 	}
 	for _, s := range seasons {
 		counts[s.Season] = seasonCount{s.EpisodeCount, s.fetched > 0}
-	}
-	if addsSpecials(show, order) {
-		counts[0] = seasonCount{} // nobody counts both
 	}
 	return counts, true, nil
 }

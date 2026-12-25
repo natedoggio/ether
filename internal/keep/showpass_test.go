@@ -111,7 +111,7 @@ func (w *showWorld) same() (out []core.SameEpisode) {
 func (w *showWorld) pass(pages int) {
 	w.t.Helper()
 	for range 200 {
-		_, done, err := w.s.ReconcileShow(w.t.Context(), w.show.ID, w.episodes, pages)
+		_, done, err := w.follower().ReconcileShow(w.t.Context(), w.show.ID, w.episodes, pages)
 		if err != nil {
 			w.t.Fatal(err)
 		}

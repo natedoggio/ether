@@ -1076,6 +1076,7 @@ func (c *librariesConsole) handler() http.Handler {
 			c.app.wakeCatalogueSync()
 		}
 		c.app.publishLibrarySections()
+		c.app.lookAtKeptShows(r.Context())
 		if lib.ArrBacked() {
 			c.app.catalog.QueueLibraryMembershipRefresh(lib.Sources[0])
 		}
@@ -1313,7 +1314,9 @@ func (c *librariesConsole) handler() http.Handler {
 				libJSON(w, libErrStatus(err), map[string]string{"code": "metadata_source_write_failed"})
 				return
 			}
-			c.app.lookAtKeptShows(ctx)
+		}
+		if body.MetadataSource != nil || body.Sort != nil || body.Sources != nil || body.CollectionID != nil || body.Rules != nil || body.VisibilityDefault != nil {
+			c.app.lookAtKeptShows(ctx) // another library can say now by whose order they go
 		}
 		if sectionsChanged {
 			c.app.publishLibrarySections()
@@ -1357,6 +1360,7 @@ func (c *librariesConsole) handler() http.Handler {
 			return
 		}
 		c.app.publishLibrarySections()
+		c.app.lookAtKeptShows(r.Context())
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /{id}/tabs", c.handleTabsGet)

@@ -115,7 +115,11 @@ func (w worker) showsTurn(ctx context.Context, now time.Time, woken <-chan struc
 			break
 		}
 		w.seams.note("show")
-		used, done, err := w.store.ReconcileShow(ctx, id, w.shows.Episodes, pages)
+		reconcile := w.store.ReconcileShow
+		if w.catalogue != nil {
+			reconcile = w.follower().ReconcileShow
+		}
+		used, done, err := reconcile(ctx, id, w.shows.Episodes, pages)
 		pages, progress = pages-used, progress+used
 		switch {
 		case errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil:

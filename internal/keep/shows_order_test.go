@@ -350,7 +350,7 @@ func TestSwitchCutAnywhere(t *testing.T) {
 	w.tmdb(ids, nil)
 	for done := false; !done; {
 		var err error
-		if _, done, err = w.s.ReconcileShow(ctx, w.show.ID, w.episodes, 1); err != nil {
+		if _, done, err = w.follower().ReconcileShow(ctx, w.show.ID, w.episodes, 1); err != nil {
 			t.Fatal(err)
 		}
 		for range 20 {
@@ -477,9 +477,11 @@ func TestSwitchWithoutAProof(t *testing.T) {
 		w.hold(sxe(1, 1))
 		held, empty := w.find(sxe(1, 1)), w.find(sxe(1, 2))
 		w.tvdb(numbered(1, 2, 3), true)
+		all := w.all()
 		w.pass(20)
-		if must(w.s.wanted(ctx, held.ID)) {
-			t.Error("work for an episode that the order does not have")
+		// Until it is marked the pass does nothing: no job ends, and nothing is let go.
+		if !must(w.s.wanted(ctx, held.ID)) || !must(w.s.wanted(ctx, empty.ID)) || w.keptFor("tmdb:1001", "tmdb:1002") != 2 || w.keptFor("tvdb:9001", "tvdb:9002", "tvdb:9003") != 0 {
+			t.Errorf("before the second look %s, and was %s", w.all(), all)
 		}
 		h := must(w.s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashB}))
 		if err := w.s.Bind(ctx, Binding{KeepID: held.ID, KeepRevision: held.Revision, TitleKey: held.TitleKey, Revision: must(w.s.Bindings(ctx, held.ID))[0].Revision, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: "f", Story: parseStory("tvdb:9001", "s1e1")}); !errors.Is(err, ErrStale) {
@@ -499,13 +501,8 @@ func TestSwitchWithoutAProof(t *testing.T) {
 		}
 		want := "tvdb:9001"
 		if proven {
-			// The pass leaves the mark with the id: only the comparison takes both off.
 			w.unproven = nil
-			w.pass(20)
-			if about, marked, err := w.s.About(ctx, held.ID, held.TitleKey); err != nil || !marked || about.id() != "tmdb:1001" {
-				t.Errorf("after the pass alone: kept for %s, marked %t, %v", about.id(), marked, err)
-			}
-			w.follow()
+			w.pass(20) // which has all of that compared
 			var need string
 			if err := w.db.QueryRowContext(ctx, `SELECT job_need FROM keep_bindings WHERE keep_id=?`, held.ID).Scan(&need); err != nil || need != "" {
 				t.Errorf("proven, it still says %q, %v", need, err)
@@ -552,6 +549,7 @@ func TestPickOfAnUnprovenCopy(t *testing.T) {
 			w.number(1, 1999, 1002)
 		} else {
 			w.tvdb(numbered(1, 2), true)
+			w.pass(20)
 		}
 		w.late()
 		if _, marked, err := w.s.About(ctx, k.ID, k.TitleKey); err != nil || !marked {
@@ -576,6 +574,7 @@ func TestPickOfACopyFromElsewhere(t *testing.T) {
 	k := w.find(sxe(1, 1))
 	w.tvdb(numbered(1, 2), true)
 	w.at(sxe(1, 1)).IDs.TVDB, w.at(sxe(1, 2)).IDs.TVDB = 9002, 9001
+	w.pass(20)
 	w.late()
 	b := must(w.s.Bindings(ctx, k.ID))[0]
 	if about, marked, err := w.s.About(ctx, k.ID, sxe(1, 1)); err != nil || !marked || about.id() != "tmdb:1001" {
@@ -587,41 +586,59 @@ func TestPickOfACopyFromElsewhere(t *testing.T) {
 }
 
 // A release that waits to be got for an episode goes along when that gets the new
-// order's id, whether the show's pass gives it or the comparison. One that is for
-// another episode does not.
+// order's id, and has its turn; also one that has failed, for it can be tried again. One
+// that is for another episode does not. While nobody can tell who the episode is, it stays
+// as it is, and ends with the mark.
 func TestWaitingPickGoesAlong(t *testing.T) {
 	for _, tc := range []struct {
-		name, picked, want string
-		alone              bool // no pass comes first
+		name, picked, status string
+		unproven             bool
+		want, after, marked  string
+		first                bool // the daily walk comes before the pass
 	}{
-		{"by the pass", "tmdb:1001", "tvdb:9001", false},
-		{"by the pass, for another one", "tmdb:1999", "tmdb:1999", false},
-		{"by the comparison", "tmdb:1001", "tvdb:9001", true},
-		{"by the comparison, for another one", "tmdb:1999", "tmdb:1999", true},
+		{"for it", "tmdb:1001", "waiting", false, "tvdb:9001", "queued", "queued", false},
+		{"for it, the walk first", "tmdb:1001", "waiting", false, "tvdb:9001", "queued", "queued", true},
+		{"for it, failed", "tmdb:1001", "failed", false, "tvdb:9001", "failed", "failed", false},
+		{"for another", "tmdb:1999", "waiting", false, "tmdb:1999", "queued", "queued", false},
+		{"no proof", "tmdb:1001", "waiting", true, "tmdb:1001", "waiting", "cancelled", false},
 	} {
 		w := newShowWorld(t, Policy{All: true}, 2)
+		w.unproven = map[int64]bool{1001: tc.unproven}
 		ctx := t.Context()
 		w.pass(20)
 		k := w.find(sxe(1, 1))
+		w.hold(sxe(1, 1))
 		pick := Pick{Version: 1, Source: "idx", Release: "r", Content: hashB, Target: "t", Episode: tc.picked}
 		j := must(w.s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobAdd, Reason: ReasonPicked, ResumeRelease: pick.Encode()}))
+		w.exec(`UPDATE keep_jobs SET status=?,outcome=?,due_at=? WHERE id=?`, tc.status, tc.status, ms(w.clock.db.Add(6*time.Hour)), j.ID)
+		expect := func(name, status string) {
+			t.Helper()
+			var record, got string
+			var due sql.NullInt64
+			check(t, w.db.QueryRowContext(ctx, `SELECT resume_release,CASE WHEN status='waiting' AND COALESCE(due_at,0)<=? THEN 'queued' ELSE status END,due_at FROM keep_jobs WHERE id=?`, ms(w.clock.db), j.ID).Scan(&record, &got, &due))
+			if p, _ := ParsePick(record); p.Episode != tc.want || p.Release != "r" || got != status {
+				t.Errorf("%s, %s: the pick is for %q and %s, due %v", tc.name, name, p.Episode, got, due)
+			}
+		}
 		w.tvdb(numbered(1, 2), true)
-		if tc.alone {
-			w.follow()
-		} else {
-			w.pass(20)
+		if tc.first {
+			w.follow() // it has its new id before the show has the new list
+			if !must(w.s.wanted(ctx, k.ID)) {
+				t.Errorf("%s: nobody wants it before the pass", tc.name)
+			}
 		}
-		var record, status string
-		check(t, w.db.QueryRowContext(ctx, `SELECT resume_release,status FROM keep_jobs WHERE id=?`, j.ID).Scan(&record, &status))
-		about, _, err := w.s.About(ctx, k.ID, k.TitleKey)
-		if got, _ := ParsePick(record); err != nil || got.Episode != tc.want || got.Release != "r" || status != "queued" || about.id() != "tvdb:9001" {
-			t.Errorf("%s: the pick is for %q and %s, the title for %s, %v", tc.name, got.Episode, status, about.id(), err)
+		w.pass(20)
+		expect("after the pass", tc.after)
+		if at, _ := w.lookAt(); tc.unproven != (at <= ms(w.clock.db.Add(SecondLook))) {
+			t.Errorf("%s: looked at again in %s", tc.name, time.Duration(at-ms(w.clock.db))*time.Millisecond)
 		}
+		w.clock.db = w.clock.db.Add(SecondLook + time.Minute)
+		w.pass(20)
+		expect("an hour later", tc.marked)
 	}
 }
 
-// What a show has counts by the episodes: a copy that is not known to be the one's at
-// its key is none of them, before it is marked and after.
+// A copy that nobody can tell the episode of counts until it is marked, and then not.
 func TestProgressOfAnotherOrder(t *testing.T) {
 	accounts := map[string]string{"p": "a"}
 	for _, proven := range []bool{true, false} {
@@ -642,9 +659,48 @@ func TestProgressOfAnotherOrder(t *testing.T) {
 		expect("before", 1, true)
 		w.tvdb(numbered(1, 2), true)
 		w.pass(20)
-		held := map[bool]int{true: 1}[proven]
-		expect("after the switch", held, proven)
+		expect("after the switch", 1, true)
 		w.late()
-		expect("an hour later", held, proven)
+		expect("an hour later", map[bool]int{true: 1}[proven], proven)
+	}
+}
+
+// Nobody has to know for more than a day who an episode is in another order: what then has
+// no proof is marked, also while the order is not loaded, and the pass goes on. A proof
+// that comes later takes the mark off.
+func TestOpenForADay(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	w.unproven = map[int64]bool{1001: true}
+	ctx := t.Context()
+	w.pass(20)
+	w.hold(sxe(1, 1), sxe(1, 2))
+	k := w.find(sxe(1, 1))
+	if held := len(must(w.s.HeldCopies(ctx, []int64{k.ID}))); held != 1 {
+		t.Fatalf("%d copies", held)
+	}
+	w.tvdb(numbered(1, 2, 3), false)
+	expect := func(name string, marked bool, kept int, next time.Duration) {
+		t.Helper()
+		w.pass(20)
+		about, is, err := w.s.About(ctx, k.ID, k.TitleKey)
+		if err != nil || is != marked || about.id() != "tmdb:1001" || w.keptFor("tvdb:9003") != kept || w.keptFor("tvdb:9002") != 1 {
+			t.Errorf("%s: kept for %s, marked %t, %v; %s", name, about.id(), is, err, w.byTheShow())
+		}
+		if at, _ := w.lookAt(); at != ms(w.clock.db.Add(next)) {
+			t.Errorf("%s: looked at again in %s", name, time.Duration(at-ms(w.clock.db))*time.Millisecond)
+		}
+		if held := len(must(w.s.HeldCopies(ctx, []int64{k.ID}))); held != 0 {
+			t.Errorf("%s: something better is looked for", name)
+		}
+	}
+	expect("at first", false, 0, SecondLook)
+	w.clock.db = w.clock.db.Add(SecondLook)
+	expect("an hour later", false, 0, openMost-SecondLook)
+	w.clock.db = w.clock.db.Add(openMost - SecondLook)
+	expect("a day later", true, 1, showLookEvery)
+	w.unproven = nil
+	w.pass(20)
+	if about, marked, err := w.s.About(ctx, k.ID, k.TitleKey); err != nil || marked || about.id() != "tvdb:9001" {
+		t.Errorf("proven: kept for %s, marked %t, %v", about.id(), marked, err)
 	}
 }

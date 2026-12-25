@@ -136,7 +136,7 @@ func behind(ctx context.Context) context.Context {
 // showUpdates has the catalogue learn what kept shows need of it. It gives way to
 // what people ask the catalogue and TMDB for.
 func (a *App) showUpdates(leader *keep.Store) *keep.ShowUpdates {
-	return &keep.ShowUpdates{Store: leader, Episodes: a.catalog.StoredEpisodeList, Compare: a.compareKept,
+	return &keep.ShowUpdates{Store: leader, Episodes: a.catalog.StoredEpisodeList,
 		Refresh: func(ctx context.Context, show core.RatingKey) (time.Time, error) {
 			return a.catalog.RefreshSchedule(behind(ctx), show)
 		},

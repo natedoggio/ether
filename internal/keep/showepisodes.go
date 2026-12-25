@@ -139,7 +139,9 @@ func (e *showEpisodes) choice(r memberRow) *bool {
 // works reports whether there is work for a keep: for a marked one the episode
 // at its key now (About), if that is its first place and no other title is kept
 // for it, for any other its own. One with a copy that nobody can tell the
-// episode of gets none; where nobody has ids the key tells it.
+// episode of gets none; where nobody has ids the key tells it. While a show goes over to
+// another order, a keep can have its id in the one before, or already in the new one: its
+// work goes on.
 func (e *showEpisodes) works(p Policy, k showKeep, elsewhere func(Story) (bool, error)) (bool, error) {
 	if k.marked {
 		r, there := e.members[k.key]
@@ -150,6 +152,9 @@ func (e *showEpisodes) works(p Policy, k showKeep, elsewhere func(Story) (bool, 
 		return err == nil && !kept, err
 	}
 	r, there, certain := e.find(k)
+	if !there && k.about.Known() && k.about.By != e.by {
+		return true, nil // it is told first who it is in the other order (Follower)
+	}
 	return there && (certain || r.id == "" || !k.held) && e.wants(p, r), nil
 }
 
@@ -259,10 +264,8 @@ func (s *Store) readAbout(ctx context.Context, sh showRow, keeps []showKeep) (*s
 	return newShowEpisodes(sh.by, rows, choices), err
 }
 
-// writeList makes today's list, and whose it is, the show's, with every id it
-// changes: those of the choices, and of whatever is kept of the show
-// (keptFrom), by whomever. Only the id changes; the number a file was chosen by
-// stays. It is one page, however long the list is, and it raises looks: whoever
+// writeList makes today's list, and whose it is, the show's, with the ids it changes
+// of the choices. What is kept got its own before (Follower). It is one page, however long the list is, and it raises looks: whoever
 // reads the show's rows one after the other sees that they are not of one list.
 func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 	for part := range slices.Chunk(p.rows, membersPage) {
@@ -283,9 +286,6 @@ func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 		if _, err := s.say(ctx, sh.id, p.renamed[from], p.said[from]); err != nil {
 			return err
 		}
-	}
-	if err := s.renameKept(ctx, sh, p.renamed); err != nil {
-		return err
 	}
 	for part := range slices.Chunk(p.drops, membersPage) { // until here their keys are the show's
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_members WHERE show_id=? AND title_key IN (`+marks(len(part))+`)`, append([]any{sh.id}, anys(part)...)...); err != nil {
@@ -320,72 +320,6 @@ func (s *Store) keptFrom(ctx context.Context, sh showRow, ids []string, do func(
 			}
 			return err
 		}, append([]any{sh.id, showReason(sh.id).Source, sh.slot}, anys(part)...)...); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// renameKept gives what is kept of a show the new ids of its episodes, in the
-// order of locks.go, and with it the releases that wait in jobs. What is marked is left
-// to Follower: the mark and its reason go with the id.
-func (s *Store) renameKept(ctx context.Context, sh showRow, renamed map[string]string) error {
-	var keeps []int64
-	if err := s.keptFrom(ctx, sh, slices.Sorted(maps.Keys(renamed)), func(id int64, _ core.RatingKey, _ string) { keeps = append(keeps, id) }); err != nil {
-		return err
-	}
-	slices.Sort(keeps)
-	keeps = slices.Compact(keeps)
-	lock := func(ids []int64) error {
-		for part := range slices.Chunk(ids, membersPage) {
-			if err := s.lockKeeps(ctx, part); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := lock(keeps); err != nil {
-		return err
-	}
-	all, err := s.allRows(ctx, keeps)
-	if err != nil {
-		return err
-	}
-	if err := lock(all[len(keeps):]); err != nil {
-		return err
-	}
-	keeps = all
-	slices.Sort(keeps)
-	for part := range slices.Chunk(keeps, membersPage) {
-		if err := s.each(ctx, `SELECT id FROM keep_jobs WHERE keep_id IN (`+marks(len(part))+`) AND status IN ('queued','waiting') ORDER BY id`+store.ForUpdate(store.DialectOf(s.pool)), func(*sql.Rows) error { return nil }, anys(part)...); err != nil {
-			return err
-		}
-		was := map[int64]string{}
-		if err := s.each(ctx, `SELECT b.keep_id,b.story FROM keep_bindings b WHERE b.keep_id IN (`+marks(len(part))+`) AND CASE WHEN `+currentRenumbered+` THEN 1 ELSE 0 END=0 ORDER BY b.keep_id,b.title_key`+store.ForUpdate(store.DialectOf(s.pool)), func(rows *sql.Rows) error {
-			var id int64
-			var story string
-			err := rows.Scan(&id, &story)
-			was[id] = story
-			return err
-		}, anys(part)...); err != nil {
-			return err
-		}
-		var evidence []string // Play compares the episodes
-		for _, id := range part {
-			to, ok := renamed[was[id]]
-			now := parseStory(to, "")
-			if !ok || !now.Known() {
-				continue
-			}
-			if _, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET story=? WHERE keep_id=?`, now.id(), id); err != nil {
-				return err
-			}
-			if err := s.renamePick(ctx, id, parseStory(was[id], ""), now); err != nil {
-				return err
-			}
-			evidence = append(evidence, EvidenceKeep(id))
-		}
-		if err := s.evidence(ctx, s.db, evidence...); err != nil {
 			return err
 		}
 	}

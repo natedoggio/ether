@@ -28,8 +28,6 @@ type ShowUpdates struct {
 	// did, also beside an error. It is catalog.LoadSeasons.
 	Load     func(ctx context.Context, show core.RatingKey, seasons []int) (loaded int, err error)
 	Episodes ShowEpisodes
-	// Compare has what is kept of a show compared at once. May be nil.
-	Compare func(show core.RatingKey)
 
 	begun bool
 	rest  time.Time // before it no show has its turn
@@ -138,8 +136,8 @@ func (u *ShowUpdates) Next(ctx context.Context) (did bool, wait time.Duration, e
 
 // turn refreshes a show if it is time, or if its episodes are in another order
 // than at its last turn, and loads what its policy wants of the seasons nobody
-// ever opened: all of them while something is kept by another order's ids. If that can have changed anything the show is looked at. failed is
-// what the catalogue could not do; asked reports whether it can have cost requests.
+// ever opened: all of them while something is kept by another order's ids. If that
+// can have changed anything the show is looked at. failed is what the catalogue could not do; asked reports whether it can have cost requests.
 func (u *ShowUpdates) turn(ctx context.Context, st *showUpdate, now time.Time) (asked bool, failed, err error) {
 	s := u.Store
 	sh, err := s.readShow(ctx, st.id)
@@ -199,10 +197,6 @@ func (u *ShowUpdates) turn(ctx context.Context, st *showUpdate, now time.Time) (
 			return asked, nil, err
 		}
 		st.looks++ // as LookAt did: a change since then is one more
-		// A mark goes with its reason, and only the comparison takes one off.
-		if u.Compare != nil && slices.ContainsFunc(keeps, func(k showKeep) bool { return k.marked || k.foreign(by) }) {
-			u.Compare(st.key)
-		}
 	}
 	st.fresh, st.order = fresh, list.Order
 	return asked, failed, nil

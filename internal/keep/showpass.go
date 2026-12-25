@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -166,7 +167,6 @@ type showPlan struct {
 	drops     []core.RatingKey      // members that have left
 	renamed   map[string]string     // who an episode is from now on
 	said      map[string]string     // the choices of those, by who they were
-	renames   bool                  // a keep has the id of one of those
 	attach    []memberRow           // to be kept for the show, in key order
 	end       []int64               // the show is no reason any more
 	endUnheld []int64               // nor for these, if there still never was a copy
@@ -176,7 +176,7 @@ type showPlan struct {
 
 // lists reports whether the show's list has to be written.
 func (p showPlan) lists(sh showRow) bool {
-	return p.by != "" && p.by != sh.by || p.renames || len(p.rows)+len(p.drops)+len(p.said) > 0
+	return p.by != "" && p.by != sh.by || len(p.rows)+len(p.drops)+len(p.said) > 0
 }
 
 // renumbers reports whether some number is another episode's now.
@@ -228,9 +228,7 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 	// keeps are about.
 	taken, kept := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
 	for _, k := range keeps {
-		about := k.about
 		k = e.told(k)
-		p.renames = p.renames || k.about != about
 		r, there, certain := e.find(k)
 		if there {
 			kept[e.places[r.who()].key] = true
@@ -457,8 +455,16 @@ type ShowEpisodes func(context.Context, core.RatingKey) (core.EpisodeList, error
 // write, puts the show off (ShowRetry), so that it holds up nothing: then done
 // is true beside the error. It is false if not even that could be written.
 func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisodes, pages int) (used int, done bool, err error) {
+	return s.reconcile(ctx, id, episodes, nil, pages)
+}
+
+// comparison compares what is kept of a show with the catalogue (Follower.follow), and
+// says when it has to be done again, 0 for never, and whether a row is open until then.
+type comparison func(ctx context.Context, show core.RatingKey) (wait time.Duration, open bool, err error)
+
+func (s *Store) reconcile(ctx context.Context, id int64, episodes ShowEpisodes, compare comparison, pages int) (used int, done bool, err error) {
 	sh := showRow{looks: math.MaxInt64} // whatever they are, if it cannot be read
-	used, done, err = s.reconcileShow(ctx, id, &sh, episodes, pages)
+	used, done, err = s.reconcileShow(ctx, id, &sh, episodes, compare, pages)
 	if err == nil || errors.Is(err, ErrStale) || ctx.Err() != nil {
 		return used, done, err
 	}
@@ -475,39 +481,63 @@ func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisod
 	return used, later == nil && n > 0, errors.Join(err, later)
 }
 
-func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, episodes ShowEpisodes, pages int) (used int, done bool, err error) {
+func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, episodes ShowEpisodes, compare comparison, pages int) (used int, done bool, err error) {
 	var sh showRow
-	stored, choices := map[core.RatingKey]memberRow{}, map[string]string{}
+	var stored map[core.RatingKey]memberRow
+	var choices map[string]string
 	var keeps []showKeep
 	var now time.Time
-	if err := s.snapshot(ctx, func(st *Store) (err error) {
-		if sh, err = st.readShow(ctx, id); err != nil {
-			return err
-		}
-		if err := errors.Join(st.readMembers(ctx, stored, id, ``), st.readChoices(ctx, choices, id, ``)); err != nil {
-			return err
-		}
-		if keeps, err = st.readShowKeeps(ctx, id); err != nil {
-			return err
-		}
-		if err := st.readVersions(ctx, &sh, keeps); err != nil {
-			return err
-		}
-		now, err = st.DatabaseTime(ctx)
-		return err
-	}); err != nil {
-		return 0, false, err
-	}
-	*read = sh
 	var list *core.EpisodeList
-	if sh.kept {
-		switch l, err := episodes(ctx, sh.key); {
-		case errors.Is(err, core.ErrNotFound):
-		case err != nil:
+	var by core.MetadataSourceID
+	var again time.Duration // what is kept is compared again then
+	var open bool
+	for {
+		stored, choices, list = map[core.RatingKey]memberRow{}, map[string]string{}, nil
+		if err := s.snapshot(ctx, func(st *Store) (err error) {
+			if sh, err = st.readShow(ctx, id); err != nil {
+				return err
+			}
+			if err := errors.Join(st.readMembers(ctx, stored, id, ``), st.readChoices(ctx, choices, id, ``)); err != nil {
+				return err
+			}
+			if keeps, err = st.readShowKeeps(ctx, id); err != nil {
+				return err
+			}
+			if err := st.readVersions(ctx, &sh, keeps); err != nil {
+				return err
+			}
+			now, err = st.DatabaseTime(ctx)
+			return err
+		}); err != nil {
 			return 0, false, err
-		default:
-			list = sh.today(&l)
 		}
+		*read = sh
+		if sh.kept {
+			switch l, err := episodes(ctx, sh.key); {
+			case errors.Is(err, core.ErrNotFound):
+			case err != nil:
+				return 0, false, err
+			default:
+				if list = sh.today(&l); list != nil {
+					by = list.Order.Normalized().Source
+				}
+			}
+		}
+		if compare == nil || list == nil || sh.by == by && !slices.ContainsFunc(keeps, func(k showKeep) bool { return k.marked || k.foreign(by) }) {
+			break
+		}
+		if again, open, err = compare(ctx, sh.key); err != nil {
+			return 0, false, err
+		}
+		compare = nil // and all is read again
+	}
+	if open && sh.kept {
+		// Nobody knows yet who an episode is in this order. All stays as it is: what the
+		// pass would do by the new list could be to that one.
+		return 0, true, s.showTx(ctx, sh, func(st *Store) error {
+			at := now.Add(cmp.Or(again, showLookEvery))
+			return changed(st.db.ExecContext(ctx, `UPDATE keep_titles SET look_at=? WHERE id=? AND looks=?`, ms(at), sh.id, sh.looks))
+		})
 	}
 	p := planShow(sh, list, stored, choices, keeps, now)
 	// A page reports whether it changed anything: only then it is progress.
@@ -589,6 +619,9 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		at := now.Add(showLookEvery)
 		if !p.next.IsZero() && p.next.Before(at) {
 			at = p.next
+		}
+		if again > 0 {
+			at = earliest(at, now.Add(again))
 		}
 		st.touchShow(sh.id)
 		// A rank follows a press on the show, but not one that comes beside the start

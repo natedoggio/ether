@@ -2,9 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -202,7 +205,7 @@ func (a *keptApp) story(k keep.Keep) (id string) {
 // episode it was kept for and is marked; back in the first order it is right again.
 func TestKeptEpisodesAfterTheOrderChanged(t *testing.T) {
 	ep := func(n int) core.RatingKey { return core.EpisodeKey(81, 1, n) }
-	first := []orderedEpisode{{11, "Pilot", "2020-01-01"}, {12, "Second", "2020-01-08"}, {13, "Third", "2020-01-15"}}
+	first := []orderedEpisode{{11, "Arrival", "2020-01-01"}, {12, "Harbour", "2020-01-08"}, {13, "Storm", "2020-01-15"}}
 	for _, tc := range []struct {
 		name string
 		tmdb []orderedEpisode
@@ -210,18 +213,18 @@ func TestKeptEpisodesAfterTheOrderChanged(t *testing.T) {
 		goes []int64 // the TVDB ids the three are kept for in the new order, 0 for none
 		next bool    // TVDB has announced a second season
 	}{
-		{"by date and title", first, []orderedEpisode{{7012, "Second", "2020-01-08"}, {7011, "Pilot", "2020-01-01"}, {7013, "Third", "2020-01-15"}}, []int64{7011, 7012, 7013}, false},
+		{"by date and title", first, []orderedEpisode{{7012, "Harbour", "2020-01-08"}, {7011, "Arrival", "2020-01-01"}, {7013, "Storm", "2020-01-15"}}, []int64{7011, 7012, 7013}, false},
 		{"by the dates of the season", []orderedEpisode{{11, "Folge 1", "2020-01-01"}, {12, "Folge 2", "2020-01-08"}, {13, "Folge 3", "2020-01-15"}},
-			[]orderedEpisode{{7011, "Pilot", "2020-01-01"}, {7012, "Second", "2020-01-08"}, {7013, "Third", "2020-01-15"}}, []int64{7011, 7012, 7013}, true},
-		{"by the titles, a day off", first, []orderedEpisode{{7011, "Pilot", "2020-01-02"}, {7012, "Second", "2020-01-09"}, {7013, "Third", "2020-01-16"}}, []int64{7011, 7012, 7013}, false},
+			[]orderedEpisode{{7011, "Arrival", "2020-01-01"}, {7012, "Harbour", "2020-01-08"}, {7013, "Storm", "2020-01-15"}}, []int64{7011, 7012, 7013}, true},
+		{"by the titles, a day off", first, []orderedEpisode{{7011, "Arrival", "2020-01-02"}, {7012, "Harbour", "2020-01-09"}, {7013, "Storm", "2020-01-16"}}, []int64{7011, 7012, 7013}, false},
 		// TVDB has one more in front, of which TMDB knows nothing, and dates a day off:
 		// by the numbers its first is TMDB's first.
 		{"by the numbers alone", first, []orderedEpisode{{7010, "Preview", "2019-12-26"}, {7011, "The Beginning", "2020-01-02"}, {7012, "The Next", "2020-01-09"}}, []int64{0, 0, 0}, true},
 		{"by titles that only say the number", []orderedEpisode{{11, "Episode 1", "2020-01-01"}, {12, "Episode 2", "2020-01-01"}, {13, "Episode 3", "2020-01-01"}},
 			[]orderedEpisode{{7012, "Episode 1", "2020-01-01"}, {7013, "Episode 2", "2020-01-01"}}, []int64{0, 0, 0}, false},
-		{"by the one left over", []orderedEpisode{{11, "Pilot", "2020-01-01"}, {12, "Second", "2020-01-01"}, {13, "Third", "2020-01-01"}},
-			[]orderedEpisode{{7011, "Pilot", "2020-01-01"}, {7012, "The Next", "2020-01-01"}, {7013, "Third", "2020-01-01"}}, []int64{7011, 7012, 7013}, false},
-		{"one of them", first, []orderedEpisode{{7010, "Preview", "2019-12-26"}, {7012, "Second", "2020-01-08"}, {7019, "Other", "2020-02-15"}}, []int64{0, 7012, 0}, false},
+		{"on one day, one with another title", []orderedEpisode{{11, "Arrival", "2020-01-01"}, {12, "Harbour", "2020-01-01"}, {13, "Storm", "2020-01-01"}},
+			[]orderedEpisode{{7011, "Arrival", "2020-01-01"}, {7012, "The Next", "2020-01-01"}, {7013, "Storm", "2020-01-01"}}, []int64{7011, 0, 7013}, false},
+		{"one of them", first, []orderedEpisode{{7010, "Preview", "2019-12-26"}, {7012, "Harbour", "2020-01-08"}, {7019, "Other", "2020-02-15"}}, []int64{0, 7012, 0}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newKeptApp(t)
@@ -279,14 +282,14 @@ func TestOrderChangeComparesWhatIsKept(t *testing.T) {
 	if err := a.cfg.Update(func(c *config.Config) error { c.Keep.Enabled = true; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	first := []orderedEpisode{{11, "Pilot", "2020-01-01"}, {12, "Second", "2020-01-08"}}
+	first := []orderedEpisode{{11, "Arrival", "2020-01-01"}, {12, "Harbour", "2020-01-08"}}
 	show := a.tmdb(81, "Signal", first)
 	other := a.tmdb(82, "Noise", first)
 	a.keep(core.EpisodeKey(81, 1, 1), "Signal.S01E01.1080p")
 	asked := make(chan string, 8)
 	defer a.cluster.Subscribe(runner.Topic, func(key []byte) { asked <- string(key) })()
 	source := &listedOrder{toggleTestPluginMetadataSource: toggleTestPluginMetadataSource{id: core.MetadataTVDB, name: "Fixture TV source", mediaTypes: []core.MediaType{core.TypeShow}, orders: []string{core.OrderAired}},
-		seasons: [][]orderedEpisode{{{7011, "Pilot", "2020-01-01"}, {7012, "Second", "2020-01-08"}}}}
+		seasons: [][]orderedEpisode{{{7011, "Arrival", "2020-01-01"}, {7012, "Harbour", "2020-01-08"}}}}
 	source.enabled.Store(true)
 	a.catalog.MetadataSources().Register(source)
 	for _, s := range []*core.Title{other, show} {
@@ -322,14 +325,14 @@ func TestOrderChangeComparesWhatIsKept(t *testing.T) {
 // What a person wrote over an episode stands in both orders: it proves nothing.
 func TestOwnTitleIsNoProof(t *testing.T) {
 	a := newKeptApp(t)
-	show := a.tmdb(81, "Signal", []orderedEpisode{{11, "Pilot", "2020-01-01"}, {12, "Second", "2020-01-01"}})
-	if _, err := a.db.ExecContext(t.Context(), `INSERT INTO catalog_title_overrides(key,field,source_value,value) VALUES(?,'title','Pilot','Mine')`, int64(core.EpisodeKey(81, 1, 1))); err != nil {
+	show := a.tmdb(81, "Signal", []orderedEpisode{{11, "Arrival", "2020-01-01"}, {12, "Harbour", "2020-01-01"}})
+	if _, err := a.db.ExecContext(t.Context(), `INSERT INTO catalog_title_overrides(key,field,source_value,value) VALUES(?,'title','Arrival','Mine')`, int64(core.EpisodeKey(81, 1, 1))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.ExecContext(t.Context(), `UPDATE catalog_titles SET title='Mine' WHERE key=?`, int64(core.EpisodeKey(81, 1, 1))); err != nil {
 		t.Fatal(err)
 	}
-	a.ordered(show.Key, []orderedEpisode{{7019, "Mine", "2020-01-01"}, {7012, "Second", "2020-01-01"}})
+	a.ordered(show.Key, []orderedEpisode{{7019, "Mine", "2020-01-01"}, {7012, "Harbour", "2020-01-01"}})
 	list, err := a.catalog.StoredEpisodeList(t.Context(), show.Key)
 	if want := []core.SameEpisode{{By: core.MetadataTMDB, ID: 12, Key: core.EpisodeKey(81, 1, 2)}}; err != nil || !slices.Equal(list.Same, want) {
 		t.Errorf("proven %+v, want %+v, %v", list.Same, want, err)
@@ -400,7 +403,7 @@ func TestOrderWithoutIDs(t *testing.T) {
 	for n := range first {
 		kept = append(kept, a.keep(core.EpisodeKey(81, 1, n+1), fmt.Sprintf("Signal.S01E%02d.1080p", n+1)))
 	}
-	a.orderedBy("fixture", show.Key, []orderedEpisode{{1, "Preview", "2019-12-26"}, {2, "Pilot", "2020-01-01"}, {3, "Second", "2020-01-08"}, {4, "Third", "2020-01-15"}})
+	a.orderedBy("fixture", show.Key, []orderedEpisode{{1, "Preview", "2019-12-26"}, {2, "Arrival", "2020-01-01"}, {3, "Harbour", "2020-01-08"}, {4, "Storm", "2020-01-15"}})
 	a.looks()
 	for i, k := range kept {
 		a.want("there", k, k.TitleKey, true)
@@ -419,11 +422,11 @@ func TestOrderWithoutIDs(t *testing.T) {
 }
 
 // TMDB counts more seasons than are stored: nobody can say what they have, so nothing
-// is marked for not being there, and no dates prove anything.
+// is marked within the hour, and no title proves anything.
 func TestSeasonsNobodyLoaded(t *testing.T) {
 	a := newKeptApp(t)
-	show := a.tmdb(81, "Signal", []orderedEpisode{{11, "Folge 1", "2020-01-01"}, {12, "Folge 2", "2020-01-08"}, {13, "Folge 3", "2020-01-15"}})
-	a.ordered(show.Key, []orderedEpisode{{7011, "Pilot", "2020-01-01"}, {7012, "Second", "2020-01-08"}, {7013, "Third", "2020-01-15"}})
+	show := a.tmdb(81, "Signal", []orderedEpisode{{11, "Arrival", "2020-01-01"}, {12, "Harbour", "2020-01-08"}, {13, "Storm", "2020-01-15"}})
+	a.ordered(show.Key, []orderedEpisode{{7011, "Arrival", "2020-01-03"}, {7012, "Harbour", "2020-01-10"}, {7013, "Storm", "2020-01-17"}})
 	k := a.keep(core.EpisodeKey(81, 1, 1), "Signal.S01E01.1080p")
 	count := func(seasons int) {
 		if _, err := a.db.ExecContext(t.Context(), `UPDATE catalog_titles SET child_count=? WHERE key=?`, seasons, show.Key); err != nil {
@@ -449,8 +452,8 @@ func TestSeasonsNobodyLoaded(t *testing.T) {
 // that two of its orders do not agree about, one whose id is not the one its order gave,
 // and a date that a person wrote.
 func TestFactsThatProveNothing(t *testing.T) {
-	first := []orderedEpisode{{11, "Pilot", "2020-01-01"}, {12, "Second", "2020-01-01"}, {13, "Third", "2020-01-01"}}
-	tvdb := []orderedEpisode{{7011, "Pilot", "2020-01-01"}, {7012, "Second", "2020-01-01"}, {7013, "Other", "2020-01-01"}}
+	first := []orderedEpisode{{11, "Arrival", "2020-01-01"}, {12, "Harbour", "2020-01-01"}, {13, "Storm", "2020-01-01"}}
+	tvdb := []orderedEpisode{{7011, "Arrival", "2020-01-01"}, {7012, "Harbour", "2020-01-01"}, {7013, "Other", "2020-01-01"}}
 	proven := func(a *keptApp, show core.RatingKey, by core.MetadataSourceID) (ids []int64) {
 		t.Helper()
 		list, err := a.catalog.StoredEpisodeList(t.Context(), show)
@@ -479,16 +482,25 @@ func TestFactsThatProveNothing(t *testing.T) {
 	show = a.tmdb(81, "Signal", first)
 	a.ordered(show.Key, tvdb)
 	a.back(show.Key)
-	if got := proven(a, show.Key, core.MetadataTVDB); !slices.Equal(got, []int64{7011, 7012, 7013}) {
+	if got := proven(a, show.Key, core.MetadataTVDB); !slices.Equal(got, []int64{7011, 7012}) {
 		t.Errorf("before: %v", got)
 	}
 	// The same episode, by its id, is TMDB's third in another order of TVDB's.
-	if _, err := a.db.ExecContext(t.Context(), `INSERT INTO catalog_order_episodes(show_key,provider,order_kind,season,episode,absolute,episode_key,title,air_date)
- SELECT show_key,provider,'dvd',season,episode,absolute,episode_key,'Third',air_date FROM catalog_order_episodes WHERE show_key=? AND provider='tvdb' AND title='Second'`, int64(show.Key)); err != nil {
-		t.Fatal(err)
+	for _, query := range []string{
+		`INSERT INTO catalog_order_manifest(show_key,provider,order_kind,fetched_at) VALUES(?,'tvdb','dvd',1)`,
+		`INSERT INTO catalog_order_seasons(show_key,provider,order_kind,season,season_key,title,summary,poster,air_date,episode_count,fetched_at) VALUES(?,'tvdb','dvd',1,0,'','','','',1,1)`,
+		`INSERT INTO catalog_order_episodes(show_key,provider,order_kind,season,episode,absolute,episode_key,title,air_date)
+ SELECT show_key,provider,'dvd',season,episode,absolute,episode_key,'Storm',air_date FROM catalog_order_episodes WHERE show_key=? AND provider='tvdb' AND title='Harbour'`,
+	} {
+		if _, err := a.db.ExecContext(t.Context(), query, int64(show.Key)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := proven(a, show.Key, core.MetadataTVDB); !slices.Equal(got, []int64{7011, 7013}) {
+	if got := proven(a, show.Key, core.MetadataTVDB); !slices.Equal(got, []int64{7011}) {
 		t.Errorf("with two orders that do not agree: %v", got)
+	}
+	if _, err := a.db.ExecContext(t.Context(), `DELETE FROM catalog_order_episodes WHERE order_kind='dvd'`); err != nil {
+		t.Fatal(err)
 	}
 	a.outside(core.EpisodeKey(81, 1, 1), 9999)
 	if got := proven(a, show.Key, core.MetadataTVDB); len(got) != 0 {
@@ -503,7 +515,7 @@ func TestOrderThatWasNotLoaded(t *testing.T) {
 	if err := a.cfg.Update(func(c *config.Config) error { c.Keep.Enabled = true; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	show := a.tmdb(81, "Signal", []orderedEpisode{{11, "Pilot", "2020-01-01"}, {12, "Second", "2020-01-08"}})
+	show := a.tmdb(81, "Signal", []orderedEpisode{{11, "Arrival", "2020-01-01"}, {12, "Harbour", "2020-01-08"}})
 	k := a.keep(core.EpisodeKey(81, 1, 1), "Signal.S01E01.1080p")
 	asked := make(chan string, 16)
 	defer a.cluster.Subscribe(runner.Topic, func(key []byte) { asked <- string(key) })()
@@ -524,7 +536,7 @@ func TestOrderThatWasNotLoaded(t *testing.T) {
 		}
 	}
 	source := &listedOrder{toggleTestPluginMetadataSource: toggleTestPluginMetadataSource{id: core.MetadataTVDB, name: "Fixture TV source", mediaTypes: []core.MediaType{core.TypeShow}, orders: []string{core.OrderAired}},
-		seasons: [][]orderedEpisode{{{7011, "Pilot", "2020-01-01"}, {7012, "Second", "2020-01-08"}}}}
+		seasons: [][]orderedEpisode{{{7011, "Arrival", "2020-01-01"}, {7012, "Harbour", "2020-01-08"}}}}
 	source.enabled.Store(true)
 	source.failing.Store(true)
 	a.catalog.MetadataSources().Register(source)
@@ -545,4 +557,42 @@ func TestOrderThatWasNotLoaded(t *testing.T) {
 	if got := a.story(k); got != "tvdb:7011" {
 		t.Errorf("loaded: kept for %q", got)
 	}
+}
+
+// Whatever a change of the libraries does to the source that numbers a show: the kept
+// ones are looked at. One that can do nothing to it wakes none.
+func TestLibraryChangeWakesKeptShows(t *testing.T) {
+	a := setupTestApp(t, true)
+	s, ctx, show := a.keepRunner.Store, t.Context(), core.ShowKey(810)
+	if _, err := s.Add(ctx, keep.Keep{TitleKey: show, Scope: keep.ScopeShow}, keep.Reason{Reason: keep.ReasonOwner, Source: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LookAt(ctx, show); err != nil {
+		t.Fatal(err)
+	}
+	h, before := (&librariesConsole{app: a}).handler(), int64(1)
+	call := func(method, path, body string, wakes bool) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		var looks int64
+		if err := a.db.QueryRowContext(ctx, `SELECT looks FROM keep_titles WHERE title_key=?`, show).Scan(&looks); err != nil || w.Code >= 300 {
+			t.Fatalf("%s %s %s: %d %s, %v", method, path, body, w.Code, w.Body, err)
+		}
+		if (looks != before) != wakes {
+			t.Errorf("%s %s %s: looked at %d times", method, path, body, looks-before)
+		}
+		before = looks
+		return w
+	}
+	var made libraryDTO
+	if err := json.Unmarshal(call("POST", "/", `{"name":"Mine","mediaType":"show"}`, true).Body.Bytes(), &made); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/%d", made.ID)
+	call("PATCH", path, `{"name":"Ours"}`, false)
+	call("PATCH", path, `{"sort":3}`, true)
+	call("PATCH", path, `{"rules":[]}`, true)
+	call("PATCH", path, `{"metadataSource":""}`, true)
+	call("DELETE", path, "", true)
 }

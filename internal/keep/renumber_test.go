@@ -1493,6 +1493,7 @@ func TestGoneFromAnotherOrder(t *testing.T) {
 		{"a special by its key", core.EpisodeKey(1, 0, 5), at(9, 0, 0), map[int]bool{0: false, 1: true}, false, false},
 		{"a special of a season that is counted", ep(5), at(9, 0, 5), map[int]bool{0: true, 1: true}, false, true},
 		{"TMDB's special", ep(5), Story{By: core.MetadataTMDB, ID: 9, Episode: 5}, map[int]bool{0: false, 1: true}, false, false},
+		{"a special of a third provider", ep(5), Story{By: "anidb", ID: 9, Episode: 5}, map[int]bool{0: false, 1: true}, false, false},
 		{"TMDB's episode", ep(5), Story{By: core.MetadataTMDB, ID: 9, Season: 1, Episode: 5}, map[int]bool{0: false, 1: true}, false, true},
 	} {
 		l := Layout{By: core.MetadataTVDB, Episodes: map[core.RatingKey]Story{ep(1): at(1, 1, 1)}, Whole: tc.whole, All: !tc.part}

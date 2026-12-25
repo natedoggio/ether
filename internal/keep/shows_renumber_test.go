@@ -17,10 +17,15 @@ func (w *showWorld) story(e core.ListedEpisode) Story {
 	return StoryOf(&core.Title{Type: core.TypeEpisode, IDs: e.IDs, Season: e.Season, Episode: e.Episode, EpisodeOrder: w.list.Order})
 }
 
-// follow brings what is kept to where its episodes are now.
+// follow brings what is kept to where its episodes are now, as the daily walk does.
 func (w *showWorld) follow() {
 	w.t.Helper()
-	_, _, _, err := Follower{Store: w.s, Catalogue: Catalogue{
+	_, _, _, err := w.follower().Check(w.t.Context(), 0)
+	check(w.t, err)
+}
+
+func (w *showWorld) follower() Follower {
+	return Follower{Store: w.s, Catalogue: Catalogue{
 		Stories: func(_ context.Context, keys []core.RatingKey) (map[core.RatingKey]CatalogueStory, error) {
 			out := map[core.RatingKey]CatalogueStory{}
 			for _, e := range w.list.Episodes {
@@ -41,8 +46,7 @@ func (w *showWorld) follow() {
 			l.All = core.AllThere(w.list.Listed, w.list.Seasons)
 			return l, nil
 		},
-	}}.Check(w.t.Context(), 0)
-	check(w.t, err)
+	}}
 }
 
 // number puts episodes, by their TMDB ids, at the numbers of a season.
@@ -234,10 +238,12 @@ func TestShowIsRenumbered(t *testing.T) {
 				if slices.Sort(kept); !slices.Equal(kept, tc.want) {
 					t.Errorf("kept %v, want %v", kept, tc.want)
 				}
-				// All of them have work, but for those that cannot be reached.
+				// All of them have work, but for those that cannot be reached; and while
+				// nobody can tell who one of the other order is, its work goes on.
 				for _, k := range must(w.s.readShowKeeps(t.Context(), w.show.ID)) {
 					listed := slices.ContainsFunc(w.list.Episodes, func(e core.ListedEpisode) bool { return w.story(e).id() == k.about.id() })
-					if got := must(w.s.wanted(t.Context(), k.id)); got != listed {
+					open := !k.marked && k.about.By != w.list.Order.Normalized().Source
+					if got := must(w.s.wanted(t.Context(), k.id)); got != (listed || open) {
 						t.Errorf("%s at %v is wanted: %t", k.about.id(), k.key, got)
 					}
 				}
@@ -307,21 +313,19 @@ func TestShowEpisodeReplaced(t *testing.T) {
 }
 
 // What a person keeps of a show whose numbers changed is not kept a second
-// time for the show: the show joins it once it has moved.
+// time for the show: it moves first, and the show joins it.
 func TestShowMeetsRenumberedKeep(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 2)
 	ctx := t.Context()
 	k := must(w.s.add(ctx, Keep{TitleKey: sxe(1, 1), Profile: "SD", story: Story{By: core.MetadataTMDB, ID: 1001}}, owner, ""))
 	w.number(1, 71, 1001, 1002)
 	w.pass(20)
-	w.wants("not moved yet", "s1e3")
+	w.wants("moved", "s1e1 s1e2 s1e3")
 	all := w.all()
+	w.follow()
 	if w.pass(20); w.all() != all {
 		t.Error("one more pass changed something")
 	}
-	w.follow()
-	w.pass(20)
-	w.wants("moved", "s1e1 s1e2 s1e3")
 	if got := w.find(sxe(1, 2)); got.ID != k.ID || len(must(w.s.Reasons(ctx, k.ID))) != 2 {
 		t.Errorf("%+v", got)
 	}
@@ -462,7 +466,7 @@ func TestSkippedPagesAreNoProgress(t *testing.T) {
 	must(w.s.add(ctx, Keep{TitleKey: core.EpisodeKey(77, 1, 1), Profile: "SD", story: Story{By: core.MetadataTMDB, ID: 6000}}, owner, ""))
 	after = append(append(after, before[1:]...), before[0], 6000) // each is under a number of another
 	w.number(1, after...)
-	used, done, err := w.s.ReconcileShow(ctx, w.show.ID, w.episodes, 3)
+	used, done, err := w.s.ReconcileShow(ctx, w.show.ID, w.episodes, 3) // nothing was compared
 	if err != nil || !done || used != 2 {
 		t.Fatalf("%d pages, done %t, %v", used, done, err)
 	}

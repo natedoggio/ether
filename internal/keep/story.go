@@ -94,7 +94,7 @@ func (s Story) Same(other Story) (same, told bool) {
 // for it: whether the episode at its key now counts as another than the one it was
 // kept for. An episode that another provider numbers does, until the row has that
 // provider's id: its key can be there by its number alone, and who proves that it
-// is the same gives the row the id (Follower, writeList). What nobody has an id of
+// is the same gives the row the id (Follower). What nobody has an id of
 // goes by the key.
 func (s Story) Other(at Story) bool {
 	same, told := s.Same(at)

@@ -559,7 +559,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 	}{
 		{`SELECT b.keep_id FROM keep_bindings b JOIN resolver_pins p ON p.rating_key=b.title_key AND p.fallback=0 WHERE b.keep_id` + in, func(t *lostTitle) { t.pinned = true }},
 		{`SELECT id FROM keep_titles WHERE ` + listedSQL("keep_titles.id") + ` AND id` + in, func(t *lostTitle) { t.listed = true }},
-		{`SELECT b.keep_id FROM keep_bindings b WHERE ` + currentRenumbered + ` AND b.keep_id` + in, func(t *lostTitle) { marked[t.loss.keep] = true }},
+		{`SELECT b.keep_id FROM keep_bindings b WHERE ` + unsettledSQL + ` AND b.keep_id` + in, func(t *lostTitle) { marked[t.loss.keep] = true }},
 	} {
 		ids, err := s.readIDs(ctx, q.query, args...)
 		if err != nil {
