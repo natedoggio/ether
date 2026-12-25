@@ -398,8 +398,8 @@ func TestVersionsHaveOneRound(t *testing.T) {
 	}
 }
 
-// A version whose only source gives no answer waits for that one, and is not counted as
-// searched. Another one has its answer from its own, and those are not asked more often
+// A version whose only source gives no answer is searched for once a day, with one look
+// more for that one. Another one has its answer from its own, and those are not asked more often
 // than if it were alone.
 func TestVersionsWithSourcesOfTheirOwn(t *testing.T) {
 	const days = 20
@@ -415,19 +415,13 @@ func TestVersionsWithSourcesOfTheirOwn(t *testing.T) {
 		}
 		for end := w.now.Add(days * 24 * time.Hour); w.now.Before(end); w.next() {
 			w.work()
-			if len(names) > 1 && !w.job("uhd").WaitingSince.Equal(w.now) && w.job("uhd").UpdatedAt.Equal(w.now) {
-				t.Fatalf("counted as searched since %v at %v", w.job("uhd").WaitingSince, w.now)
-			}
 		}
 		return w, w.rounds[profileOf(keep.AutoSlot)]
 	}
 	_, alone := run(keep.AutoSlot)
 	w, beside := run(keep.AutoSlot, "uhd")
-	if beside != alone || w.rounds[profileOf("uhd")] < 4*days {
+	if other := w.rounds[profileOf("uhd")]; beside != alone || other < days || other > 2*(days+1) {
 		t.Errorf("%d searches in %d days, %d if it were alone; %d of the other", beside, days, alone, w.rounds[profileOf("uhd")])
-	}
-	if a, b := w.job(keep.AutoSlot), w.job("uhd"); a.WaitUntil.Sub(a.UpdatedAt) <= b.WaitUntil.Sub(b.UpdatedAt) {
-		t.Errorf("the one that has its answer waits %v, the other %v", a.WaitUntil.Sub(a.UpdatedAt), b.WaitUntil.Sub(b.UpdatedAt))
 	}
 }
 

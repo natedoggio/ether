@@ -80,16 +80,39 @@ func (j Job) MayLook(at, next, now time.Time) bool {
 }
 
 // NextSearch is when the title of j is searched for next after a search that found
-// nothing at now, and since when it finds nothing (NoReleaseWait). If no source answered,
-// nobody has said that there is nothing. An upgrade has its day.
+// nothing at now, and since when it finds nothing (NoReleaseWait). Searches that no source
+// answers (nobody) wait as those that find nothing, and the count begins anew with the
+// first answer after them: until then nobody has said that there is nothing. An upgrade
+// has its day.
 func (j Job) NextSearch(listOnly, nobody bool, now time.Time) (since, next time.Time) {
 	if j.Kind == JobUpgrade {
 		return now, j.CreatedAt.Add(SeasonJobWait)
 	}
-	if since = j.WaitingSince; since.IsZero() || nobody || j.Outcome != JobNoRelease {
+	if since = j.WaitingSince; since.IsZero() || j.Outcome != JobNoRelease || !nobody && unanswered(j.ResumeRelease) {
 		since = now // or it was counted from another kind of wait
 	}
 	return since, now.Add(NoReleaseWait(listOnly, since, now))
+}
+
+// unanswered reports whether no source answered the last search, by the job's resume record
+// (WithUnanswered).
+func unanswered(record string) bool {
+	var r struct {
+		Unanswered bool `json:"unanswered"`
+	}
+	return record != "" && json.Unmarshal([]byte(record), &r) == nil && r.Unanswered
+}
+
+// WithUnanswered is the record of a job whose search found nothing. nobody: no source
+// answered it.
+func WithUnanswered(record string, nobody bool) string {
+	switch {
+	case nobody:
+		return withField(record, "unanswered", json.RawMessage(`true`))
+	case unanswered(record):
+		return withField(record, "unanswered", nil)
+	}
+	return record
 }
 
 // LooksAgain reports whether j waits for that look.

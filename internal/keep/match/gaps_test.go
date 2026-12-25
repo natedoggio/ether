@@ -65,8 +65,8 @@ func TestLooksMore(t *testing.T) {
 		} {
 			own := map[string]time.Duration{"it is the look": 0, "nothing for a day": 24 * time.Hour, "an upgrade": 24 * time.Hour, "an upgrade's end": 0}
 			within, ok := own[name]
-			if !ok || g.nobody && name == "nothing for a day" {
-				within = 6 * time.Hour
+			if !ok {
+				within = 24 * time.Hour
 			}
 			more := g.until != 0 && g.until <= within
 			if looksMore(j, err, now) != more || holdsOff(j, err, now) != (more && g.spaced) {
@@ -178,7 +178,7 @@ func TestAMissingSource(t *testing.T) {
 							w.now, looked = w.j.WaitUntil, true
 							continue
 						}
-						if since.IsZero() || g.nobody { // and nobody said that there is none
+						if since.IsZero() {
 							since = w.now
 						}
 						own := keep.NoReleaseWait(false, since, w.now)
@@ -327,10 +327,7 @@ func TestSearchBeforeTheHomeRelease(t *testing.T) {
 				w := newGapWorld(t, gapJobs()[0], "nothing", g.err)
 				w.j.Kind = keep.JobRetry
 				must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET kind=? WHERE id=?`, w.j.Kind, w.j.ID))
-				own := 6 * time.Hour
-				if g.until == 10*time.Hour { // it has waited for a day: its next search is as late
-					w.j.Outcome, w.j.WaitingSince, own = keep.JobNoRelease, executionTime.Add(-24*time.Hour), 24*time.Hour
-				}
+				const own = 24 * time.Hour
 				w.j = must(w.Store.UpdateJob(t.Context(), w.j))
 				f := core.Title{Key: w.j.TitleKey, Type: core.TypeMovie, Title: "Signal", Year: 2001, Released: executionTime.AddDate(0, 0, -20)}
 				w.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &f, nil }

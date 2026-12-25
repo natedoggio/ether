@@ -519,7 +519,7 @@ func TestNoReleaseWaits(t *testing.T) {
 		return next
 	}
 	at, listed, person := now, keep.Job{Kind: keep.JobAdd}, keep.Job{Kind: keep.JobAdd}
-	for i, want := range []int{6, 12, 24, 48, 72, 72} {
+	for i, want := range []int{24, 48, 72, 72} {
 		listed = run(listed, NoRelease, true, at)
 		if got := listed.WaitUntil.Sub(at); got != time.Duration(want)*time.Hour {
 			t.Errorf("search %d waits %v, want %d hours", i+1, got, want)
@@ -528,7 +528,7 @@ func TestNoReleaseWaits(t *testing.T) {
 	}
 	at = now
 	person = keep.Job{Kind: keep.JobAdd}
-	for i, want := range []int{6, 12, 24, 24, 24} {
+	for i, want := range []int{24, 24, 24} {
 		person = run(person, NoRelease, false, at)
 		if got := person.WaitUntil.Sub(at); got != time.Duration(want)*time.Hour {
 			t.Errorf("a person's: search %d waits %v, want %d hours", i+1, got, want)
@@ -538,7 +538,7 @@ func TestNoReleaseWaits(t *testing.T) {
 	// What was looked for before its date begins its count with it.
 	early := run(person, Unreleased, false, at)
 	at = early.WaitUntil
-	if out := run(early, NoRelease, false, at); out.WaitUntil.Sub(at) != 6*time.Hour {
+	if out := run(early, NoRelease, false, at); out.WaitUntil.Sub(at) != 24*time.Hour {
 		t.Errorf("out now: %+v", out)
 	}
 	at = listed.WaitUntil.Add(time.Second)
@@ -547,11 +547,50 @@ func TestNoReleaseWaits(t *testing.T) {
 	if fresh := run(keep.Job{Kind: keep.JobAdd}, Retry, true, at); !failed.WaitUntil.Equal(fresh.WaitUntil) || !failed.WaitingSince.Equal(at) {
 		t.Errorf("a failure after it: %+v", failed)
 	}
-	if again := run(failed, NoRelease, true, at); again.WaitUntil.Sub(at) != 6*time.Hour {
+	if again := run(failed, NoRelease, true, at); again.WaitUntil.Sub(at) != 24*time.Hour {
 		t.Errorf("and a search after that: %+v", again)
 	}
 	if off := run(listed, AddsOff, true, at); off.WaitUntil.Sub(at) != 6*time.Hour {
 		t.Errorf("adds off: %+v", off)
+	}
+}
+
+// Without any answer a title waits as long as without a release, longer each time, and
+// begins anew with the first answer after that. It is never searched for more than once a
+// day, beside the one look for a source that was missing.
+func TestNobodyAnswersWaits(t *testing.T) {
+	const h = time.Hour
+	start := time.Unix(1_900_000_000, 0)
+	for _, tc := range []struct {
+		name  string
+		lists bool
+		waits []int // hours; the last two after an answer
+	}{{"a person's", false, []int{24, 24, 24, 24, 24, 24}}, {"a list's", true, []int{24, 48, 72, 72, 24, 48}}} {
+		for _, look := range []bool{false, true} {
+			j, at := keep.Job{Kind: keep.JobAdd}, start
+			search := func(nobody, look bool) {
+				r := Result{Verdict: NoRelease, Nobody: nobody}
+				if look {
+					r.Source = at.Add(30 * time.Minute)
+				}
+				j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "n", at.Add(time.Minute)
+				j, _ = transition(j, event{action: finish, node: "n", now: at, current: true, listOnly: tc.lists, result: r})
+			}
+			for i, want := range tc.waits {
+				nobody := i < len(tc.waits)-2
+				if look && nobody {
+					if search(true, true); !j.LooksAgain() {
+						t.Fatalf("%s: search %d has no look more: %+v", tc.name, i+1, j)
+					}
+					at = j.WaitUntil
+				}
+				search(nobody, look && nobody)
+				if got := j.WaitUntil.Sub(at); got != time.Duration(want)*h || j.LooksAgain() {
+					t.Errorf("%s, a look %v: search %d waits %v, want %d hours", tc.name, look, i+1, got, want)
+				}
+				at = j.WaitUntil.Add(time.Second)
+			}
+		}
 	}
 }
 
@@ -581,7 +620,7 @@ func TestLooksAgain(t *testing.T) {
 		again  bool
 	}{
 		{"no release", add, Result{Verdict: NoRelease}, h, true},
-		{"no release, the source is later", add, Result{Verdict: NoRelease}, 7 * h, false},
+		{"no release, the source is later", add, Result{Verdict: NoRelease}, 25 * h, false},
 		{"all of it spent", add, Result{Verdict: Exhausted}, 20 * h, true},
 		{"adds are off", add, Result{Verdict: AddsOff}, h, true},
 		{"held", add, Result{Verdict: Unverified, SelectionStop: keep.StopHeld, StopUntil: now.Add(5 * h)}, h, true},
@@ -787,19 +826,19 @@ func TestCountOfNoRelease(t *testing.T) {
 		between  func(at time.Time) Result
 		want     []time.Duration // the waits of the searches without a release
 	}{
-		{"nothing", nil, nil, []time.Duration{6 * h, 12 * h, 24 * h, 24 * h}},
-		{"after many NZBs", many, nil, []time.Duration{6 * h, 12 * h, 24 * h, 24 * h}},
+		{"nothing", nil, nil, []time.Duration{24 * h, 48 * h, 72 * h, 72 * h}},
+		{"after many NZBs", many, nil, []time.Duration{24 * h, 48 * h, 72 * h, 72 * h}},
 		{"a wait for room", nil, func(at time.Time) Result {
 			return Result{Err: &core.SourceCooldownError{Until: at.Add(18 * h), Cause: core.ErrDownloadLimit}, WaitAccountFP: "a", WaitProviderID: "p"}
-		}, []time.Duration{6 * h, 6 * h, 6 * h}},
-		{"nobody answers", nil, func(time.Time) Result { return Result{Verdict: NoRelease, Nobody: true} }, []time.Duration{6 * h, 12 * h, 12 * h}},
-		{"an account that cannot be read", nil, func(time.Time) Result { return Result{Verdict: AccountUnreadable, Err: core.ErrSourceUnavailable} }, []time.Duration{6 * h, 6 * h, 6 * h}},
+		}, []time.Duration{24 * h, 24 * h, 24 * h}},
+		{"nobody answers", nil, func(time.Time) Result { return Result{Verdict: NoRelease, Nobody: true} }, []time.Duration{24 * h, 24 * h, 24 * h}},
+		{"an account that cannot be read", nil, func(time.Time) Result { return Result{Verdict: AccountUnreadable, Err: core.ErrSourceUnavailable} }, []time.Duration{24 * h, 24 * h, 24 * h}},
 	} {
 		for _, missing := range []bool{false, true} {
 			j, at := keep.Job{Kind: keep.JobAdd, Attempts: tc.attempts}, time.Unix(1_900_000_000, 0)
 			step := func(r Result) {
 				j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "n", at.Add(time.Minute)
-				j, _ = transition(j, event{action: finish, node: "n", now: at, current: true, result: r})
+				j, _ = transition(j, event{action: finish, node: "n", now: at, current: true, listOnly: true, result: r})
 				at = later(j.RetryAt, j.WaitUntil).Add(time.Second)
 			}
 			for i, want := range tc.want {
