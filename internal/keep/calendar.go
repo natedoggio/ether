@@ -322,7 +322,7 @@ func calendarKeep(c CalendarEntry, sh *calendarShow, parts map[[2]int64]bool, at
 		row := k.Rows[0]
 		same, told := row.Story.Same(c.who(sh))
 		if !told {
-			same = sh != nil || !row.Story.Known()
+			same = !row.Story.Known() || sh != nil && !row.Story.Other(c.who(sh))
 		}
 		if same && !slices.ContainsFunc(k.Rows, func(r TitleRow) bool { return !r.RenumberedAt.IsZero() }) {
 			return &atKey[i]

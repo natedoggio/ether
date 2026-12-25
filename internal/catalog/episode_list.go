@@ -170,7 +170,8 @@ func (c *Catalog) readEpisodeList(ctx context.Context, db identityQueryDB, t *co
 		out.Seasons = append(out.Seasons, core.ListedSeason{Season: season, Count: max(n.episodes, 0), Whole: n.whole(stored[season])})
 	}
 	slices.SortFunc(out.Seasons, func(a, b core.ListedSeason) int { return cmp.Compare(a.Season, b.Season) })
-	return out, nil
+	out.Same, err = c.sameEpisodes(ctx, db, t, out.Order)
+	return out, err
 }
 
 // seasonCount is what a provider's list tells of a season.

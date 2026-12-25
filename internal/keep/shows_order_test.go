@@ -88,8 +88,8 @@ func (w *showWorld) reads(what string, do func()) *Store {
 	return &st
 }
 
-// Another order is chosen while the numbers are on the move: the copy stays, for
-// what is off is another episode.
+// Another order is chosen while the numbers are on the move: the copy goes to its own
+// episode there, and what is off is the other one, whatever key either had.
 func TestSwitchWhileNumbersMove(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 2)
 	w.firstOff(sxe(1, 2))
@@ -104,8 +104,8 @@ func TestSwitchWhileNumbersMove(t *testing.T) {
 	}
 	w.follow()
 	w.pass(20)
-	if !w.has(held) || w.byTheShow() != "s1e2" {
-		t.Errorf("in the end %s", w.byTheShow())
+	if !w.has(held) || w.byTheShow() != "s1e1" || w.keptFor("tvdb:9001") != 1 || w.said()["tvdb:9002"] != choiceOff {
+		t.Errorf("in the end %s, said %v", w.byTheShow(), w.said())
 	}
 }
 
@@ -265,6 +265,7 @@ func TestMarkedWorkBesideAllocatedKey(t *testing.T) {
 // changed, and then its copy goes.
 func TestGoneEpisodeOffAfterSwitch(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 2)
+	w.unproven = map[int64]bool{1001: true}
 	w.pass(20)
 	w.hold(sxe(1, 1))
 	gone := w.find(sxe(1, 1)).ID
@@ -381,8 +382,8 @@ func TestWantedReadsOneState(t *testing.T) {
 }
 
 // A job that read the catalogue before the order changed, or after it and before
-// the show's pass, binds its file and leaves the id alone. A title no show keeps
-// takes the id of the order its file was chosen by.
+// the show's pass, binds nothing: its file is for an episode of the other order, and
+// which one that is in this one the job does not know. It reads again.
 func TestBindBesideSwitch(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -393,7 +394,7 @@ func TestBindBesideSwitch(t *testing.T) {
 	}{
 		{"read before, the pass first", "tmdb:1001", true, false, "tvdb:9001", "tvdb:9001"},
 		{"read after, the pass later", "tvdb:9001", false, false, "tmdb:1001", "tvdb:9001"},
-		{"a person's alone", "tvdb:9001", false, true, "tvdb:9001", "tvdb:9001"},
+		{"read after, a person's alone", "tvdb:9001", false, true, "tmdb:1001", "tvdb:9001"},
 	} {
 		w := newShowWorld(t, Policy{All: true}, 1)
 		ctx := t.Context()
@@ -407,20 +408,22 @@ func TestBindBesideSwitch(t *testing.T) {
 			w.pass(20)
 		}
 		h := must(w.s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashB}))
-		check(t, w.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: "f", Story: parseStory(tc.chosen, "s1e1")}))
+		if err := w.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: "f", Story: parseStory(tc.chosen, "s1e1")}); !errors.Is(err, ErrStale) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
 		story := func() string {
 			about, _, err := w.s.About(ctx, k.ID, k.TitleKey)
 			check(t, err)
 			return about.id() + " " + about.number()
 		}
-		if got := story(); got != tc.at+" s1e1" {
-			t.Errorf("%s: bound as %s", tc.name, got)
+		if got := story(); got != tc.at+" " {
+			t.Errorf("%s: kept for %s", tc.name, got)
 		}
 		var told []string
 		stop := w.s.OnEvidence(func(_ context.Context, keys []string) { told = append(told, keys...) })
 		w.pass(20)
 		stop()
-		if got := story(); got != tc.end+" s1e1" || !tc.alone && slices.Contains(told, EvidenceKeep(k.ID)) != (tc.at != tc.end) {
+		if got := story(); got != tc.end+" " || !tc.alone && slices.Contains(told, EvidenceKeep(k.ID)) != (tc.at != tc.end) {
 			t.Errorf("%s: in the end %s, told of %v", tc.name, got, told)
 		}
 	}
@@ -457,5 +460,59 @@ func TestWantedReadsOneList(t *testing.T) {
 	in.do, st.db = always, in
 	if got, err := st.wanted(ctx, k.ID); got || !errors.Is(err, errShowChanges) || errors.Is(err, ErrStale) || reads != 3 {
 		t.Errorf("wanted %t after %d reads, %v", got, reads, err)
+	}
+}
+
+// The key of a kept episode is another one's in the new order, and nobody can tell
+// which episode it is there. Its copy stays and is marked, and nothing is bound to it
+// or moved to it. Without a copy it goes, and the new order's is kept. Once a proof is
+// there, or the first order is back, the mark goes.
+func TestSwitchWithoutAProof(t *testing.T) {
+	for _, proven := range []bool{false, true} {
+		w := newShowWorld(t, Policy{All: true}, 3)
+		w.unproven = map[int64]bool{1001: true, 1002: true}
+		ctx := t.Context()
+		w.pass(20)
+		w.choose(sxe(1, 3), choiceOff)
+		w.hold(sxe(1, 1))
+		held, empty := w.find(sxe(1, 1)), w.find(sxe(1, 2))
+		w.tvdb(numbered(1, 2, 3), true)
+		w.pass(20)
+		if must(w.s.wanted(ctx, held.ID)) {
+			t.Error("work for an episode that the order does not have")
+		}
+		h := must(w.s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashB}))
+		if err := w.s.Bind(ctx, Binding{KeepID: held.ID, KeepRevision: held.Revision, TitleKey: held.TitleKey, Revision: must(w.s.Bindings(ctx, held.ID))[0].Revision, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: "f", Story: parseStory("tvdb:9001", "s1e1")}); !errors.Is(err, ErrStale) {
+			t.Errorf("the new order's file was bound: %v", err)
+		}
+		w.late()
+		w.pass(20)
+		about, marked, err := w.s.About(ctx, held.ID, held.TitleKey)
+		if err != nil || !marked || about.id() != "tmdb:1001" || !w.has(held.ID) {
+			t.Errorf("kept for %s, marked %t, %v", about.id(), marked, err)
+		}
+		if _, err := w.s.Get(ctx, empty.ID); !errors.Is(err, ErrNotFound) || w.keptFor("tvdb:9002") != 1 || w.keptFor("tvdb:9001", "tvdb:9003") != 0 {
+			t.Errorf("the one without a copy: %v, kept %s", err, w.byTheShow())
+		}
+		if said := w.said(); said["tvdb:9003"] != choiceOff {
+			t.Errorf("said %v", said)
+		}
+		want := "tvdb:9001"
+		if proven {
+			w.unproven = nil
+			w.follow()
+		} else {
+			want = "tmdb:1001"
+			w.tmdb([]int64{1001, 1002, 1003}, nil)
+			w.pass(20)
+			w.follow()
+		}
+		w.pass(20)
+		if about, marked, err := w.s.About(ctx, held.ID, held.TitleKey); err != nil || marked || about.id() != want || !w.has(held.ID) {
+			t.Errorf("proven %t: in the end kept for %s, marked %t, %v", proven, about.id(), marked, err)
+		}
+		if !must(w.s.wanted(ctx, held.ID)) {
+			t.Errorf("proven %t: nobody wants it in the end", proven)
+		}
 	}
 }

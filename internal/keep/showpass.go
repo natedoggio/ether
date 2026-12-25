@@ -159,6 +159,7 @@ type showPlan struct {
 	drops     []core.RatingKey      // members that have left
 	renamed   map[string]string     // who an episode is from now on
 	said      map[string]string     // the choices of those, by who they were
+	renames   bool                  // a keep has the id of one of those
 	attach    []memberRow           // to be kept for the show, in key order
 	end       []int64               // the show is no reason any more
 	endUnheld []int64               // nor for these, if there still never was a copy
@@ -168,7 +169,7 @@ type showPlan struct {
 
 // lists reports whether the show's list has to be written.
 func (p showPlan) lists(sh showRow) bool {
-	return p.by != "" && p.by != sh.by || len(p.rows)+len(p.drops)+len(p.said) > 0
+	return p.by != "" && p.by != sh.by || p.renames || len(p.rows)+len(p.drops)+len(p.said) > 0
 }
 
 // renumbers reports whether some number is another episode's now.
@@ -220,7 +221,9 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 	// keeps are about.
 	taken, kept := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
 	for _, k := range keeps {
+		about := k.about
 		k = e.told(k)
+		p.renames = p.renames || k.about != about
 		r, there, certain := e.find(k)
 		if there {
 			kept[e.places[r.who()].key] = true
@@ -268,7 +271,7 @@ func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRo
 	by := list.Order.Normalized().Source
 	out := showToday{said: map[string]string{}}
 	out.rows, out.all = today(stored, sh.by, list)
-	out.renamed = renamed(by, stored, out.rows)
+	out.renamed = renamed(sh.by, by, stored, out.rows, list.Same)
 	choices = maps.Clone(choices)
 	for from, to := range out.renamed {
 		if choice := choices[from]; choice != "" {
@@ -281,10 +284,12 @@ func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRo
 	return out
 }
 
-// told is a keep of the show with the id that its episode has today.
+// told is a keep of the show with the id that its episode has today. One without an
+// id goes by its key (find): that has to be the episode's.
 func (t showToday) told(k showKeep) showKeep {
-	if to := t.renamed[k.about.id()]; to != "" {
-		k.about = parseStory(to, "")
+	to := t.renamed[k.about.id()]
+	if now := parseStory(to, ""); now.Known() || to != "" && to == keyed(k.key) {
+		k.about = now
 	}
 	return k
 }

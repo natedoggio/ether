@@ -92,8 +92,9 @@ func (c *Catalog) inOrder(ctx context.Context, titles []core.Title) (map[core.Ra
 }
 
 // StoredLayout is CachedEpisodeLayout with, for each season, whether it is
-// known to be all there (seasonCount.whole). keyed says that the season in an
-// episode's key is its season.
+// known to be all there (seasonCount.whole), and with the episodes of other orders
+// that are the same (sameEpisodes). keyed says that the season in an episode's key
+// is its season.
 func (c *Catalog) StoredLayout(ctx context.Context, show core.RatingKey) (l EpisodeLayout, whole map[int]bool, keyed bool, err error) {
 	l, _, err = c.CachedEpisodeLayout(ctx, show)
 	if err != nil {
@@ -115,5 +116,6 @@ func (c *Catalog) StoredLayout(ctx context.Context, show core.RatingKey) (l Epis
 	for season := range l.Seasons {
 		whole[season] = counts[season].whole(stored[season])
 	}
-	return l, whole, !providerLayout(t, l.Order), nil
+	l.Same, err = c.sameEpisodes(ctx, c.metadataReader(ctx), t, l.Order)
+	return l, whole, !providerLayout(t, l.Order), err
 }

@@ -276,3 +276,34 @@ func TestShowUpdatesOtherOrder(t *testing.T) {
 	w.sleep(updatePause)
 	w.expect("another order", "refresh 1", 24*time.Hour)
 }
+
+// While something is kept by the ids of the order before, all of the new one is
+// loaded, whatever the policy wants of it: only all of it tells which episode is
+// which. Afterwards no more than before.
+func TestShowUpdatesLoadAnotherOrder(t *testing.T) {
+	w := newUpdateWorld(t)
+	ctx, s := t.Context(), w.Store
+	k := w.keep(1, Policy{Seasons: []int{1}}, 3)
+	w.work()
+	one := must(s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, 1), Profile: "HD"}, showReason(k.ID)))
+	must(s.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:11' WHERE keep_id=?`, one.ID))
+	turn := func(name, want string) {
+		t.Helper()
+		l := w.lists[k.TitleKey]
+		for i := range l.Seasons {
+			l.Seasons[i].Whole = false
+		}
+		check(t, s.LookAt(ctx, k.TitleKey))
+		w.sleep(updatePause)
+		if got, _ := w.work(); got != want {
+			t.Errorf("%s: asked for %q, want %q", name, got, want)
+		}
+	}
+	turn("one order", "load 1 [1]")
+	l := w.lists[k.TitleKey]
+	l.Order = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
+	w.lists[k.TitleKey] = l
+	turn("another", "refresh 1, load 1 [1 2 3]")
+	must(s.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tvdb:21' WHERE keep_id=?`, one.ID))
+	turn("known there", "load 1 [1]")
+}

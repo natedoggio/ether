@@ -119,22 +119,27 @@ type Layout struct {
 	Whole map[int]bool
 	// Keyed: the season in an episode's key is its season.
 	Keyed bool
+	// Same are the episodes of other providers' orders that are some of these.
+	Same []core.SameEpisode
 }
 
 // whole reports whether the season is whole that has the episode of a row, or would.
-// Where nobody can say which one would, all regular ones have to be.
+// Where nobody can say which one would, all regular ones have to be. That goes for an
+// episode of another provider's order too: which one it is here is told by all.
 //
 // The specials count for one of them alone. Where two providers' are shown together
 // nobody counts them, so one that is gone is never known to be.
 func (l Layout) whole(r keptRow) bool {
-	at, there := l.Episodes[r.key]
-	switch {
-	case there:
-		return l.Whole[at.Season]
-	case l.Keyed && !r.key.Allocated():
-		return l.Whole[r.key.Season()]
-	case r.special() && !l.Whole[0]:
-		return false
+	if !r.story.Known() || r.story.By == l.By {
+		at, there := l.Episodes[r.key]
+		switch {
+		case there:
+			return l.Whole[at.Season]
+		case l.Keyed && !r.key.Allocated():
+			return l.Whole[r.key.Season()]
+		case r.special() && !l.Whole[0]:
+			return false
+		}
 	}
 	regular := false
 	for season, whole := range l.Whole {
@@ -161,12 +166,19 @@ type place struct {
 	times int
 }
 
-// places finds a show's episodes by their ids.
-func (l Layout) places() map[int64]place {
-	out := make(map[int64]place, len(l.Episodes))
+// places finds a show's episodes by who they are (Story.id), here and, as far as that
+// is proven, in the orders of other providers.
+func (l Layout) places() map[string]place {
+	out := make(map[string]place, len(l.Episodes)+len(l.Same))
 	for key, s := range l.Episodes {
 		if s.Known() {
-			out[s.ID] = place{key, out[s.ID].times + 1}
+			out[s.id()] = place{key, out[s.id()].times + 1}
+		}
+	}
+	for _, e := range l.Same {
+		if _, there := l.Episodes[e.Key]; there && e.ID != 0 && e.By != l.By {
+			who := Story{By: e.By, ID: e.ID}.id()
+			out[who] = place{e.Key, out[who].times + 1}
 		}
 	}
 	return out
@@ -314,8 +326,17 @@ func (f Follower) Check(ctx context.Context, after core.RatingKey) (next core.Ra
 	return next, more, wait, err
 }
 
+// Keeps reports whether an episode of a show is kept, by whomever.
+func (s *Store) Keeps(ctx context.Context, show core.RatingKey) (bool, error) {
+	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+		return false, err
+	}
+	rows, err := s.rowsOf(ctx, show, Layout{})
+	return len(rows) > 0, err
+}
+
 // Look compares the kept titles at keys, and with one that is another episode
-// all of its show, at once.
+// all of its show, at once. A show among keys is compared itself: its order changed.
 func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Duration, err error) {
 	if ok, err := f.Store.applied(ctx, "keep", renumberStep); err != nil || !ok {
 		return 0, err
@@ -328,7 +349,14 @@ func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Du
 	if err != nil {
 		return RetrySoon, err
 	}
-	return f.compare(ctx, rows, stories)
+	wait, err = f.compare(ctx, rows, stories)
+	for _, key := range keys {
+		if key.Kind() == core.KindShow {
+			again, e := f.follow(ctx, key)
+			wait, err = sooner(wait, again), errors.Join(err, e)
+		}
+	}
+	return wait, err
 }
 
 // compare gives a row that does not know its episode, as every one from
@@ -355,7 +383,7 @@ func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.
 			if m := r.learns(is); m.changes() {
 				learned = append(learned, m)
 			}
-		case at.By != "" && at.By != r.story.By, told && same && r.seen == 0:
+		case told && same && r.seen == 0:
 		case showOf(r.key, at, there) != 0:
 			differ = append(differ, showOf(r.key, at, there))
 		default:
@@ -562,19 +590,28 @@ func (r keptRow) learns(at Story) step {
 // in parts; also if its id is there twice, and nobody can say where it goes. A
 // row without a copy as well: nothing is searched for it, and only the owner can
 // say what it is for now. What cannot be told changes nothing.
-func (r keptRow) judge(l Layout, places map[int64]place, now int64) step {
+//
+// After the order of its show changed, a row whose episode is proven to be one of the
+// new order gets the id that has there. The number its file was chosen by stays.
+func (r keptRow) judge(l Layout, places map[string]place, now int64) step {
 	m := r.stays()
-	if !r.story.Known() || r.story.By != l.By {
+	if !r.story.Known() || l.By == "" {
 		return m
 	}
 	at, there := l.Episodes[r.key]
 	m.marks = l.whole(r)
-	found := places[r.story.ID]
+	found := places[r.story.id()]
 	switch same, _ := at.Same(r.story); {
 	case same:
 		m.at, m.by = 0, 0
 	case found.times == 1:
 		m.to, m.at, m.by = found.key, 0, 0
+		if r.story.By != l.By {
+			to := l.Episodes[found.key]
+			if m.now.By, m.now.ID = to.By, to.ID; !to.Known() {
+				m.now.By = "" // as it is stored
+			}
+		}
 	default:
 		m.by = 0
 		if m.at = max(r.seen, 0); r.story.Other(at) || !there && m.marks {

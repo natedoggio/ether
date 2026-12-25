@@ -31,7 +31,7 @@ func (w *showWorld) follow() {
 			return out, nil
 		},
 		Show: func(context.Context, core.RatingKey) (Layout, error) {
-			l := Layout{By: w.list.Order.Normalized().Source, Episodes: map[core.RatingKey]Story{}, Whole: map[int]bool{}, Keyed: true}
+			l := Layout{By: w.list.Order.Normalized().Source, Episodes: map[core.RatingKey]Story{}, Whole: map[int]bool{}, Keyed: w.list.Order.Normalized().Source == core.MetadataTMDB, Same: w.same()}
 			for _, e := range w.list.Episodes {
 				l.Episodes[e.Key] = w.story(e)
 			}
@@ -61,7 +61,8 @@ func (w *showWorld) number(season int, ids ...int64) {
 }
 
 // tvdb puts the show in the other provider's order. An episode has its key there
-// for good, and only its number changes; ids are by those keys.
+// for good, and only its number changes; ids are by those keys. Who an episode is at
+// the first provider is proven (same).
 func (w *showWorld) tvdb(numbers map[core.RatingKey]int, whole bool) {
 	w.t.Helper()
 	w.list.Order.Source = core.MetadataTVDB

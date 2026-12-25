@@ -272,14 +272,15 @@ func (a *App) SetTitleEpisodeOrder(ctx context.Context, key core.RatingKey, orde
 	if err := a.catalog.SetEpisodeOrder(ctx, key, order); err != nil {
 		return err
 	}
-	// A kept show gets the new provider's ids by the numbers its episodes had at
-	// the last look: the sooner the better. The order is saved in any case.
+	// Play leaves a kept copy alone until its episode has the new provider's id: the
+	// sooner the better. The order is saved in any case.
 	if s := a.keepRunner.Store; s != nil {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := s.LookAt(ctx, key); err != nil {
 			slog.Warn("keep: a show whose order changed is looked at within a day", "error", err)
 		}
+		a.reorderKept(key)
 	}
 	return nil
 }

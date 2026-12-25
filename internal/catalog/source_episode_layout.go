@@ -22,6 +22,7 @@ type EpisodeLayout struct {
 	Seasons  map[int]core.RatingKey
 	Episodes []EpisodeCoordinate
 	Complete map[int]bool
+	Same     []core.SameEpisode // only StoredLayout reads it
 }
 
 func providerLayout(show *core.Title, order core.EpisodeOrder) bool {

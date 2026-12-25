@@ -74,19 +74,20 @@ func TestSameStory(t *testing.T) {
 	}
 	here, there, bare := tale(1, 2, 5), tale(2, 2, 6), Story{By: core.MetadataTMDB, Season: 2, Episode: 6}
 	for _, tc := range []struct {
-		name       string
-		a, b       Story
-		same, told bool
+		name              string
+		a, b              Story
+		same, told, other bool
 	}{
-		{"one id", here, tale(1, 3, 1), true, true},
-		{"two ids", here, there, false, true},
-		{"two providers, equal numbers", here, tvdb(1, 2, 5), false, false},
-		{"no id", here, bare, false, false},
-		{"nothing known", Story{}, Story{}, false, false},
+		{"one id", here, tale(1, 3, 1), true, true, false},
+		{"two ids", here, there, false, true, true},
+		{"two providers, equal numbers", here, tvdb(1, 2, 5), false, false, true},
+		{"no id", here, bare, false, false, false},
+		{"nothing known", Story{}, Story{}, false, false, false},
+		{"nobody numbers it", here, Story{}, false, false, false},
 	} {
 		for _, p := range [][2]Story{{tc.a, tc.b}, {tc.b, tc.a}} {
-			if same, told := p[0].Same(p[1]); same != tc.same || told != tc.told || p[0].Other(p[1]) != (told && !same) {
-				t.Errorf("%s: same %v, told %v", tc.name, same, told)
+			if same, told := p[0].Same(p[1]); same != tc.same || told != tc.told || p[0].Other(p[1]) != tc.other {
+				t.Errorf("%s: same %v, told %v, another %v", tc.name, same, told, p[0].Other(p[1]))
 			}
 		}
 	}
@@ -101,7 +102,9 @@ func TestSameStory(t *testing.T) {
 		{"another, for a marked row", here, there, true, true, there},
 		{"without an id, for a marked row", here, bare, true, true, bare},
 		{"its id is missing", here, bare, false, true, tale(1, 2, 6)},
-		{"another provider numbers it now", here, tvdb(1, 2, 6), false, true, tvdb(1, 2, 6)},
+		{"another provider numbers it now", here, tvdb(1, 2, 6), false, false, here},
+		{"another provider numbers it now, for a marked row", here, tvdb(1, 2, 6), true, true, tvdb(1, 2, 6)},
+		{"a provider without ids numbers it now", here, Story{By: "plugin", Season: 2, Episode: 5}, false, false, here},
 		{"the row does not know", Story{}, there, false, true, there},
 	} {
 		if now, ok := tc.row.bound(tc.at, tc.marked); ok != tc.ok || now != tc.now {
@@ -136,7 +139,9 @@ func TestJudge(t *testing.T) {
 		{"nothing changed", old, true, 0, false, show{a: old}, a, stays},
 		{"without an id", number, true, 0, false, show{a: old}, a, stays},
 		{"shown under another number", old, true, 0, false, show{a: tale(11, 3, 1)}, a, stays},
-		{"another provider numbered it", tvdb, true, 0, false, show{a: new, b: tale(11, 2, 6)}, a, stays},
+		{"another provider numbered it", tvdb, true, 0, false, show{a: new, b: tale(11, 2, 6)}, a, first},
+		{"another provider numbered it, an hour later", tvdb, true, -(now - hour), false, show{a: new, b: tale(11, 2, 6)}, a, marked},
+		{"another provider numbered it, the season half written", tvdb, true, -(now - hour), true, show{a: new, b: tale(11, 2, 6)}, a, -(now - hour)},
 
 		{"shifted", old, true, 0, false, show{a: new, b: tale(11, 2, 6)}, b, stays},
 		{"shifted, the season half written", old, true, 0, true, show{a: new, b: tale(11, 2, 6)}, b, stays},
@@ -999,7 +1004,7 @@ func TestRequestsWhileTheCatalogueFails(t *testing.T) {
 }
 
 // An episode that is still under its key is kept there, whatever else has its
-// id; one that another provider numbers now is not known, and goes by its key.
+// id. One that another provider numbers now is another until the comparison knows it.
 func TestKeepOfAnUnknownEpisode(t *testing.T) {
 	w := newTellWorld(t)
 	ctx := t.Context()
@@ -1011,7 +1016,7 @@ func TestKeepOfAnUnknownEpisode(t *testing.T) {
 		t.Errorf("beside a double: %v", err)
 	}
 	w.shows[core.ShowKey(1)][ep(1)] = Story{By: core.MetadataTVDB, ID: 11, Season: 2, Episode: 1}
-	if _, err := service.Keep(ctx, who, ep(1)); err != nil {
+	if _, err := service.Keep(ctx, who, ep(1)); !errors.Is(err, ErrRenumbered) {
 		t.Errorf("under another provider: %v", err)
 	}
 	if _, err := service.Keep(ctx, who, ep(3)); err != nil {
@@ -1514,6 +1519,9 @@ func TestGoneFromAGivenKey(t *testing.T) {
 		}
 		episodes := map[core.RatingKey]Story{ep(1): tale(10, 2, 1)}
 		w.shows[show] = episodes
+		if is := must(w.follower().Store.Keeps(ctx, show)); !is {
+			t.Error("the show has nothing that is kept")
+		}
 		w.twice()
 		if key, marked := at(); key != given || !marked {
 			t.Errorf("show %d: gone it is at %d, marked %t", show, key, marked)

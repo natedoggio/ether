@@ -136,7 +136,7 @@ func (u *ShowUpdates) Next(ctx context.Context) (did bool, wait time.Duration, e
 
 // turn refreshes a show if it is time, or if its episodes are in another order
 // than at its last turn, and loads what its policy wants of the seasons nobody
-// ever opened. If that can have changed anything the show is looked at. failed is
+// ever opened: all of them while something is kept by another order's ids. If that can have changed anything the show is looked at. failed is
 // what the catalogue could not do; asked reports whether it can have cost requests.
 func (u *ShowUpdates) turn(ctx context.Context, st *showUpdate, now time.Time) (asked bool, failed, err error) {
 	s := u.Store
@@ -172,7 +172,21 @@ func (u *ShowUpdates) turn(ctx context.Context, st *showUpdate, now time.Time) (
 			return true, failed, nil
 		}
 	}
-	if seasons := unloaded(sh.policy.Policy, list); len(seasons) > 0 {
+	keeps, err := s.readShowKeeps(ctx, sh.id)
+	if err != nil {
+		return asked, nil, err
+	}
+	seasons := unloaded(sh.policy.Policy, list)
+	if by := list.Order.Normalized().Source; slices.ContainsFunc(keeps, func(k showKeep) bool { return k.about.Known() && k.about.By != by }) {
+		// Which episodes these are in the show's new order, all of it tells.
+		seasons = nil
+		for _, l := range list.Seasons {
+			if !l.Whole {
+				seasons = append(seasons, l.Season)
+			}
+		}
+	}
+	if len(seasons) > 0 {
 		var loaded int
 		loaded, failed = u.Load(limited, st.key, seasons)
 		asked, changed = asked || loaded > 0 || failed != nil, changed || loaded > 0

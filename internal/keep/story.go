@@ -87,11 +87,14 @@ func (s Story) Same(other Story) (same, told bool) {
 }
 
 // Other is the one question about a kept row, asked before anything is done
-// for it: whether the episode at its key now is proven to be another than the
-// one it was kept for. What cannot be told goes by the key.
+// for it: whether the episode at its key now counts as another than the one it was
+// kept for. An episode that another provider numbers does, until the row has that
+// provider's id: its key can be there by its number alone, and who proves that it
+// is the same gives the row the id (Follower, writeList). What nobody has an id of
+// goes by the key.
 func (s Story) Other(at Story) bool {
 	same, told := s.Same(at)
-	return told && !same
+	return told && !same || s.Known() && at.By != "" && at.By != s.By
 }
 
 // SameNumber reports whether both have one number.
