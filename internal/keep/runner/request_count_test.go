@@ -144,12 +144,16 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 		"/user/me":      `{"success":true,"data":{"email":"owner","plan":1}}`,
 		"/account/info": `{"user_id":"owner","is_premium":true}`,
 	}
+	if path == "/torrents/activeCount" {
+		body = `{"nb":0,"limit":25}`
+	}
 	id := number("id", 0)
 	if n, err := strconv.Atoi(strings.TrimPrefix(path, "/torrents/info/")); err == nil {
 		id = n
 	}
 	lists := path == "/torrents" || path == "/cloud/history" || path == "/v4.1/magnet/status" && id == 0 || path == "/torrents/mylist" && id == 0
 	switch {
+	case body != "":
 	case account[path] != "":
 		class, body = "account", account[path]
 		if a.user != "" {

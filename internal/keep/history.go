@@ -590,6 +590,13 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 	return s.record(ctx, at, events...)
 }
 
+// SearchedAt is when a search for the title last answered, zero if its history has none.
+func (s *Store) SearchedAt(ctx context.Context, title core.RatingKey) (time.Time, error) {
+	var at sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT MAX(at) FROM keep_history WHERE title_key=? AND event=?`, int64(title), EventSearched).Scan(&at)
+	return fromMS(at.Int64), err
+}
+
 // titleVersion is a title in one of its versions (HistoryEvent.Version): each has its own
 // copy, and is told of by itself.
 type titleVersion struct {

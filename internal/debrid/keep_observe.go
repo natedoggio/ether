@@ -400,6 +400,7 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 			if o.AccountFP == "" {
 				return ErrListIncomplete
 			}
+			k.notePlan(account.places)
 			started = true
 			err = o.list(ctx, e.p)
 			scrubProviderError(ctx, &err, cfg.APIKey)

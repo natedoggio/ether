@@ -730,6 +730,30 @@ func (p *pass) elsewhere(ctx context.Context, j keep.Job) runner.Result {
 // downloads reports whether the server starts downloads now.
 func (p *pass) downloads() bool { return p.Download != nil && p.Download() }
 
+// unattended reports whether nobody waits for what j adds: only lists want the title, it came
+// with an import, or the job is one that the server began by itself for a season, a lost copy or a better one.
+func (p *pass) unattended(ctx context.Context, j keep.Job) (bool, error) {
+	switch j.Kind {
+	case keep.JobSeason, keep.JobPutBack:
+		return true, nil
+	case keep.JobUpgrade:
+		return j.Batch == "", nil
+	case keep.JobRetry: // somebody pressed for it, whoever wants the title
+		return false, nil
+	}
+	if j.Imported() {
+		people := 0 // the import's owner, and who asked for the title besides
+		reasons, err := p.Store.Reasons(ctx, j.KeepID)
+		for _, r := range reasons {
+			if r.Reason != keep.ReasonList {
+				people++
+			}
+		}
+		return people <= 1, err
+	}
+	return p.Store.ListOnly(ctx, j.KeepID)
+}
+
 func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.KeepInventory, rel core.Release, search *keep.HistorySearch) (debrid.KeepReceipt, keep.Dispatch, error) {
 	ctx, cancel := context.WithTimeout(ctx, core.DebridProviderTimeout)
 	defer cancel()
@@ -747,6 +771,10 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 		purpose = debrid.KeepPurposeRestore
 	}
 	q := debrid.KeepAdd{Purpose: purpose, Release: rel, Title: t, Download: !private && p.downloads(), AllowDownload: p.downloads, Content: content, Sends: j.Adds}
+	var err error
+	if q.Unattended, err = p.unattended(ctx, j); err != nil {
+		return debrid.KeepReceipt{}, row, err
+	}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
 		if !req.CachedOnly && !p.downloads() {
 			return keep.ErrStale

@@ -656,6 +656,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				att.ack(claimAnswer{})
 				return nil, fmt.Errorf("torbox: unreadable create answer: %w", ErrTransport)
 			}
+			noteKeepPlaces(ctx, tbCount(out.ActiveLimit), tbID(out.QueuedID) != "")
 			tid, qid := tbID(out.TorrentID), tbID(out.QueuedID)
 			if keepSent(ctx) {
 				tid, qid = keepTBID(out.TorrentID), keepTBID(out.QueuedID)
@@ -847,11 +848,16 @@ func (p *torBox) Account(ctx context.Context) (Account, error) {
 		Email   string `json:"email"`
 		Plan    int    `json:"plan"`
 		Expires string `json:"premium_expires_at"`
+		// Places bought besides those of the plan; in whatever form, it fails no reading.
+		Extra json.RawMessage `json:"additional_concurrent_slots"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
 		return Account{}, errors.New("torbox: unexpected account response")
 	}
-	a := Account{User: out.Email, Premium: out.Plan > 0}
+	a := Account{User: out.Email, Premium: out.Plan > 0, places: torBoxPlaces[out.Plan]}
+	if extra := tbCount(json.Number(out.Extra)); extra != nil && a.places > 0 {
+		a.places += *extra
+	}
 	a.Expires, _ = time.Parse(time.RFC3339, out.Expires)
 	return a, nil
 }

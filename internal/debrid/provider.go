@@ -341,6 +341,8 @@ type Account struct {
 	Premium bool
 	Expires time.Time
 	Warning string // degraded upstreams on an otherwise usable account
+
+	places int // how many torrents its plan downloads at a time, 0 if that is not known
 }
 
 // Provider is one debrid service. Implementations must never wait for an
