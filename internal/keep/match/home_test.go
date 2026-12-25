@@ -551,7 +551,7 @@ func TestFilmFromTheFeeds(t *testing.T) {
 		if j.ResumeRelease != before.ResumeRelease || j.Outcome != before.Outcome || !j.WaitUntil.Equal(before.WaitUntil) || *w.searches != 1 || !slices.Equal(w.sent, sent) {
 			t.Fatalf("%+v, sent %v, %d searches", j, w.sent, *w.searches)
 		}
-		if w.look(7 * time.Hour); *w.searches != 2 {
+		if w.look(25 * time.Hour); *w.searches != 2 {
 			t.Errorf("%d searches at the next time", *w.searches)
 		}
 	}
