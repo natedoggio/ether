@@ -252,16 +252,6 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 		// What was found with the same profile stays a title's list. With another one
 		// it is out of date, by the name it has.
 		if m.Renamed {
-			if ok, err := st.applied(ctx, "keep", 22); err != nil {
-				return err
-			} else if ok {
-				if err := st.lockRows(ctx, `keep_candidates`, `keep_id,title_key`, `profile=?`, m.From); err != nil {
-					return err
-				}
-				if _, err := tx.ExecContext(ctx, `UPDATE keep_candidates SET profile=? WHERE profile=?`, m.To, m.From); err != nil {
-					return err
-				}
-			}
 			if ok, err := st.applied(ctx, "keep", seasonStep); err != nil {
 				return err
 			} else if ok {
@@ -271,6 +261,16 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 				// ranked says it once more, as JSON: within a text its quotes are escaped.
 				if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET profile=?,ranked=REPLACE(ranked,?,?) WHERE profile=?`,
 					m.To, jsonProfile(m.From), jsonProfile(m.To), m.From); err != nil {
+					return err
+				}
+			}
+			if ok, err := st.applied(ctx, "keep", 22); err != nil {
+				return err
+			} else if ok {
+				if err := st.lockRows(ctx, `keep_candidates`, `keep_id,title_key`, `profile=?`, m.From); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE keep_candidates SET profile=? WHERE profile=?`, m.To, m.From); err != nil {
 					return err
 				}
 			}

@@ -553,13 +553,14 @@ func (s *Store) choiceFor(ctx context.Context, k Keep, key core.RatingKey, token
 // revokeChoices revokes every token of the title, in its own list and in its
 // season's; the rows stay.
 func (s *Store) revokeChoices(ctx context.Context, keepID int64, key core.RatingKey) error {
-	if _, err := s.db.ExecContext(ctx, `UPDATE keep_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key); err != nil {
+	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil {
 		return err
+	} else if ok { // before the title's own list (locks.go)
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key); err != nil {
+			return err
+		}
 	}
-	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil || !ok {
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key)
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_candidates SET choices='[]' WHERE keep_id=? AND title_key=? AND choices<>'[]'`, keepID, key)
 	return err
 }
 
