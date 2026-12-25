@@ -531,7 +531,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			if err := st.writeList(ctx, sh, p); err != nil || !p.renumbers(sh, stored) {
 				return true, err
 			}
-			return true, st.startOver(ctx, sh.key, now, false)
+			return true, st.startOver(ctx, sh.key, now, false, nil)
 		}); err != nil {
 			return used, false, err
 		}

@@ -308,7 +308,7 @@ var seasonTables = map[string]struct{ untouched, first, last string }{
 func seasonWriters() []seasonWriter {
 	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch, true) }
 	edit := func(w *showWorld, ctx context.Context) error {
-		return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).startOver(ctx, w.show.TitleKey, testEpoch, true) })
+		return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).startOver(ctx, w.show.TitleKey, testEpoch, true, nil) })
 	}
 	daily := func(prune func(*Store, context.Context, time.Time) error) func(*showWorld, context.Context) error {
 		return func(w *showWorld, ctx context.Context) error {

@@ -51,7 +51,11 @@ func TestMonitored(t *testing.T) {
 		{"dated that day", onlyNew, Member{Season: 1, AirsAt: day(10)}, true, ByFuture},
 		{"after it", onlyNew, Member{Season: 1, AirsAt: since.Add(time.Second)}, true, ByFuture},
 		{"no time known", onlyNew, Member{Season: 3}, true, ByFuture},
-		{"out, no time known", onlyNew, Member{Season: 3, Out: true}, true, ByFuture},
+		{"out, no time known", onlyNew, Member{Season: 3, Out: true}, false, ByFuture},
+		{"out, a release of it found after", onlyNew, Member{Season: 3, AirsAt: day(20), Out: true}, false, ByFuture},
+		{"out, no time known, a chosen season", secondAndNew, Member{Season: 2, Out: true}, true, BySeason},
+		{"out, no time known, all seasons", Policy{All: true, Future: true, Since: since}, Member{Season: 2, Out: true}, true, BySeason},
+		{"out, no time known, its own on", onlyNew, Member{Season: 3, Choice: &on, Out: true}, true, ByChoice},
 	} {
 		if got, by := Monitored(tc.p, tc.m); got != tc.want || by != tc.by {
 			t.Errorf("%s: %v by %q, want %v by %q", tc.name, got, by, tc.want, tc.by)

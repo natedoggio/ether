@@ -425,20 +425,35 @@ const neverAskedSQL = `EXISTS(SELECT 1 FROM keep_titles s CROSS JOIN keep_member
 // something else, or the show got another order: what was read in its torrents,
 // for whom a release was nothing, and how many leads brought no copy. A release
 // that was refused stays so. With counts it also forgets what was searched for
-// its episodes. The show is locked.
-func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time, counts bool) error {
+// its episodes. of says which seasons that is about, nil for all: what is asked for in
+// one is no reason to search another anew. The show is locked.
+func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time, counts bool, of func(season int) bool) error {
 	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep, seasonTurnStep); err != nil || !ok {
 		return err
 	}
-	const ofShow = `show_key=?`
+	ofShow, args := `show_key=?`, []any{show}
+	if of != nil {
+		var seasons []any
+		if err := s.each(ctx, `SELECT season FROM keep_seasons WHERE show_key=? UNION SELECT season FROM keep_season_candidates WHERE show_key=?`, func(rows *sql.Rows) error {
+			var season int
+			err := rows.Scan(&season)
+			if err == nil && of(season) {
+				seasons = append(seasons, season)
+			}
+			return err
+		}, show, show); err != nil || len(seasons) == 0 {
+			return err
+		}
+		ofShow, args = ofShow+` AND season IN (`+marks(len(seasons))+`)`, append(args, seasons...)
+	}
 	if counts {
-		if err := s.lockSearches(ctx, ofShow, show); err != nil {
+		if err := s.lockSearches(ctx, ofShow, args...); err != nil {
 			return err
 		}
-		if err := s.lockSeasonEpisodes(ctx, ofShow, show); err != nil {
+		if err := s.lockSeasonEpisodes(ctx, ofShow, args...); err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE show_key=?`, show); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE `+ofShow, args...); err != nil {
 			return err
 		}
 	}
@@ -450,7 +465,7 @@ func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time
 		if counts {
 			st.searched = time.Time{}
 		}
-	}, ofShow, show)
+	}, ofShow, args...)
 }
 
 // askMissing has every season looked at of which the show keeps an episode that

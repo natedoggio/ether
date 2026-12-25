@@ -653,7 +653,7 @@ func (s *Store) setShowVersions(ctx context.Context, p Principal, sh showRow, wa
 	if err != nil {
 		return err
 	}
-	if err := s.startOver(ctx, sh.key, at, true); err != nil {
+	if err := s.startOver(ctx, sh.key, at, true, nil); err != nil {
 		return err
 	}
 	return s.showChanged(ctx, sh.id)
