@@ -678,7 +678,7 @@ func planned(p showPlan) string {
 	}
 	add("drop", p.drops...)
 	for _, from := range slices.Sorted(maps.Keys(p.renamed)) {
-		out = append(out, strings.TrimSpace(fmt.Sprintf("%s is %s %s", from, p.renamed[from], p.said[from])))
+		out = append(out, strings.TrimSpace(fmt.Sprintf("%s is %s %s", from, p.renamed[from], p.said[from].choice)))
 	}
 	for _, r := range p.attach {
 		add("keep", r.key)
@@ -721,10 +721,10 @@ func TestPlanShowEpisodes(t *testing.T) {
 		return k
 	}
 	was := func(rows []memberRow, more ...memberRow) []memberRow { return append(rows, more...) }
-	off := func(who ...string) map[string]string {
-		out := map[string]string{}
+	off := func(who ...string) map[string]saying {
+		out := map[string]saying{}
 		for _, one := range who {
-			out[one] = choiceOff
+			out[one] = saying{choice: choiceOff}
 		}
 		return out
 	}
@@ -733,7 +733,7 @@ func TestPlanShowEpisodes(t *testing.T) {
 		return func(sh *showRow, _ *core.EpisodeList) { sh.policy.Policy, sh.narrowed = Policy{}, &before }
 	}
 	whole, half := []core.ListedSeason{{Season: 1, Count: 2, Whole: true}}, []core.ListedSeason{{Season: 1, Count: 9}}
-	type said = map[string]string
+	type said = map[string]saying
 	type keeps = []showKeep
 	first := Policy{Seasons: []int{1}}
 	unproven := func(_ *showRow, l *core.EpisodeList) { l.Same = []core.SameEpisode{} }

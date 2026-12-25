@@ -24,7 +24,8 @@ import (
 // show the new one's in one transaction, as far as it is proven which episode it is
 // there (core.EpisodeList.Same). The key both lists have it at does not prove it.
 // What nobody can prove keeps its id: a choice says nothing then, and what is kept
-// is for an episode that the list does not have.
+// is for an episode that the list does not have. So there can be a choice by either id
+// once it is proven: the later one holds.
 //
 // showEpisodes brings list, choices and keeps together. It is the one answer to
 // which episode a keep is about and to whether the show wants it, for a pass
@@ -34,6 +35,19 @@ const (
 	choiceOn  = "on"
 	choiceOff = "off"
 )
+
+// saying is one choice, and when it was said, by the database's clock; 0 for one from
+// before saidAtStep.
+type saying struct {
+	choice string
+	at     int64
+}
+
+const saidAtStep = 63
+
+func init() {
+	store.Register("keep", saidAtStep, `ALTER TABLE keep_show_choices ADD COLUMN said_at BIGINT NOT NULL DEFAULT 0;`)
+}
 
 // memberRow is a row of keep_members, an episode of today's list. One that the
 // catalogue does not have any more has none.
@@ -84,11 +98,11 @@ type showEpisodes struct {
 	by      core.MetadataSourceID
 	members map[core.RatingKey]memberRow
 	places  map[string]place // by who they are; the first one, if it is in the list twice
-	choices map[string]string
+	choices map[string]saying
 }
 
 // newShowEpisodes leaves out what is not of the order by.
-func newShowEpisodes(by core.MetadataSourceID, rows map[core.RatingKey]memberRow, choices map[string]string) *showEpisodes {
+func newShowEpisodes(by core.MetadataSourceID, rows map[core.RatingKey]memberRow, choices map[string]saying) *showEpisodes {
 	e := &showEpisodes{by: by, members: map[core.RatingKey]memberRow{}, places: map[string]place{}, choices: choices}
 	for _, r := range inOrder(rows) {
 		if r.former(by) {
@@ -128,7 +142,7 @@ func (e *showEpisodes) wants(p Policy, r memberRow) bool {
 
 // choice is what a person said of the episode by itself; nil for nothing.
 func (e *showEpisodes) choice(r memberRow) *bool {
-	choice := e.choices[r.who()]
+	choice := e.choices[r.who()].choice
 	if choice == "" {
 		return nil
 	}
@@ -219,11 +233,18 @@ func (s *Store) readMembers(ctx context.Context, into map[core.RatingKey]memberR
 	}, append([]any{show}, args...)...)
 }
 
-func (s *Store) readChoices(ctx context.Context, into map[string]string, show int64, where string, args ...any) error {
-	return s.each(ctx, `SELECT episode,choice FROM keep_show_choices WHERE show_id=?`+where, func(rows *sql.Rows) error {
-		var who, choice string
-		err := rows.Scan(&who, &choice)
-		into[who] = choice
+func (s *Store) readChoices(ctx context.Context, into map[string]saying, show int64, where string, args ...any) error {
+	at := `said_at`
+	if ok, err := s.applied(ctx, "keep", saidAtStep); err != nil {
+		return err
+	} else if !ok {
+		at = `0`
+	}
+	return s.each(ctx, `SELECT episode,choice,`+at+` FROM keep_show_choices WHERE show_id=?`+where, func(rows *sql.Rows) error {
+		var who string
+		var said saying
+		err := rows.Scan(&who, &said.choice, &said.at)
+		into[who] = said
 		return err
 	}, append([]any{show}, args...)...)
 }
@@ -240,7 +261,7 @@ func (s *Store) readAbout(ctx context.Context, sh showRow, keeps []showKeep) (*s
 			keys = append(keys, k.key)
 		}
 	}
-	rows, choices := map[core.RatingKey]memberRow{}, map[string]string{}
+	rows, choices := map[core.RatingKey]memberRow{}, map[string]saying{}
 	in := func(column string, args []any, read func(where string, args []any) error) error {
 		for part := range slices.Chunk(args, membersPage) {
 			if err := read(` AND `+column+` IN (`+marks(len(part))+`)`, part); err != nil {
@@ -288,7 +309,7 @@ func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 		if err := changed(s.db.ExecContext(ctx, `DELETE FROM keep_show_choices WHERE show_id=? AND episode=?`, sh.id, from)); err != nil {
 			return err
 		}
-		if _, err := s.say(ctx, sh.id, p.renamed[from], p.said[from]); err != nil {
+		if _, err := s.write(ctx, sh.id, p.renamed[from], p.said[from]); err != nil {
 			return err
 		}
 	}
@@ -300,10 +321,26 @@ func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 	return changed(s.db.ExecContext(ctx, `UPDATE keep_titles SET order_by=?,looks=looks+1 WHERE id=?`, p.by, sh.id))
 }
 
-// say writes one choice down and reports whether it is another than before.
+// say writes down what a person says of an episode now, and reports whether it is
+// another choice than before. The same one said again is the last word all the same.
 func (s *Store) say(ctx context.Context, show int64, who, choice string) (bool, error) {
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return false, err
+	}
+	return s.write(ctx, show, who, saying{choice, ms(at)})
+}
+
+func (s *Store) write(ctx context.Context, show int64, who string, said saying) (bool, error) {
 	n, err := changedRows(s.db.ExecContext(ctx, `INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,?,?)
- ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice WHERE keep_show_choices.choice<>excluded.choice`, show, who, choice))
+ ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice WHERE keep_show_choices.choice<>excluded.choice`, show, who, said.choice))
+	if err != nil {
+		return false, err
+	}
+	if ok, err := s.applied(ctx, "keep", saidAtStep); err != nil || !ok {
+		return n > 0, err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE keep_show_choices SET said_at=? WHERE show_id=? AND episode=?`, said.at, show, who)
 	return n > 0, err
 }
 
@@ -580,7 +617,7 @@ func (s *Store) ownWish(ctx context.Context, tx *sql.Tx, sh showRow, r memberRow
 // whose name the pass goes on with what was said and kept of it (renamed), if they do:
 // was, if it was found there already.
 func (s *Store) unseen(ctx context.Context, sh showRow, list core.EpisodeList, k showKeep, was memberRow, found bool) (now string, r memberRow, there bool, err error) {
-	stored, choices := map[core.RatingKey]memberRow{}, map[string]string{}
+	stored, choices := map[core.RatingKey]memberRow{}, map[string]saying{}
 	if err := errors.Join(s.readMembers(ctx, stored, sh.id, ``), s.readChoices(ctx, choices, sh.id, ``)); err != nil {
 		return "", r, false, err
 	}

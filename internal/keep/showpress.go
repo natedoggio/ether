@@ -175,7 +175,7 @@ func (s *Store) pressShow(ctx context.Context, r Reason, k Keep, lacking error, 
 // pass's own rule. Nil: something is taken away, now or by an earlier change, and
 // today's episodes are not known.
 func (s *Store) lettingGo(ctx context.Context, sh showRow, wishes map[Reason]Policy, list *core.EpisodeList) (*LetGo, error) {
-	stored, choices := map[core.RatingKey]memberRow{}, map[string]string{}
+	stored, choices := map[core.RatingKey]memberRow{}, map[string]saying{}
 	if err := errors.Join(s.readMembers(ctx, stored, sh.id, ``), s.readChoices(ctx, choices, sh.id, ``)); err != nil {
 		return nil, err
 	}
@@ -304,7 +304,7 @@ var besidesSQL = keepsSQL + `k.scope='title' AND k.slot=? AND k.title_key IN (SE
 // have. What is kept is told by the episode it is about, as in a pass, and not by the
 // number it still has.
 func (s *Store) previewShow(ctx context.Context, list core.EpisodeList, p Policy, sh showRow, now time.Time) (Preview, error) {
-	stored, choices, keeps := map[core.RatingKey]memberRow{}, map[string]string{}, []showKeep(nil)
+	stored, choices, keeps := map[core.RatingKey]memberRow{}, map[string]saying{}, []showKeep(nil)
 	if !sh.kept {
 		sh = showRow{}
 	} else if err := errors.Join(s.readMembers(ctx, stored, sh.id, ``), s.readChoices(ctx, choices, sh.id, ``)); err != nil {

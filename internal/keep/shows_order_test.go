@@ -963,3 +963,42 @@ func TestOffWhileOpen(t *testing.T) {
 		}
 	}
 }
+
+// What a person said of an episode last holds, whichever of the two orders it was said in,
+// once it is proven that both mean the same one. The same word said again is said later too.
+func TestLatestChoiceHolds(t *testing.T) {
+	for _, tc := range []struct{ first, second, third string }{
+		{choiceOn, choiceOff, ""}, {choiceOff, choiceOn, ""}, {choiceOn, choiceOff, choiceOn}, {choiceOff, choiceOn, choiceOff}, {choiceOn, choiceOn, choiceOff},
+	} {
+		name := fmt.Sprintf("%q, %q there, %q back again", tc.first, tc.second, tc.third)
+		w := newShowWorld(t, Policy{Seasons: []int{2}}, 1)
+		later := func(d time.Duration) { w.clock.db = w.clock.db.Add(d); w.pass(20) }
+		say := func(choice string) {
+			later(time.Minute)
+			w.choose(sxe(1, 1), choice)
+			later(time.Minute)
+		}
+		w.pass(20)
+		say(tc.first)
+		w.unproven = map[int64]bool{1001: true}
+		w.tvdb(numbered(1), true)
+		w.pass(20)
+		later(SecondLook)
+		say(tc.second)
+		last := tc.second
+		if tc.third != "" {
+			w.tmdb([]int64{1001}, nil)
+			say(tc.third)
+			last = tc.third
+		}
+		if said := w.said(); len(said) != 2 {
+			t.Errorf("%s: not proven yet, and said %v", name, said)
+		}
+		w.unproven = nil
+		w.tmdb([]int64{1001, 1002}, nil)
+		w.pass(20)
+		if said := w.said(); !maps.Equal(said, map[string]string{"tmdb:1001": last}) || (w.keptFor("tmdb:1001") == 1) != (last == choiceOn) {
+			t.Errorf("%s: said %v, kept %s", name, said, w.byTheShow())
+		}
+	}
+}
