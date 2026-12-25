@@ -1189,7 +1189,7 @@ an add); `ready` is true without any. Of a list:
   which an episode was switched off) and `stopped`.
 - `readAt` is when it was last read, and `newAt` when all its accounts and lists had
   last been read anew by then. Each is left out if that never was.
-- `by` is who switched it on; `name` is left out for one who is gone.
+- `by` is who switched it on, for the owner only; `name` is left out for one who is gone.
 - `gathering` is there, and true, until all of the list was read once: a collection whose
   titles are still being matched, or an account that was never read. With `now`, what comes
   until then was there before.

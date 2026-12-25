@@ -1335,7 +1335,7 @@ func TestListOff(t *testing.T) {
 		t.Error(got)
 	}
 	l := must(w.svc.SwitchOnList(ctx, actor(2, "sources.manage"), ListChoice{Source: "a:1"}))
-	if l.ID != w.list.ID || l.By != 2 || !l.On || !l.SettledAt.IsZero() {
+	if l.ID != w.list.ID || must(w.s.ListAt(ctx, "a:1")).By != 2 || !l.On || !l.SettledAt.IsZero() {
 		t.Errorf("%+v", l)
 	}
 	w.feed()

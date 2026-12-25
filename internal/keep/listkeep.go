@@ -196,7 +196,7 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 		}
 		return st.countTitles(ctx, map[int64]*List{id: &l}, ` WHERE list_id=?`, id)
 	})
-	return l, err
+	return l.shownTo(p), err
 }
 
 // confirmed is the reading that whoever chooses c says yes to, once it is as they saw
@@ -518,6 +518,15 @@ func (s *Store) LookAtList(ctx context.Context, source string) error {
 	return err
 }
 
+// shownTo is l as p is told of it: who switched it on is for the owner alone, as it is in
+// the history.
+func (l List) shownTo(p Principal) List {
+	if !p.Owner {
+		l.By = 0
+	}
+	return l
+}
+
 // Lists are the lists that are or were switched on and that p may see, with what
 // became of their titles.
 func (s Service) Lists(ctx context.Context, p Principal) (out []List, err error) {
@@ -540,7 +549,7 @@ func (s Service) Lists(ctx context.Context, p Principal) (out []List, err error)
 			return err
 		}
 		for _, id := range slices.Sorted(maps.Keys(lists)) {
-			out = append(out, *lists[id])
+			out = append(out, lists[id].shownTo(p))
 		}
 		return nil
 	})
@@ -572,6 +581,7 @@ func (s Service) SourceNow(ctx context.Context, p Principal, source string) (Lis
 	if err == nil {
 		out.List, out.Name = &l, l.Name
 		err = s.Store.countTitles(ctx, map[int64]*List{l.ID: &l}, ` WHERE list_id=?`, l.ID)
+		l = l.shownTo(p)
 	}
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return ListSource{}, err

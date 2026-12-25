@@ -265,17 +265,19 @@ func (h *Handler) keptListRow(ctx context.Context, l keep.List) (map[string]any,
 	}
 	keptTime(out, "readAt", l.ReadAt)
 	keptTime(out, "newAt", l.NewAt)
-	by := map[string]any{"id": l.By}
-	if h.deps.Kept.Person != nil {
-		name, err := h.deps.Kept.Person(ctx, l.By)
-		if err != nil {
-			return nil, err
+	if l.By != 0 { // whoever asks may know it
+		by := map[string]any{"id": l.By}
+		if h.deps.Kept.Person != nil {
+			name, err := h.deps.Kept.Person(ctx, l.By)
+			if err != nil {
+				return nil, err
+			}
+			if name != "" {
+				by["name"] = name
+			}
 		}
-		if name != "" {
-			by["name"] = name
-		}
+		out["by"] = by
 	}
-	out["by"] = by
 	if l.On && l.SettledAt.IsZero() {
 		out["gathering"] = true
 	}

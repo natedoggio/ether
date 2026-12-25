@@ -607,6 +607,26 @@ func TestSeesOtherViewersList(t *testing.T) {
 	}
 }
 
+// Who switched a list on is told to the owner, and to nobody else.
+func TestWhoSwitchedAListOn(t *testing.T) {
+	ctx := t.Context()
+	w := newListsWorld(t, ListChoice{}, films(1, 5)...)
+	w.svc.ReadSource = w.feeder.Read
+	w.feed()
+	for _, c := range []struct {
+		who  Principal
+		told int64
+	}{{Principal{ID: 7, Owner: true}, keeper.ID}, {actor(6, "sources.view"), 0}, {actor(6, "sources.manage"), 0}, {actor(keeper.ID, "sources.manage"), 0}} {
+		lists, now := must(w.svc.Lists(ctx, c.who)), must(w.svc.SourceNow(ctx, c.who, "a:1"))
+		if len(lists) != 1 || lists[0].By != c.told || now.List == nil || now.List.By != c.told {
+			t.Errorf("%+v is told %+v and %+v", c.who, lists, now.List)
+		}
+	}
+	if l := must(w.svc.SwitchOnList(ctx, actor(6, "sources.manage"), ListChoice{Source: "a:1"})); l.By != 0 || must(w.s.ListAt(ctx, "a:1")).By != keeper.ID {
+		t.Errorf("whoever changes it is told %+v", l)
+	}
+}
+
 // Allowed again, a title is one that somebody asked for: for this list, on "from now
 // on" too, and only if the list is on and has it.
 func TestAllowAgain(t *testing.T) {
