@@ -418,7 +418,7 @@ func TestImportAfterAFailure(t *testing.T) {
 	}
 }
 
-// A title waits longer each time for an account that cannot be read, up to a day, and says
+// A title waits longer each time for an account that cannot be read, up to six hours, and says
 // for which. It is looked for at once when somebody edits the accounts.
 func TestImportWaitsForAnAccount(t *testing.T) {
 	s, _, clock := newTestStore(t)
@@ -458,7 +458,7 @@ func TestImportWaitsForAnAccount(t *testing.T) {
 		}
 		return wait
 	}
-	minutes := []int{10, 20, 40, 80, 160, 320, 640, 1280, 1440, 1440, 1440}
+	minutes := []int{10, 20, 40, 80, 160, 320, 360, 360, 360, 360, 360, 360}
 	for i, want := range minutes {
 		wait := next()
 		if wait != time.Duration(want)*time.Minute {
@@ -475,7 +475,7 @@ func TestImportWaitsForAnAccount(t *testing.T) {
 	if forgot == 0 {
 		t.Error("goes by what was read before")
 	}
-	if wait := next(); wait != importWait {
+	if wait := next(); wait != importWaitMost {
 		t.Errorf("after the accounts were edited it waits %v", wait)
 	}
 	// Once it answers the title goes on.

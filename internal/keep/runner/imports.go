@@ -25,6 +25,7 @@ type Imports struct {
 // until the next is due or a wake. What it kept the turn of the jobs hears of by a wake.
 // While Keep is off it starts nothing.
 func (r Runner) importLoop(ctx context.Context, w worker, wake *signal) {
+	r.Imports.edited.Store(false) // of a time when another server led
 	term, failed, worked := r.Imports.Term(w.store), 0, false
 	for ctx.Err() == nil {
 		woken := wake.next() // before the work

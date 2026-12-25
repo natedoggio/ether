@@ -99,9 +99,10 @@ func (s *Store) bindFound(ctx context.Context, show int64, b ImportBinding, vaca
 const (
 	// importWait is how long a title is put off whose account or server did not answer,
 	// importSoon after a first failure of another kind. For an account it is twice as long
-	// each time in a row, up to importWaitMost, or until the accounts change (AccountsEdited).
+	// each time in a row, up to importWaitMost, so that one which works again by itself is
+	// noticed the same day. Once the accounts are edited it is tried at once (AccountsEdited).
 	importWait     = 10 * time.Minute
-	importWaitMost = 24 * time.Hour
+	importWaitMost = 6 * time.Hour
 	importSoon     = time.Minute
 	// importTries is how often a title is read there before it is left out.
 	importTries = 3
@@ -471,8 +472,8 @@ func (s *Store) stepImport(ctx context.Context, r importRow, step int) error {
 	return err
 }
 
-// AccountsEdited has the titles that wait for an account looked for at once, and their
-// waits begin anew: somebody edited the accounts. What was read of them counts no more.
+// AccountsEdited has what is put off tried again at once, for somebody edited the accounts,
+// and what was read of them counts no more. How often a title waited stays as it is.
 func (i *Imports) AccountsEdited(ctx context.Context) error {
 	s := i.Store
 	if err := s.importReady(ctx); errors.Is(err, ErrPending) {
@@ -481,9 +482,8 @@ func (i *Imports) AccountsEdited(ctx context.Context) error {
 		return err
 	}
 	i.Forget()
-	const waiting = ` FROM keep_imports WHERE step>? AND after_at>0 AND detail LIKE '%"waits":[%'`
 	var sources []string
-	if err := s.each(ctx, `SELECT DISTINCT source`+waiting, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT DISTINCT source FROM keep_imports WHERE step>? AND after_at>0`, func(rows *sql.Rows) error {
 		var source string
 		err := rows.Scan(&source)
 		sources = append(sources, source)
@@ -491,31 +491,13 @@ func (i *Imports) AccountsEdited(ctx context.Context) error {
 	}, ImportReady); err != nil {
 		return err
 	}
-	for _, source := range sources {
+	for _, source := range sources { // the import before its rows (locks.go)
 		if err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-			st := s.WithTx(tx)
-			if err := st.lockImport(ctx, tx, source); err != nil {
+			if err := s.lockImport(ctx, tx, source); err != nil {
 				return err
 			}
-			var rest []importRow
-			if err := st.each(ctx, `SELECT `+importColumns+waiting+` AND source=? ORDER BY id`, func(rows *sql.Rows) error {
-				r, err := scanImport(rows)
-				rest = append(rest, r)
-				return err
-			}, ImportReady, source); err != nil {
-				return err
-			}
-			for _, r := range rest {
-				r.Waits, r.Waited = nil, 0
-				detail, err := json.Marshal(r.ImportTitle)
-				if err != nil {
-					return err
-				}
-				if _, err := tx.ExecContext(ctx, `UPDATE keep_imports SET after_at=0,detail=? WHERE id=?`, string(detail), r.id); err != nil {
-					return err
-				}
-			}
-			return nil
+			_, err := tx.ExecContext(ctx, `UPDATE keep_imports SET after_at=0 WHERE source=? AND step>? AND after_at>0`, source, ImportReady)
+			return err
 		}); err != nil {
 			return err
 		}

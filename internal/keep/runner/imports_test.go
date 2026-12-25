@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,9 +17,11 @@ func TestImportLoopHearsOfTheAccounts(t *testing.T) {
 	h := newHarness(t)
 	profile := func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }
 	svc, person := keep.Service{Store: h.s, ProfileFor: profile}, keep.Principal{ID: 1, Owner: true}
+	var turns atomic.Int64 // of the loop
 	looks, file := make(chan struct{}, 8), keep.ImportCopy{File: 1, Size: 1, Hash: strings.Repeat("a", 40)}
 	h.imports = &Imports{Term: func(leader *keep.Store) *keep.Imports {
 		return &keep.Imports{Store: leader, Forget: func() {}, Prepare: func(context.Context) {}, Profile: profile,
+			Known: func(context.Context) (bool, error) { turns.Add(1); return true, nil },
 			Resolve: func(_ context.Context, _ bool, ids core.IDs) (core.RatingKey, error) {
 				return core.MovieKey(ids.TMDB), nil
 			},
@@ -55,13 +58,15 @@ func TestImportLoopHearsOfTheAccounts(t *testing.T) {
 	until("read", func(sum keep.ImportSummary) bool { return sum.Ready })
 	check(t, svc.ConfirmImport(t.Context(), person, "one", keep.ImportConfirm{}))
 	look("once confirmed")
-	h.s.Changed(t.Context()) // any other change
-	h.idle()
+	for range 2 { // any other change: once the second turn begins the first is over
+		before := turns.Load()
+		h.s.Changed(t.Context())
+		until("has its turn", func(keep.ImportSummary) bool { return turns.Load() > before })
+	}
 	if len(looks) != 0 {
 		t.Error("looked for without a reason")
 	}
-	Runner{Store: h.s, Imports: h.imports, Reconcile: h.rec}.AccountsChanged(t.Context())
-	h.s.Changed(t.Context())
+	Runner{Store: h.s, Imports: h.imports}.AccountsChanged(t.Context())
 	look("after the accounts were edited")
 	h.stop()
 }
