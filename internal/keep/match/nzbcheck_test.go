@@ -101,6 +101,9 @@ func TestCheckNZB(t *testing.T) {
 	run("no proof", c, [2]core.CopyResult{denied}, ok, keep.NZBUnsure, true, "a sample")
 	run("nobody can be asked", c, [2]core.CopyResult{unusable}, ok, keep.NZBUnsure, true, "a sample")
 	run("not all could be read", c, [2]core.CopyResult{unread}, ok, keep.NZBUnsure, true, "a sample")
+	doubtful := c
+	doubtful.State.Why = keep.NZBWhyUnproven
+	run("no proof the last time", doubtful, [2]core.CopyResult{denied, ok}, ok, keep.NZBThere, true, "a whole")
 	run("the sample was wrong", c, [2]core.CopyResult{missing, ok}, ok, keep.NZBThere, true, "a sample", "a whole first")
 	if got := run("missing, and nobody to compare with", c, [2]core.CopyResult{missing, missing}, ok, keep.NZBGone, true, "a sample", "a whole first"); !got.Whole || got.Article != article {
 		t.Fatalf("%+v", got)

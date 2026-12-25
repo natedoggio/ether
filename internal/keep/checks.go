@@ -114,6 +114,9 @@ type NZBState struct {
 	// Missed is since when the set that the file was last found on lacks an article, while
 	// another set is the one that was asked last (first_miss_at is of that one).
 	Missed int64 `json:"missed,omitempty"`
+	// Found is when every article was last found, on the set that the file counts as found
+	// on, in milliseconds. A sample can pass over what is missing.
+	Found int64 `json:"found,omitempty"`
 }
 
 func (s NZBState) encode() string {
@@ -172,6 +175,10 @@ func (c NZBCheck) missedOn(set string) time.Time {
 	}
 	return time.Time{}
 }
+
+// Doubtful reports whether the last answer could not prove the file. Only a look at every
+// article ends that.
+func (c NZBCheck) Doubtful() bool { return c.State.Why == NZBWhyUnproven }
 
 // NZBResult is what a look found.
 type NZBResult struct {
@@ -257,12 +264,20 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 		}
 		return n
 	}
+	// on: the file counts as found, or as lost, on set from now on.
+	on := func() {
+		if n.set != set {
+			n.set, n.state.Found = set, 0
+		}
+		n.state.Missed = 0
+	}
 	// gone: the file is missing for certain, for the first time or again.
 	gone := func(why string, again bool) nzbNext {
 		n.state.Whole, n.state.Why, n.state.Waits = true, why, 0
 		switch {
 		case c.Status == RouteGone, again, !n.missed.IsZero() && !now.Before(n.missed.Add(nzbMissAgain)):
-			n.set, n.status, n.state.Missed, n.due = set, RouteGone, 0, now.Add(nzbLostAgain)
+			on()
+			n.status, n.due = RouteGone, now.Add(nzbLostAgain)
 			if n.missed.IsZero() {
 				n.missed = now
 			}
@@ -284,13 +299,14 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 		n.state.Waits, n.state.Why, n.due = 0, NZBWhyUnproven, again
 		return n
 	case NZBThere:
-		n.set, n.seen, n.state.Waits, n.state.Missed, n.due = set, now, 0, 0, again
+		on()
+		n.seen, n.state.Waits, n.due = now, 0, again
 		if n.state.Round++; r.Whole {
 			n.status, n.missed = RoutePresent, time.Time{}
-			n.state.Whole, n.state.Article, n.state.Why = false, nil, ""
+			n.state.Whole, n.state.Article, n.state.Why, n.state.Found = false, nil, "", ms(now)
 		}
-		if n.state.Why == NZBWhyUnproven || n.state.Why == NZBWhySilent {
-			n.state.Why = ""
+		if n.state.Why == NZBWhySilent {
+			n.state.Why = "" // a doubt stays (Doubtful)
 		}
 		return n
 	case NZBGone:
@@ -767,6 +783,9 @@ type NZBCopy struct {
 	Moved bool
 
 	unconfirmed, missed, gone bool
+	// found is when every article was last found on the present set; zero: never, or all are
+	// to be asked for again.
+	found time.Time
 }
 
 // nzbCopies reads the files of kept NZBs of the holds by hold and item, as they are
@@ -789,7 +808,9 @@ func (s *Store) nzbCopies(ctx context.Context, holds []int64, set string) (map[i
 			c := NZBCopy{CheckedAt: fromMS(checked), Next: fromMS(due), Why: was.State.Why, missed: was.Second(set), gone: status == RouteGone}
 			c.Moved = status == RoutePresent && on != set && !c.missed
 			if on == set {
-				c.SeenAt = fromMS(seen)
+				if c.SeenAt = fromMS(seen); !was.State.Whole {
+					c.found = fromMS(was.State.Found)
+				}
 			}
 			c.unconfirmed = c.missed && status == RoutePresent || on != set
 			if asked != set && (on != set || c.missed) {
