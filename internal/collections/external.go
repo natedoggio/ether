@@ -402,6 +402,7 @@ type listNote struct {
 	msg    string
 	longer bool // the list goes on
 	sample bool // because only a sample was asked for (listWant)
+	gaps   bool // not all of what was read came (core.ListGaps)
 }
 
 func (e *listNote) Error() string { return e.msg }
@@ -468,14 +469,20 @@ func refID(r extRef) string { return mdbListRefKey(r) + "|slug:" + r.Slug }
 // end is for a list that stopped by itself: what came, and whether that is all of it.
 func (l *listReader) end() ([]extRef, error) {
 	switch end, why := l.count.End(); {
-	case end == core.ListUnsure:
+	case end == core.ListUnsure, end == core.ListGaps && len(l.refs) == 0:
 		return l.brokeOff(why)
+	case end == core.ListGaps:
+		return l.refs, &listNote{gaps: true, msg: gapsWarning(l.name, why)}
 	case len(l.refs) > 0 || end == core.ListSilent:
 		return l.refs, nil
 	case l.other:
 		return nil, &listNote{msg: fmt.Sprintf("the %s list has no titles of the type this collection takes", l.name)}
 	}
 	return nil, errListEmpty
+}
+
+func gapsWarning(name, why string) string {
+	return name + " list has gaps: " + why + ". What came is used, and no title counts as gone from the list"
 }
 
 // longer is for a list that goes on where Ether stops reading.

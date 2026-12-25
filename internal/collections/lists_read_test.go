@@ -18,6 +18,7 @@ import (
 type traktAnswers struct {
 	films map[string][]int
 	says  map[string]bool // it counts its entries
+	hides int             // and this many more than come
 	asked int
 }
 
@@ -29,7 +30,7 @@ func (l *traktAnswers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		items = append(items, fmt.Sprintf(`{"type":"movie","movie":{"title":"Film %d","year":2000,"ids":{"tmdb":%d}}}`, n, 700000+n))
 	}
 	if l.says[name] {
-		w.Header().Set("X-Pagination-Item-Count", strconv.Itoa(len(items)))
+		w.Header().Set("X-Pagination-Item-Count", strconv.Itoa(len(items)+l.hides))
 	}
 	fmt.Fprint(w, "["+strings.Join(items, ",")+"]")
 }
@@ -237,6 +238,26 @@ func TestSameListIsANewReading(t *testing.T) {
 				t.Fatalf("%d films: %+v after %d, %v", len(films), got, last, err)
 			}
 			last = got.Built
+		}
+	}
+}
+
+// A list of which something never comes goes on being refreshed. Nothing counts as gone
+// from it, not even among its first ones, for nobody knows where the gap is.
+func TestListWithAGap(t *testing.T) {
+	f, l, id := newTraktLists(t, "a")
+	for _, tc := range []struct {
+		films []int
+		hides int
+		sure  bool
+	}{{filmRange(1, 3), 0, true}, {filmRange(2, 5), 1, false}, {filmRange(3, 6), 1, false}, {filmRange(3, 6), 0, true}} {
+		l.films["a"], l.says["a"], l.hides = tc.films, true, tc.hides
+		f.now = f.now.Add(25 * time.Hour)
+		f.svc.RunDue(t.Context())
+		f.wantStored(id, tc.films)
+		got, err := f.svc.ReadStoredList(t.Context(), f.row(id).id)
+		if err != nil || got.Partial || got.Longer == tc.sure || got.InOrder != tc.sure || (len(f.row(id).warnings) == 0) != tc.sure {
+			t.Errorf("%+v: read as %+v, warnings %v, %v", tc, got, f.row(id).warnings, err)
 		}
 	}
 }

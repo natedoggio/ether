@@ -125,6 +125,12 @@ func (g *Gather) longer(warning string) {
 	g.Res.longer = true
 }
 
+// gaps warns that not all of a list came. What did is used.
+func (g *Gather) gaps(warning string) {
+	g.Warn("%s", warning)
+	g.Res.gaps = true
+}
+
 func (g *Gather) Warn(format string, args ...any) {
 	g.Res.warnings = append(g.Res.warnings, fmt.Sprintf(format, args...))
 }
@@ -860,6 +866,8 @@ func (g *Gather) external(refs []extRef, err error) {
 			g.Warn("This preview reads only the first %d titles of %s; the collection reads on", len(refs), sourceName(g.Src))
 		case note.longer:
 			g.longer(note.msg)
+		case note.gaps:
+			g.gaps(note.msg)
 		default:
 			g.Warn("%s", note.msg)
 		}

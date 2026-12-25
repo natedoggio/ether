@@ -36,7 +36,7 @@ func (l *listAnswers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // titles or none, that it goes on after what Ether reads, that it answered with nothing
 // although nothing says it is empty, or that it was cut off.
 func TestWhatIsKnownOfAList(t *testing.T) {
-	const whole, empty, goesOn, silent, unsure = "whole", "empty", "goes on", "silent", "unsure"
+	const whole, empty, goesOn, gaps, silent, unsure = "whole", "empty", "goes on", "gaps", "silent", "unsure"
 	type header = map[string]string
 	trakt := func(ids ...int) string {
 		var items []string
@@ -77,6 +77,8 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 		return page + `</html>`
 	}
 	const film, other = `{"id":1,"format":"MOVIE","title":{"english":"Film 1"}}`, `{"id":2,"format":"MOVIE","title":{"english":"Film 2"}}`
+	f := newLongListFixture(t, 4, 3)
+	matches := f.svc.api.c
 	listKind, listURL := "", ""
 	for _, tc := range []struct {
 		kind, url, name string
@@ -90,12 +92,13 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 		{"", "", "counts none", header{"X-Pagination-Item-Count": "0", "X-Pagination-Page-Count": "1"}, []string{`[]`}, empty},
 		{"", "", "nothing", nil, []string{`[]`}, silent},
 		{"", "", "nothing on its one page", header{"X-Pagination-Page-Count": "1"}, []string{`[]`}, unsure},
-		{"", "", "fewer than it counts", header{"X-Pagination-Item-Count": "3"}, []string{trakt(1, 2)}, unsure},
+		{"", "", "fewer than it counts", header{"X-Pagination-Item-Count": "3"}, []string{trakt(1, 2)}, gaps},
 		{"", "", "none of those that it counts", header{"X-Pagination-Item-Count": "3"}, []string{`[]`}, unsure},
 		{"", "", "nothing on the first of two pages", header{"X-Pagination-Page-Count": "2"}, []string{`[]`}, unsure},
 		{"", "", "nothing on the last page", header{"X-Pagination-Page-Count": "2"}, []string{trakt(1, 2), `[]`}, unsure},
 		{"", "", "entries of nothing", nil, []string{`[{}]`}, unsure},
-		{"", "", "one of nothing among others", nil, []string{`[null,` + trakt(1)[1:]}, unsure},
+		{"", "", "one of nothing among others", nil, []string{`[null,` + trakt(1)[1:]}, gaps},
+		{"", "", "one of nothing, and a person", nil, []string{`[null,{"type":"person","person":{"name":"P"}}]`}, unsure},
 		{"", "", "more than Ether reads", nil, []string{trakt(1, 2, 3, 4)}, goesOn},
 
 		{"tmdbUserList", "https://www.themoviedb.org/list/5", "without a count", nil, []string{tmdbPage("", 1, 2)}, whole},
@@ -105,7 +108,9 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 		{"", "", "not even a list", nil, []string{`{}`}, silent},
 		{"", "", "the second page of five has nothing", nil, []string{tmdbPage(`,"total_pages":5,"total_results":9`, 1), tmdbPage(`,"total_pages":5,"total_results":9`)}, unsure},
 		{"", "", "the same without a count", nil, []string{tmdbPage(`,"total_pages":5`, 1), tmdbPage("")}, unsure},
-		{"", "", "fewer than it counts", nil, []string{tmdbPage(`,"total_pages":1,"total_results":9`, 1)}, unsure},
+		{"", "", "fewer than it counts", nil, []string{tmdbPage(`,"total_pages":1,"total_results":9`, 1)}, gaps},
+		{"", "", "none of those that it counts", nil, []string{tmdbPage(`,"total_pages":1,"total_results":9`)}, unsure},
+		{"", "", "one of nothing among others", nil, []string{`{"results":[{"id":0},{"id":700001,"media_type":"movie"}],"total_results":2}`}, gaps},
 		{"", "", "entries of nothing", nil, []string{`{"results":[{"id":0}],"total_results":1}`}, unsure},
 
 		{"mdblist", "https://mdblist.com/lists/alice/long", "a short page", nil, []string{mdb(1)}, whole},
@@ -114,6 +119,7 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 		{"", "", "it has more, and nothing after it", header{"X-Has-More": "true"}, []string{mdb(1, 2), `[]`}, unsure},
 		{"", "", "it has more, but nothing at all", header{"X-Has-More": "true"}, []string{`[]`}, unsure},
 		{"", "", "entries of nothing", nil, []string{`[{"id":0}]`}, unsure},
+		{"", "", "one of nothing among others", nil, []string{`[{},` + mdb(1)[1:], `[]`}, gaps},
 		{"", "", "more than Ether reads", nil, []string{mdb(1, 2), mdb(3, 4)}, goesOn},
 
 		{"anilistList", "https://anilist.co/user/alice/animelist", "one part", nil, []string{anilist(false, film)}, whole},
@@ -121,6 +127,7 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 		{"", "", "nothing", nil, []string{anilist(false)}, silent},
 		{"", "", "the second part has nothing", nil, []string{anilist(true, film), anilist(false)}, unsure},
 		{"", "", "entries of nothing", nil, []string{anilist(false, "null")}, unsure},
+		{"", "", "one of nothing among others", nil, []string{anilist(false, film, "null")}, gaps},
 		{"", "", "more than Ether reads", nil, []string{anilist(true, film)}, goesOn},
 
 		{"letterboxdList", "https://letterboxd.com/alice/list/long/", "two pages", nil, []string{letterboxd("2", 1), letterboxd("", 2)}, whole},
@@ -131,7 +138,8 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 
 		{"stevenlu", "", "titles", nil, []string{`[{"title":"Film 1","tmdb_id":700001}]`}, whole},
 		{"", "", "nothing", nil, []string{`[]`}, silent},
-		{"", "", "entries of nothing", nil, []string{`[{"title":"Film 1","tmdb_id":700001},{}]`}, unsure},
+		{"", "", "entries of nothing", nil, []string{`[{}]`}, unsure},
+		{"", "", "one of nothing among others", nil, []string{`[{"title":"Film 1","tmdb_id":700001},{}]`}, gaps},
 		{"", "", "more than Ether reads", nil, []string{mdb(1, 2, 3, 4)}, goesOn},
 	} {
 		if tc.kind != "" { // else as in the row above
@@ -139,9 +147,9 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 		}
 		src := core.CollectionSource{Kind: listKind, URL: listURL}
 		t.Run(listKind+" "+tc.name, func(t *testing.T) {
-			f := newLongListFixture(t, 4, 3)
 			srv := httptest.NewServer(&listAnswers{header: tc.header, pages: tc.pages})
 			defer srv.Close()
+			f.svc.api.c, f.svc.web = matches, newWebClient(srv.Client(), "Ether/test", f.svc.now)
 			f.svc.bases = ExternalBases{TraktAPI: srv.URL, Letterboxd: srv.URL, MDBList: srv.URL, MDBListAPI: srv.URL, AniListAPI: srv.URL, StevenLu: srv.URL,
 				ListMaxItems: 3, MDBListMaxItems: 3, MDBListPageSize: 2}
 			f.svc.anime.ids, f.svc.anime.loaded = map[int64]animeIDs{1: {movie: 700001}, 2: {movie: 700002}}, f.now
@@ -166,6 +174,8 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 				got = unsure
 			case g.Res.longer && has:
 				got = goesOn
+			case g.Res.gaps && has:
+				got = gaps
 			case g.Res.silent:
 				got = silent
 			case has:

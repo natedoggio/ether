@@ -107,7 +107,9 @@ func (tmdbUserListKind) Gather(g *Gather) {
 		}
 	}
 	switch end, why := count.End(); {
-	case end == core.ListUnsure:
+	case end == core.ListGaps && len(g.Res.keys) > 0:
+		g.gaps(gapsWarning("TMDB", why))
+	case end == core.ListUnsure, end == core.ListGaps:
 		g.SourceError("TMDB list is incomplete: %s", why)
 	case count.Entries() == 0:
 		g.nothing(sourceName(g.Src)+" is empty", end == core.ListWhole)

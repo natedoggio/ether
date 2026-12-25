@@ -134,13 +134,16 @@ func TestEmptyWatchlistIsSaid(t *testing.T) {
 	}
 }
 
-// A watchlist with entries that name no title was not read in full.
+// A watchlist of entries that name no title was not read. With some of them it takes no
+// title away.
 func TestWatchlistEntriesOfNothing(t *testing.T) {
-	for _, items := range [][]watchlistItem{{{}}, append(watchlistFilms(2), watchlistItem{Type: "movie"})} {
-		c, _ := watchlistServer(t, items, 0)
-		if got, err := c.WatchlistSnapshot(t.Context(), 1); err == nil || got.Complete || !strings.Contains(err.Error(), "neither a title nor an id") {
-			t.Errorf("%d entries: %+v, %v", len(items), got, err)
-		}
+	c, _ := watchlistServer(t, []watchlistItem{{}}, 0)
+	if got, err := c.WatchlistSnapshot(t.Context(), 1); err == nil || got.Complete || got.Capped || !strings.Contains(err.Error(), "none of its entries") {
+		t.Errorf("one of nothing: %+v, %v", got, err)
+	}
+	c, _ = watchlistServer(t, append(watchlistFilms(0), watchlistItem{Type: "movie"}, watchlistItem{Type: "person"}), 0)
+	if got, err := c.WatchlistSnapshot(t.Context(), 1); err != nil || got.Complete || !got.Capped {
+		t.Errorf("one of nothing among others: %+v, %v", got, err)
 	}
 }
 

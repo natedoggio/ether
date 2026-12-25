@@ -44,7 +44,7 @@ type StoredList struct {
 	// titles were matched yet. A later one has the rest.
 	Partial bool
 	// Longer: there are more titles than the collection has room for, or than Ether reads of
-	// a list. One that is not in Titles can still be on it.
+	// a list, or not all of one came. One that is not in Titles can still be on it.
 	Longer bool
 	// InOrder: what is not in Titles comes after all that is.
 	InOrder bool
@@ -125,10 +125,10 @@ func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, err
 	out.Origin, out.ByHand = listOrigin(sp.Sources)
 	lists, known := storedListsRead(read)
 	// A build of an older version does not say how far it read, nor how many members it has.
-	goesOn := lists.GoesOn || !known && !out.ByHand
+	goesOn := lists.GoesOn || lists.Gaps || !known && !out.ByHand
 	// By another order than the list's own, or beside another list, what lies beyond the
-	// read part can belong among the first ones.
-	out.InOrder = !goesOn || sp.Sort == "source" && len(sp.Sources) == 1
+	// read part can belong among the first ones. So can what is missing in a gap.
+	out.InOrder = !goesOn || sp.Sort == "source" && len(sp.Sources) == 1 && !lists.Gaps
 	// The items are counted up to the collection's own limit: one that shows its first ten
 	// has them all, if those are the first ones.
 	shows := collectionReadLimit(sp)

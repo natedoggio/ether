@@ -8,7 +8,8 @@ type ListEnd uint8
 const (
 	ListWhole  ListEnd = iota // it was read to its end
 	ListSilent                // nothing came, and its service does not say that it is empty
-	ListUnsure                // it was cut off, or its answers do not add up
+	ListGaps                  // it came to its end, but something on it did not come
+	ListUnsure                // it was cut off, or nothing on it can be used
 )
 
 // ListCount is how much of a list from outside was read and what its service says of its
@@ -46,12 +47,16 @@ func (c *ListCount) End() (end ListEnd, why string) {
 		return ListWhole, ""
 	case c.Broken() != "":
 		return ListUnsure, c.Broken()
-	case c.Total != nil && c.entries < *c.Total:
-		return ListUnsure, fmt.Sprintf("it has %d entries, but only %d came", *c.Total, c.entries)
 	case c.more || c.page < c.Pages:
 		return ListUnsure, fmt.Sprintf("it goes on after page %d", c.page)
-	case c.entries == 0:
+	case c.entries == 0 && c.Total == nil:
 		return ListSilent, ""
+	case c.entries == 0:
+		return ListUnsure, fmt.Sprintf("it has %d entries, but none came", *c.Total)
+	case c.Total != nil && c.entries < *c.Total:
+		return ListGaps, fmt.Sprintf("it has %d entries, but only %d came", *c.Total, c.entries)
+	case c.blank > 0:
+		return ListGaps, fmt.Sprintf("%d of its %d entries have neither a title nor an id", c.blank, c.entries)
 	}
 	return ListWhole, ""
 }
@@ -61,8 +66,8 @@ func (c *ListCount) Broken() string {
 	switch {
 	case c.hollow > 0:
 		return fmt.Sprintf("page %d is empty, but the list goes on there", c.hollow)
-	case c.blank > 0:
-		return fmt.Sprintf("%d of its %d entries have neither a title nor an id", c.blank, c.entries)
+	case c.blank > 0 && c.blank == c.entries:
+		return "none of its entries has a title or an id"
 	}
 	return ""
 }

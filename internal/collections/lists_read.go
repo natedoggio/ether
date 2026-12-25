@@ -20,6 +20,8 @@ func init() {
 type listsRead struct {
 	// GoesOn: one of them goes on after what Ether reads of a list.
 	GoesOn bool `json:"goesOn,omitempty"`
+	// Gaps: not all of one of them came, wherever on it.
+	Gaps bool `json:"gaps,omitempty"`
 	// Had are the lists that had titles (listID).
 	Had []string `json:"had,omitempty"`
 }
@@ -47,7 +49,9 @@ type silentList struct {
 }
 
 // keptElsewhere reports whether a source is a list that is kept elsewhere.
-func keptElsewhere(src core.CollectionSource) bool { return src.Kind != "titles" && listKinds[src.Kind] }
+func keptElsewhere(src core.CollectionSource) bool {
+	return src.Kind != "titles" && listKinds[src.Kind]
+}
 
 // noteList adds what one source of a collection was read as.
 func (res *buildResult) noteList(sources []core.CollectionSource, at int, r sourceResult) {
@@ -55,9 +59,8 @@ func (res *buildResult) noteList(sources []core.CollectionSource, at int, r sour
 	if !keptElsewhere(src) {
 		return
 	}
-	if r.longer {
-		res.lists.GoesOn = true
-	}
+	res.lists.GoesOn = res.lists.GoesOn || r.longer
+	res.lists.Gaps = res.lists.Gaps || r.gaps
 	if len(r.keys)+len(r.titles)+r.matched > 0 {
 		res.lists.Had = append(res.lists.Had, listID(src))
 	}

@@ -27,15 +27,17 @@ func TestListCount(t *testing.T) {
 		{"nothing", nil, 0, []page{{0, 0, false}}, ListSilent, ""},
 		{"nothing on its one page", nil, 1, []page{{0, 0, false}}, ListSilent, ""},
 		{"a page that nobody announced", nil, 0, []page{{3, 0, false}, {0, 0, false}}, ListWhole, ""},
-		{"fewer than it counts", total(4), 0, []page{{3, 0, false}}, ListUnsure, "it has 4 entries, but only 3 came"},
-		{"none of those it counts", total(4), 0, []page{{0, 0, false}}, ListUnsure, "only 0 came"},
+		{"fewer than it counts", total(4), 0, []page{{3, 0, false}}, ListGaps, "it has 4 entries, but only 3 came"},
+		{"none of those it counts", total(4), 0, []page{{0, 0, false}}, ListUnsure, "none came"},
 		{"fewer pages than it announces", nil, 3, []page{{3, 0, false}, {3, 0, false}}, ListUnsure, "after page 2"},
 		{"it says that there is more", nil, 0, []page{{3, 0, true}}, ListUnsure, "after page 1"},
 		{"nothing where there was to be more", nil, 0, []page{{3, 0, true}, {0, 0, false}}, ListUnsure, "page 2 is empty"},
 		{"nothing, and more after it", nil, 0, []page{{0, 0, true}, {3, 0, false}}, ListUnsure, "page 1 is empty"},
 		{"nothing on a page it announces", nil, 5, []page{{3, 0, false}, {0, 0, false}}, ListUnsure, "page 2 is empty"},
-		{"entries of nothing", total(1), 0, []page{{1, 1, false}}, ListUnsure, "1 of its 1 entries"},
-		{"one of nothing among others", nil, 0, []page{{3, 0, true}, {3, 1, false}}, ListUnsure, "1 of its 6 entries"},
+		{"entries of nothing", total(1), 0, []page{{1, 1, false}}, ListUnsure, "none of its entries"},
+		{"one of nothing among others", nil, 0, []page{{3, 0, true}, {3, 1, false}}, ListGaps, "1 of its 6 entries"},
+		{"one of nothing, and a page that did not come", nil, 3, []page{{3, 1, false}}, ListUnsure, "after page 1"},
+		{"fewer than it counts, and a page of nothing", total(9), 3, []page{{3, 0, false}, {0, 0, false}}, ListUnsure, "page 2 is empty"},
 	} {
 		count := ListCount{Total: c.total, Pages: c.of}
 		for _, p := range c.read {
