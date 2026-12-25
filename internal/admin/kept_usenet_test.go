@@ -32,6 +32,12 @@ func TestKeptRowOfAnUnconfirmedCopy(t *testing.T) {
 	if out := keptRow(row, false, accounts); out["nextAt"] != nil || out["check"].(map[string]any)["reason"] != "providers-changed" {
 		t.Errorf("other providers: %v", out)
 	}
+	// One that nobody could prove is Ready on its providers, and says so.
+	row.State, row.NZB = keep.State{Kind: keep.Ready}, &keep.NZBCopy{CheckedAt: seen, Next: next, Why: keep.NZBWhyUnproven}
+	out := keptRow(row, false, accounts)
+	if check, _ := out["check"].(map[string]any); check["reason"] != "unproven" || check["at"] != seen || out["nextAt"] != nil || len(out["places"].([]any)) != 1 {
+		t.Errorf("not proven: %v", out)
+	}
 }
 
 // A title that looks once more for a source that was missing says so, and when.

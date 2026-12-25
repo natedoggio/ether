@@ -774,12 +774,15 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 	} else if j != nil && j.Status == keep.JobParked {
 		keptTime(out, "nextAt", keep.StopEndsBy(*j, row.AddSentAt))
 	}
-	// A copy from Usenet that has to be asked for again: why, and when.
+	// A copy from Usenet that has to be asked for again: why, and when. One that is ready
+	// though nobody could prove it says that.
 	unconfirmed := row.State == keep.State{Kind: keep.NotHeld, Detail: keep.Unconfirmed} && row.NZB != nil
-	if unconfirmed {
+	if unconfirmed || row.State.Kind == keep.Ready && row.NZB != nil && row.NZB.Why == keep.NZBWhyUnproven {
 		check := map[string]any{"reason": row.NZB.Why}
 		keptTime(check, "at", row.NZB.CheckedAt)
 		out["check"] = check
+	}
+	if unconfirmed {
 		keptTime(out, "nextAt", row.NZB.Next)
 	}
 	if details {

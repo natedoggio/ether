@@ -911,6 +911,11 @@ func TestUnprovenIsTold(t *testing.T) {
 		if e.Event != keep.EventTied || e.Result != want || e.Service != keep.UsenetProtocol || e.Account != "" {
 			t.Errorf("%q: %+v", want, e)
 		}
+		// So does the copy from the first moment, not only after its first check.
+		page := must(s.Store.Page(t.Context(), 0, 1, keep.Evidence{Configured: map[string]string{keep.UsenetProvider: s.Usenet.Set()}}))
+		if n := page.Keeps[0].Rows[0].NZB; n == nil || n.Why != want || n.SeenAt.IsZero() != (want != "") {
+			t.Errorf("%q: the copy says %+v", want, n)
+		}
 	}
 }
 

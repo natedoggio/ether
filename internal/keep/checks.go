@@ -555,10 +555,14 @@ func (s *Store) boundNZB(ctx context.Context, r Route, now time.Time) error {
 	if due.IsZero() {
 		due = now.Add(24 * time.Hour)
 	}
+	state := NZBState{}
+	if r.SeenAt.IsZero() {
+		state.Why = NZBWhyUnproven // it was taken all the same (Binding.Unproven)
+	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_routes WHERE hold_id=? AND provider_id=? AND item_id=? AND account_fp<>?`, r.HoldID, r.ProviderID, r.ItemID, r.AccountFP); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET checked_set=account_fp,checked_at=?,check_state='',next_due=? WHERE hold_id=? AND provider_id=? AND account_fp=? AND item_id=?`, ms(checked), ms(due), r.HoldID, r.ProviderID, r.AccountFP, r.ItemID)
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET checked_set=account_fp,checked_at=?,check_state=?,next_due=? WHERE hold_id=? AND provider_id=? AND account_fp=? AND item_id=?`, ms(checked), state.encode(), ms(due), r.HoldID, r.ProviderID, r.AccountFP, r.ItemID)
 	return err
 }
 

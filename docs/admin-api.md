@@ -314,7 +314,9 @@ otherwise now. The stored NZB can still play. It has `check` with `reason`
 (`providers-changed`, `articles-missing`, `file-changed`, or why the last
 look came to nothing: `provider-trouble`, `unproven`, `unreadable`, `no-answer`) and `at`, when it was last
 asked for, and `nextAt`, when it is asked for again (not known after a change of the
-providers: all copies are asked for one after another). It has no `places`. `status` is the
+providers: all copies are asked for one after another). It has no `places`. A `ready`
+copy from Usenet has `check` only with the reason `unproven`: a provider contradicts
+itself about its articles, so nobody could prove that it is whole. `status` is the
 state in one word: `ready`; `problem` for every `needs-you` state, and for
 `not-held/looking` when no job is working on it; `downloading`; `looking` for
 `not-held/looking` and `not-held/looking-another`; and `waiting` for the
