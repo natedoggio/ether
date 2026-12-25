@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +33,12 @@ func newKeptApp(t *testing.T) *keptApp {
 	return &keptApp{App: a, t: t}
 }
 
+// ownTitle is an episode's title by its TMDB id, the same in every order. It is one word
+// without a number, as a title that only counts proves nothing.
+func ownTitle(id int64) string {
+	return "Story" + strings.Map(func(r rune) rune { return r - '0' + 'a' }, strconv.FormatInt(id, 10))
+}
+
 // show stores a show with one whole season, whose episodes have ids.
 func (a *keptApp) show(id int64, title string, ids ...int64) *core.Title {
 	a.t.Helper()
@@ -39,7 +47,7 @@ func (a *keptApp) show(id int64, title string, ids ...int64) *core.Title {
 	items := []core.Title{show, {Key: core.SeasonKey(id, 1), Type: core.TypeSeason, ShowKey: show.Key, ShowIDs: show.IDs, Season: 1, ChildCount: len(ids), Title: "Season 1", Released: past}}
 	for i, ep := range ids {
 		items = append(items, core.Title{Key: core.EpisodeKey(id, 1, i+1), Type: core.TypeEpisode, IDs: core.IDs{TMDB: ep}, ShowKey: show.Key, ShowIDs: show.IDs,
-			ShowTitle: title, Season: 1, Episode: i + 1, Title: fmt.Sprint("Episode ", ep), Released: past})
+			ShowTitle: title, Season: 1, Episode: i + 1, Title: ownTitle(ep), Released: past})
 	}
 	if err := a.catalog.UpsertDetailedTitles(a.t.Context(), items); err != nil {
 		a.t.Fatal(err)
@@ -181,7 +189,7 @@ func (*swappedOrder) Episodes(_ context.Context, _ core.ProviderRef, _ core.Epis
 	var out []core.EpisodeDetail
 	for i, id := range []int64{12, 11} {
 		out = append(out, core.EpisodeDetail{Ref: core.ProviderRef{Source: core.MetadataTVDB, ID: fmt.Sprint(7000 + id), Type: core.TypeEpisode},
-			IDs: core.IDs{TMDB: id, TVDB: 7000 + id}, Season: season, Episode: i + 1, Title: fmt.Sprint("Episode ", id), AirDate: "2020-01-01"})
+			IDs: core.IDs{TMDB: id, TVDB: 7000 + id}, Season: season, Episode: i + 1, Title: ownTitle(id), AirDate: "2020-01-01"})
 	}
 	return out, nil
 }

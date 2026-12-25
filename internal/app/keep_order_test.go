@@ -104,7 +104,7 @@ func TestKeptEpisodeLeavesAnotherOrder(t *testing.T) {
 			if specials {
 				special = a.special(show, 500)
 			}
-			first, second, bonus := orderedEpisode{7011, "Episode 11", "2020-01-01"}, orderedEpisode{7012, "Episode 12", "2020-01-01"}, orderedEpisode{7099, "Bonus", "2020-01-03"}
+			first, second, bonus := orderedEpisode{7011, ownTitle(11), "2020-01-01"}, orderedEpisode{7012, ownTitle(12), "2020-01-01"}, orderedEpisode{7099, "Bonus", "2020-01-03"}
 			set := a.ordered(show.Key, []orderedEpisode{first, second, bonus})
 			var given core.RatingKey
 			l, err := a.keptCatalogue().Show(t.Context(), show.Key)
@@ -191,6 +191,10 @@ func TestKeptEpisodesAfterTheOrderChanged(t *testing.T) {
 		// TVDB has one more in front, of which TMDB knows nothing, and dates a day off:
 		// by the numbers its first is TMDB's first.
 		{"by the numbers alone", first, []orderedEpisode{{7010, "Preview", "2019-12-26"}, {7011, "The Beginning", "2020-01-02"}, {7012, "The Next", "2020-01-09"}}, []int64{0, 0, 0}},
+		{"by titles that only say the number", []orderedEpisode{{11, "Episode 1", "2020-01-01"}, {12, "Episode 2", "2020-01-01"}, {13, "Episode 3", "2020-01-01"}},
+			[]orderedEpisode{{7012, "Episode 1", "2020-01-01"}, {7013, "Episode 2", "2020-01-01"}}, []int64{0, 0, 0}},
+		{"by the one left over", []orderedEpisode{{11, "Pilot", "2020-01-01"}, {12, "Second", "2020-01-01"}, {13, "Third", "2020-01-01"}},
+			[]orderedEpisode{{7011, "Pilot", "2020-01-01"}, {7012, "The Next", "2020-01-01"}, {7013, "Third", "2020-01-01"}}, []int64{7011, 7012, 7013}},
 		{"one of them", first, []orderedEpisode{{7010, "Preview", "2019-12-26"}, {7012, "Second", "2020-01-08"}, {7019, "Other", "2020-02-15"}}, []int64{0, 7012, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

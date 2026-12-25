@@ -3,6 +3,7 @@ package catalog
 import (
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,7 +15,8 @@ import (
 // by the same letter in front mean the same one.
 func TestPairEpisodes(t *testing.T) {
 	type list = []string
-	// weekly are n episodes a week apart, from a day on, called by letters from a.
+	// weekly are n episodes some days apart, from a day on, called by letters, or for
+	// "#" by their numbers.
 	weekly := func(season int, from string, step, n int, letter byte, names string) (out list) {
 		day, err := time.Parse(time.DateOnly, from)
 		if err != nil {
@@ -22,7 +24,9 @@ func TestPairEpisodes(t *testing.T) {
 		}
 		for i := range n {
 			title := ""
-			if names != "" {
+			if number, ok := strings.CutPrefix(names, "#"); ok {
+				title = fmt.Sprint(number, " ", i+1)
+			} else if names != "" {
 				title = fmt.Sprintf("%s %c", names, letter+byte(i))
 			}
 			out = append(out, fmt.Sprintf("%c s%de%d %s %s", letter+byte(i), season, i+1, day.AddDate(0, 0, step*i).Format(time.DateOnly), title))
@@ -45,7 +49,8 @@ func TestPairEpisodes(t *testing.T) {
 	}{
 		{name: "one date and one title", was: list{"a s1e1 2020-01-01 Pilot"}, now: list{"x s1e1 2020-01-08 Second", "a s1e2 2020-01-01 The Pilot!"}, want: "a", unloaded: true},
 		{name: "a number alone", was: list{"a s1e1 2020-01-01 Pilot"}, now: list{"x s1e1 2020-03-01 Second"}},
-		{name: "parts written in three ways", was: list{"a s1e1 2020-01-01 Exile, Part 1", "b s1e2 2020-01-01 Exile: Part II", "c s1e3 2020-01-01 Exile Pt. 3"}, now: list{"a s1e1 2020-01-01 Exile (1)", "b s1e2 2020-01-01 Exile (2)", "c s1e3 2020-01-01 Exile (3)"}, want: "abc", unloaded: true},
+		{name: "parts written in three ways", was: list{"x s1e1 2019-12-01 Home", "y s1e2 2019-12-08 Harbour", "z s1e3 2019-12-15 Storm", "a s1e4 2020-01-01 Exile, Part 1", "b s1e5 2020-01-01 Exile: Part II", "c s1e6 2020-01-01 Exile Pt. 3"},
+			now: list{"x s1e1 2019-12-01 Home", "y s1e2 2019-12-08 Harbour", "z s1e3 2019-12-15 Storm", "a s1e4 2020-01-01 Exile (1)", "b s1e5 2020-01-01 Exile (2)", "c s1e6 2020-01-01 Exile (3)"}, want: "xyzabc", unloaded: true},
 		{name: "a title that several have on one day", was: list{"a s1e1 2020-01-01 TBA", "b s1e2 2020-01-01 TBA"}, now: list{"a s1e1 2020-01-01 TBA"}},
 		{name: "a title that several have on one day in the new list", was: list{"a s1e1 2020-01-01 TBA"}, now: list{"a s1e1 2020-01-01 TBA", "b s1e2 2020-01-01 TBA"}},
 		{name: "no title on one day with none", was: list{"a s1e1 2020-01-01"}, now: list{"x s1e1 2020-01-01", "y s1e2 2020-01-01"}},
@@ -67,6 +72,37 @@ func TestPairEpisodes(t *testing.T) {
 			now: join(weekly(1, "2020-01-01", 7, 3, 'a', ""), weekly(2, "2021-01-02", 7, 3, 'd', "")), want: "abc"},
 		{name: "a season that is not whole", was: weekly(1, "2020-01-01", 7, 8, 'a', ""), now: weekly(1, "2020-01-01", 7, 8, 'a', ""), part: true},
 		{name: "a list that is not loaded to the end", was: weekly(1, "2020-01-01", 7, 8, 'a', ""), now: weekly(1, "2020-01-01", 7, 8, 'a', ""), unloaded: true},
+
+		// A title that only repeats the number says no more than the number.
+		{name: "numbers for titles on one day, two joined", was: weekly(1, "2020-01-01", 0, 4, 'a', "#Episode"), now: list{"a s1e1 2020-01-01 Episode 1", "c s1e2 2020-01-01 Episode 2", "d s1e3 2020-01-01 Episode 3"}},
+		{name: "numbers for titles on one day, one more in front", was: weekly(1, "2020-01-01", 0, 4, 'a', "#Folge"), now: join(list{"x s1e1 2020-01-01 Folge 1"}, weekly(1, "2020-01-01", 0, 4, 'b', "#Folge"))},
+		{name: "two such titles among others", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "c s1e3 2020-01-01 Storm", "d s1e4 2020-01-01 Episode 4", "e s1e5 2020-01-01 Episode 5"},
+			now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "x s1e3 2020-01-01 Recap", "c s1e6 2020-01-01 Storm", "e s1e4 2020-01-01 Episode 4", "f s1e5 2020-01-01 Episode 5"}, want: "abc"},
+		{name: "numbers through all seasons", was: join(weekly(1, "2020-01-01", 7, 2, 'a', "#Episode"), list{"c s2e1 2021-01-01 Episode 3", "d s2e2 2021-01-01 Episode 4", "e s2e3 2021-01-01 Storm", "f s2e4 2021-01-01 Home", "g s2e5 2021-01-01 Harbour"}),
+			now: join(weekly(1, "2020-01-01", 7, 2, 'a', "#Episode"), list{"x s2e1 2021-01-01 Episode 3", "c s2e2 2021-01-01 Episode 4"}), want: "ab"},
+		{name: "number words nobody knows", was: list{"a s1e1 2020-01-01 Kapitel Eins", "b s1e2 2020-01-01 Kapitel Zwei", "c s1e3 2020-01-01 Kapitel Drei"}, now: list{"a s1e1 2020-01-01 Kapitel Eins", "c s1e2 2020-01-01 Kapitel Zwei"}},
+		{name: "numbers without a space", was: list{"a s1e1 2020-01-01 第一話", "b s1e2 2020-01-01 第二話", "c s1e3 2020-01-01 第3話"}, now: list{"a s1e1 2020-01-01 第一話", "c s1e2 2020-01-01 第二話"}},
+		{name: "numbers for titles, each on its day", was: weekly(1, "2020-01-01", 7, 4, 'a', "#Episode"), now: weekly(1, "2020-01-01", 7, 4, 'a', "#Episode"), want: "abcd"},
+		{name: "numbers for titles, each on its day as far as is loaded", was: weekly(1, "2020-01-01", 7, 4, 'a', "#Episode"), now: weekly(1, "2020-01-01", 7, 4, 'a', "#Episode"), unloaded: true},
+
+		// A season on one day, of which one title is written differently: the one left
+		// over in one list is the one left over in the other.
+		{name: "one left over", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "c s1e3 2020-01-01 Storm"}, now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 The Port", "c s1e3 2020-01-01 Storm"}, want: "abc"},
+		{name: "one left over on each of two days", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "c s1e3 2020-01-08 Storm", "d s1e4 2020-01-08 Return"},
+			now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 The Port", "c s1e3 2020-01-08 Tempest", "d s1e4 2020-01-08 Return"}, want: "abcd"},
+		{name: "two left over", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "c s1e3 2020-01-01 Storm", "d s1e4 2020-01-01 Return"},
+			now: list{"a s1e1 2020-01-01 Home", "c s1e2 2020-01-01 Tempest", "b s1e3 2020-01-01 The Port", "d s1e4 2020-01-01 Return"}, want: "ad"},
+		{name: "one left over, two changed places", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "c s1e3 2020-01-01 Storm", "d s1e4 2020-01-01 Return"},
+			now: list{"b s1e1 2020-01-01 Harbour", "a s1e2 2020-01-01 Home", "c s1e3 2020-01-01 Storm", "x s1e4 2020-01-01 Bonus"}, want: "abc"},
+		{name: "one left over, one more in the new list", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "c s1e3 2020-01-01 Storm"},
+			now: list{"a s1e1 2020-01-01 Home", "x s1e2 2020-01-01 Preview", "c s1e3 2020-01-01 Storm", "b s1e4 2020-01-08 The Port"}, want: "ac"},
+		{name: "one left over, on another day", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "c s1e3 2020-01-01 Storm"}, now: list{"a s1e1 2020-01-01 Home", "x s1e2 2020-01-02 The Port", "c s1e3 2020-01-01 Storm"}, want: "ac"},
+		{name: "one left over, which is a special there", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "c s1e3 2020-01-01 Storm"},
+			now: list{"a s1e1 2020-01-01 Home", "x s1e2 2020-01-01 Recap", "c s1e3 2020-01-01 Storm", "b s0e1 2020-03-01 Harbour"}, want: "ac"},
+		{name: "too few that are known", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15 Storm", "d s1e4 - Return", "e s1e5 - End"},
+			now: list{"a s1e1 2020-01-01 Home", "x s1e2 2020-01-08 Port", "y s1e3 2020-01-15 Tempest", "z s1e4 - Back", "w s1e5 - Fin"}, want: "a"},
+		{name: "one known of two", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour"}, now: list{"a s1e1 2020-01-01 Home", "x s1e2 2020-01-01 The Port"}, want: "a"},
+		{name: "one left over, the season not whole", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 Harbour", "c s1e3 2020-01-01 Storm"}, now: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-01 The Port", "c s1e3 2020-01-01 Storm"}, want: "ac", part: true},
 
 		// A show that never pauses, of which one list is a day or a week off: all dates
 		// of a season in the middle are there, each for the neighbour.
@@ -92,7 +128,7 @@ func TestPairEpisodes(t *testing.T) {
 				if at := len(fmt.Sprintf("%s s%de%d %s", letter, season, episode, date)); at < len(text) {
 					title = text[at+1:]
 				}
-				out = append(out, factEpisode{key: core.RatingKey(i + 1), season: season, title: episodeName(title), day: airDay(metadataDate(date))})
+				out = append(out, factEpisode{key: core.RatingKey(i + 1), season: season, number: episode, title: episodeName(title), day: airDay(metadataDate(date))})
 				letters += letter
 			}
 			return out, letters
