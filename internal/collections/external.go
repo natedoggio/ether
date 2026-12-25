@@ -123,6 +123,17 @@ type freshListContextKey struct{}
 
 func freshLists(ctx context.Context) bool { return ctx.Value(freshListContextKey{}) == true }
 
+type pressedContextKey struct{}
+
+// WithPress says that a person asked for the rebuild. It believes a list
+// that answers with nothing (Service.emptied): whoever emptied it is there to see it.
+func WithPress(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pressedContextKey{}, true)
+}
+
+// Pressed reports whether ctx is WithPress'.
+func Pressed(ctx context.Context) bool { return ctx.Value(pressedContextKey{}) == true }
+
 type listHTTPError struct {
 	status  int
 	message string
@@ -393,6 +404,10 @@ type listNote struct {
 
 func (e *listNote) Error() string { return e.msg }
 
+// errListEmpty is a list of which its service says that it has no titles. An answer with
+// nothing in it does not say that: it can be a fault.
+var errListEmpty = errors.New("the list is empty")
+
 // listReader collects the titles of a list read page by page.
 type listReader struct {
 	name  string
@@ -401,6 +416,7 @@ type listReader struct {
 	refs  []extRef
 	seen  map[string]bool
 	other bool // left out titles of a type the collection does not take
+	said  bool // the service counts none, or what it has is no title
 }
 
 func (s *Service) newListReader(name string, want listWant) *listReader {
@@ -443,6 +459,9 @@ func refID(r extRef) string { return mdbListRefKey(r) + "|slug:" + r.Slug }
 func (l *listReader) end() ([]extRef, error) {
 	if len(l.refs) == 0 && l.other {
 		return nil, &listNote{msg: fmt.Sprintf("the %s list has no titles of the type this collection takes", l.name)}
+	}
+	if len(l.refs) == 0 && l.said {
+		return nil, errListEmpty
 	}
 	return l.refs, nil
 }
@@ -535,6 +554,7 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 			}
 		} else {
 			empty := h.Get("X-Pagination-Item-Count") == "0"
+			list.said = list.said || empty || len(items) > 0
 			n, end, why := traktListEnd(page, len(items), count, pages, empty)
 			if why == "" && len(items) > 0 && bytes.Equal(body, before) {
 				why = fmt.Sprintf("page %d repeats the page before it", page)

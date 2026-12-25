@@ -647,6 +647,7 @@ func (e refusedBuildError) Unwrap() error { return e.error }
 type buildFlightResult struct {
 	members *memberSet
 	fresh   bool
+	pressed bool
 }
 
 // build evaluates a row and persists the result. Concurrent builds of the
@@ -658,19 +659,19 @@ func (s *Service) build(ctx context.Context, row *specRow) (*memberSet, error) {
 
 func (s *Service) buildWithViewerAirBudget(ctx context.Context, row *specRow, viewerAirBuild bool) (*memberSet, error) {
 	bk := buildKey{row.id, row.rawSpec}
-	fresh := freshLists(ctx)
+	fresh, press := freshLists(ctx), Pressed(ctx)
 	for {
 		result, err := s.flights.DoDetached(ctx, bk, func(ctx context.Context) (*buildFlightResult, error) {
 			ctx, cancel := context.WithTimeout(ctx, evaluationBudget(row.spec))
 			defer cancel()
 			ms, err := s.buildNow(ctx, row, viewerAirBuild)
 			s.noteBuild(row, bk, ms, err, viewerAirBuild)
-			return &buildFlightResult{members: ms, fresh: fresh}, err
+			return &buildFlightResult{members: ms, fresh: fresh, pressed: press}, err
 		})
 		if result == nil {
 			return nil, err
 		}
-		if !fresh || result.fresh {
+		if (!fresh || result.fresh) && (!press || result.pressed) {
 			if err == nil && result.members.deferredKeys && ctx.Value(scanBuildKey{}) == nil {
 				keys, _, err := s.loadMembers(ctx, row.id)
 				if err != nil {
@@ -790,6 +791,10 @@ func (s *Service) evaluateBuild(ctx context.Context, row *specRow, viewerAirBuil
 	if res.partialList != "" && (!row.lastBuilt.IsZero() || len(res.keys) == 0) {
 		return nil, refusedBuildError{&partialListError{msg: res.partialList}, res.progress()}
 	}
+	if why := s.emptied(ctx, row, res); why != "" {
+		s.saveWarnings(ctx, row, res.warnings)
+		return nil, refusedBuildError{&keptBuildError{why: why}, res.progress()}
+	}
 	// A useful partial list can seed a collection. saveBuildWithRefs checks
 	// last_built_at in the write transaction before publishing it.
 	if res.rulesIncomplete {
@@ -816,6 +821,30 @@ func (s *Service) evaluateBuild(ctx context.Context, row *specRow, viewerAirBuil
 		at = res.builtAt.UTC().Truncate(time.Second)
 	}
 	return &pendingBuild{row: row, res: res, resolved: resolved, started: started, at: at, writes: writes}, nil
+}
+
+// emptied is why a build does not replace the stored one because a list answered with
+// nothing: its service did not say that it is empty, and the stored build, which is of
+// these sources, had titles of it. That is, it does not warn that this list is empty too.
+// A build that a person asked for is believed. The warnings of res say then what was kept.
+func (s *Service) emptied(ctx context.Context, row *specRow, res *buildResult) (why string) {
+	if len(res.unsaid) == 0 || Pressed(ctx) || row.lastBuilt.IsZero() || row.buildHash == "" || row.itemCount == 0 {
+		return ""
+	}
+	before := map[string]int{}
+	for _, w := range row.warnings {
+		before[w]++
+	}
+	for i, w := range res.warnings {
+		if !slices.Contains(res.unsaid, w) {
+			continue
+		}
+		if before[w]--; before[w] < 0 {
+			why = "a list answered with nothing, but its service does not say that it is empty; rebuild the collection if it is"
+			res.warnings[i] = "The titles of the last build are kept: " + why
+		}
+	}
+	return why
 }
 
 // storeBuild stores an evaluated build: first what a read request's

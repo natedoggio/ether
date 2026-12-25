@@ -107,3 +107,16 @@ func TestWatchlistAccount(t *testing.T) {
 		t.Fatalf("a snapshot without the key: %v", err)
 	}
 }
+
+// An empty watchlist is one with a total of none.
+func TestEmptyWatchlistIsSaid(t *testing.T) {
+	for body, unsaid := range map[string]bool{`{"items":[],"total":0}`: false, `{"items":[]}`: true, `[]`: true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+		got, err := src.WatchlistSnapshot(context.Background(), 1)
+		if err != nil || !got.Complete || got.Unsaid != unsaid {
+			t.Errorf("%s: %+v, %v", body, got, err)
+		}
+		srv.Close()
+	}
+}

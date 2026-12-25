@@ -1184,7 +1184,8 @@ an add); `ready` is true without any. Of a list:
   that is gone. It is left out if it is not known.
 - `has` is how many titles the list had when it was last read anew, and `titles` how
   many are in which state, without those of none: `waiting`, `kept`, `asking` (for an
-  answer), `beyond` (not among the first ones, or missing just now), `before` (there
+  answer), `beyond` (not among the first ones, or missing just now; a title that is not in
+  what Ether reads of a longer list is not missing), `before` (there
   before "from now on"), `leaving`, `left` (wanted no more, but stayed: with a copy now or before, or a show of
   which an episode was switched off) and `stopped`.
 - `readAt` is when it was last read, and `newAt` when all its accounts and lists had

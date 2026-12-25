@@ -818,6 +818,9 @@ key under their **Connected accounts**. If the owner hasn't linked a
 personal MDBList key, Ether uses the MDBList key from **Ratings** for the
 owner's watchlist only.
 
+If a watchlist answers with nothing and does not say that it is empty, its titles
+stay until somebody syncs it by hand.
+
 For a hand-picked list, create a collection and add it to Home from
 **Where it shows** in the collection editor.
 
@@ -2496,6 +2499,10 @@ Use **Select** to rebuild, add to a page, or delete several collections at once.
 Shift-click selects a range in the displayed order. **Select all matches**
 includes matches in collapsed folders. Check the result details if any action
 fails. Collections imported from an add-on may return after a later sync.
+
+If a list on another service answers with nothing and does not say that it is
+empty, its collection keeps its titles and says so. Rebuild the collection if you
+emptied the list yourself.
 
 - **New & Noteworthy** uses recent release dates for movies and shows.
   **Recently Added** uses the dates titles were added to your libraries.

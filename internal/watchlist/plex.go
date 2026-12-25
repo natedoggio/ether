@@ -110,7 +110,7 @@ func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapsho
 			}
 		}
 		if snapshot.Observed == expected || (expected < 0 && n < limit) {
-			snapshot.Complete = true
+			snapshot.Complete, snapshot.Unsaid = true, snapshot.Observed == 0 && expected < 0
 			return snapshot, nil
 		}
 	}

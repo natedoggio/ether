@@ -83,7 +83,7 @@ func (s *Service) StartFriendsSync(ctx context.Context) bool {
 	}
 	go func() {
 		defer s.friendsSyncRunning.Store(false)
-		jobCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		jobCtx, cancel := context.WithTimeout(withPress(context.Background()), 15*time.Minute) // the owner asked for it
 		defer cancel()
 		if err := s.syncCommunityFriends(jobCtx, us, nil); err != nil {
 			s.o.Logger.Warn("watchlist friends sync failed", "err", err)
@@ -167,6 +167,7 @@ func (s *Service) syncCommunityFriends(ctx context.Context, us []core.User, only
 		snapshot, unmatched, e := s.communitySnapshot(ctx, token, f.ID)
 		if e == nil {
 			e = requireUsableSnapshot(snapshot)
+			snapshot.Unsaid = u != nil && snapshot.Observed == 0 // it is that viewer's list, and has no count
 		}
 		source := "plex-community:" + f.ID
 

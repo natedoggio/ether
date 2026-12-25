@@ -43,7 +43,10 @@ type StoredList struct {
 	// Partial: for this build a list could not be read to its end, or not all of its
 	// titles were matched yet. A later one has the rest.
 	Partial bool
-	ByHand  bool // every title is picked by hand
+	// Longer: there are more titles than the collection has room for, or than Ether reads of
+	// a list. One that is not in Titles can still be on it.
+	Longer bool
+	ByHand bool // every title is picked by hand
 }
 
 // listKinds are the sources that are lists somebody keeps.
@@ -97,8 +100,8 @@ func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, err
 	var out StoredList
 	var raw, hash string
 	var partial int
-	var owner int64
-	err = tx.QueryRowContext(ctx, `SELECT spec_json,last_built_at,build_hash,partial_build,owner_user_id FROM collections_specs WHERE id=?`, id).Scan(&raw, &out.Built, &hash, &partial, &owner)
+	var owner, items, members int64
+	err = tx.QueryRowContext(ctx, `SELECT spec_json,last_built_at,build_hash,partial_build,owner_user_id,item_count,member_count FROM collections_specs WHERE id=?`, id).Scan(&raw, &out.Built, &hash, &partial, &owner, &items, &members)
 	if errors.Is(err, sql.ErrNoRows) {
 		return StoredList{}, core.ErrNotFound
 	}
@@ -117,6 +120,9 @@ func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, err
 		return StoredList{}, ErrListNotBuilt
 	}
 	out.Partial = partial != 0
+	// The items are counted up to the collection's own limit: one that shows its first ten
+	// has them all. A build of an older version does not say how many members it has.
+	out.Longer = members >= 0 && items > members
 	out.Origin, out.ByHand = listOrigin(sp.Sources)
 	// The members are stored before the collection's own limit.
 	rows, err := tx.QueryContext(ctx, `SELECT key FROM collections_members WHERE spec_id=? AND shared=1 ORDER BY pos LIMIT ?`, id, collectionReadLimit(sp))

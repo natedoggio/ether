@@ -265,12 +265,21 @@ func TestUnavailableDoesNotNotifyAndUpstreamFailurePreservesSnapshot(t *testing.
 	}
 	src.err = nil
 	src.titles = []core.Title{}
-	if e := s.Sync(ctx, u); e != nil {
+	if e := s.Sync(ctx, u); !errors.Is(e, errEmptyUnsaid) {
 		t.Fatal(e)
 	}
 	after, _ = s.Items(ctx, u)
+	if len(before) != len(after) {
+		t.Fatal("an answer with nothing in it removed items")
+	}
+	s.o.Users = func(context.Context) ([]core.User, error) { return []core.User{*u}, nil }
+	w := httptest.NewRecorder()
+	if s.Router().ServeHTTP(w, httptest.NewRequest("POST", "/users/1/sync", nil)); w.Code != 200 {
+		t.Fatalf("sync by hand: %d %s", w.Code, w.Body)
+	}
+	after, _ = s.Items(ctx, u)
 	if len(after) != 0 {
-		t.Fatal("successful empty sync did not remove items")
+		t.Fatal("successful empty sync by hand did not remove items")
 	}
 }
 func TestPlexUsesOwnAccountTokenAndResolvesGUID(t *testing.T) {

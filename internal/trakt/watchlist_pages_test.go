@@ -116,3 +116,36 @@ func TestWatchlistFailsWhenALaterPageFails(t *testing.T) {
 		t.Fatalf("read %d titles without an error", len(got))
 	}
 }
+
+// An empty watchlist is one that Trakt counts no items in.
+func TestEmptyWatchlistIsSaid(t *testing.T) {
+	for count, unsaid := range map[string]bool{"0": false, "": true} {
+		c, _ := watchlistServer(t, watchlistFilms(0), 0)
+		headers := c.http.Transport
+		if headers == nil {
+			headers = http.DefaultTransport
+		}
+		c.http.Transport = countedTransport{headers, count}
+		got, err := c.WatchlistSnapshot(context.Background(), 1)
+		if err != nil || !got.Complete || got.Unsaid != unsaid {
+			t.Errorf("count %q: %+v, %v", count, got, err)
+		}
+	}
+}
+
+// countedTransport has the answers say this count.
+type countedTransport struct {
+	next  http.RoundTripper
+	count string
+}
+
+func (c countedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := c.next.RoundTrip(r)
+	if err == nil {
+		resp.Header.Del("X-Pagination-Item-Count")
+		if c.count != "" {
+			resp.Header.Set("X-Pagination-Item-Count", c.count)
+		}
+	}
+	return resp, err
+}

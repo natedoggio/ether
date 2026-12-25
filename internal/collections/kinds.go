@@ -113,6 +113,20 @@ func (g *Gather) keepFor(format string, args ...any) {
 	}
 }
 
+// nothing warns of a list without titles. said: its service says so.
+func (g *Gather) nothing(warning string, said bool) {
+	g.Warn("%s", warning)
+	if !said {
+		g.Res.unsaid = append(g.Res.unsaid, warning)
+	}
+}
+
+// longer warns that a list goes on after the titles that are used.
+func (g *Gather) longer(warning string) {
+	g.Warn("%s", warning)
+	g.Res.longer = true
+}
+
 func (g *Gather) Warn(format string, args ...any) {
 	g.Res.warnings = append(g.Res.warnings, fmt.Sprintf(format, args...))
 }
@@ -828,6 +842,10 @@ func (k externalKind) Gather(g *Gather) {
 		}
 	}
 	refs, err := k.fetch(g.Svc, g.Ctx, g.Src, want)
+	said := errors.Is(err, errListEmpty)
+	if said {
+		err = nil
+	}
 	var note *listNote
 	if errors.As(err, &note) {
 		err = nil
@@ -836,6 +854,8 @@ func (k externalKind) Gather(g *Gather) {
 		case want.sample:
 			g.Incomplete()
 			g.Warn("This preview reads only the first %d titles of %s; the collection reads on", len(refs), sourceName(g.Src))
+		case note.longer:
+			g.longer(note.msg)
 		default:
 			g.Warn("%s", note.msg)
 		}
@@ -856,10 +876,10 @@ func (k externalKind) Gather(g *Gather) {
 	}
 	if len(refs) == 0 {
 		if k.id == "mdblist" {
-			g.Warn("%s", extend.T("Couldn't read any titles from this MDBList link. The list is empty.").Source)
+			g.nothing(extend.T("Couldn't read any titles from this MDBList link. The list is empty.").Source, said)
 			return
 		}
-		g.Warn("%s is empty", sourceName(g.Src))
+		g.nothing(sourceName(g.Src)+" is empty", said)
 		return
 	}
 	titles, unresolved, pending := g.resolveExternal(refs)
@@ -907,7 +927,7 @@ func (stevenLuKind) Gather(g *Gather) {
 		return
 	}
 	if len(refs) == 0 {
-		g.Warn("%s is empty", sourceName(g.Src))
+		g.nothing(sourceName(g.Src)+" is empty", false)
 		return
 	}
 	titles, unresolved, pending := g.resolveExternal(refs)

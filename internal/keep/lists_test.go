@@ -962,6 +962,50 @@ func TestListTitleGone(t *testing.T) {
 	}
 }
 
+// What is not among the titles that were read of a longer list is not missing from it: it
+// can be behind them. It only is not among the first ones, if those were all read.
+func TestListLongerThanItsReading(t *testing.T) {
+	film := core.MovieKey(1)
+	for _, c := range []struct {
+		name   string
+		choice ListChoice
+		longer bool
+		has    []core.RatingKey // then
+		want   ListState
+	}{
+		{"all of it was read", ListChoice{}, false, films(2, 4), ""},
+		{"it goes on", ListChoice{}, true, films(2, 4), ListKept},
+		{"the first three, all of it read", ListChoice{First: 3}, false, films(2, 4), ""},
+		{"the first three, and it goes on", ListChoice{First: 3}, true, films(2, 4), ""},
+		{"the first four, and it goes on after them", ListChoice{First: 4}, true, films(2, 4), ""},
+		{"the first five, and it goes on after four", ListChoice{First: 5}, true, films(2, 4), ListKept},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newListsWorld(t, c.choice, films(1, 3)...)
+			w.feed()
+			if state := w.states()[film]; state != ListKept {
+				t.Fatalf("%q at first", state)
+			}
+			read := w.feeder.Read
+			w.feeder.Read = func(ctx context.Context, source string) (ListReading, error) {
+				in, err := read(ctx, source)
+				in.Longer = c.longer
+				return in, err
+			}
+			for n := range listGoneReadings + 1 {
+				w.clock.db, w.stamp = w.clock.db.Add(listGoneAfter), ListStamp{"ether": fmt.Sprint("later ", n)}
+				w.read(c.has...)
+			}
+			if state := w.states()[film]; state != c.want {
+				t.Errorf("%q, want %q", state, c.want)
+			}
+			if _, kept := w.keep(film); kept != (c.want == ListKept) {
+				t.Errorf("is kept: %t", kept)
+			}
+		})
+	}
+}
+
 // Nothing is begun for a title that waits and is missing, by whatever reading, and it
 // goes on when it is back.
 func TestListWaitingTitleMissing(t *testing.T) {

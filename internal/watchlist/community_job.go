@@ -65,7 +65,7 @@ func (s *Service) startCommunityJob(ctx context.Context, u *core.User) (Communit
 }
 
 func (s *Service) runCommunityJob(id int64, u *core.User) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(withPress(context.Background()), 5*time.Minute) // the viewer asked for it
 	defer cancel()
 	res, err := s.db.ExecContext(ctx, `UPDATE watchlist_community_jobs SET state='running',started_at=? WHERE id=? AND state='queued'`, s.o.Now().Unix(), id)
 	if err != nil {

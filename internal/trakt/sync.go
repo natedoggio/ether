@@ -1202,7 +1202,7 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 	}
 	var err error
 	snapshot.Titles, err = c.watchlistTitles(ctx, items, len(items), true)
-	snapshot.Complete = err == nil
+	snapshot.Complete, snapshot.Unsaid = err == nil, snapshot.Observed == 0 && total < 0
 	return snapshot, err
 }
 

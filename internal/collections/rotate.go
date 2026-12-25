@@ -357,7 +357,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		// The pass's own build does not reset the scan it is recording.
 		bctx, cancel := context.WithTimeout(context.WithValue(ctx, scanBuildKey{}, true), 5*time.Minute)
 		if forced {
-			bctx = context.WithValue(bctx, freshListContextKey{}, true)
+			bctx = WithPress(context.WithValue(bctx, freshListContextKey{}, true)) // somebody chose it
 		}
 		ms, err := s.build(bctx, row)
 		cancel()

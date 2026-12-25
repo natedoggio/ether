@@ -30,11 +30,16 @@ const maxMembers = 5000
 
 // buildResult is one evaluation of a spec.
 type buildResult struct {
-	keys       []core.RatingKey // sorted members, before the spec's limit
-	total      int              // matches (may exceed len(keys) when capped)
+	keys []core.RatingKey // sorted members, before the spec's limit
+	// total is how many match. It exceeds len(keys) when they are capped, and by one
+	// when a list goes on after what was read of it, for nobody knows how far.
+	total      int
 	warnings   []string
 	incomplete bool
 	keepWhy    string // why an incomplete build does not replace a stored one
+	// unsaid are the warnings of lists that answered with nothing, though their
+	// services do not say that they are empty.
+	unsaid []string
 	// A partial add-on list keeps the previous build on refresh.
 	partialList string
 	// A failed rule lookup leaves membership unknown, even on a first build.
@@ -171,6 +176,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	for i, r := range results {
 		res.incomplete = res.incomplete || r.incomplete || r.err != nil
 		res.keepWhy = firstNonEmpty(res.keepWhy, r.keepWhy)
+		res.unsaid = append(res.unsaid, r.unsaid...)
 		res.matched += r.matched
 		if res.partialList == "" {
 			res.partialList = r.partialList
@@ -549,6 +555,9 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		if sp.Limit == 0 && res.total > maxMembers {
 			warn("%d titles match; only the first %d are kept", res.total, maxMembers)
 		}
+	}
+	if slices.ContainsFunc(results, func(r sourceResult) bool { return r.longer }) {
+		res.total = max(res.total, len(kept)+1)
 	}
 	res.keys = make([]core.RatingKey, len(kept))
 	for i, c := range kept {

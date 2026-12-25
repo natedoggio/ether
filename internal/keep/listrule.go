@@ -69,6 +69,15 @@ func (s ListStamp) unread() bool {
 	return slices.Contains(slices.Collect(maps.Values(s)), "")
 }
 
+// absent is what a reading with news says of a title that is not in it. In one that is
+// longer it is not missing, unless only the first ones count and all of them were read.
+func (in ListReading) absent(news listNews, first int) listNews {
+	if in.Longer && (first == 0 || first > len(in.Titles)) {
+		return listSame
+	}
+	return news
+}
+
 // begins reports whether a reading belongs to the beginning of the list, and since
 // when that is over once it is counted. It ends with the first reading after every
 // source was read anew, for what was matched late is there by then. Where nothing is

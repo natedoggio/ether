@@ -148,7 +148,7 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 		}
 	}
 	snapshot.Titles, err = w.watchlistTitles(ctx, items, len(items), true)
-	snapshot.Complete = err == nil
+	snapshot.Complete, snapshot.Unsaid = err == nil, snapshot.Observed == 0 && expected == nil
 	return snapshot, err
 }
 
