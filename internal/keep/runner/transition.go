@@ -353,7 +353,7 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 		wait := 6 * time.Hour
 		if r.Verdict == NoRelease {
-			j.WaitingSince = searched
+			j.WaitingSince, j.ResumeRelease = searched, keep.WithUnanswered(j.ResumeRelease, r.Nobody)
 			wait = keep.NoReleaseWait(e.listOnly, searched, e.now)
 		}
 		j.WaitUntil = e.now.Add(wait)

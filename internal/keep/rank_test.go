@@ -27,17 +27,15 @@ func TestNoReleaseWait(t *testing.T) {
 		since       time.Time
 		after, want time.Duration
 	}{
-		{false, time.Time{}, 0, 6 * time.Hour},
-		{false, since, 0, 6 * time.Hour},
-		{false, since, 6*time.Hour + time.Minute, 12 * time.Hour},
-		{false, since, 18*time.Hour + time.Minute, 24 * time.Hour},
+		{false, time.Time{}, 0, 24 * time.Hour},
+		{false, since, 0, 24 * time.Hour},
+		{false, since, 24*time.Hour + time.Minute, 24 * time.Hour},
 		{false, since, 1000 * time.Hour, 24 * time.Hour},
-		{true, time.Time{}, 0, 6 * time.Hour},
-		{true, since, 0, 6 * time.Hour},
-		{true, since, 6*time.Hour + time.Minute, 12 * time.Hour},
-		{true, since, 18*time.Hour + time.Minute, 24 * time.Hour},
-		{true, since, 42*time.Hour + time.Minute, 48 * time.Hour},
-		{true, since, 90*time.Hour + time.Minute, 72 * time.Hour},
+		{true, time.Time{}, 0, 24 * time.Hour},
+		{true, since, 0, 24 * time.Hour},
+		{true, since, 23 * time.Hour, 24 * time.Hour},
+		{true, since, 24*time.Hour + time.Minute, 48 * time.Hour},
+		{true, since, 72*time.Hour + time.Minute, 72 * time.Hour},
 		{true, since, 10000 * time.Hour, 72 * time.Hour},
 	} {
 		if got := NoReleaseWait(c.lists, c.since, since.Add(c.after)); got != c.want {

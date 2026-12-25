@@ -120,7 +120,9 @@ type ImportTitle struct {
 	Only    []importOnly `json:"only,omitempty"`
 	Stopped bool         `json:"stopped,omitempty"`
 	// Waits are the accounts it is put off for, by their provider ids (AccountsUnread).
-	Waits []string `json:"waits,omitempty"`
+	// Waited is how often in a row.
+	Waits  []string `json:"waits,omitempty"`
+	Waited int      `json:"waited,omitempty"`
 }
 
 type importOnly struct {

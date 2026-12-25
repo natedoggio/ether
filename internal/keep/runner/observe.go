@@ -12,9 +12,15 @@ import (
 
 // AccountsChanged wakes the leader after a provider configuration change.
 func (r Runner) AccountsChanged(ctx context.Context) {
-	if r.Reconcile != nil && r.Reconcile.Observe != nil {
+	observes := r.Reconcile != nil && r.Reconcile.Observe != nil
+	if observes {
 		r.Reconcile.changed.Store(true)
 		r.Reconcile.edited.Store(true)
+	}
+	if r.Imports != nil {
+		r.Imports.edited.Store(true)
+	}
+	if observes || r.Imports != nil {
 		r.Store.Changed(ctx)
 	}
 }

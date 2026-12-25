@@ -22,12 +22,11 @@ const (
 	maxNoReleaseList = 72 * time.Hour
 )
 
-// NoReleaseWait is how long a title waits after a search that found no release: six
-// hours, and twice as long after every such search in a row, up to the longest wait.
-// since is when the first of them ended. A title that is not out yet is not searched
-// for, so its first day has the short waits.
+// NoReleaseWait is how long a title waits after a search that found no release: a day,
+// for what comes out meanwhile is in the feeds, and twice as long after every such search
+// in a row, up to the longest wait. since is when the first of them ended.
 func NoReleaseWait(listOnly bool, since, now time.Time) time.Duration {
-	wait, longest := 6*time.Hour, maxNoRelease
+	wait, longest := 24*time.Hour, maxNoRelease
 	if listOnly {
 		longest = maxNoReleaseList
 	}

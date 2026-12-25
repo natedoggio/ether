@@ -418,6 +418,78 @@ func TestImportAfterAFailure(t *testing.T) {
 	}
 }
 
+// A title waits longer each time for an account that cannot be read, up to six hours, and says
+// for which. It is looked for at once when somebody edits the accounts.
+func TestImportWaitsForAnAccount(t *testing.T) {
+	s, _, clock := newTestStore(t)
+	ctx, svc, turn := t.Context(), wishes(s), importsOf(s)
+	looks, forgot, down := 0, 0, error(&AccountsUnread{Providers: []string{"rd"}, Err: errors.New("refused")})
+	turn.Forget = func() { forgot++ }
+	turn.Find = func(context.Context, []ImportWant) (ImportFound, error) {
+		if looks++; down != nil {
+			return nil, down
+		}
+		return nothingFound{}, nil
+	}
+	film := importFilm(1)
+	film.Copies = []ImportCopy{{File: 1, Hash: strings.Repeat("a", 40), Size: 1}}
+	turn.Came = func(context.Context, string, map[int]bool) (map[int]ImportCopy, bool, error) {
+		return map[int]ImportCopy{1: film.Copies[0]}, true, nil
+	}
+	check(t, svc.BeginImport(ctx, keeper, "one", []ImportItem{film}))
+	turnImports(t, turn)
+	check(t, svc.ConfirmImport(ctx, keeper, "one", ImportConfirm{}))
+	next := func() (wait time.Duration) {
+		t.Helper()
+		before := looks
+		for did, failed := true, false; did; {
+			var err error
+			did, wait, err = turn.Next(ctx)
+			var unread *AccountsUnread
+			if failed = failed || err != nil; err != nil && !errors.As(err, &unread) {
+				t.Fatal(err)
+			}
+		}
+		if looks != before+1 {
+			t.Fatalf("%d looks", looks-before)
+		}
+		if sum := must(svc.Import(ctx, keeper, "one")); !sum.Running || sum.Waits != 1 || !slices.Equal(sum.WaitsFor, []string{"rd"}) {
+			t.Fatalf("says %+v", sum)
+		}
+		return wait
+	}
+	minutes := []int{10, 20, 40, 80, 160, 320, 360, 360, 360, 360, 360, 360}
+	for i, want := range minutes {
+		wait := next()
+		if wait != time.Duration(want)*time.Minute {
+			t.Fatalf("look %d: waits %v, want %d minutes", i+1, wait, want)
+		}
+		if did, _, err := turn.Next(ctx); did || err != nil || looks != i+1 {
+			t.Fatal("asked before its time", did, err)
+		}
+		clock.db = clock.db.Add(wait)
+	}
+	next()
+	clock.db = clock.db.Add(time.Minute)
+	check(t, turn.AccountsEdited(ctx))
+	if forgot == 0 {
+		t.Error("goes by what was read before")
+	}
+	if wait := next(); wait != importWaitMost {
+		t.Errorf("after the accounts were edited it waits %v", wait)
+	}
+	// Once it answers the title goes on.
+	check(t, turn.AccountsEdited(ctx))
+	down = nil
+	turnImports(t, turn)
+	if n := len(must(s.List(ctx))); n != 1 {
+		t.Errorf("%d kept", n)
+	}
+	if _, err := svc.Import(ctx, keeper, "one"); !errors.Is(err, ErrNotFound) {
+		t.Error("the import is not over:", err)
+	}
+}
+
 // A row that a person stopped has one look and no more.
 func TestImportStoppedWaitsForNothing(t *testing.T) {
 	r := importRow{step: ImportKept, ImportTitle: ImportTitle{Stopped: true}}
