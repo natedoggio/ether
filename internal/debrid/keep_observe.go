@@ -249,6 +249,10 @@ type keepPolicy struct {
 	// AllDebrid reads the account inside its upload, and TorBox answers
 	// "duplicate". Neither is listed before the add as well.
 	settles bool
+	// cacheAlone: an add there can be told to take only what the service holds cached, so
+	// that a wrong hint downloads nothing (AcquireRequest.CachedOnly). Elsewhere the add
+	// begins the download, and is taken off again at best.
+	cacheAlone bool
 	// unnamed: the answer to an item's id does not name its hash. Only the
 	// list does.
 	unnamed bool
@@ -264,7 +268,7 @@ var keepPolicies = map[string]keepPolicy{
 	config.DebridAllDebrid:  {lists: true, absence: true, gone: true, adds: true, settles: true},
 	// Presence only until their walks are shown stable.
 	config.DebridTorrin: {lists: true, gone: true, partial: true},
-	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true},
+	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true, cacheAlone: true},
 	// Its answer to an unknown id is not measured: the ids= list can answer
 	// with the whole account, so an empty answer proves nothing.
 	config.DebridDebridLink: {lists: true},

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,10 +16,35 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+// cacheAsks counts the adds that TorBox is to take from its cache alone. With miss it has
+// none of them there.
+type cacheAsks struct {
+	only atomic.Int32
+	miss atomic.Bool
+}
+
+func askCache(t *testing.T, f *lifecycleAccount) *cacheAsks {
+	a := &cacheAsks{}
+	intercept(t, f, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/torrents/createtorrent" || r.FormValue("add_only_if_cached") != "true" {
+			return false
+		}
+		if a.only.Add(1); !a.miss.Load() {
+			return false
+		}
+		f.adds.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"success":false,"error":"DOWNLOAD_NOT_CACHED","data":null}`)
+		return true
+	})
+	return a
+}
+
 // What nobody waits for leaves one download place of an account free. If nobody knows how many
 // there are it goes while nothing downloads there (TorBox), and a service that does not say
-// its count has no place. A person's add and a cached one are never held back for that, nor is anything
-// on an account with one place.
+// its count has no place. A hint that a release is cached frees it from the place only where
+// the service is told to take it from its cache alone, and there it is sent so (TorBox). A
+// person's add is never held back for a place, nor is anything on an account with one.
 func TestKeepLeavesAPlace(t *testing.T) {
 	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox} {
 		for _, places := range []int{0, 1, 2, keepADActiveShare} { // 0: nobody knows
@@ -29,6 +55,7 @@ func TestKeepLeavesAPlace(t *testing.T) {
 				for _, unattended := range []bool{false, true} {
 					for _, cached := range []bool{false, true} {
 						f := newLifecycle(t, kind, "ready")
+						asks := askCache(t, f)
 						s := keepAll(f.service(store.OpenTest(t), nil))
 						active := max(places, 2) - free
 						switch kind {
@@ -60,27 +87,29 @@ func TestKeepLeavesAPlace(t *testing.T) {
 							_, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true, Unattended: unattended}))
 							return err
 						}
-						adds := f.adds.Load()
+						adds, only := f.adds.Load(), asks.only.Load()
 						name := fmt.Sprintf("%s, %d of %d free, unattended %t, cached %t", kind, free, places, unattended, cached)
-						waits := unattended && !cached && (places > 1 && free <= 1 || places == 0 && (kind == config.DebridRealDebrid || active > 0)) || kind == config.DebridAllDebrid && free == 0
+						held := unattended && (places > 1 && free <= 1 || places == 0 && (kind == config.DebridRealDebrid || active > 0))
+						asked := held && cached && kind == config.DebridTorBox
+						waits := held && !asked || kind == config.DebridAllDebrid && free == 0
 						err := add(1)
-						if sent := f.adds.Load() - adds; waits != (sent == 0) || waits != errors.Is(err, errKeepPaced) || !waits && err != nil {
-							t.Errorf("%s: sent %d, %v", name, sent, err)
+						if sent := f.adds.Load() - adds; waits != (sent == 0) || waits != errors.Is(err, errKeepPaced) || !waits && err != nil || asked != (asks.only.Load() != only) {
+							t.Errorf("%s: sent %d, %d from the cache alone, %v", name, sent, asks.only.Load()-only, err)
 						}
 						if !waits || !unattended {
 							continue
 						}
 						// Whoever waits too does not have it counted again, and a minute later it is.
-						if !cached && !core.SourceRetryAt(err).Equal(f.clock.now().Add(keepPlaceWait)) {
+						if !core.SourceRetryAt(err).Equal(f.clock.now().Add(keepPlaceWait)) {
 							t.Errorf("%s: waits until %s", name, core.SourceRetryAt(err))
 						}
 						requests := f.requests.Load()
 						for n := range 5 {
-							if err := add(2 + n); !cached && !errors.Is(err, errKeepPaced) {
+							if err := add(2 + n); !errors.Is(err, errKeepPaced) {
 								t.Errorf("%s: another: %v", name, err)
 							}
 						}
-						if n := f.requests.Load() - requests; !cached && n != 0 {
+						if n := f.requests.Load() - requests; n != 0 {
 							t.Errorf("%s: %d requests", name, n)
 						}
 						f.downloading.Store(0)
@@ -306,39 +335,89 @@ func TestKeepLearnsTorBoxPlaces(t *testing.T) {
 }
 
 // Of TorBox's hour what nobody waits for leaves one download too, also of what is left
-// beside those of plays. A person's add takes it, and one that is cached.
+// beside those of plays, and whatever a source says of the cache. A person's add takes it.
 func TestKeepLeavesADownloadOfTheHour(t *testing.T) {
 	for play, share := range map[int]int{0: 30, 40: 20, 59: 1} {
-		for _, cached := range []bool{false, true} {
-			f := newLifecycle(t, config.DebridTorBox, "ready")
-			db := store.OpenTest(t)
-			s := keepAll(f.service(db, nil))
-			for i := range play {
-				if _, err := db.ExecContext(t.Context(), claimInsert, fmt.Sprintf("play-%d", i), "account", "torbox", s.active()[0].accountFP(), keepHash(1000+i), "", "", "play", "acquire", "download", 0, "acked", f.clock.now().Add(-10*time.Minute).UnixMilli()); err != nil {
+		f := newLifecycle(t, config.DebridTorBox, "ready")
+		db := store.OpenTest(t)
+		s := keepAll(f.service(db, nil))
+		for i := range play {
+			if _, err := db.ExecContext(t.Context(), claimInsert, fmt.Sprintf("play-%d", i), "account", "torbox", s.active()[0].accountFP(), keepHash(1000+i), "", "", "play", "acquire", "download", 0, "acked", f.clock.now().Add(-10*time.Minute).UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		n := 0
+		send := func(unattended, cached bool) (sent int) {
+			for range 35 {
+				n++
+				f.clock.add(10 * time.Second)
+				f.hash.Store(keepHash(n))
+				rel := core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(n), Name: "Film"}
+				if cached {
+					rel.DebridCached = []string{config.DebridTorBox}
+				}
+				if _, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true, Unattended: unattended})); err == nil {
+					sent++
+				} else if !errors.Is(err, errKeepPaced) {
 					t.Fatal(err)
 				}
 			}
-			n := 0
-			send := func(unattended, cached bool) (sent int) {
-				for range 35 {
-					n++
-					f.clock.add(10 * time.Second)
-					f.hash.Store(keepHash(n))
-					rel := core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(n), Name: "Film"}
-					if cached {
-						rel.DebridCached = []string{config.DebridTorBox}
-					}
-					if _, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true, Unattended: unattended})); err == nil {
-						sent++
-					} else if !errors.Is(err, errKeepPaced) {
-						t.Fatal(err)
-					}
+			return sent
+		}
+		if lists, hinted, person := send(true, false), send(true, true), send(false, false); lists != share-1 || hinted != 0 || person != 1 {
+			t.Errorf("beside %d of plays: %d that nobody waits for, %d of them hinted as cached, and then %d of a person, want %d, 0 and 1", play, lists, hinted, person, share-1)
+		}
+	}
+}
+
+// With all places of TorBox taken, what is hinted as cached is asked of its cache alone. One
+// that is there is no download of the hour. One that is not counts there, as TorBox counts
+// it, nothing is on the account for it, and it waits for a place as any other: it is not
+// asked for again as long as that is remembered. A person's add always has its download.
+func TestKeepAsksTheCacheAlone(t *testing.T) {
+	for _, miss := range []bool{false, true} {
+		f := newLifecycle(t, config.DebridTorBox, "ready")
+		asks := askCache(t, f)
+		asks.miss.Store(miss)
+		s := keepAll(f.service(store.OpenTest(t), nil))
+		s.active()[0].keepKnown().notePlan(3)
+		f.downloading.Store(3)
+		add := func(n int, unattended bool) (KeepReceipt, error) {
+			f.hash.Store(keepHash(n))
+			return s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Hinted: true, Download: true, Unattended: unattended,
+				Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(n), Name: "Film"}}))
+		}
+		want := 40 // as many as there are
+		if miss {
+			want = keepTorBoxUncachedShare - 1
+		}
+		for n := range 40 {
+			adds := f.adds.Load()
+			r, err := add(n, true)
+			sent := int(f.adds.Load() - adds)
+			switch {
+			case sent != boolInt(n < want):
+				t.Fatalf("missing %t, number %d: %d adds, %v", miss, n, sent, err)
+			case !miss && (err != nil || r.Outcome != KeepReady):
+				t.Fatalf("number %d: %s, %v", n, r.Outcome, err)
+			case miss && (!errors.Is(err, errKeepPaced) || r.Sent || r.Outcome != KeepUnsent || !core.SourceRetryAt(err).After(f.clock.now())):
+				t.Fatalf("missing, number %d: %+v, %v", n, r, err)
+			}
+			if miss {
+				if _, err := add(n, true); !errors.Is(err, errKeepPaced) || f.adds.Load() != adds+int32(sent) {
+					t.Fatalf("missing, number %d again: %d adds, %v", n, f.adds.Load()-adds, err)
 				}
-				return sent
 			}
-			if lists, last := send(true, false), send(cached, cached); lists != share-1 || last != 1 {
-				t.Errorf("beside %d of plays: %d that nobody waits for and then, cached %t, %d, want %d and 1", play, lists, cached, last, share-1)
+			f.clock.add(500 * time.Millisecond) // the service here remembers a miss for a second
+			if n%20 == 19 {
+				f.clock.add(time.Minute)
 			}
+		}
+		if n := asks.only.Load(); int(n) != want {
+			t.Errorf("missing %t: %d were for the cache alone", miss, n)
+		}
+		if _, err := add(50, false); err != nil || int(asks.only.Load()) != want {
+			t.Errorf("missing %t: a person's: %v", miss, err)
 		}
 	}
 }

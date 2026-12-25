@@ -19,15 +19,19 @@ import (
 //
 // What cannot be known gives no place to what nobody waits for:
 //
-//	             how many there are          how many are taken
-//	Real-Debrid  its count (activeCount)    its count
-//	TorBox       an add's answer, the plan  its list, read to the end
-//	AllDebrid    Keep's share of 30         its list, in one answer
-//	any other    nobody knows               nobody knows: there is no place
+//	             how many there are          how many are taken         a cached hint
+//	Real-Debrid  its count (activeCount)    its count                  frees from nothing
+//	TorBox       an add's answer, the plan  its list, read to the end  the cache alone is asked
+//	AllDebrid    Keep's share of 30         its list, in one answer    frees from nothing
+//	any other    nobody knows               nobody knows: no place     frees from nothing
 //
 // A count without a number or that fails, a list that ends before its end or with a row that
 // cannot be read, is no count. A torrent in a state nobody here knows takes a place. How many
 // places there are may be unknown on TorBox: then it is taken for keepPlacesLeast.
+//
+// A hint that a release is cached can be wrong. Without a place it goes only where the service
+// can be told to take it from its cache or not at all (keepPolicy.cacheAlone), and is sent so.
+// If it is not there, the release waits for a place as any other.
 
 // keepPlaceWait is how long a count that left no place is believed, and keepPlaceMost how
 // long at most: a download can end at any time, so it doubles as long as the places stay
@@ -41,15 +45,13 @@ const (
 // downloads nothing one add leaves another place, or there is only one and none to leave.
 const keepPlacesLeast = 2
 
-// keepPlaceFor reports whether an add leaves the free place that it has to. places are the
-// account's, active how many are taken. A person's add and one that takes no place always
-// may, and on an account with a single place there is none to leave.
-func keepPlaceFor(places, active int, unattended, cached bool) bool {
-	return !unattended || cached || places <= 1 || active < places-1
-}
+// keepPlaceFor reports whether an add that nobody waits for leaves the free place that it has
+// to. places are the account's, active how many are taken. On an account with a single place
+// there is none to leave.
+func keepPlaceFor(places, active int) bool { return places <= 1 || active < places-1 }
 
-// keepCached reports whether rel is known or hinted as cached on e: such an add takes no
-// place. What the account said for certain goes before a hint.
+// keepCached reports whether rel is known or hinted as cached on e. What the account said for
+// certain goes before a hint.
 func (s *Service) keepCached(ctx context.Context, e *entry, rel core.Release, hinted bool) bool {
 	cached, known, uncertain, _ := s.knownForDetail(ctx, e.serviceRef().ID, rel.InfoHash)
 	return cached || (!known || uncertain) && (hinted || slices.Contains(rel.DebridCached, e.config().Kind))
@@ -97,7 +99,7 @@ func (s *Service) keepWaitsForPlace(ctx context.Context, e *entry, sending bool)
 		active, err = count(ctx)
 		return err
 	})
-	if err != nil || !keepPlaceFor(places, active, true, false) {
+	if err != nil || !keepPlaceFor(places, active) {
 		return k.noteNoPlace(now)
 	}
 	k.notePlace()
@@ -163,7 +165,7 @@ func keepLeavesNoPlace(ctx context.Context, places, active int) bool {
 	if t == nil || !t.leavesPlace {
 		return false
 	}
-	free := keepPlaceFor(places, active, true, false)
+	free := keepPlaceFor(places, active)
 	t.mu.Lock()
 	t.place, t.noPlace = free, !free
 	t.mu.Unlock()
