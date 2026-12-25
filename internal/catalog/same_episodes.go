@@ -30,7 +30,8 @@ type factEpisode struct {
 //
 // The key both have is no proof, and neither are the ids beside each other in
 // its row: a provider's order is matched to the episodes that are stored by its
-// numbers too (writeOrderSeasons), and how is not written down.
+// numbers too (writeOrderSeasons), and how is not written down. TMDB's specials that
+// are shown beside another order stay TMDB's, and need no proof.
 func (c *Catalog) sameEpisodes(ctx context.Context, db identityQueryDB, show *core.Title, order core.EpisodeOrder) ([]core.SameEpisode, error) {
 	lists, err := c.factLists(ctx, db, show)
 	if err != nil || len(lists) == 0 {
@@ -62,7 +63,7 @@ func (c *Catalog) sameEpisodes(ctx context.Context, db identityQueryDB, show *co
 		}
 		found[who] = key
 	}
-	nowWhole, err := c.wholeSeasons(ctx, db, show, order, now)
+	_, loaded, err := c.factSeasons(ctx, db, show, order, now)
 	if err != nil {
 		return nil, err
 	}
@@ -70,23 +71,14 @@ func (c *Catalog) sameEpisodes(ctx context.Context, db identityQueryDB, show *co
 		if was.Source == order.Source {
 			continue
 		}
-		whole, err := c.wholeSeasons(ctx, db, show, was, episodes)
+		whole, _, err := c.factSeasons(ctx, db, show, was, episodes)
 		if err != nil {
 			return nil, err
 		}
-		for i, j := range pairEpisodes(episodes, now, whole, allRegular(nowWhole)) {
-			add(was.Source, episodes[i], now[j].key)
-		}
-	}
-	if own && addsSpecials(show, order) {
-		// TMDB's specials that the order does not have are shown as they are.
-		placed := map[core.RatingKey]bool{}
-		for _, e := range now {
-			placed[e.key] = true
-		}
-		for _, e := range lists[tmdbAired] {
-			if e.season == 0 && e.id != 0 && !placed[e.key] {
-				add(core.MetadataTMDB, e, e.key)
+		for i, j := range pairEpisodes(episodes, now, whole, loaded) {
+			// Where the order gives no id nobody could tell later who it was.
+			if now[j].id != 0 {
+				add(was.Source, episodes[i], now[j].key)
 			}
 		}
 	}
@@ -166,46 +158,43 @@ func (c *Catalog) ownFacts(ctx context.Context, db identityQueryDB, show core.Ra
 	return out, rows.Err()
 }
 
-// wholeSeasons says of each season of an order whether all of it is among episodes.
-func (c *Catalog) wholeSeasons(ctx context.Context, db identityQueryDB, show *core.Title, order core.EpisodeOrder, episodes []factEpisode) (map[int]bool, error) {
-	counts, _, err := c.seasonCounts(ctx, db, show, order)
+// factSeasons are the seasons of an order by what of them is among episodes, and
+// whether all of it is.
+func (c *Catalog) factSeasons(ctx context.Context, db identityQueryDB, show *core.Title, order core.EpisodeOrder, episodes []factEpisode) (whole map[int]bool, all bool, err error) {
+	counts, listed, err := c.seasonCounts(ctx, db, show, order)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	stored, out := map[int]int{}, make(map[int]bool, len(counts))
+	stored := map[int]int{}
 	for _, e := range episodes {
 		stored[e.season]++
 	}
-	for season, n := range counts {
-		// One that was only announced has none.
-		out[season] = n.whole(stored[season]) || n.published && n.episodes <= 0 && stored[season] == 0
+	seasons := listedSeasons(counts, stored)
+	whole = make(map[int]bool, len(seasons))
+	for _, s := range seasons {
+		whole[s.Season] = s.Whole
 	}
-	return out, nil
-}
-
-func allRegular(whole map[int]bool) bool {
-	regular := false
-	for season, all := range whole {
-		if season > 0 && !all {
-			return false
-		}
-		regular = regular || season > 0
-	}
-	return regular
+	return whole, core.AllThere(listed, seasons), nil
 }
 
 // maxAirShift is how far apart, in days, two providers may date all of a season.
 const maxAirShift = 31
 
+// maxAirGap is how far apart, in days, two providers may date one episode: they go by
+// the clocks of different places.
+const maxAirGap = 2
+
 // pairEpisodes finds which episode of now each one of was is, by one of three proofs;
 // one that has none is left out. whole says which seasons of was are, and loaded that
 // all regular ones of now are.
 //
-//   - It has the same date and the same title, which only one episode has in either
-//     list. A title that only repeats a number (numbered) counts where neither list
-//     has another episode on that day: the number alone says nothing.
-//   - It is of a whole regular season whose dates prove all of it: every episode has
-//     one, on which either list has no other episode, and now, which is loaded to the
+//   - It has the same title and nearly the same date (maxAirGap), and is a regular
+//     episode, or a special, in both. In either list no other episode around that time
+//     has the title (facts.only). One that only repeats a number (numbered) counts on the
+//     same day alone, and where neither list has another episode on that day: the number
+//     says nothing.
+//   - It is of a whole regular season whose dates prove all of it: there are three
+//     episodes at least, and every one has a date, on which either list has no other episode, and now, which is loaded to the
 //     end, has them all among its regular episodes. The titles may be in two
 //     languages; but one that both lists have once must not be on another day. And
 //     the dates fit in one way only: where they would a few days on or back as well,
@@ -217,16 +206,14 @@ func pairEpisodes(was, now []factEpisode, whole map[int]bool, loaded bool) map[i
 	old, new := newFacts(was), newFacts(now)
 	oldNumbers, newNumbers := numbered(was), numbered(now)
 	for i, e := range was {
-		if e.day == 0 || e.title == "" {
+		j, there := new.only(now, e)
+		if _, once := old.only(was, e); !there || !once || (e.season == 0) != (now[j].season == 0) {
 			continue
 		}
-		at := factName{e.day, e.title}
-		j := new.names[at]
-		if len(j) != 1 || len(old.names[at]) != 1 {
-			continue
-		}
-		if alone := loaded && whole[e.season] && len(old.days[e.day]) == 1 && len(new.days[e.day]) == 1; alone || !oldNumbers[i] && !newNumbers[j[0]] {
-			out[i] = j[0]
+		at := now[j].day
+		alone := loaded && whole[e.season] && e.day == at && len(old.days[at]) == 1 && len(new.days[at]) == 1
+		if alone || !oldNumbers[i] && !newNumbers[j] && max(e.day-at, at-e.day) <= maxAirGap {
+			out[i] = j
 		}
 	}
 	if !loaded {
@@ -252,7 +239,7 @@ func pairEpisodes(was, now []factEpisode, whole map[int]bool, loaded bool) map[i
 			}
 			pairs[i] = j[0]
 		}
-		if len(pairs) != len(season) || new.fitsShifted(was, season) {
+		if len(season) < 3 || len(pairs) != len(season) || new.fitsShifted(was, season) {
 			continue
 		}
 		maps.Copy(out, pairs)
@@ -317,8 +304,8 @@ func leftOver(was, now []factEpisode, old, new facts, proven map[int]int, season
 }
 
 // numbered are the episodes whose title only repeats a number, as "Episode 5" does:
-// without what stands for the number it is the title of more than half of the season,
-// or of one other and the number is the episode's own. Words for numbers are told by
+// its number is the episode's own, or without what stands for the number it is the title
+// of more than half of the season. Words for numbers are told by
 // that too, in any language, and so a season of "Red Door" and "Red Moon" is taken for
 // one of numbers.
 func numbered(list []factEpisode) map[int]bool {
@@ -349,9 +336,9 @@ func numbered(list []factEpisode) map[int]bool {
 		}
 		for _, i := range season {
 			number := lastNumber(list[i].title)
-			for n, form := range forms[i] {
-				out[i] = out[i] || 2*count[form] > len(season) && count[form] > 1 ||
-					n == 0 && count[form] > 1 && number > 0 && (number == list[i].number || number == running[i])
+			out[i] = number > 0 && (number == list[i].number || number == running[i])
+			for _, form := range forms[i] {
+				out[i] = out[i] || 2*count[form] > len(season) && count[form] > 1
 			}
 		}
 	}
@@ -393,21 +380,15 @@ func lastNumber(title string) int {
 	return n
 }
 
-type factName struct {
-	day   int64
-	title string
-}
-
 // facts finds the episodes of a list by what is said of them.
 type facts struct {
 	days    map[int64][]int
 	regular map[int64]bool // a regular episode aired on the day
 	titles  map[string][]int
-	names   map[factName][]int
 }
 
 func newFacts(list []factEpisode) facts {
-	f := facts{map[int64][]int{}, map[int64]bool{}, map[string][]int{}, map[factName][]int{}}
+	f := facts{map[int64][]int{}, map[int64]bool{}, map[string][]int{}}
 	for i, e := range list {
 		f.titles[e.title] = append(f.titles[e.title], i)
 		if e.day == 0 {
@@ -415,7 +396,6 @@ func newFacts(list []factEpisode) facts {
 		}
 		f.days[e.day] = append(f.days[e.day], i)
 		f.regular[e.day] = f.regular[e.day] || e.season > 0
-		f.names[factName{e.day, e.title}] = append(f.names[factName{e.day, e.title}], i)
 	}
 	return f
 }
@@ -429,6 +409,24 @@ func (f facts) fitsShifted(list []factEpisode, season []int) bool {
 		}
 	}
 	return false
+}
+
+// only finds the one episode of the list that has the title of e around its date. A
+// title can come back every year; within a month, or without a date, nobody can say
+// which one is meant.
+func (f facts) only(list []factEpisode, e factEpisode) (at int, one bool) {
+	if e.day == 0 || e.title == "" {
+		return 0, false
+	}
+	for _, i := range f.titles[e.title] {
+		if day := list[i].day; day != 0 && max(day-e.day, e.day-day) > maxAirShift {
+			continue
+		} else if one || day == 0 {
+			return 0, false
+		}
+		at, one = i, true
+	}
+	return at, one
 }
 
 // elsewhere reports whether the list has a title at another episode than at i.
@@ -447,6 +445,9 @@ func airDay(t time.Time) int64 {
 // number of a part at its end written in one way: "Part 2", "Pt. II" and "(2)".
 func episodeName(title string) string {
 	fields := strings.Fields(releaseparse.NormalizeTitle(title))
+	if slices.Contains(noTitles, strings.Join(fields, " ")) {
+		return ""
+	}
 	if n := len(fields); n > 2 && (fields[n-2] == "part" || fields[n-2] == "pt") {
 		number := fields[n-1]
 		if i := slices.Index(partNumbers, number); i >= 0 {
@@ -458,6 +459,9 @@ func episodeName(title string) string {
 	}
 	return strings.Join(fields, " ")
 }
+
+// noTitles stand for a title that is not known yet.
+var noTitles = []string{"tba", "tbd", "tbc", "to be announced", "to be determined", "untitled"}
 
 var partNumbers = []string{
 	"i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x",

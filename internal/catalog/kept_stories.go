@@ -57,7 +57,7 @@ func (c *Catalog) inOrder(ctx context.Context, titles []core.Title) (map[core.Ra
 	var keys []core.RatingKey
 	for i := range titles {
 		t := &titles[i]
-		if t.EpisodeOrder == tmdbAired && !t.ShowKey.Allocated() {
+		if t.EpisodeOrder == tmdbAired && !t.ShowKey.Allocated() && !t.Key.Allocated() {
 			out[t.Key] = true
 			continue
 		}
@@ -91,31 +91,27 @@ func (c *Catalog) inOrder(ctx context.Context, titles []core.Title) (map[core.Ra
 	return out, nil
 }
 
-// StoredLayout is CachedEpisodeLayout with, for each season, whether it is
-// known to be all there (seasonCount.whole), and with the episodes of other orders
-// that are the same (sameEpisodes). keyed says that the season in an episode's key
-// is its season.
-func (c *Catalog) StoredLayout(ctx context.Context, show core.RatingKey) (l EpisodeLayout, whole map[int]bool, keyed bool, err error) {
+// StoredLayout is CachedEpisodeLayout with what is known of its seasons (Listed, All,
+// Keyed), and with the episodes of other orders that are the same (sameEpisodes).
+func (c *Catalog) StoredLayout(ctx context.Context, show core.RatingKey) (l EpisodeLayout, err error) {
 	l, _, err = c.CachedEpisodeLayout(ctx, show)
 	if err != nil {
-		return l, nil, false, err
+		return l, err
 	}
 	t, err := c.bareStoredTitle(ctx, show)
 	if err != nil {
-		return l, nil, false, err
+		return l, err
 	}
-	counts, _, err := c.seasonCounts(ctx, c.metadataReader(ctx), t, l.Order)
+	counts, listed, err := c.seasonCounts(ctx, c.metadataReader(ctx), t, l.Order)
 	if err != nil {
-		return l, nil, false, err
+		return l, err
 	}
 	stored := map[int]int{}
 	for _, e := range l.Episodes {
 		stored[e.Season]++
 	}
-	whole = make(map[int]bool, len(l.Seasons))
-	for season := range l.Seasons {
-		whole[season] = counts[season].whole(stored[season])
-	}
+	l.Listed, l.Keyed = listedSeasons(counts, stored), !providerLayout(t, l.Order)
+	l.All = core.AllThere(listed, l.Listed)
 	l.Same, err = c.sameEpisodes(ctx, c.metadataReader(ctx), t, l.Order)
-	return l, whole, !providerLayout(t, l.Order), err
+	return l, err
 }

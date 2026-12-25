@@ -303,7 +303,46 @@ func TestShowUpdatesLoadAnotherOrder(t *testing.T) {
 	l := w.lists[k.TitleKey]
 	l.Order = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
 	w.lists[k.TitleKey] = l
+	compared := 0
+	w.Compare = func(show core.RatingKey) {
+		if compared++; show != k.TitleKey {
+			t.Errorf("%d was compared", show)
+		}
+	}
 	turn("another", "refresh 1, load 1 [1 2 3]")
+	if compared != 1 {
+		t.Errorf("compared %d times", compared)
+	}
+	l.Seasons = append(l.Seasons, core.ListedSeason{Season: 0, Count: 2})
+	w.lists[k.TitleKey] = l
+	turn("specials that nobody asked for", "load 1 [1 2 3]")
 	must(s.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tvdb:21' WHERE keep_id=?`, one.ID))
+	compared = 0
 	turn("known there", "load 1 [1]")
+	must(s.db.ExecContext(ctx, `UPDATE keep_titles SET title_key=? WHERE id=?`, core.EpisodeKey(1, 0, 1), one.ID))
+	must(s.db.ExecContext(ctx, `UPDATE keep_bindings SET title_key=?,story='tmdb:11' WHERE keep_id=?`, core.EpisodeKey(1, 0, 1), one.ID))
+	turn("TMDB's special", "load 1 [1]")
+	if compared != 0 {
+		t.Errorf("known there, and compared %d times", compared)
+	}
+}
+
+// Another order for a library is one for any of its shows: all that are kept have their
+// turn, each by itself, and only one that has another order now asks for anything.
+func TestAllShowsAreLookedAt(t *testing.T) {
+	w := newUpdateWorld(t)
+	one, two := w.keep(1, Policy{Seasons: []int{1}}, 1), w.keep(2, Policy{Seasons: []int{1}}, 1)
+	w.work()
+	l := w.lists[two.TitleKey]
+	l.Order = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
+	w.lists[two.TitleKey] = l
+	before := []int64{w.looks(one), w.looks(two)}
+	check(t, w.Store.LookAtShows(t.Context()))
+	if w.looks(one) != before[0]+1 || w.looks(two) != before[1]+1 {
+		t.Errorf("looked at %d and %d, before %v", w.looks(one), w.looks(two), before)
+	}
+	w.sleep(updatePause)
+	if got, _ := w.work(); got != "refresh 2" {
+		t.Errorf("asked for %q", got)
+	}
 }

@@ -147,6 +147,13 @@ type showKeep struct {
 	none    bool // it does not stand for its profile's version
 }
 
+// foreign reports whether the keep has the id of another provider than the one that
+// numbers the show, so that it is still to be told who it is there. TMDB's specials
+// keep theirs.
+func (k showKeep) foreign(by core.MetadataSourceID) bool {
+	return k.about.Known() && k.about.By != by && !(k.about.By == core.MetadataTMDB && !k.key.Allocated() && k.key.Season() == 0)
+}
+
 // follows reports whether an episode is kept in the show's versions.
 func (k showKeep) follows(sh showRow) bool {
 	return k.none == sh.none && (k.none || k.profile == sh.profile) && sameVersions(k.further, sh.further)
@@ -284,11 +291,9 @@ func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRo
 	return out
 }
 
-// told is a keep of the show with the id that its episode has today. One without an
-// id goes by its key (find): that has to be the episode's.
+// told is a keep of the show with the id that its episode has today.
 func (t showToday) told(k showKeep) showKeep {
-	to := t.renamed[k.about.id()]
-	if now := parseStory(to, ""); now.Known() || to != "" && to == keyed(k.key) {
+	if now := parseStory(t.renamed[k.about.id()], ""); now.Known() {
 		k.about = now
 	}
 	return k
@@ -316,10 +321,9 @@ func today(stored map[core.RatingKey]memberRow, was core.MetadataSourceID, list 
 		out[e.Key] = r
 	}
 	whole, listed := map[int]bool{}, map[string]bool{}
-	all = list.Listed
+	all = core.AllThere(list.Listed, list.Seasons)
 	for _, s := range list.Seasons {
 		whole[s.Season] = s.Whole
-		all = all && (s.Whole || s.Season == 0)
 	}
 	for _, r := range out {
 		listed[r.id] = r.id != ""
@@ -332,7 +336,7 @@ func today(stored map[core.RatingKey]memberRow, was core.MetadataSourceID, list 
 		switch {
 		case r.former(by):
 			gone = all && r.season > 0
-		case was != by: // it has no id, and its number is of the other order
+		case was != by && !r.beside(by): // it has no id, and its number is of the other order
 			gone = true
 		default:
 			// Of the specials nothing is said when no season 0 is listed.
@@ -350,7 +354,7 @@ func today(stored map[core.RatingKey]memberRow, was core.MetadataSourceID, list 
 
 // listedID is who a listed episode is at the provider that numbers the show.
 func listedID(e core.ListedEpisode, order core.EpisodeOrder) string {
-	return StoryOf(&core.Title{Type: core.TypeEpisode, IDs: e.IDs, EpisodeOrder: order}).id()
+	return StoryOf(&core.Title{Type: core.TypeEpisode, Beside: e.Beside, IDs: e.IDs, EpisodeOrder: order}).id()
 }
 
 // findShow is readShow for the show with a key, the zero value if there is none.
@@ -902,6 +906,15 @@ func (s *Store) takeProfile(ctx context.Context, sh showRow, ids []int64) error 
 // LookAt has a kept show looked at as soon as may be: something changed that
 // its pass goes by. For a show nobody keeps it does nothing.
 func (s *Store) LookAt(ctx context.Context, show core.RatingKey) error {
+	return s.lookAt(ctx, ` AND title_key=?`, show)
+}
+
+// LookAtShows makes all kept shows due, as when a library gets another order.
+func (s *Store) LookAtShows(ctx context.Context) error {
+	return s.lookAt(ctx, ` AND look_at IS NOT NULL`)
+}
+
+func (s *Store) lookAt(ctx context.Context, where string, args ...any) error {
 	asked := false
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
@@ -912,7 +925,7 @@ func (s *Store) LookAt(ctx context.Context, show core.RatingKey) error {
 		if err != nil {
 			return err
 		}
-		n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_titles SET looks=looks+1,look_at=? WHERE scope='show' AND version_of IS NULL AND title_key=?`, ms(at), show))
+		n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_titles SET looks=looks+1,look_at=? WHERE scope='show' AND version_of IS NULL`+where, append([]any{ms(at)}, args...)...))
 		if asked = err == nil && n > 0; !asked {
 			return err
 		}

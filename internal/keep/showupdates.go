@@ -28,6 +28,8 @@ type ShowUpdates struct {
 	// did, also beside an error. It is catalog.LoadSeasons.
 	Load     func(ctx context.Context, show core.RatingKey, seasons []int) (loaded int, err error)
 	Episodes ShowEpisodes
+	// Compare has what is kept of a show compared at once. May be nil.
+	Compare func(show core.RatingKey)
 
 	begun bool
 	rest  time.Time // before it no show has its turn
@@ -177,11 +179,12 @@ func (u *ShowUpdates) turn(ctx context.Context, st *showUpdate, now time.Time) (
 		return asked, nil, err
 	}
 	seasons := unloaded(sh.policy.Policy, list)
-	if by := list.Order.Normalized().Source; slices.ContainsFunc(keeps, func(k showKeep) bool { return k.about.Known() && k.about.By != by }) {
+	by := list.Order.Normalized().Source
+	if slices.ContainsFunc(keeps, func(k showKeep) bool { return k.foreign(by) }) {
 		// Which episodes these are in the show's new order, all of it tells.
 		seasons = nil
 		for _, l := range list.Seasons {
-			if !l.Whole {
+			if !l.Whole && (l.Season > 0 || slices.ContainsFunc(keeps, func(k showKeep) bool { return k.foreign(by) && k.key.Season() == 0 })) {
 				seasons = append(seasons, l.Season)
 			}
 		}
@@ -196,6 +199,10 @@ func (u *ShowUpdates) turn(ctx context.Context, st *showUpdate, now time.Time) (
 			return asked, nil, err
 		}
 		st.looks++ // as LookAt did: a change since then is one more
+		// A mark goes with its reason, and only the comparison takes one off.
+		if u.Compare != nil && slices.ContainsFunc(keeps, func(k showKeep) bool { return k.marked || k.foreign(by) }) {
+			u.Compare(st.key)
+		}
 	}
 	st.fresh, st.order = fresh, list.Order
 	return asked, failed, nil

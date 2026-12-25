@@ -193,6 +193,7 @@ type Title struct {
 
 	// Seasons and episodes.
 	EpisodeOrder      EpisodeOrder `json:"-"`
+	Beside            bool         `json:"-"` // a special of the catalogue's own, shown beside EpisodeOrder, which does not have it
 	EpisodeAirDate    time.Time    `json:"-"`
 	ShowKey           RatingKey    `json:"showKey,omitempty"`
 	ShowIDs           IDs          `json:"showIds,omitempty"`

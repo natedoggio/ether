@@ -439,7 +439,7 @@ func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
 		if same, _ := about.Same(b.Story); marked && !same && b.HoldID == former {
 			if m, err := s.Marked(ctx, b.KeepID, b.TitleKey); err != nil {
 				return err
-			} else if !m.Allows(m.Content, b.FilePath) {
+			} else if !m.Allows(m.Content, b.FilePath) && !(b.BoundBy == BoundByPick && m.Confirms(about, b.Story)) {
 				return ErrStale // the file it was marked with
 			}
 		}

@@ -57,10 +57,15 @@ func (r memberRow) who() string { return cmp.Or(r.id, keyed(r.key)) }
 func keyed(key core.RatingKey) string { return fmt.Sprintf("#%d", key) }
 
 // former reports whether the row is from the order the show had before, and its
-// key was not loaded in this one yet.
+// key was not loaded in this one yet. TMDB's specials are shown beside any other.
 func (r memberRow) former(by core.MetadataSourceID) bool {
 	who := r.about()
-	return who.Known() && who.By != by
+	return who.Known() && who.By != by && !r.beside(by)
+}
+
+// beside reports whether the row is a special of TMDB's in a list of another provider.
+func (r memberRow) beside(by core.MetadataSourceID) bool {
+	return r.season == 0 && by != core.MetadataTMDB && r.about().By == core.MetadataTMDB
 }
 
 // before is the order of the places of one episode: specials come last.
@@ -165,7 +170,7 @@ func renamed(was, by core.MetadataSourceID, stored, today map[core.RatingKey]mem
 		if from == "" && e.By == was {
 			from = keyed(e.Was)
 		}
-		if now, there := today[e.Key]; there && !now.former(by) && from != "" && from != now.who() {
+		if now, there := today[e.Key]; there && now.id != "" && !now.former(by) && from != "" && from != now.who() {
 			out[from] = now.who()
 		}
 	}
@@ -322,7 +327,8 @@ func (s *Store) keptFrom(ctx context.Context, sh showRow, ids []string, do func(
 }
 
 // renameKept gives what is kept of a show the new ids of its episodes, in the
-// order of locks.go.
+// order of locks.go, and with it the releases that wait in jobs. What is marked is left
+// to Follower: the mark and its reason go with the id.
 func (s *Store) renameKept(ctx context.Context, sh showRow, renamed map[string]string) error {
 	var keeps []int64
 	if err := s.keptFrom(ctx, sh, slices.Sorted(maps.Keys(renamed)), func(id int64, _ core.RatingKey, _ string) { keeps = append(keeps, id) }); err != nil {
@@ -351,13 +357,15 @@ func (s *Store) renameKept(ctx context.Context, sh showRow, renamed map[string]s
 	keeps = all
 	slices.Sort(keeps)
 	for part := range slices.Chunk(keeps, membersPage) {
-		was, at := map[int64]string{}, map[int64]core.RatingKey{}
-		if err := s.each(ctx, `SELECT keep_id,story,title_key FROM keep_bindings WHERE keep_id IN (`+marks(len(part))+`) ORDER BY keep_id,title_key`+store.ForUpdate(store.DialectOf(s.pool)), func(rows *sql.Rows) error {
+		if err := s.each(ctx, `SELECT id FROM keep_jobs WHERE keep_id IN (`+marks(len(part))+`) AND status IN ('queued','waiting') ORDER BY id`+store.ForUpdate(store.DialectOf(s.pool)), func(*sql.Rows) error { return nil }, anys(part)...); err != nil {
+			return err
+		}
+		was := map[int64]string{}
+		if err := s.each(ctx, `SELECT b.keep_id,b.story FROM keep_bindings b WHERE b.keep_id IN (`+marks(len(part))+`) AND CASE WHEN `+currentRenumbered+` THEN 1 ELSE 0 END=0 ORDER BY b.keep_id,b.title_key`+store.ForUpdate(store.DialectOf(s.pool)), func(rows *sql.Rows) error {
 			var id int64
 			var story string
-			var key core.RatingKey
-			err := rows.Scan(&id, &story, &key)
-			was[id], at[id] = story, key
+			err := rows.Scan(&id, &story)
+			was[id] = story
 			return err
 		}, anys(part)...); err != nil {
 			return err
@@ -366,10 +374,13 @@ func (s *Store) renameKept(ctx context.Context, sh showRow, renamed map[string]s
 		for _, id := range part {
 			to, ok := renamed[was[id]]
 			now := parseStory(to, "")
-			if !ok || !now.Known() && to != keyed(at[id]) { // Follower brings it to its key first
+			if !ok || !now.Known() {
 				continue
 			}
 			if _, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET story=? WHERE keep_id=?`, now.id(), id); err != nil {
+				return err
+			}
+			if err := s.renamePick(ctx, id, parseStory(was[id], ""), now); err != nil {
 				return err
 			}
 			evidence = append(evidence, EvidenceKeep(id))

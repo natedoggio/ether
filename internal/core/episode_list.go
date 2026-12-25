@@ -35,6 +35,23 @@ type ListedSeason struct {
 	Season int
 	Count  int  // the episodes its provider says it has; 0 unknown
 	Whole  bool // it was loaded to the end, Count is known, and as many episodes are stored
+	// Empty: it was loaded, and its provider has no episode of it yet, as of one that
+	// was only announced. That is not Whole: a list can lack them by mistake.
+	Empty bool
+}
+
+// AllThere reports whether all regular seasons are, so that an episode which none of
+// them has is nowhere: the provider's own list of seasons is known (listed), and each is
+// whole or has nothing yet.
+func AllThere(listed bool, seasons []ListedSeason) bool {
+	regular := false
+	for _, s := range seasons {
+		if s.Season > 0 && !s.Whole && !s.Empty {
+			return false
+		}
+		regular = regular || s.Season > 0 && s.Whole
+	}
+	return listed && regular
 }
 
 // ListedEpisode is a stored episode. Absolute is 0 if its order has none.
@@ -47,4 +64,5 @@ type ListedEpisode struct {
 	Unread                    bool      // it has a date, which could not be read
 	PlayableAt                time.Time // when a playable release was first recorded; zero: never
 	Manual                    bool      // entered by hand
+	Beside                    bool      // a special that the order does not have (Title.Beside)
 }

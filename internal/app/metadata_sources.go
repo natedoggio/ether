@@ -280,7 +280,7 @@ func (a *App) SetTitleEpisodeOrder(ctx context.Context, key core.RatingKey, orde
 		if err := s.LookAt(ctx, key); err != nil {
 			slog.Warn("keep: a show whose order changed is looked at within a day", "error", err)
 		}
-		a.reorderKept(key)
+		a.reorderKept(key, true)
 	}
 	return nil
 }

@@ -73,6 +73,19 @@ func TestPairEpisodes(t *testing.T) {
 		{name: "a season that is not whole", was: weekly(1, "2020-01-01", 7, 8, 'a', ""), now: weekly(1, "2020-01-01", 7, 8, 'a', ""), part: true},
 		{name: "a list that is not loaded to the end", was: weekly(1, "2020-01-01", 7, 8, 'a', ""), now: weekly(1, "2020-01-01", 7, 8, 'a', ""), unloaded: true},
 
+		// The clocks of two providers differ, and so do their dates.
+		{name: "titles, a day off", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15 Storm"}, now: list{"b s1e1 2020-01-09 Harbour", "a s1e2 2020-01-02 Home", "c s1e3 2020-01-14 Storm"}, want: "abc", unloaded: true},
+		{name: "titles, two days off and three", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour"}, now: list{"a s1e1 2020-01-03 Home", "b s1e2 2020-01-11 Harbour"}, want: "a"},
+		{name: "a title of every year", was: list{"a s1e9 2020-12-25 Christmas", "b s2e9 2021-12-25 Christmas"}, now: list{"a s1e9 2020-12-26 Christmas", "b s2e9 2021-12-25 Christmas"}, want: "ab"},
+		{name: "a title of every week, a week off", was: list{"a s1e1 2020-01-01 Open Stage", "b s1e2 2020-01-08 Open Stage"}, now: list{"b s1e1 2020-01-01 Open Stage", "c s1e2 2020-01-08 Open Stage"}},
+		{name: "a title that came back, and once without a date", was: list{"a s1e1 2020-01-01 Home"}, now: list{"a s1e1 2020-01-01 Home", "x s1e2 - Home"}},
+		{name: "an episode in one and a special in the other", was: list{"a s0e1 2020-01-01 Pilot"}, now: list{"x s1e1 2020-01-01 Pilot"}},
+		{name: "no title yet", was: list{"a s1e8 2020-02-19 TBA"}, now: list{"b s1e7 2020-02-18 TBA"}},
+		{name: "the only one with its number, a day off", was: list{"a s1e5 2020-02-05 Episode 5"}, now: list{"x s1e5 2020-02-04 Episode 5"}},
+		{name: "two changed places, and the dates fit in one way", was: list{"a s1e1 2020-01-01 Home", "b s1e2 2020-01-08 Harbour", "c s1e3 2020-01-15 Storm", "d s1e4 2020-01-22 Return"},
+			now: list{"a s1e1 2020-01-01 Home", "c s1e2 2020-01-08 Storm", "b s1e3 2020-01-15 Harbour", "d s1e4 2020-01-22 Return"}, want: "ad"},
+		{name: "a season of two", was: weekly(1, "2020-01-01", 7, 2, 'a', ""), now: weekly(1, "2020-01-01", 7, 2, 'a', "")},
+
 		// A title that only repeats the number says no more than the number.
 		{name: "numbers for titles on one day, two joined", was: weekly(1, "2020-01-01", 0, 4, 'a', "#Episode"), now: list{"a s1e1 2020-01-01 Episode 1", "c s1e2 2020-01-01 Episode 2", "d s1e3 2020-01-01 Episode 3"}},
 		{name: "numbers for titles on one day, one more in front", was: weekly(1, "2020-01-01", 0, 4, 'a', "#Folge"), now: join(list{"x s1e1 2020-01-01 Folge 1"}, weekly(1, "2020-01-01", 0, 4, 'b', "#Folge"))},
@@ -115,7 +128,7 @@ func TestPairEpisodes(t *testing.T) {
 		// Such a show has no proof by dates, right or not.
 		{name: "every day, and right", was: join(weekly(1, "2020-01-01", 1, 5, 'a', ""), weekly(2, "2020-01-06", 1, 5, 'f', "")), now: weekly(1, "2020-01-01", 1, 10, 'a', "")},
 		{name: "an episode zero, and a week off", was: weekly(1, "2020-01-01", 7, 4, 'a', "Episode"), now: join(list{"x s1e0 2020-01-01 Preview"}, weekly(1, "2020-01-08", 7, 4, 'a', "Episode"))},
-		{name: "a new season with one episode", was: join(weekly(1, "2020-01-01", 7, 4, 'a', ""), list{"e s2e1 2021-01-01"}), now: join(weekly(1, "2020-01-01", 7, 4, 'a', ""), list{"e s2e1 2021-01-01"}), want: "abcde"},
+		{name: "a new season with one episode", was: join(weekly(1, "2020-01-01", 7, 4, 'a', ""), list{"e s2e1 2021-01-01"}), now: join(weekly(1, "2020-01-01", 7, 4, 'a', ""), list{"e s2e1 2021-01-01"}), want: "abcd"},
 	} {
 		read := func(l list) (out []factEpisode, letters string) {
 			for i, text := range l {

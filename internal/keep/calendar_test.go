@@ -189,6 +189,11 @@ func TestCalendarWordOfARenumberedKeep(t *testing.T) {
 	w.pass(8)
 	k := must(w.s.Add(t.Context(), Keep{TitleKey: sxe(1, 1), Profile: "HD"}, owner))
 	w.expect("before", map[core.RatingKey]CalendarWord{sxe(1, 1): "missing"})
+	w.exec(`UPDATE keep_bindings SET story='tvdb:9001' WHERE keep_id=?`, k.ID)
+	w.expect("of another provider's order", map[core.RatingKey]CalendarWord{sxe(1, 1): ""})
+	w.exec(`UPDATE keep_bindings SET story='tmdb:1001' WHERE keep_id=?`, k.ID)
+	w.expect("before, by its id", map[core.RatingKey]CalendarWord{sxe(1, 1): "missing"})
+	w.exec(`UPDATE keep_bindings SET story='' WHERE keep_id=?`, k.ID)
 	w.exec(`UPDATE keep_bindings SET renumbered_at=1,renumbered_revision=revision WHERE keep_id=?`, k.ID)
 	w.expect("renumbered", map[core.RatingKey]CalendarWord{sxe(1, 1): ""})
 }
@@ -209,10 +214,11 @@ func TestCalendarWordOfAMovedEpisode(t *testing.T) {
 		ask  []CalendarEntry
 		want map[core.RatingKey]CalendarWord
 	}{
-		"where it was":    {[]CalendarEntry{at(other, 501), at(second, 502)}, map[core.RatingKey]CalendarWord{other: "missing"}},
-		"changed places":  {[]CalendarEntry{at(other, 502), at(second, 501)}, map[core.RatingKey]CalendarWord{second: "missing"}},
-		"not told":        {[]CalendarEntry{at(other, 0)}, map[core.RatingKey]CalendarWord{}},
-		"of another show": {[]CalendarEntry{{Key: core.EpisodeKey(78, 1, 1), Show: core.ShowKey(78), Story: Story{By: core.MetadataTMDB, ID: 501}}}, map[core.RatingKey]CalendarWord{}},
+		"where it was":     {[]CalendarEntry{at(other, 501), at(second, 502)}, map[core.RatingKey]CalendarWord{other: "missing"}},
+		"changed places":   {[]CalendarEntry{at(other, 502), at(second, 501)}, map[core.RatingKey]CalendarWord{second: "missing"}},
+		"not told":         {[]CalendarEntry{at(other, 0)}, map[core.RatingKey]CalendarWord{}},
+		"in another order": {[]CalendarEntry{{Key: other, Show: core.ShowKey(77), Story: Story{By: core.MetadataTVDB, ID: 501}}}, map[core.RatingKey]CalendarWord{}},
+		"of another show":  {[]CalendarEntry{{Key: core.EpisodeKey(78, 1, 1), Show: core.ShowKey(78), Story: Story{By: core.MetadataTMDB, ID: 501}}}, map[core.RatingKey]CalendarWord{}},
 	} {
 		if got := w.words(tc.ask...); !maps.Equal(got, tc.want) {
 			t.Errorf("%s: %v, want %v", name, got, tc.want)

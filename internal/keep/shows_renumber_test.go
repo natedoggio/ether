@@ -38,6 +38,7 @@ func (w *showWorld) follow() {
 			for _, s := range w.list.Seasons {
 				l.Whole[s.Season] = s.Whole
 			}
+			l.All = core.AllThere(w.list.Listed, w.list.Seasons)
 			return l, nil
 		},
 	}}.Check(w.t.Context(), 0)

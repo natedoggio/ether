@@ -783,7 +783,7 @@ func TestPlanShowEpisodes(t *testing.T) {
 		{"another order, all of it without one", list(tvdb(1, 21)), whole, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), empty(12, 2, "tmdb:102")}, "write s1e1; drop s1e2; tmdb:101 is tvdb:21; end-unheld 12", nil},
 		{"another order, a former row without an id", list(tvdb(1, 21)), half, was(rows(101), row(2, "")), nil, nil, "write s1e1; drop s1e2; tmdb:101 is tvdb:21; keep s1e1", nil},
 		{"another order, a former special", list(tvdb(1, 21)), whole, was(rows(101), memberRow{key: sxe(0, 1), id: "tmdb:5"}), nil, nil, "write s1e1; tmdb:101 is tvdb:21; keep s1e1", nil},
-		{"an order without ids", list(listed(1, 101), listed(2, 102)), whole, rows(101, 102), off("tmdb:102"), keeps{held(11, 1, "tmdb:101"), held(12, 2, "tmdb:102")}, "write s1e1; write s1e2; tmdb:101 is #n1; tmdb:102 is #n2 off",
+		{"an order without ids", list(listed(1, 101), listed(2, 102)), whole, rows(101, 102), off("tmdb:102"), keeps{held(11, 1, "tmdb:101"), held(12, 2, "tmdb:102")}, "write s1e1; write s1e2",
 			func(_ *showRow, l *core.EpisodeList) { l.Order.Source = "plugin" }},
 		// The key alone is no proof: what was said and is kept stays with who it was for.
 		{"another order, off, unproven", list(tvdb(1, 21)), whole, rows(101), off("tmdb:101"), nil, "write s1e1; keep s1e1", unproven},

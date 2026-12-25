@@ -423,6 +423,7 @@ type App struct {
 	// wrappers dispatch on the payload and delegate Usenet to engine and
 	// indexers, so every consumer uses media and sources.
 	keepRunner    runner.Runner
+	keptOrders    keptOrders
 	keepLooks     keptLooks       // lists that changed, to be told to it
 	keepMirror    *keep.Mirror    // Ready kept titles; built before the vault and resolver report to it
 	keepNotes     *keep.PlayNotes // kept-open notes Play hands over; written in the background

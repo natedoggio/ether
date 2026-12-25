@@ -162,14 +162,8 @@ func (c *Catalog) readEpisodeList(ctx context.Context, db identityQueryDB, t *co
 	stored := map[int]int{}
 	for _, e := range out.Episodes {
 		stored[e.Season]++
-		if _, ok := counts[e.Season]; !ok {
-			counts[e.Season] = seasonCount{} // stored without a header
-		}
 	}
-	for season, n := range counts {
-		out.Seasons = append(out.Seasons, core.ListedSeason{Season: season, Count: max(n.episodes, 0), Whole: n.whole(stored[season])})
-	}
-	slices.SortFunc(out.Seasons, func(a, b core.ListedSeason) int { return cmp.Compare(a.Season, b.Season) })
+	out.Seasons = listedSeasons(counts, stored)
 	out.Same, err = c.sameEpisodes(ctx, db, t, out.Order)
 	return out, err
 }
@@ -185,6 +179,23 @@ type seasonCount struct {
 // as one that was only announced, is never known to be whole.
 func (n seasonCount) whole(stored int) bool {
 	return n.published && n.episodes > 0 && stored >= n.episodes
+}
+
+// listedSeasons are the seasons that are counted, or stored without a header, by how
+// many episodes of each are stored.
+func listedSeasons(counts map[int]seasonCount, stored map[int]int) []core.ListedSeason {
+	out := make([]core.ListedSeason, 0, len(counts))
+	for season, n := range counts {
+		out = append(out, core.ListedSeason{Season: season, Count: max(n.episodes, 0), Whole: n.whole(stored[season]),
+			Empty: n.published && n.episodes <= 0 && stored[season] == 0})
+	}
+	for season := range stored {
+		if _, counted := counts[season]; !counted {
+			out = append(out, core.ListedSeason{Season: season})
+		}
+	}
+	slices.SortFunc(out, func(a, b core.ListedSeason) int { return cmp.Compare(a.Season, b.Season) })
+	return out
 }
 
 // seasonCounts is what is known of the seasons of a show in an order, and
@@ -266,7 +277,8 @@ func (c *Catalog) episodeListQuery(show *core.Title, order core.EpisodeOrder) (s
 	return scope + `SELECT e.key,e.season,e.episode,COALESCE(own.absolute,0),
  CASE WHEN own.title<>'' AND named.key IS NULL THEN own.title ELSE t.title END,
  CASE WHEN ` + provider + `<>'manual' AND COALESCE(p.air_ts,0)=0 AND r.earliest_ts=t.released_ts THEN NULL ELSE ` + date + ` END,
- CASE WHEN e.uses_layout=1 THEN e.air_date ELSE '' END,COALESCE(d.value,''),r.earliest_ts,t.manual_type,t.tmdb_id,t.tvdb,t.imdb
+ CASE WHEN e.uses_layout=1 THEN e.air_date ELSE '' END,COALESCE(d.value,''),r.earliest_ts,t.manual_type,t.tmdb_id,t.tvdb,t.imdb,
+ CASE WHEN own.episode_key IS NULL THEN 1 ELSE 0 END
  ` + scopedEpisodeTitles + episodeDateLockJoin + `
  LEFT JOIN catalog_title_overrides named ON named.key=t.key AND named.field='title'
  LEFT JOIN catalog_episode_provider_air p ON p.key=t.key AND e.uses_layout=0
@@ -283,11 +295,12 @@ func (c *Catalog) listEpisodes(ctx context.Context, db identityQueryDB, show *co
 		return err
 	}
 	defer rows.Close()
+	adds := addsSpecials(show, out.Order)
 	for rows.Next() {
 		var e core.ListedEpisode
 		var stamp, playable sql.NullInt64
 		var plain, lock, manual string
-		if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &e.Title, &stamp, &plain, &lock, &playable, &manual, &e.IDs.TMDB, &e.IDs.TVDB, &e.IDs.IMDB); err != nil {
+		if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &e.Title, &stamp, &plain, &lock, &playable, &manual, &e.IDs.TMDB, &e.IDs.TVDB, &e.IDs.IMDB, &e.Beside); err != nil {
 			return err
 		}
 		switch {
@@ -304,7 +317,7 @@ func (c *Catalog) listEpisodes(ctx context.Context, db identityQueryDB, show *co
 		if playable.Valid {
 			e.PlayableAt = time.Unix(playable.Int64, 0).UTC()
 		}
-		e.Manual = manual != ""
+		e.Manual, e.Beside = manual != "", e.Beside && adds && e.Season == 0
 		out.Episodes = append(out.Episodes, e)
 	}
 	return rows.Err()

@@ -130,14 +130,14 @@ func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, 
 	}
 	of := map[int64]member{}
 	var ids []int64
-	if err := s.each(ctx, `SELECT vu.id,vu.slot,r.created_at,CASE WHEN b.hold_id IS NULL OR `+anotherSQL+` THEN 0 ELSE 1 END,m.title_key,m.external_id,m.episode,m.airs_at,m.dated,m.out`+ofRowsSQL+inRowsWhere+` AND m.season=? ORDER BY m.episode,m.title_key,vu.id`, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT vu.id,vu.slot,r.created_at,CASE WHEN b.hold_id IS NULL OR `+anotherSQL+` THEN 0 ELSE 1 END,m.title_key,m.external_id,m.episode,m.airs_at,m.dated,m.out,`+otherCopySQL+ofRowsSQL+inRowsWhere+` AND m.season=? ORDER BY m.episode,m.title_key,vu.id`, func(rows *sql.Rows) error {
 		var id int64
-		var bound, dated, out int
+		var bound, dated, out, other int
 		m := member{memberRow: memberRow{season: st.season}}
 		var slot string
-		err := rows.Scan(&id, &slot, &m.taken, &bound, &m.key, &m.id, &m.episode, &m.airsAt, &dated, &out)
+		err := rows.Scan(&id, &slot, &m.taken, &bound, &m.key, &m.id, &m.episode, &m.airsAt, &dated, &out, &other)
 		m.dated, m.out, m.version = dated != 0, out != 0, keepVersion(slot)
-		lacks[m.key] = lacks[m.key] || bound == 0
+		lacks[m.key] = lacks[m.key] || bound == 0 || other != 0
 		if all = append(all, int64(m.key)); bound != 0 {
 			held = append(held, int64(m.key))
 		} else if (Member{AirsAt: fromMS(m.airsAt), Out: m.out}).Aired(f.now) {

@@ -45,7 +45,7 @@ func (f *seasonFixture) follow() {
 			return out, nil
 		},
 		Show: func(context.Context, core.RatingKey) (Layout, error) {
-			l := Layout{By: core.MetadataTMDB, Episodes: map[core.RatingKey]Story{}, Whole: map[int]bool{1: true, 2: true}, Keyed: true}
+			l := Layout{By: core.MetadataTMDB, Episodes: map[core.RatingKey]Story{}, Whole: map[int]bool{1: true, 2: true}, All: true, Keyed: true}
 			for key, t := range f.titles {
 				l.Episodes[key] = StoryOf(t)
 			}

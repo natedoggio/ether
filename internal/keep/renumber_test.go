@@ -169,7 +169,7 @@ func TestJudge(t *testing.T) {
 		if tc.held {
 			r.hold = 1
 		}
-		l := Layout{By: core.MetadataTMDB, Episodes: tc.show, Whole: map[int]bool{2: !tc.half}, Keyed: true}
+		l := Layout{By: core.MetadataTMDB, Episodes: tc.show, Whole: map[int]bool{2: !tc.half}, All: !tc.half, Keyed: true}
 		if m := r.judge(l, l.places(), now); m.to != tc.goes || m.now != tc.story || m.at != tc.at {
 			t.Errorf("%s: to %d as %+v, at %d; want %d, %d", tc.name, m.to-a, m.now, m.at, tc.goes-a, tc.at)
 		}
@@ -182,7 +182,7 @@ func TestJudge(t *testing.T) {
 			t.Errorf("%d: whole %v", key, got)
 		}
 	}
-	l.Whole[4] = true
+	l.Whole[4], l.All = true, true
 	if !l.whole(keptRow{key: a}) || !l.whole(keptRow{key: b}) || (Layout{}).whole(keptRow{key: a}) {
 		t.Error("a whole show is not, or nothing is")
 	}
@@ -271,7 +271,7 @@ func (w *tellWorld) follower() Follower {
 		},
 		Show: func(_ context.Context, show core.RatingKey) (Layout, error) {
 			w.reads++
-			return Layout{By: core.MetadataTMDB, Episodes: w.shows[show], Whole: map[int]bool{2: !w.half && len(w.shows[show]) > 0}, Keyed: true}, nil
+			return Layout{By: core.MetadataTMDB, Episodes: w.shows[show], Whole: map[int]bool{2: !w.half && len(w.shows[show]) > 0}, All: !w.half && len(w.shows[show]) > 0, Keyed: true}, nil
 		},
 	}}
 }
@@ -1480,19 +1480,22 @@ func TestGoneFromAnotherOrder(t *testing.T) {
 		key    core.RatingKey
 		story  Story
 		whole  map[int]bool
+		part   bool // some regular season is not all there
 		marked bool
 	}{
-		{"the specials are not counted", ep(5), at(9, 1, 5), map[int]bool{0: false, 1: true, 2: true}, true},
-		{"by a key that was given out", given, at(9, 1, 5), map[int]bool{0: false, 1: true, 2: true}, true},
-		{"without a number", ep(5), at(9, 0, 0), map[int]bool{0: false, 1: true}, true},
-		{"no specials at all", ep(5), at(9, 1, 5), map[int]bool{1: true}, true},
-		{"another season is not all there", ep(5), at(9, 1, 5), map[int]bool{0: false, 1: true, 2: false}, false},
-		{"only specials are there", ep(5), at(9, 1, 5), map[int]bool{0: true}, false},
-		{"a special", ep(5), at(9, 0, 5), map[int]bool{0: false, 1: true, 2: true}, false},
-		{"a special by its key", core.EpisodeKey(1, 0, 5), at(9, 0, 0), map[int]bool{0: false, 1: true}, false},
-		{"a special of a season that is counted", ep(5), at(9, 0, 5), map[int]bool{0: true, 1: true}, true},
+		{"the specials are not counted", ep(5), at(9, 1, 5), map[int]bool{0: false, 1: true, 2: true}, false, true},
+		{"by a key that was given out", given, at(9, 1, 5), map[int]bool{0: false, 1: true, 2: true}, false, true},
+		{"without a number", ep(5), at(9, 0, 0), map[int]bool{0: false, 1: true}, false, true},
+		{"no specials at all", ep(5), at(9, 1, 5), map[int]bool{1: true}, false, true},
+		{"another season is not all there", ep(5), at(9, 1, 5), map[int]bool{0: false, 1: true, 2: false}, true, false},
+		{"only specials are there", ep(5), at(9, 1, 5), map[int]bool{0: true}, true, false},
+		{"a special", ep(5), at(9, 0, 5), map[int]bool{0: false, 1: true, 2: true}, false, false},
+		{"a special by its key", core.EpisodeKey(1, 0, 5), at(9, 0, 0), map[int]bool{0: false, 1: true}, false, false},
+		{"a special of a season that is counted", ep(5), at(9, 0, 5), map[int]bool{0: true, 1: true}, false, true},
+		{"TMDB's special", ep(5), Story{By: core.MetadataTMDB, ID: 9, Episode: 5}, map[int]bool{0: false, 1: true}, false, false},
+		{"TMDB's episode", ep(5), Story{By: core.MetadataTMDB, ID: 9, Season: 1, Episode: 5}, map[int]bool{0: false, 1: true}, false, true},
 	} {
-		l := Layout{By: core.MetadataTVDB, Episodes: map[core.RatingKey]Story{ep(1): at(1, 1, 1)}, Whole: tc.whole}
+		l := Layout{By: core.MetadataTVDB, Episodes: map[core.RatingKey]Story{ep(1): at(1, 1, 1)}, Whole: tc.whole, All: !tc.part}
 		m := keptRow{key: tc.key, story: tc.story, hold: 1, seen: -(now - hour)}.judge(l, l.places(), now)
 		if m.to != tc.key || (m.at == now) != tc.marked {
 			t.Errorf("%s: at %d, want it marked: %t", tc.name, m.at, tc.marked)

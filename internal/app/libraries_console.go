@@ -1313,6 +1313,7 @@ func (c *librariesConsole) handler() http.Handler {
 				libJSON(w, libErrStatus(err), map[string]string{"code": "metadata_source_write_failed"})
 				return
 			}
+			c.app.lookAtKeptShows(ctx)
 		}
 		if sectionsChanged {
 			c.app.publishLibrarySections()

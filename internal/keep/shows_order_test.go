@@ -499,8 +499,17 @@ func TestSwitchWithoutAProof(t *testing.T) {
 		}
 		want := "tvdb:9001"
 		if proven {
+			// The pass leaves the mark with the id: only the comparison takes both off.
 			w.unproven = nil
+			w.pass(20)
+			if about, marked, err := w.s.About(ctx, held.ID, held.TitleKey); err != nil || !marked || about.id() != "tmdb:1001" {
+				t.Errorf("after the pass alone: kept for %s, marked %t, %v", about.id(), marked, err)
+			}
 			w.follow()
+			var need string
+			if err := w.db.QueryRowContext(ctx, `SELECT job_need FROM keep_bindings WHERE keep_id=?`, held.ID).Scan(&need); err != nil || need != "" {
+				t.Errorf("proven, it still says %q, %v", need, err)
+			}
 		} else {
 			want = "tmdb:1001"
 			w.tmdb([]int64{1001, 1002, 1003}, nil)
@@ -514,5 +523,128 @@ func TestSwitchWithoutAProof(t *testing.T) {
 		if !must(w.s.wanted(ctx, held.ID)) {
 			t.Errorf("proven %t: nobody wants it in the end", proven)
 		}
+	}
+}
+
+// A person may take the very copy that is marked, if nobody could tell whether it is the
+// right one: that says it is. Nothing else may, and not the copy of an episode that is
+// known to be another.
+func TestPickOfAnUnprovenCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		by    BoundBy
+		same  bool // the show is in the first order still, with another episode at the key
+		bound bool
+	}{
+		{"a pick", BoundByPick, false, true},
+		{"a search", BoundByMatch, false, false},
+		{"a pick for a known other episode", BoundByPick, true, false},
+	} {
+		w := newShowWorld(t, Policy{All: true}, 2)
+		w.unproven = map[int64]bool{1001: true}
+		ctx := t.Context()
+		w.pass(20)
+		w.hold(sxe(1, 1))
+		k := w.find(sxe(1, 1))
+		now := "tvdb:9001"
+		if tc.same {
+			now = "tmdb:1999"
+			w.number(1, 1999, 1002)
+		} else {
+			w.tvdb(numbered(1, 2), true)
+		}
+		w.late()
+		if _, marked, err := w.s.About(ctx, k.ID, k.TitleKey); err != nil || !marked {
+			t.Fatalf("%s: marked %t, %v", tc.name, marked, err)
+		}
+		b := must(w.s.Bindings(ctx, k.ID))[0]
+		err := w.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: must(w.s.Get(ctx, k.ID)).Revision, TitleKey: k.TitleKey, Revision: b.Revision, HoldID: b.HoldID, FilePath: b.FilePath, BoundBy: tc.by, Story: parseStory(now, "s1e1")})
+		if about, marked, e := w.s.About(ctx, k.ID, k.TitleKey); e != nil || (err == nil) != tc.bound || marked == tc.bound || (about.id() == now) != tc.bound {
+			t.Errorf("%s: %v; kept for %s, marked %t, %v", tc.name, err, about.id(), marked, e)
+		}
+	}
+}
+
+// Its episode is proven to be at another key, and only cannot go there: that is no copy
+// for the one at its key, whoever says so.
+func TestPickOfACopyFromElsewhere(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	w.unproven = map[int64]bool{1002: true}
+	ctx := t.Context()
+	w.pass(20)
+	w.hold(sxe(1, 1), sxe(1, 2))
+	k := w.find(sxe(1, 1))
+	w.tvdb(numbered(1, 2), true)
+	w.at(sxe(1, 1)).IDs.TVDB, w.at(sxe(1, 2)).IDs.TVDB = 9002, 9001
+	w.late()
+	b := must(w.s.Bindings(ctx, k.ID))[0]
+	if about, marked, err := w.s.About(ctx, k.ID, sxe(1, 1)); err != nil || !marked || about.id() != "tmdb:1001" {
+		t.Fatalf("kept for %s, marked %t, %v", about.id(), marked, err)
+	}
+	if err := w.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: must(w.s.Get(ctx, k.ID)).Revision, TitleKey: sxe(1, 1), Revision: b.Revision, HoldID: b.HoldID, FilePath: b.FilePath, BoundBy: BoundByPick, Story: parseStory("tvdb:9002", "s1e1")}); !errors.Is(err, ErrStale) {
+		t.Errorf("the copy of the one next to it was taken: %v", err)
+	}
+}
+
+// A release that waits to be got for an episode goes along when that gets the new
+// order's id, whether the show's pass gives it or the comparison. One that is for
+// another episode does not.
+func TestWaitingPickGoesAlong(t *testing.T) {
+	for _, tc := range []struct {
+		name, picked, want string
+		alone              bool // no pass comes first
+	}{
+		{"by the pass", "tmdb:1001", "tvdb:9001", false},
+		{"by the pass, for another one", "tmdb:1999", "tmdb:1999", false},
+		{"by the comparison", "tmdb:1001", "tvdb:9001", true},
+		{"by the comparison, for another one", "tmdb:1999", "tmdb:1999", true},
+	} {
+		w := newShowWorld(t, Policy{All: true}, 2)
+		ctx := t.Context()
+		w.pass(20)
+		k := w.find(sxe(1, 1))
+		pick := Pick{Version: 1, Source: "idx", Release: "r", Content: hashB, Target: "t", Episode: tc.picked}
+		j := must(w.s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobAdd, Reason: ReasonPicked, ResumeRelease: pick.Encode()}))
+		w.tvdb(numbered(1, 2), true)
+		if tc.alone {
+			w.follow()
+		} else {
+			w.pass(20)
+		}
+		var record, status string
+		check(t, w.db.QueryRowContext(ctx, `SELECT resume_release,status FROM keep_jobs WHERE id=?`, j.ID).Scan(&record, &status))
+		about, _, err := w.s.About(ctx, k.ID, k.TitleKey)
+		if got, _ := ParsePick(record); err != nil || got.Episode != tc.want || got.Release != "r" || status != "queued" || about.id() != "tvdb:9001" {
+			t.Errorf("%s: the pick is for %q and %s, the title for %s, %v", tc.name, got.Episode, status, about.id(), err)
+		}
+	}
+}
+
+// What a show has counts by the episodes: a copy that is not known to be the one's at
+// its key is none of them, before it is marked and after.
+func TestProgressOfAnotherOrder(t *testing.T) {
+	accounts := map[string]string{"p": "a"}
+	for _, proven := range []bool{true, false} {
+		w := newShowWorld(t, Policy{All: true}, 2)
+		w.unproven = map[int64]bool{1001: !proven}
+		ctx := t.Context()
+		w.pass(20)
+		w.hold(sxe(1, 1))
+		k := w.find(sxe(1, 1))
+		check(t, w.s.PutRoute(ctx, Route{HoldID: must(w.s.Bindings(ctx, k.ID))[0].HoldID, ProviderID: "p", AccountFP: "a", ItemID: "i", Origin: OriginMatched, Status: RoutePresent, SeenAt: day(1)}))
+		expect := func(name string, held int, here bool) {
+			t.Helper()
+			p := must(w.s.showProgress(ctx, w.show.ID, accounts))
+			if got := p.sum(); got.Held != held || got.Wanted != 2 || p.here != here || p.lost {
+				t.Errorf("proven %t, %s: %+v, here %t, lost %t", proven, name, got, p.here, p.lost)
+			}
+		}
+		expect("before", 1, true)
+		w.tvdb(numbered(1, 2), true)
+		w.pass(20)
+		held := map[bool]int{true: 1}[proven]
+		expect("after the switch", held, proven)
+		w.late()
+		expect("an hour later", held, proven)
 	}
 }

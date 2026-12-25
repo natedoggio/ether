@@ -93,6 +93,7 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	type episode struct {
 		id, title, airs, hold                    int64
 		season, held, copied, aired, loss, warns int
+		other                                    bool
 		protocol, file                           string
 		at                                       JobOutcome
 	}
@@ -100,12 +101,15 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	var nzbs []int64
 	if err := s.each(ctx, `SELECT m.season,vu.id,k.id,CASE WHEN b.hold_id IS NULL OR `+another+` THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,m.airs_at,m.out,
  `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+titleListedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END,
- COALESCE(b.hold_id,0),b.file_path,COALESCE((SELECT h.protocol FROM keep_holds h WHERE h.id=b.hold_id),'')`+ofRowsSQL+`
+ COALESCE(b.hold_id,0),b.file_path,COALESCE((SELECT h.protocol FROM keep_holds h WHERE h.id=b.hold_id),''),`+otherCopySQL+ofRowsSQL+`
  LEFT JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting') AND j.binding_revision=b.revision`+inRowsWhere, func(rows *sql.Rows) error {
 		var e episode
 		var active int
 		var j Job
-		err := rows.Scan(&e.season, &e.id, &e.title, &e.held, &e.copied, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &active, &e.hold, &e.file, &e.protocol)
+		err := rows.Scan(&e.season, &e.id, &e.title, &e.held, &e.copied, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &active, &e.hold, &e.file, &e.protocol, &e.other)
+		if e.other {
+			e.held, e.copied, e.protocol = 0, 0, ""
+		}
 		e.at = JobNone
 		if j.Status = JobQueued; active != 0 {
 			_, e.at = jobOutcome(&j, 0)
@@ -228,6 +232,15 @@ const (
 // waits for a person. One that has waited long for an account goes on by itself.
 var lossTurnSQL = `CASE WHEN ` + lossNeedSQL + ` NOT IN ('','` + string(JobWaitedTooLong) + `') THEN 1 ELSE COALESCE((SELECT CASE WHEN l.why='` + lossPick + `' THEN 1 WHEN COALESCE(l.due,0)=0 THEN 2 ELSE 3 END
  FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'` + lossBack + `'),0) END`
+
+// otherCopySQL is whether the copy of a binding b is one of another episode than the one
+// that the show's list, m, has at its key (Story.Other), and of none that the list has
+// elsewhere, to whose place it is on its way. The title misses its own then, and nobody
+// but a person gets it one. An id that is only missing in the list is that of its own
+// provider.
+const otherCopySQL = `CASE WHEN b.hold_id IS NOT NULL AND b.story<>'' AND b.story<>m.external_id
+ AND (m.external_id<>'' OR b.story NOT LIKE ((SELECT sh.order_by FROM keep_titles sh WHERE sh.id=m.show_id)||':%'))
+ AND NOT EXISTS(SELECT 1 FROM keep_members at WHERE at.show_id=m.show_id AND at.external_id=b.story) THEN 1 ELSE 0 END`
 
 // copySQL is what there is of the hold of a binding b on the accounts in use: 2 for
 // a copy, 1 for one on its way, else 0.
