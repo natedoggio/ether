@@ -1002,3 +1002,63 @@ func TestLatestChoiceHolds(t *testing.T) {
 		}
 	}
 }
+
+// A proof is about two episodes, not about a key: when the one there is another by the
+// time the pass writes, nothing that was said goes to it. It is compared anew.
+func TestProofOfAnEpisodeThatChanged(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	w.firstOff(sxe(1, 1))
+	w.tvdb(numbered(1, 2), true)
+	w.reading = func() { // the list before the comparison, and then the one after it
+		w.reading = func() { w.at(sxe(1, 1)).IDs.TVDB = 9999 }
+	}
+	stale := 0
+	pass := func() {
+		plain := func(ctx context.Context, key core.RatingKey) (core.EpisodeList, error) {
+			l, err := w.episodes(ctx, key)
+			l.Same = nil
+			return l, err
+		}
+		for range 5 {
+			switch _, done, err := w.follower().ReconcileShow(t.Context(), w.show.ID, plain, 20); {
+			case errors.Is(err, ErrStale):
+				stale++
+			case err != nil:
+				t.Fatal(err)
+			case done:
+				return
+			}
+		}
+		t.Fatal("the pass does not end")
+	}
+	pass()
+	if said := w.said(); !maps.Equal(said, map[string]string{"tmdb:1001": choiceOff}) || stale != 1 || w.keptFor("tvdb:9999") != 1 {
+		t.Errorf("said %v, kept %s, %d times stale", said, w.byTheShow(), stale)
+	}
+	w.at(sxe(1, 1)).IDs.TVDB = 9001
+	check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
+	pass()
+	if said := w.said(); !maps.Equal(said, map[string]string{"tvdb:9001": choiceOff}) {
+		t.Errorf("corrected, and said %v", said)
+	}
+}
+
+// The same in the comparison: the copy stays with its episode, and does not get the id of
+// another one that is at the proven key by now.
+func TestPlacesOfProvenEpisodes(t *testing.T) {
+	key, was := sxe(1, 1), Story{By: core.MetadataTMDB, ID: 1001}
+	for _, tc := range []struct {
+		name string
+		at   Story
+		want int
+	}{
+		{"the proven one", Story{By: core.MetadataTVDB, ID: 9001}, 1},
+		{"another one", Story{By: core.MetadataTVDB, ID: 9999}, 0},
+		{"nobody knows which", Story{By: core.MetadataTVDB}, 0},
+	} {
+		l := Layout{By: core.MetadataTVDB, Episodes: map[core.RatingKey]Story{key: tc.at}, Same: []core.SameEpisode{{By: was.By, ID: was.ID, Is: 9001, Key: key}}}
+		if got := l.places()[was.id()].times; got != tc.want {
+			t.Errorf("%s: it is there %d times, want %d", tc.name, got, tc.want)
+		}
+	}
+}

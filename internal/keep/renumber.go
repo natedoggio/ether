@@ -196,7 +196,7 @@ func (l Layout) places() map[string]place {
 		}
 	}
 	for _, e := range l.Same {
-		if l.Episodes[e.Key].Known() && e.ID != 0 && e.By != l.By {
+		if l.Episodes[e.Key].is(e) && e.ID != 0 && e.By != l.By {
 			who := Story{By: e.By, ID: e.ID}.id()
 			out[who] = place{e.Key, out[who].times + 1}
 		}
@@ -222,7 +222,8 @@ type compared struct {
 	// open: a row has the id of another provider's order, and is neither proven to be an
 	// episode of this one nor marked yet.
 	open bool
-	same []core.SameEpisode // Layout.Same
+	by   core.MetadataSourceID // Layout.By
+	same []core.SameEpisode    // Layout.Same
 }
 
 // ReconcileShow is Store.ReconcileShow, which has what is kept of the show compared
@@ -604,7 +605,7 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (c compared, 
 	} else if err != nil {
 		return c, err
 	}
-	c = compared{wait, open, l.Same}
+	c = compared{wait, open, l.By, l.Same}
 	if held && !f.passes || slices.ContainsFunc(steps, func(m step) bool { return m.touches() || m.at != m.seen }) {
 		// Some have made room for others the show wants, or one is not right
 		// that the show may let go of: before a second look marks any.

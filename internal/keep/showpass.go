@@ -516,6 +516,19 @@ func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]me
 	return false
 }
 
+// outdated reports whether a show's list, read after the comparison, is of another order
+// than was compared, or has another episode where one is proven to be that something was
+// said of: that would wait for the next change of the list then (toCompare).
+func (c compared) outdated(list *core.EpisodeList, choices map[string]saying) bool {
+	by, at := list.Order.Normalized().Source, map[core.RatingKey]string{}
+	for _, e := range list.Episodes {
+		at[e.Key] = listedID(e, list.Order)
+	}
+	return c.by != "" && c.by != by || slices.ContainsFunc(c.same, func(e core.SameEpisode) bool {
+		return choices[cmp.Or(Story{By: e.By, ID: e.ID}.id(), keyed(e.Was))].choice != "" && !parseStory(at[e.Key], "").is(e)
+	})
+}
+
 func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, episodes ShowEpisodes, compare comparison, pages int) (used int, done bool, err error) {
 	var sh showRow
 	var stored map[core.RatingKey]memberRow
@@ -562,6 +575,9 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			list = sh.today(&l)
 		}
 		if compare == nil {
+			if list != nil && last.outdated(list, choices) {
+				return 0, false, ErrStale // the catalogue has changed since: it is compared anew
+			}
 			l.Same = append(l.Same, last.same...)
 			break
 		}

@@ -22,11 +22,13 @@ type EpisodeList struct {
 }
 
 // SameEpisode is an episode of another provider's order of a show that is proven to
-// be the one at Key in the order the show is in. ID is that provider's own; a
-// provider that gives none here has the key its order has the episode at in Was.
+// be one of the order the show is in: the one with the id Is, which is at Key there.
+// That says nothing of any other episode that is at Key by now. ID is the other
+// provider's own; one that gives none here has the key its order has the episode at in
+// Was.
 type SameEpisode struct {
 	By       MetadataSourceID
-	ID       int64
+	ID, Is   int64
 	Was, Key RatingKey
 }
 

@@ -79,7 +79,7 @@ func (w *showWorld) episodes(_ context.Context, key core.RatingKey) (core.Episod
 // has 8000 more for its id at TVDB than at TMDB, if it does not say both. One that is
 // in today's list twice is not told.
 func (w *showWorld) same() (out []core.SameEpisode) {
-	at := map[Story]core.RatingKey{}
+	at := map[Story]core.SameEpisode{}
 	for _, e := range w.list.Episodes {
 		tmdb, tvdb := e.IDs.TMDB, e.IDs.TVDB
 		if tmdb == 0 && tvdb != 0 {
@@ -94,16 +94,19 @@ func (w *showWorld) same() (out []core.SameEpisode) {
 			if who.By == w.list.Order.Normalized().Source {
 				continue
 			}
-			key := e.Key
-			if _, twice := at[who]; twice {
-				key = 0
+			is := core.SameEpisode{By: who.By, ID: who.ID, Is: tmdb, Key: e.Key}
+			if who.By == core.MetadataTMDB {
+				is.Is = tvdb
 			}
-			at[who] = key
+			if _, twice := at[who]; twice {
+				is.Key = 0
+			}
+			at[who] = is
 		}
 	}
-	for who, key := range at {
-		if key != 0 {
-			out = append(out, core.SameEpisode{By: who.By, ID: who.ID, Key: key})
+	for _, is := range at {
+		if is.Key != 0 {
+			out = append(out, is)
 		}
 	}
 	return out
@@ -810,7 +813,7 @@ func TestPlanShowEpisodes(t *testing.T) {
 		}
 		if order := today.Order.Normalized().Source; order != core.MetadataTMDB && today.Same == nil {
 			for _, e := range tc.episodes {
-				today.Same = append(today.Same, core.SameEpisode{By: core.MetadataTMDB, ID: e.IDs.TMDB, Key: e.Key})
+				today.Same = append(today.Same, core.SameEpisode{By: core.MetadataTMDB, ID: e.IDs.TMDB, Is: e.IDs.TVDB, Key: e.Key})
 			}
 		}
 		stored := map[core.RatingKey]memberRow{}

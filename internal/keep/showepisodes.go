@@ -193,7 +193,7 @@ func renamed(was, by core.MetadataSourceID, stored, today map[core.RatingKey]mem
 		if from == "" && e.By == was {
 			from = keyed(e.Was)
 		}
-		if now, there := today[e.Key]; there && now.id != "" && !now.former(by) && from != "" && from != now.who() {
+		if now, there := today[e.Key]; there && now.about().is(e) && !now.former(by) && from != "" && from != now.who() {
 			out[from] = now.who()
 		}
 	}
