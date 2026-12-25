@@ -1,5 +1,7 @@
 package core
 
+import "errors"
+
 // WatchlistSnapshot describes one source read. Titles are in upstream order.
 // Observed counts upstream entries before filtering and catalogue resolution.
 type WatchlistSnapshot struct {
@@ -11,4 +13,15 @@ type WatchlistSnapshot struct {
 	Unsaid bool
 	// Capped marks a valid prefix that can refresh observed titles.
 	Capped bool
+}
+
+// Finish says of a list that was read to where it ends whether that is all of it
+// (ListCount). name is what an error calls it.
+func (s *WatchlistSnapshot) Finish(name string, count *ListCount) error {
+	end, why := count.End()
+	if end == ListUnsure {
+		return errors.New(name + " could not be read in full: " + why)
+	}
+	s.Complete, s.Unsaid = true, end == ListSilent
+	return nil
 }

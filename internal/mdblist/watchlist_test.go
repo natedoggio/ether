@@ -120,3 +120,15 @@ func TestEmptyWatchlistIsSaid(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// A watchlist with items that name no title was not read in full.
+func TestWatchlistItemsOfNothing(t *testing.T) {
+	for _, body := range []string{`[{}]`, `[null]`, `{"items":[{"id":0}],"total":1}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+		if got, err := src.WatchlistSnapshot(t.Context(), 1); err == nil || got.Complete || !strings.Contains(err.Error(), "neither a title nor an id") {
+			t.Errorf("%s: %+v, %v", body, got, err)
+		}
+		srv.Close()
+	}
+}

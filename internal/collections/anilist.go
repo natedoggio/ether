@@ -98,6 +98,8 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 	seen := map[int64]bool{}
 	names := map[string]bool{}
 	matched, more := false, true
+	list := s.newListReader("AniList", listWant{})
+	list.tooLong = fmt.Sprintf("anilist: %s's list is longer than %d entries; only the first %d are used", user, maxExternalPages*anilistChunk, maxExternalPages*anilistChunk)
 	hdr := map[string]string{"Content-Type": "application/json", "Accept": "application/json"}
 	for chunk := 1; chunk <= maxExternalPages && more; chunk++ {
 		q, _ := json.Marshal(map[string]any{"query": anilistQuery, "variables": map[string]any{"user": user, "chunk": chunk, "per": anilistChunk}})
@@ -117,19 +119,24 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 		}
 		c := res.Data.Collection
 		more = c.HasNextChunk
+		came, blank := 0, 0
 		for _, l := range c.Lists {
-			names[l.Name] = true
+			names[l.Name], came = true, came+len(l.Entries)
 			if want != "" && !strings.EqualFold(l.Name, want) {
 				continue
 			}
 			matched = true
 			for _, e := range l.Entries {
-				if e.Media != nil && e.Media.ID > 0 && !seen[e.Media.ID] {
+				switch {
+				case e.Media == nil || e.Media.ID <= 0:
+					blank++
+				case !seen[e.Media.ID]:
 					seen[e.Media.ID] = true
 					entries = append(entries, *e.Media)
 				}
 			}
 		}
+		list.count.Page(came, blank, more)
 	}
 	if want != "" && !matched && !more {
 		have := make([]string, 0, len(names))
@@ -146,7 +153,7 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 		}
 		s.log.Warn("collections: anime id mapping unavailable; matching AniList titles by name", "err", err)
 	}
-	out := make([]extRef, 0, len(entries))
+	list.refs = make([]extRef, 0, len(entries))
 	for _, m := range entries {
 		r := extRef{Title: firstNonEmpty(m.Title.English, m.Title.Romaji), Year: m.SeasonYear}
 		if r.Year == 0 {
@@ -167,13 +174,12 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 			}
 			r.IMDB, r.TVDB = id.imdb, id.tvdb
 		}
-		out = append(out, r)
+		list.refs = append(list.refs, r)
 	}
 	if more {
-		return out, &partialListError{fmt.Sprintf("anilist: %s's list is longer than %d entries; only the first %d are used",
-			user, maxExternalPages*anilistChunk, maxExternalPages*anilistChunk)}
+		return list.longer()
 	}
-	return out, nil
+	return list.end()
 }
 
 const anilistChunk = 500

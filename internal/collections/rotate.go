@@ -131,6 +131,11 @@ type refreshRetry struct {
 	delay    time.Duration
 	progress int  // the most that a try came to (buildResult.progress)
 	asked    bool // an owner's queued rebuild was among the tries
+	// rests: the build was refused for what a list answered, and the wait is until its
+	// next regular time (restBuild), or until somebody chooses to build it: then what
+	// the row says of its lists is another thing than here.
+	rests     bool
+	listsRead string
 }
 
 func (s *Service) refreshWaiting(row *specRow) bool {
@@ -144,7 +149,26 @@ func (s *Service) nextRefresh(row *specRow) (refreshRetry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	retry := s.refreshRetries[row.id]
-	return retry, (row.partialBuild || pluginAddonID(row.spec) != "") && retry.spec == row.rawSpec && s.now().Before(retry.next)
+	waits := row.partialBuild || pluginAddonID(row.spec) != ""
+	if retry.rests {
+		waits = retry.listsRead == row.listsRead
+	}
+	return retry, waits && retry.spec == row.rawSpec && s.now().Before(retry.next)
+}
+
+// restBuild has a collection whose build was refused wait like one that was built.
+func (s *Service) restBuild(row *specRow) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refreshRetries == nil {
+		s.refreshRetries = make(map[int64]refreshRetry)
+	}
+	s.refreshRetries[row.id] = refreshRetry{spec: row.rawSpec, next: s.now().Add(s.refreshEvery(row.spec)), rests: true, listsRead: row.listsRead}
+}
+
+func (s *Service) resting(row *specRow) bool {
+	retry, waiting := s.nextRefresh(row)
+	return waiting && retry.rests
 }
 
 // recordRefresh spaces the next try after one that failed or was not whole. The
@@ -357,7 +381,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		// The pass's own build does not reset the scan it is recording.
 		bctx, cancel := context.WithTimeout(context.WithValue(ctx, scanBuildKey{}, true), 5*time.Minute)
 		if forced {
-			bctx = WithPress(context.WithValue(bctx, freshListContextKey{}, true)) // somebody chose it
+			bctx = context.WithValue(bctx, freshListContextKey{}, true) // it was edited, or somebody chose it (listsForgotten)
 		}
 		ms, err := s.build(bctx, row)
 		cancel()
@@ -368,7 +392,11 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			if forced {
 				s.noteAsked(row.id)
 			}
-			noteDue(row.id, time.Time{})
+			retry, waiting := s.nextRefresh(row)
+			if !waiting || !retry.rests {
+				retry.next = time.Time{}
+			}
+			noteDue(row.id, retry.next)
 			if addonID == "" && ctx.Err() == nil {
 				s.log.Warn("collections: refresh failed", "collection", row.spec.Name, "err", err)
 			}
@@ -445,13 +473,14 @@ func (s *Service) refreshSchedule(row *specRow) (last time.Time, interval time.D
 	if row.partialBuild {
 		return row.lastBuilt, s.tick, true
 	}
-	interval = refreshInterval(row.spec.Refresh)
-	minimum := s.minimumSourceRefresh(row.spec)
-	if row.spec.Refresh == RefreshLive && minimum == 0 {
-		interval = s.liveTTL
+	return row.lastBuilt, s.refreshEvery(row.spec), true
+}
+
+// refreshEvery is the time between two regular builds.
+func (s *Service) refreshEvery(sp core.CollectionSpec) time.Duration {
+	minimum := s.minimumSourceRefresh(sp)
+	if sp.Refresh == RefreshLive && minimum == 0 {
+		return s.liveTTL
 	}
-	if minimum > interval {
-		interval = minimum
-	}
-	return row.lastBuilt, interval, true
+	return max(refreshInterval(sp.Refresh), minimum)
 }

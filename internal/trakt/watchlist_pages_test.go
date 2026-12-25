@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,6 +130,16 @@ func TestEmptyWatchlistIsSaid(t *testing.T) {
 		got, err := c.WatchlistSnapshot(context.Background(), 1)
 		if err != nil || !got.Complete || got.Unsaid != unsaid {
 			t.Errorf("count %q: %+v, %v", count, got, err)
+		}
+	}
+}
+
+// A watchlist with entries that name no title was not read in full.
+func TestWatchlistEntriesOfNothing(t *testing.T) {
+	for _, items := range [][]watchlistItem{{{}}, append(watchlistFilms(2), watchlistItem{Type: "movie"})} {
+		c, _ := watchlistServer(t, items, 0)
+		if got, err := c.WatchlistSnapshot(t.Context(), 1); err == nil || got.Complete || !strings.Contains(err.Error(), "neither a title nor an id") {
+			t.Errorf("%d entries: %+v, %v", len(items), got, err)
 		}
 	}
 }

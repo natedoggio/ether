@@ -70,9 +70,10 @@ func (s ListStamp) unread() bool {
 }
 
 // absent is what a reading with news says of a title that is not in it. In one that is
-// longer it is not missing, unless only the first ones count and all of them were read.
+// longer it is not missing, unless only the first ones count and all of them were read:
+// in the list's own order, for by another one the rest can have some of them.
 func (in ListReading) absent(news listNews, first int) listNews {
-	if in.Longer && (first == 0 || first > len(in.Titles)) {
+	if in.Longer && (!in.InOrder || first == 0 || first > len(in.Titles)) {
 		return listSame
 	}
 	return news

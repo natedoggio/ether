@@ -123,6 +123,7 @@ type specRow struct {
 	buildHash    string
 	changedAt    time.Time // last build whose members differed from the one before
 	membersPlain int       // members_plain: 1 yes, 0 no, -1 not yet recorded
+	listsRead    string    // lists_read (storedListsRead)
 }
 
 func (r *specRow) key() core.RatingKey { return core.SmartKey(r.id) }
@@ -169,7 +170,7 @@ func (r *specRow) view() core.CollectionSpec {
 
 const specColsBeforePartialBuild = `id,slug,builtin,owner_user_id,spec_json,created_at,updated_at,last_built_at,item_count,warnings_json,build_hash,changed_at`
 const specColsBeforeMembersPlain = specColsBeforePartialBuild + `,partial_build`
-const specCols = specColsBeforeMembersPlain + `,members_plain`
+const specCols = specColsBeforeMembersPlain + `,members_plain,lists_read`
 
 func scanSpecRow(sc interface{ Scan(...any) error }, extra ...any) (*specRow, error) {
 	var r specRow
@@ -177,7 +178,7 @@ func scanSpecRow(sc interface{ Scan(...any) error }, extra ...any) (*specRow, er
 	var specJSON, warnJSON string
 	var created, updated, built, changed int64
 	dest := []any{&r.id, &r.slug, &builtin, &r.owner, &specJSON, &created, &updated, &built,
-		&r.itemCount, &warnJSON, &r.buildHash, &changed, &partial, &r.membersPlain}
+		&r.itemCount, &warnJSON, &r.buildHash, &changed, &partial, &r.membersPlain, &r.listsRead}
 	if err := sc.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
 	}
@@ -730,7 +731,10 @@ func (s *Service) deleteMatchingRowTx(ctx context.Context, id int64, prunePages 
 var errIncompleteBuild = upstreamError{core.ErrSourceUnavailable}
 
 // keptBuildError is errIncompleteBuild with the reason for the owner.
-type keptBuildError struct{ why string }
+type keptBuildError struct {
+	why   string
+	rests bool // the next try is at the regular time (restBuild)
+}
 
 func (e *keptBuildError) Error() string { return "the collection keeps its titles: " + e.why }
 func (e *keptBuildError) Unwrap() error { return errIncompleteBuild }
@@ -759,6 +763,7 @@ type memberSave struct {
 	sortKeys    map[core.RatingKey]string
 	changeEpoch int64
 	changePos   int64
+	listsRead   string
 }
 
 // An empty evaluation has no member rows, identities, promotions or journal
@@ -831,7 +836,7 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 		hash: hash, at: at, itemCount: itemCount, warnings: wj,
 		partial: incomplete || partial, membersPlain: plainMembers(keys, unshared),
 		changeEpoch: save.changeEpoch, changePos: save.changePos,
-		memberCount: len(keys), changeSpec: specDigest(resolved),
+		memberCount: len(keys), changeSpec: specDigest(resolved), listsRead: save.listsRead,
 	}
 	if plan.empty() && expected == resolved && len(pluginIDs) == 0 {
 		var plugin bool
@@ -931,6 +936,7 @@ type buildReport struct {
 	// changeSpec names the spec the build evaluated (specDigest): a delta
 	// applies only to a build of the spec as it stands.
 	changeSpec string
+	listsRead  string
 }
 
 // finishBuild records the build report and commits a build's transaction.
@@ -938,9 +944,9 @@ func (s *Service) finishBuild(ctx context.Context, tx *sql.Tx, id int64, r build
 	var changedAt int64
 	if err := tx.QueryRowContext(ctx, `UPDATE collections_specs SET changed_at=CASE WHEN build_hash<>? THEN ? ELSE changed_at END,
 		last_built_at=?, item_count=?, warnings_json=?, build_hash=?, partial_build=?, members_plain=?,
-		change_epoch=?, change_pos=?, member_count=?, change_spec=? WHERE id=? RETURNING changed_at`,
+		change_epoch=?, change_pos=?, member_count=?, change_spec=?, lists_read=? WHERE id=? RETURNING changed_at`,
 		r.hash, r.at.Unix(), r.at.Unix(), r.itemCount, string(r.warnings), r.hash, store.BoolInt(r.partial), store.BoolInt(r.membersPlain),
-		r.changeEpoch, r.changePos, r.memberCount, r.changeSpec, id).Scan(&changedAt); err != nil {
+		r.changeEpoch, r.changePos, r.memberCount, r.changeSpec, r.listsRead, id).Scan(&changedAt); err != nil {
 		return time.Time{}, nil, err
 	}
 	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(s.db), changed...); err != nil {

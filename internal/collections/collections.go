@@ -518,7 +518,8 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 	if fresh && !retryPartial {
 		return ms, nil
 	}
-	if ms == nil && !row.lastBuilt.IsZero() && (row.buildHash != "" || published) {
+	resting := s.resting(row)
+	if ms == nil && !row.lastBuilt.IsZero() && (row.buildHash != "" || published || resting) {
 		keys, itemRefs, unshared, err := s.loadMembersWithRefs(ctx, row.id)
 		if err != nil {
 			return nil, err
@@ -545,7 +546,7 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 		return nil, errNotBuilt
 	}
 	bk := buildKey{row.id, row.rawSpec}
-	if hasPartialBuild && !retryPartial || !hasPartialBuild && s.recentlyFailed(bk) {
+	if hasPartialBuild && !retryPartial || !hasPartialBuild && (resting || s.recentlyFailed(bk)) {
 		if ms != nil {
 			return ms, nil
 		}
@@ -698,7 +699,9 @@ func (s *Service) buildWithViewerAirBudget(ctx context.Context, row *specRow, vi
 // the next read does not retry at once.
 func (s *Service) noteBuild(row *specRow, bk buildKey, ms *memberSet, err error, viewerAirBuild bool) {
 	addon := pluginAddonID(row.spec) != ""
-	if (addon || row.partialBuild || err == nil && ms.partialBuild) && !errors.Is(err, context.Canceled) {
+	if kept := (*keptBuildError)(nil); errors.As(err, &kept) && kept.rests && !addon && !row.partialBuild {
+		s.restBuild(row)
+	} else if (addon || row.partialBuild || err == nil) && !errors.Is(err, context.Canceled) {
 		firstFailure := s.recordRefresh(row, ms, err)
 		if err != nil && addon {
 			if firstFailure {
@@ -791,9 +794,9 @@ func (s *Service) evaluateBuild(ctx context.Context, row *specRow, viewerAirBuil
 	if res.partialList != "" && (!row.lastBuilt.IsZero() || len(res.keys) == 0) {
 		return nil, refusedBuildError{&partialListError{msg: res.partialList}, res.progress()}
 	}
-	if why := s.emptied(ctx, row, res); why != "" {
+	if why := emptied(ctx, row, res); why != "" {
 		s.saveWarnings(ctx, row, res.warnings)
-		return nil, refusedBuildError{&keptBuildError{why: why}, res.progress()}
+		return nil, refusedBuildError{&keptBuildError{why: why, rests: true}, res.progress()}
 	}
 	// A useful partial list can seed a collection. saveBuildWithRefs checks
 	// last_built_at in the write transaction before publishing it.
@@ -823,30 +826,6 @@ func (s *Service) evaluateBuild(ctx context.Context, row *specRow, viewerAirBuil
 	return &pendingBuild{row: row, res: res, resolved: resolved, started: started, at: at, writes: writes}, nil
 }
 
-// emptied is why a build does not replace the stored one because a list answered with
-// nothing: its service did not say that it is empty, and the stored build, which is of
-// these sources, had titles of it. That is, it does not warn that this list is empty too.
-// A build that a person asked for is believed. The warnings of res say then what was kept.
-func (s *Service) emptied(ctx context.Context, row *specRow, res *buildResult) (why string) {
-	if len(res.unsaid) == 0 || Pressed(ctx) || row.lastBuilt.IsZero() || row.buildHash == "" || row.itemCount == 0 {
-		return ""
-	}
-	before := map[string]int{}
-	for _, w := range row.warnings {
-		before[w]++
-	}
-	for i, w := range res.warnings {
-		if !slices.Contains(res.unsaid, w) {
-			continue
-		}
-		if before[w]--; before[w] < 0 {
-			why = "a list answered with nothing, but its service does not say that it is empty; rebuild the collection if it is"
-			res.warnings[i] = "The titles of the last build are kept: " + why
-		}
-	}
-	return why
-}
-
 // storeBuild stores an evaluated build: first what a read request's
 // evaluation deferred, then the membership.
 func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet, error) {
@@ -859,6 +838,7 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 	unchanged := ctx.Value(scanBuildKey{}) != nil && !freshLists(ctx) && resolved == row.rawSpec &&
 		!row.lastBuilt.IsZero() && !row.partialBuild && !res.incomplete && res.partialList == "" &&
 		len(res.keys) == 0 && res.itemCount() == 0 && res.hash == row.buildHash && res.changeEpoch == 0 && res.changePos == 0 &&
+		!slices.ContainsFunc(row.spec.Sources, keptElsewhere) && // that a list is empty still is news to who reads it (ReadStoredList)
 		s.storedEmptyBuildMatches(ctx, row, res.warnings)
 	changedAt := row.changedAt
 	var itemRefs []string
@@ -869,7 +849,7 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 		prevKeys := s.previousBuildKeys(ctx, row)
 		addedCount, removedCount = diffCollectionKeys(prevKeys, res.keys)
 		var err error
-		changedAt, itemRefs, err = s.saveBuildWithRefs(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at, res.incomplete, res.partialList != "", memberSave{sortKeys: res.sortKeys, changeEpoch: res.changeEpoch, changePos: res.changePos})
+		changedAt, itemRefs, err = s.saveBuildWithRefs(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at, res.incomplete, res.partialList != "", memberSave{sortKeys: res.sortKeys, changeEpoch: res.changeEpoch, changePos: res.changePos, listsRead: res.lists.String()})
 		if err != nil {
 			if errors.Is(err, errIncompleteBuild) && pluginAddonID(row.spec) == "" {
 				s.log.Warn("collections: kept the saved build", "id", row.publicID(), "warnings", res.warnings)

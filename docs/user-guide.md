@@ -2501,8 +2501,8 @@ includes matches in collapsed folders. Check the result details if any action
 fails. Collections imported from an add-on may return after a later sync.
 
 If a list on another service answers with nothing and does not say that it is
-empty, its collection keeps its titles and says so. Rebuild the collection if you
-emptied the list yourself.
+empty, its collection keeps its titles and says so, also after you edit the
+collection. Rebuild the collection if you emptied the list yourself.
 
 - **New & Noteworthy** uses recent release dates for movies and shows.
   **Recently Added** uses the dates titles were added to your libraries.

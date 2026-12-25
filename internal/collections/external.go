@@ -19,6 +19,7 @@ import (
 
 	nethtml "golang.org/x/net/html"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/mdblist"
@@ -400,6 +401,7 @@ type listWant struct {
 type listNote struct {
 	msg    string
 	longer bool // the list goes on
+	sample bool // because only a sample was asked for (listWant)
 }
 
 func (e *listNote) Error() string { return e.msg }
@@ -416,7 +418,9 @@ type listReader struct {
 	refs  []extRef
 	seen  map[string]bool
 	other bool // left out titles of a type the collection does not take
-	said  bool // the service counts none, or what it has is no title
+	count core.ListCount
+	// tooLong is what longer says, if not the usual.
+	tooLong string
 }
 
 func (s *Service) newListReader(name string, want listWant) *listReader {
@@ -453,21 +457,34 @@ func (l *listReader) pages(most int) int {
 	return max(maxExternalPages, most/max(l.want.share, 1))
 }
 
+// blank reports whether a list says nothing by which a title can be found.
+func (r extRef) blank() bool {
+	return r.TMDB == 0 && r.FallbackID == 0 && r.IMDB == "" && r.TVDB == 0 && r.Slug == "" && strings.TrimSpace(r.Title) == ""
+}
+
 // refID is everything a list says about a title.
 func refID(r extRef) string { return mdbListRefKey(r) + "|slug:" + r.Slug }
 
+// end is for a list that stopped by itself: what came, and whether that is all of it.
 func (l *listReader) end() ([]extRef, error) {
-	if len(l.refs) == 0 && l.other {
+	switch end, why := l.count.End(); {
+	case end == core.ListUnsure:
+		return l.brokeOff(why)
+	case len(l.refs) > 0 || end == core.ListSilent:
+		return l.refs, nil
+	case l.other:
 		return nil, &listNote{msg: fmt.Sprintf("the %s list has no titles of the type this collection takes", l.name)}
 	}
-	if len(l.refs) == 0 && l.said {
-		return nil, errListEmpty
-	}
-	return l.refs, nil
+	return nil, errListEmpty
 }
 
+// longer is for a list that goes on where Ether stops reading.
 func (l *listReader) longer() ([]extRef, error) {
-	return l.refs, &listNote{longer: true, msg: fmt.Sprintf("%s list is incomplete: it is longer than Ether reads, so only its first %d titles are used", l.name, len(l.refs))}
+	if why := l.count.Broken(); why != "" {
+		return l.brokeOff(why)
+	}
+	msg := firstNonEmpty(l.tooLong, fmt.Sprintf("%s list is incomplete: it is longer than Ether reads, so only its first %d titles are used", l.name, len(l.refs)))
+	return l.refs, &listNote{longer: true, sample: l.want.sample, msg: msg}
 }
 
 func (l *listReader) brokeOff(why string) ([]extRef, error) {
@@ -525,6 +542,7 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 			}
 			return nil, fmt.Errorf("trakt: unexpected response: %w", err)
 		}
+		blank := 0
 		for _, it := range items {
 			var ref extRef
 			switch {
@@ -533,8 +551,13 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 			case it.Show != nil:
 				// Seasons and episodes of a show count as the show.
 				ref = extRef{TMDB: it.Show.IDs.TMDB, IMDB: it.Show.IDs.IMDB, TVDB: it.Show.IDs.TVDB, Type: "show", Title: it.Show.Title, Year: it.Show.Year}
-			default:
-				continue
+			}
+			if ref.blank() {
+				switch it.Type {
+				case "", "movie", "show":
+					blank++
+				}
+				continue // a person, say
 			}
 			// Trakt says what each entry is. Letterboxd calls everything a
 			// film, so its lists are sorted out after matching.
@@ -553,15 +576,18 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 				return list.refs, nil
 			}
 		} else {
-			empty := h.Get("X-Pagination-Item-Count") == "0"
-			list.said = list.said || empty || len(items) > 0
-			n, end, why := traktListEnd(page, len(items), count, pages, empty)
+			n, end, why := traktListEnd(page, len(items), count, pages, h.Get("X-Pagination-Item-Count") == "0")
 			if why == "" && len(items) > 0 && bytes.Equal(body, before) {
 				why = fmt.Sprintf("page %d repeats the page before it", page)
 			}
 			if why != "" {
 				return list.brokeOff(why)
 			}
+			if total, err := strconv.Atoi(h.Get("X-Pagination-Item-Count")); err == nil && total >= 0 {
+				list.count.Total = &total
+			}
+			list.count.Pages = n
+			list.count.Page(len(items), blank, page < n)
 			if end {
 				return list.end()
 			}
@@ -706,6 +732,7 @@ func (s *Service) fetchLetterboxd(ctx context.Context, rawURL string, want listW
 				return list.longer()
 			}
 		}
+		list.count.Page(len(films), 0, link != "")
 		next, end, why := letterboxdListEnd(page, at, path, link, len(films), len(list.refs)-known, letterboxdPageIs(body, path), read)
 		switch {
 		case want.sample && next == nil:
@@ -989,7 +1016,7 @@ func (s *Service) fetchMDBList(ctx context.Context, rawURL string) ([]extRef, er
 	}
 	webQuery.Set("ether_refresh", token)
 	refs, err := s.fetchMDBListJSON(ctx, s.bases.MDBList, path+"/json", webQuery, false)
-	if err == nil || !shared {
+	if err == nil || !shared || errors.As(err, new(*listNote)) {
 		return refs, err
 	}
 	if ctx.Err() != nil {
@@ -1025,8 +1052,8 @@ func (s *Service) fetchMDBListJSON(ctx context.Context, base, path string, query
 	// drip a single new item per page.
 	maxPages := ((maxItems+pageSize-1)/pageSize)*2 + 2
 	hdr := map[string]string{"Accept": "application/json"}
-	var out []extRef
-	seen := make(map[string]struct{})
+	list := s.newListReader("MDBList", listWant{})
+	list.limit, list.tooLong = maxItems, fmt.Sprintf("MDBList list is incomplete: list exceeds %d items", maxItems)
 	offset := 0
 	query.Set("limit", strconv.Itoa(pageSize))
 	for page := 1; ; page++ {
@@ -1037,44 +1064,35 @@ func (s *Service) fetchMDBListJSON(ctx context.Context, base, path string, query
 			if page == 1 || ctx.Err() != nil {
 				return nil, mdbListRequestError(err)
 			}
-			return out, &partialListError{msg: fmt.Sprintf("MDBList list is incomplete: page %d failed: %v", page, mdbListRequestError(err))}
+			return list.brokeOff(fmt.Sprintf("page %d failed: %v", page, mdbListRequestError(err)))
 		}
 		items, err := decodeMDBListPage(body)
 		if err != nil {
-			if page > 1 && len(out) > 0 {
-				return out, &partialListError{msg: fmt.Sprintf("MDBList list is incomplete: page %d has an invalid response: %v", page, err)}
+			if page > 1 && len(list.refs) > 0 {
+				return list.brokeOff(fmt.Sprintf("page %d has an invalid response: %v", page, err))
 			}
 			return nil, err
 		}
-		if len(items) == 0 {
-			break
-		}
-		addedOnPage := 0
+		known, blank := len(list.refs), 0
 		for _, it := range items {
-			r := mdbListExtRef(it)
-			key := mdbListRefKey(r)
-			if _, dup := seen[key]; dup {
-				continue
+			if r := mdbListExtRef(it); r.blank() {
+				blank++
+			} else if !list.add(r) {
+				return list.longer()
 			}
-			if len(out) >= maxItems {
-				return out, &partialListError{msg: fmt.Sprintf("MDBList list is incomplete: list exceeds %d items", maxItems)}
-			}
-			seen[key] = struct{}{}
-			out = append(out, r)
-			addedOnPage++
 		}
-		if api && headers.Get("X-Has-More") == "false" || (headers.Get("X-Has-More") != "true" && len(items) < pageSize) {
-			break
-		}
-		if page > 1 && addedOnPage == 0 {
-			return out, &partialListError{msg: fmt.Sprintf("MDBList list is incomplete: page %d repeated prior items without advancing offset", page)}
-		}
-		if page >= maxPages {
-			return out, &partialListError{msg: fmt.Sprintf("MDBList list is incomplete: exceeded %d pages without reaching end", maxPages)}
+		more := headers.Get("X-Has-More")
+		list.count.Page(len(items), blank, more == "true")
+		switch {
+		case len(items) == 0, api && more == "false", more != "true" && len(items) < pageSize:
+			return list.end()
+		case page > 1 && len(list.refs) == known:
+			return list.brokeOff(fmt.Sprintf("page %d repeated prior items without advancing offset", page))
+		case page >= maxPages:
+			return list.brokeOff(fmt.Sprintf("exceeded %d pages without reaching end", maxPages))
 		}
 		offset += len(items)
 	}
-	return out, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1099,12 +1117,12 @@ func stevenLuList(list string) (string, error) {
 	return list, nil
 }
 
-func (s *Service) fetchStevenLu(ctx context.Context, list string) ([]extRef, error) {
-	list, err := stevenLuList(list)
+func (s *Service) fetchStevenLu(ctx context.Context, name string) ([]extRef, error) {
+	name, err := stevenLuList(name)
 	if err != nil {
 		return nil, err
 	}
-	body, _, err := s.web.get(ctx, s.bases.StevenLu+"/"+list+".json", map[string]string{"Accept": "application/json"})
+	body, _, err := s.web.get(ctx, s.bases.StevenLu+"/"+name+".json", map[string]string{"Accept": "application/json"})
 	if err != nil {
 		return nil, fmt.Errorf("stevenlu: %w", err)
 	}
@@ -1116,13 +1134,18 @@ func (s *Service) fetchStevenLu(ctx context.Context, list string) ([]extRef, err
 	if err := json.Unmarshal(body, &items); err != nil {
 		return nil, fmt.Errorf("stevenlu: unexpected response: %w", err)
 	}
-	out := make([]extRef, 0, len(items))
+	list, blank := s.newListReader("StevenLu", listWant{}), 0
 	for _, it := range items {
 		r := extRef{IMDB: it.IMDB, Title: it.Title, Type: "movie"}
 		if n, err := it.TMDBID.Int64(); err == nil && n > 0 {
 			r.TMDB = n
 		}
-		out = append(out, r)
+		if r.blank() {
+			blank++
+		} else if !list.add(r) {
+			return list.longer()
+		}
 	}
-	return out, nil
+	list.count.Page(len(items), blank, false)
+	return list.end()
 }

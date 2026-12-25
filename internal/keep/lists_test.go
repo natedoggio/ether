@@ -967,18 +967,20 @@ func TestListTitleGone(t *testing.T) {
 func TestListLongerThanItsReading(t *testing.T) {
 	film := core.MovieKey(1)
 	for _, c := range []struct {
-		name   string
-		choice ListChoice
-		longer bool
-		has    []core.RatingKey // then
-		want   ListState
+		name    string
+		choice  ListChoice
+		longer  bool
+		inOrder bool
+		has     []core.RatingKey // then
+		want    ListState
 	}{
-		{"all of it was read", ListChoice{}, false, films(2, 4), ""},
-		{"it goes on", ListChoice{}, true, films(2, 4), ListKept},
-		{"the first three, all of it read", ListChoice{First: 3}, false, films(2, 4), ""},
-		{"the first three, and it goes on", ListChoice{First: 3}, true, films(2, 4), ""},
-		{"the first four, and it goes on after them", ListChoice{First: 4}, true, films(2, 4), ""},
-		{"the first five, and it goes on after four", ListChoice{First: 5}, true, films(2, 4), ListKept},
+		{"all of it was read", ListChoice{}, false, true, films(2, 4), ""},
+		{"it goes on", ListChoice{}, true, true, films(2, 4), ListKept},
+		{"the first three, all of it read", ListChoice{First: 3}, false, true, films(2, 4), ""},
+		{"the first three, and it goes on", ListChoice{First: 3}, true, true, films(2, 4), ""},
+		{"the first three by another order, and it goes on", ListChoice{First: 3}, true, false, films(2, 4), ListKept},
+		{"the first four, and it goes on after them", ListChoice{First: 4}, true, true, films(2, 4), ""},
+		{"the first five, and it goes on after four", ListChoice{First: 5}, true, true, films(2, 4), ListKept},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newListsWorld(t, c.choice, films(1, 3)...)
@@ -989,7 +991,7 @@ func TestListLongerThanItsReading(t *testing.T) {
 			read := w.feeder.Read
 			w.feeder.Read = func(ctx context.Context, source string) (ListReading, error) {
 				in, err := read(ctx, source)
-				in.Longer = c.longer
+				in.Longer, in.InOrder = c.longer, c.inOrder
 				return in, err
 			}
 			for n := range listGoneReadings + 1 {

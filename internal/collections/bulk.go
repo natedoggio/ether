@@ -67,7 +67,7 @@ func (s *Service) applyBulkAction(ctx context.Context, row *specRow, action stri
 		if _, dynamic := etherSource(row.spec); dynamic {
 			return false, nil
 		}
-		res, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=1 WHERE id=?`, row.id)
+		res, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=1,lists_read=? WHERE id=?`, listsForgotten, row.id)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n == 0 {
 				err = core.ErrNotFound

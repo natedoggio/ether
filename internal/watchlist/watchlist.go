@@ -90,6 +90,9 @@ func withPress(ctx context.Context) context.Context {
 // errEmptyUnsaid is why a watchlist keeps its titles (core.WatchlistSnapshot.Unsaid).
 var errEmptyUnsaid = errors.New("The watchlist answered with nothing, but does not say that it is empty. Its titles are kept until somebody syncs it by hand")
 
+// errNoFriends is why the watchlists of friends are kept when there is none any more.
+var errNoFriends = errors.New("Plex answered with no friends at all. Their watchlists are kept until somebody syncs them by hand")
+
 type Notifier interface {
 	TitleAvailable(context.Context, string) error
 }

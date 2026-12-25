@@ -151,8 +151,9 @@ type ListReading struct {
 	// other: also of a list that only a person changes nobody can say why a title is
 	// missing.
 	Settled bool
-	// Longer: it goes on after Titles, and nobody knows with what (absent).
-	Longer bool
+	// Longer: it goes on after Titles, and nobody knows with what (absent). InOrder: what
+	// is there comes after all of them.
+	Longer, InOrder bool
 	// Here: nothing of it comes from outside, so that it can be old and right.
 	Here bool
 }

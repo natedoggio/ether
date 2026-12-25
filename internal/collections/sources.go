@@ -36,9 +36,9 @@ type sourceResult struct {
 	warnings    []string
 	incomplete  bool
 	partialList string
-	keepWhy     string   // see buildResult.keepWhy
-	unsaid      []string // see buildResult.unsaid
-	longer      bool     // it is a list that goes on after what was read
+	keepWhy     string // see buildResult.keepWhy
+	silent      bool   // see silentList; its warning is the last one
+	longer      bool   // it is a list that goes on after what was read
 	// matched is what is done of matching the items of a list (matchedSteps).
 	matched int
 	// assured lists, per title, the rules TMDB guaranteed when the rules

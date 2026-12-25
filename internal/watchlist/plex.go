@@ -72,6 +72,7 @@ func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapsho
 	const pageSize, maxItems = 100, 2000
 	var snapshot core.WatchlistSnapshot
 	expected := -1
+	var count core.ListCount
 	seen := map[string]bool{}
 	for snapshot.Observed < maxItems {
 		start := snapshot.Observed
@@ -90,7 +91,7 @@ func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapsho
 			if *page.TotalSize < 0 || (expected >= 0 && expected != *page.TotalSize) {
 				return snapshot, errors.New("Plex watchlist total changed")
 			}
-			expected = *page.TotalSize
+			expected, count.Total = *page.TotalSize, page.TotalSize
 		}
 		if expected >= 0 && (snapshot.Observed > expected || (n == 0 && start < expected)) {
 			return snapshot, errors.New("Plex watchlist did not match its reported total")
@@ -109,9 +110,9 @@ func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapsho
 				snapshot.Titles = append(snapshot.Titles, *title)
 			}
 		}
+		count.Page(n, 0, false)
 		if snapshot.Observed == expected || (expected < 0 && n < limit) {
-			snapshot.Complete, snapshot.Unsaid = true, snapshot.Observed == 0 && expected < 0
-			return snapshot, nil
+			return snapshot, snapshot.Finish("Plex watchlist", &count)
 		}
 	}
 	snapshot.Capped = true

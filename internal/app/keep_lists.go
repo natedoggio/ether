@@ -110,7 +110,7 @@ func (a *App) storedCollection(ctx context.Context, id int64) (keep.ListReading,
 	case l.ByHand && len(l.Titles) == 0: // a build that finds it empty again keeps its time
 		mark = markOfNow()
 	}
-	return keep.ListReading{Name: l.Name, Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial, Longer: l.Longer, Here: l.ByHand}, nil
+	return keep.ListReading{Name: l.Name, Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial, Longer: l.Longer, InOrder: l.InOrder, Here: l.ByHand}, nil
 }
 
 // markOfNow is the mark of what is each time as it is now.

@@ -165,12 +165,12 @@ func TestKeptLists(t *testing.T) {
 	partial(1)
 	read(picked, false, film, other)
 	partial(0)
-	for _, more := range []int{1, 0} { // it goes on after what was read of it, and then not
-		if _, err := db.ExecContext(ctx, `UPDATE collections_specs SET item_count=member_count+? WHERE id=?`, more, id); err != nil {
+	for lists, longer := range map[string]bool{`{"goesOn":true}`: true, `{}`: false} {
+		if _, err := db.ExecContext(ctx, `UPDATE collections_specs SET lists_read=? WHERE id=?`, lists, id); err != nil {
 			t.Fatal(err)
 		}
-		if got := read(picked, true, film, other); got.Longer != (more > 0) {
-			t.Errorf("%d more: %+v", more, got)
+		if got := read(picked, true, film, other); got.Longer != longer || !got.InOrder {
+			t.Errorf("%s: %+v", lists, got)
 		}
 	}
 	kind(`"traktList"`, `"titles"`)

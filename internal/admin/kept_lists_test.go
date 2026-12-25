@@ -261,6 +261,16 @@ func TestKeptListsForAPage(t *testing.T) {
 			}
 		}
 	}
+	again := func(token string) map[string]any {
+		return f.lists(token, "PUT", "", fmt.Sprintf(`{"source":"collection:1","seen":1,"revision":%.0f}`, list["revision"]), 200)["list"].(map[string]any)
+	}
+	asked = 0
+	if list = again(f.manage); list["by"] != nil || asked != 0 {
+		t.Errorf("switched on again by another than the owner: %v, %d names read", list, asked)
+	}
+	if list = again("owner"); list["by"] == nil {
+		t.Errorf("and by the owner: %v", list)
+	}
 	id := fmt.Sprintf("/%.0f", list["id"])
 	for _, c := range []struct {
 		err      error

@@ -128,6 +128,10 @@ func (s *Service) syncCommunityFriends(ctx context.Context, us []core.User, only
 		previous[st.ID] = st
 	}
 	var errs []error
+	if only == nil && len(friends) == 0 && len(previous) > 0 && ctx.Value(pressedKey{}) != true {
+		s.recordFriend(ctx, FriendFeedStatus{ID: "friends", RSSFeedStatus: RSSFeedStatus{Configured: true, Problem: "upstream", Error: errNoFriends.Error()}})
+		return errNoFriends
+	}
 	if only == nil {
 		active := map[string]bool{}
 		for _, friend := range friends {
@@ -167,7 +171,6 @@ func (s *Service) syncCommunityFriends(ctx context.Context, us []core.User, only
 		snapshot, unmatched, e := s.communitySnapshot(ctx, token, f.ID)
 		if e == nil {
 			e = requireUsableSnapshot(snapshot)
-			snapshot.Unsaid = u != nil && snapshot.Observed == 0 // it is that viewer's list, and has no count
 		}
 		source := "plex-community:" + f.ID
 
@@ -273,6 +276,7 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 	var snapshot core.WatchlistSnapshot
 	unmatched := 0
 	cursor := ""
+	var count core.ListCount
 	seen := map[string]bool{}
 	for total := 0; total < 500; {
 		page, err := s.o.Community.WatchlistPage(ctx, token, id, cursor, min(100, 500-total))
@@ -325,9 +329,9 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 		}
 		total += len(page.Nodes)
 		snapshot.Observed = total
+		count.Page(len(page.Nodes), 0, page.PageInfo.HasNextPage)
 		if !page.PageInfo.HasNextPage {
-			snapshot.Complete = true
-			break
+			return snapshot, unmatched, snapshot.Finish("Plex community watchlist", &count)
 		}
 		next := page.PageInfo.EndCursor
 		if len(page.Nodes) == 0 || next == "" || next == cursor || seen[next] {
@@ -336,6 +340,6 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 		seen[next] = true
 		cursor = next
 	}
-	snapshot.Capped = !snapshot.Complete
+	snapshot.Capped = true
 	return snapshot, unmatched, nil
 }

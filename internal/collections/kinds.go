@@ -116,9 +116,7 @@ func (g *Gather) keepFor(format string, args ...any) {
 // nothing warns of a list without titles. said: its service says so.
 func (g *Gather) nothing(warning string, said bool) {
 	g.Warn("%s", warning)
-	if !said {
-		g.Res.unsaid = append(g.Res.unsaid, warning)
-	}
+	g.Res.silent = !said
 }
 
 // longer warns that a list goes on after the titles that are used.
@@ -842,6 +840,12 @@ func (k externalKind) Gather(g *Gather) {
 		}
 	}
 	refs, err := k.fetch(g.Svc, g.Ctx, g.Src, want)
+	g.external(refs, err)
+}
+
+// external takes what was read of an external list.
+func (g *Gather) external(refs []extRef, err error) {
+	mdblist := g.Src.Kind == "mdblist"
 	said := errors.Is(err, errListEmpty)
 	if said {
 		err = nil
@@ -851,7 +855,7 @@ func (k externalKind) Gather(g *Gather) {
 		err = nil
 		switch {
 		case g.Strict:
-		case want.sample:
+		case note.sample:
 			g.Incomplete()
 			g.Warn("This preview reads only the first %d titles of %s; the collection reads on", len(refs), sourceName(g.Src))
 		case note.longer:
@@ -863,7 +867,7 @@ func (k externalKind) Gather(g *Gather) {
 			return
 		}
 	}
-	if err != nil && k.id == "mdblist" && freshLists(g.Ctx) {
+	if err != nil && mdblist && freshLists(g.Ctx) {
 		g.Fail(err)
 		return
 	}
@@ -875,7 +879,7 @@ func (k externalKind) Gather(g *Gather) {
 		return
 	}
 	if len(refs) == 0 {
-		if k.id == "mdblist" {
+		if mdblist {
 			g.nothing(extend.T("Couldn't read any titles from this MDBList link. The list is empty.").Source, said)
 			return
 		}
@@ -918,24 +922,5 @@ func (stevenLuKind) Validate(ve *ValidationError, path string, src core.Collecti
 }
 func (stevenLuKind) Gather(g *Gather) {
 	refs, err := g.Svc.fetchStevenLu(g.Ctx, g.Src.List)
-	var partial *partialListError
-	if !g.Strict && errors.As(err, &partial) && len(refs) > 0 {
-		g.Incomplete()
-		g.Warn("%v", err)
-	} else if err != nil {
-		g.SourceError("%v", err)
-		return
-	}
-	if len(refs) == 0 {
-		g.nothing(sourceName(g.Src)+" is empty", false)
-		return
-	}
-	titles, unresolved, pending := g.resolveExternal(refs)
-	g.Res.titles = titles
-	if unresolved > 0 {
-		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
-	}
-	if pending > 0 {
-		g.keepFor("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
-	}
+	g.external(refs, err)
 }

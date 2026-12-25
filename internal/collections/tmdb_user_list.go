@@ -54,7 +54,7 @@ func (tmdbUserListKind) Gather(g *Gather) {
 		g.Warn("%v", err)
 		return
 	}
-	read, none := 0, false
+	var count core.ListCount
 	for page := 1; page <= maxMembers; page++ {
 		p, err := tmdb.GetUserListPage(g.Ctx, g.Svc.api.c, id, page)
 		if err != nil {
@@ -73,9 +73,14 @@ func (tmdbUserListKind) Gather(g *Gather) {
 		if items == nil {
 			items = p.Items
 		}
-		read, none = read+len(items), page == 1 && p.TotalResults != nil && *p.TotalResults == 0
+		if p.TotalResults != nil {
+			count.Total = p.TotalResults
+		}
+		count.Pages = max(count.Pages, p.TotalPages)
+		blank := 0
 		for i, it := range items {
 			if it.ID <= 0 {
+				blank++
 				continue
 			}
 			switch it.MediaType {
@@ -89,17 +94,22 @@ func (tmdbUserListKind) Gather(g *Gather) {
 				limit = g.Want
 			}
 			if len(g.Res.keys) == limit {
-				if !g.Strict && (i+1 < len(items) || page < p.TotalPages) {
+				if why := count.Broken(); why != "" {
+					g.SourceError("TMDB list is incomplete: %s", why)
+				} else if !g.Strict && (i+1 < len(items) || page < count.Pages) {
 					g.longer(fmt.Sprintf("TMDB list is longer than Ether reads, so only its first %d titles are used", limit))
 				}
 				return
 			}
 		}
-		if len(items) == 0 || p.TotalPages <= page {
+		if count.Page(len(items), blank, false); len(items) == 0 || count.Pages <= page {
 			break
 		}
 	}
-	if read == 0 {
-		g.nothing(sourceName(g.Src)+" is empty", none)
+	switch end, why := count.End(); {
+	case end == core.ListUnsure:
+		g.SourceError("TMDB list is incomplete: %s", why)
+	case count.Entries() == 0:
+		g.nothing(sourceName(g.Src)+" is empty", end == core.ListWhole)
 	}
 }

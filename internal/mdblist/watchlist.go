@@ -114,6 +114,7 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 		return snapshot, err
 	}
 	var items []watchlistItem
+	var count core.ListCount
 	var expected *int
 	seen := map[watchlistIdentity]bool{}
 	for {
@@ -131,8 +132,11 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 		if snapshot.Observed > maxItems || (expected != nil && *expected > maxItems) {
 			return snapshot, nil
 		}
+		blank := 0
 		for _, item := range page {
-			if seen[item.identity()] {
+			if item.blank() {
+				blank++
+			} else if seen[item.identity()] {
 				return snapshot, errors.New("MDBList watchlist repeated an item on another page")
 			}
 		}
@@ -143,19 +147,29 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 		if expected != nil && (len(items) > *expected || (len(page) == 0 && len(items) < *expected)) {
 			return snapshot, errors.New("MDBList watchlist did not match its reported total")
 		}
+		count.Total = expected
+		count.Page(len(page), blank, false)
 		if (expected != nil && len(items) == *expected) || (expected == nil && len(page) < pageSize) {
 			break
 		}
 	}
 	snapshot.Titles, err = w.watchlistTitles(ctx, items, len(items), true)
-	snapshot.Complete, snapshot.Unsaid = err == nil, snapshot.Observed == 0 && expected == nil
-	return snapshot, err
+	if err != nil {
+		return snapshot, err
+	}
+	return snapshot, snapshot.Finish("MDBList watchlist", &count)
 }
 
 type watchlistIdentity struct {
 	kind core.MediaType
 	id   int64
 	item watchlistItem
+}
+
+// blank reports whether the item says nothing by which a title can be found.
+func (it watchlistItem) blank() bool {
+	return strings.TrimSpace(it.Title) == "" && it.IMDB == "" && it.IMDBAlt == "" &&
+		firstPositiveInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB, it.ID, it.TVDB, it.TVDBAlt) == 0
 }
 
 func (it watchlistItem) identity() watchlistIdentity {

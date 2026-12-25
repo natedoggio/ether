@@ -16,47 +16,163 @@ import (
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
-// Which answers with nothing in them say that the list has no titles: a count of none, or
-// items that are no titles. An answer that is only empty can be a fault.
-func TestWhichListsSayThatTheyAreEmpty(t *testing.T) {
-	const page = `<html><head><meta property="og:url" content="https://letterboxd.com/alice/list/long/"></head></html>`
+// listAnswers are the answers of a service to the reads of one list, in order; the last
+// one stays.
+type listAnswers struct {
+	header map[string]string
+	pages  []string
+	asked  int
+}
+
+func (l *listAnswers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	for name, value := range l.header {
+		w.Header().Set(name, value)
+	}
+	fmt.Fprint(w, l.pages[min(l.asked, len(l.pages)-1)])
+	l.asked++
+}
+
+// What every reader of a list knows of it once it stops: that it was read to its end, with
+// titles or none, that it goes on after what Ether reads, that it answered with nothing
+// although nothing says it is empty, or that it was cut off.
+func TestWhatIsKnownOfAList(t *testing.T) {
+	const whole, empty, goesOn, silent, unsure = "whole", "empty", "goes on", "silent", "unsure"
+	type header = map[string]string
+	trakt := func(ids ...int) string {
+		var items []string
+		for _, id := range ids {
+			items = append(items, fmt.Sprintf(`{"type":"movie","movie":{"title":"Film %d","ids":{"tmdb":%d}}}`, id, 700000+id))
+		}
+		return "[" + strings.Join(items, ",") + "]"
+	}
+	tmdbPage := func(more string, ids ...int) string {
+		var items []string
+		for _, id := range ids {
+			items = append(items, fmt.Sprintf(`{"id":%d,"media_type":"movie"}`, 700000+id))
+		}
+		return `{"page":1,"results":[` + strings.Join(items, ",") + `]` + more + `}`
+	}
+	mdb := func(ids ...int) string {
+		var items []string
+		for _, id := range ids {
+			items = append(items, fmt.Sprintf(`{"tmdb_id":%d,"title":"Film %d","mediatype":"movie"}`, 700000+id, id))
+		}
+		return "[" + strings.Join(items, ",") + "]"
+	}
+	anilist := func(more bool, media ...string) string {
+		lists := ""
+		if len(media) > 0 {
+			lists = `{"name":"All","entries":[{"media":` + strings.Join(media, `},{"media":`) + `}]}`
+		}
+		return fmt.Sprintf(`{"data":{"MediaListCollection":{"hasNextChunk":%t,"lists":[%s]}}}`, more, lists)
+	}
+	letterboxd := func(next string, films ...int) string {
+		page := `<html><head><meta property="og:url" content="https://letterboxd.com/alice/list/long/"></head>`
+		for _, n := range films {
+			page += fmt.Sprintf(`<div class="react-component" data-item-name="Film %d (2000)" data-item-slug="film-%d"></div>`, n, n)
+		}
+		if next != "" {
+			page += `<a class="next" href="/alice/list/long/page/` + next + `/">Older</a>`
+		}
+		return page + `</html>`
+	}
+	const film, other = `{"id":1,"format":"MOVIE","title":{"english":"Film 1"}}`, `{"id":2,"format":"MOVIE","title":{"english":"Film 2"}}`
+	listKind, listURL := "", ""
 	for _, tc := range []struct {
-		name, kind, url, count, body string
-		said                         bool
+		kind, url, name string
+		header          header
+		pages           []string
+		want            string
 	}{
-		{"Trakt counts none", "traktList", "https://trakt.tv/users/alice/lists/long", "0", `[]`, true},
-		{"Trakt without a count", "traktList", "https://trakt.tv/users/alice/lists/long", "", `[]`, false},
-		{"Trakt with a person alone", "traktList", "https://trakt.tv/users/alice/lists/long", "", `[{"type":"person","person":{"name":"P"}}]`, true},
-		{"TMDB counts none", "tmdbUserList", "https://www.themoviedb.org/list/5", "", `{"page":1,"results":[],"total_pages":1,"total_results":0}`, true},
-		{"TMDB without a count", "tmdbUserList", "https://www.themoviedb.org/list/5", "", `{"page":1,"results":[]}`, false},
-		{"TMDB with nothing", "tmdbUserList", "https://www.themoviedb.org/list/5", "", `{}`, false},
-		{"Letterboxd", "letterboxdList", "https://letterboxd.com/alice/list/long/", "", page, false},
-		{"MDBList", "mdblist", "https://mdblist.com/lists/alice/long", "", `[]`, false},
-		{"AniList", "anilistList", "https://anilist.co/user/alice/animelist", "", `{"data":{"MediaListCollection":{"hasNextChunk":false,"lists":[]}}}`, false},
-		{"StevenLu", "stevenlu", "", "", `[]`, false},
+		{"traktList", "https://trakt.tv/users/alice/lists/long", "without a count", nil, []string{trakt(1, 2)}, whole},
+		{"", "", "all that it counts", header{"X-Pagination-Item-Count": "2"}, []string{trakt(1, 2)}, whole},
+		{"", "", "a person alone", nil, []string{`[{"type":"person","person":{"name":"P"}}]`}, empty},
+		{"", "", "counts none", header{"X-Pagination-Item-Count": "0", "X-Pagination-Page-Count": "1"}, []string{`[]`}, empty},
+		{"", "", "nothing", nil, []string{`[]`}, silent},
+		{"", "", "nothing on its one page", header{"X-Pagination-Page-Count": "1"}, []string{`[]`}, unsure},
+		{"", "", "fewer than it counts", header{"X-Pagination-Item-Count": "3"}, []string{trakt(1, 2)}, unsure},
+		{"", "", "none of those that it counts", header{"X-Pagination-Item-Count": "3"}, []string{`[]`}, unsure},
+		{"", "", "nothing on the first of two pages", header{"X-Pagination-Page-Count": "2"}, []string{`[]`}, unsure},
+		{"", "", "nothing on the last page", header{"X-Pagination-Page-Count": "2"}, []string{trakt(1, 2), `[]`}, unsure},
+		{"", "", "entries of nothing", nil, []string{`[{}]`}, unsure},
+		{"", "", "one of nothing among others", nil, []string{`[null,` + trakt(1)[1:]}, unsure},
+		{"", "", "more than Ether reads", nil, []string{trakt(1, 2, 3, 4)}, goesOn},
+
+		{"tmdbUserList", "https://www.themoviedb.org/list/5", "without a count", nil, []string{tmdbPage("", 1, 2)}, whole},
+		{"", "", "all of two pages", nil, []string{tmdbPage(`,"total_pages":2,"total_results":2`, 1), tmdbPage(`,"total_pages":2,"total_results":2`, 2)}, whole},
+		{"", "", "counts none", nil, []string{tmdbPage(`,"total_pages":1,"total_results":0`)}, empty},
+		{"", "", "nothing", nil, []string{tmdbPage("")}, silent},
+		{"", "", "not even a list", nil, []string{`{}`}, silent},
+		{"", "", "the second page of five has nothing", nil, []string{tmdbPage(`,"total_pages":5,"total_results":9`, 1), tmdbPage(`,"total_pages":5,"total_results":9`)}, unsure},
+		{"", "", "the same without a count", nil, []string{tmdbPage(`,"total_pages":5`, 1), tmdbPage("")}, unsure},
+		{"", "", "fewer than it counts", nil, []string{tmdbPage(`,"total_pages":1,"total_results":9`, 1)}, unsure},
+		{"", "", "entries of nothing", nil, []string{`{"results":[{"id":0}],"total_results":1}`}, unsure},
+
+		{"mdblist", "https://mdblist.com/lists/alice/long", "a short page", nil, []string{mdb(1)}, whole},
+		{"", "", "a full page, and nothing after it", nil, []string{mdb(1, 2), `[]`}, whole},
+		{"", "", "nothing", nil, []string{`[]`}, silent},
+		{"", "", "it has more, and nothing after it", header{"X-Has-More": "true"}, []string{mdb(1, 2), `[]`}, unsure},
+		{"", "", "it has more, but nothing at all", header{"X-Has-More": "true"}, []string{`[]`}, unsure},
+		{"", "", "entries of nothing", nil, []string{`[{"id":0}]`}, unsure},
+		{"", "", "more than Ether reads", nil, []string{mdb(1, 2), mdb(3, 4)}, goesOn},
+
+		{"anilistList", "https://anilist.co/user/alice/animelist", "one part", nil, []string{anilist(false, film)}, whole},
+		{"", "", "two parts", nil, []string{anilist(true, film), anilist(false, other)}, whole},
+		{"", "", "nothing", nil, []string{anilist(false)}, silent},
+		{"", "", "the second part has nothing", nil, []string{anilist(true, film), anilist(false)}, unsure},
+		{"", "", "entries of nothing", nil, []string{anilist(false, "null")}, unsure},
+		{"", "", "more than Ether reads", nil, []string{anilist(true, film)}, goesOn},
+
+		{"letterboxdList", "https://letterboxd.com/alice/list/long/", "two pages", nil, []string{letterboxd("2", 1), letterboxd("", 2)}, whole},
+		{"", "", "nothing", nil, []string{letterboxd("")}, silent},
+		{"", "", "the second page has nothing", nil, []string{letterboxd("2", 1), letterboxd("")}, unsure},
+		{"", "", "another page", nil, []string{`<html></html>`}, unsure},
+		{"", "", "more than Ether reads", nil, []string{letterboxd("2", 1, 2), letterboxd("3", 3, 4)}, goesOn},
+
+		{"stevenlu", "", "titles", nil, []string{`[{"title":"Film 1","tmdb_id":700001}]`}, whole},
+		{"", "", "nothing", nil, []string{`[]`}, silent},
+		{"", "", "entries of nothing", nil, []string{`[{"title":"Film 1","tmdb_id":700001},{}]`}, unsure},
+		{"", "", "more than Ether reads", nil, []string{mdb(1, 2, 3, 4)}, goesOn},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newLongListFixture(t, 1, 0)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.count != "" {
-					w.Header().Set("X-Pagination-Item-Count", tc.count)
-				}
-				fmt.Fprint(w, tc.body)
-			}))
+		if tc.kind != "" { // else as in the row above
+			listKind, listURL = tc.kind, tc.url
+		}
+		src := core.CollectionSource{Kind: listKind, URL: listURL}
+		t.Run(listKind+" "+tc.name, func(t *testing.T) {
+			f := newLongListFixture(t, 4, 3)
+			srv := httptest.NewServer(&listAnswers{header: tc.header, pages: tc.pages})
 			defer srv.Close()
-			f.svc.bases = ExternalBases{TraktAPI: srv.URL, Letterboxd: srv.URL, MDBList: srv.URL, MDBListAPI: srv.URL, AniListAPI: srv.URL, StevenLu: srv.URL}
-			f.svc.anime.ids, f.svc.anime.loaded = map[int64]animeIDs{}, f.now
-			client := tmdb.New("test-key", f.svc.log, tmdb.WithBaseURL(srv.URL), tmdb.WithRateLimit(100000, 100000), tmdb.WithMaxRetries(0))
-			defer client.Close()
-			f.svc.api.c = client
-			kind, ok := f.svc.kindRegistry().Lookup(tc.kind)
+			f.svc.bases = ExternalBases{TraktAPI: srv.URL, Letterboxd: srv.URL, MDBList: srv.URL, MDBListAPI: srv.URL, AniListAPI: srv.URL, StevenLu: srv.URL,
+				ListMaxItems: 3, MDBListMaxItems: 3, MDBListPageSize: 2}
+			f.svc.anime.ids, f.svc.anime.loaded = map[int64]animeIDs{1: {movie: 700001}, 2: {movie: 700002}}, f.now
+			if src.Kind == "tmdbUserList" {
+				client := tmdb.New("test-key", f.svc.log, tmdb.WithBaseURL(srv.URL), tmdb.WithRateLimit(100000, 100000), tmdb.WithMaxRetries(0))
+				defer client.Close()
+				f.svc.api.c = client
+			}
+			kind, ok := f.svc.kindRegistry().Lookup(src.Kind)
 			if !ok {
 				t.Fatal("no such kind")
 			}
-			g := &Gather{Ctx: t.Context(), Svc: f.svc, Spec: &core.CollectionSpec{MediaType: MediaMixed}, Src: core.CollectionSource{Kind: tc.kind, URL: tc.url}}
+			if src.Kind == "mdblist" {
+				src.URL += "?sort=rank&order=asc" // else the list's own page is asked for that first
+			}
+			g := &Gather{Ctx: t.Context(), Svc: f.svc, Spec: &core.CollectionSpec{MediaType: MediaMixed, Sources: []core.CollectionSource{src}}, Src: src}
 			kind.Gather(g)
-			if g.Res.err != nil || g.Res.incomplete || len(g.Res.warnings) != 1 || !strings.Contains(g.Res.warnings[0], "empty") || (len(g.Res.unsaid) == 0) != tc.said {
-				t.Errorf("%+v", g.Res)
+			has := len(g.Res.titles)+len(g.Res.keys) > 0
+			got := empty
+			switch {
+			case g.Res.incomplete && g.Res.keepWhy != "":
+				got = unsure
+			case g.Res.longer && has:
+				got = goesOn
+			case g.Res.silent:
+				got = silent
+			case has:
+				got = whole
+			}
+			if warned := len(g.Res.warnings) == 1; got != tc.want || g.Res.err != nil || warned != (tc.want != whole) || (got == silent || got == empty) && !strings.Contains(g.Res.warnings[0], "empty") {
+				t.Errorf("%s: %+v", got, g.Res)
 			}
 		})
 	}
@@ -225,32 +341,6 @@ func TestPressBesideAnotherBuild(t *testing.T) {
 		t.Errorf("the press: %v", err)
 	}
 	f.wantStored(id, nil)
-}
-
-// Who reads a collection as a list is told whether there is more of it than it has. The
-// collection's own limit is none of that.
-func TestStoredListThatIsLonger(t *testing.T) {
-	for name, src := range longListSources {
-		t.Run(name, func(t *testing.T) {
-			f := newLongListFixture(t, 400, 250)
-			for _, tc := range []struct {
-				listed, limit int
-				longer        bool
-			}{{400, 0, true}, {251, 0, true}, {250, 0, false}, {20, 0, false}, {400, 10, false}} {
-				f.lists.films = filmRange(1, tc.listed)
-				sp, err := f.svc.CreateSpecDeferred(t.Context(), core.CollectionSpec{Name: fmt.Sprint("Longer ", tc), MediaType: MediaMovie,
-					Sources: []core.CollectionSource{src}, Match: MatchAll, Sort: "source", Refresh: RefreshDaily, Limit: tc.limit})
-				if err != nil {
-					t.Fatal(err)
-				}
-				f.mustRun(sp.ID, true)
-				got, err := f.svc.ReadStoredList(t.Context(), f.row(sp.ID).id)
-				if err != nil || got.Longer != tc.longer || got.Partial || len(got.Titles) == 0 {
-					t.Errorf("%+v: longer %t, partial %t, %d titles, %v", tc, got.Longer, got.Partial, len(got.Titles), err)
-				}
-			}
-		})
-	}
 }
 
 // A TMDB list that goes on after the titles Ether reads says so, and one that ends there
