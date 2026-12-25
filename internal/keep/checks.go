@@ -69,7 +69,7 @@ type NZBAnswer uint8
 const (
 	NZBSilent   NZBAnswer = iota // the providers did not answer all that was asked
 	NZBThere                     // every article asked for is there
-	NZBUnsure                    // no check can prove it whole or gone, for Why
+	NZBUnsure                    // no check can prove it whole or gone: what was known stays as it is
 	NZBGone                      // an article of it is at no provider
 	NZBTroubled                  // so it is, and other posts are missing too
 	NZBUnread                    // the stored NZB cannot be read
@@ -195,8 +195,11 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 	if c.Asked != set { // what another set lacked says nothing of this one
 		n.missed, n.state.Trouble, n.state.Waits = time.Time{}, 0, 0
 	}
+	if r.Answer == NZBThere || r.Answer == NZBGone {
+		n.state.Trouble = 0
+	}
 	if r.Answer == NZBThere || r.Answer == NZBUnsure || r.Answer == NZBGone {
-		if n.state.Trouble, n.state.Unread = 0, 0; n.state.Why == NZBWhyUnread {
+		if n.state.Unread = 0; n.state.Why == NZBWhyUnread {
 			n.state.Why = ""
 		}
 	}
@@ -232,20 +235,20 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 		return n
 	}
 	switch r.Answer {
-	case NZBThere, NZBUnsure:
-		if r.Answer == NZBThere {
-			n.seen = now
-		} else if c.Set != set {
-			n.seen = time.Time{} // never on this one
+	case NZBUnsure:
+		n.state.Round++
+		if c.Status == RouteGone || c.Set != set || !n.missed.IsZero() || n.state.Trouble != 0 || r.Proof != nil {
+			return wait(NZBWhyUnproven) // what is open stays open
 		}
-		n.set, n.state.Waits, n.due = set, 0, NextNZBLook(now, r.Posted, spread)
+		n.state.Waits, n.state.Why, n.due = 0, NZBWhyUnproven, NextNZBLook(now, r.Posted, spread)
+		return n
+	case NZBThere:
+		n.set, n.seen, n.state.Waits, n.due = set, now, 0, NextNZBLook(now, r.Posted, spread)
 		if n.state.Round++; r.Whole {
 			n.status, n.missed = RoutePresent, time.Time{}
 			n.state.Whole, n.state.Article, n.state.Why = false, nil, ""
 		}
-		if r.Answer == NZBUnsure {
-			n.state.Why = NZBWhyUnproven
-		} else if n.state.Why == NZBWhyUnproven || n.state.Why == NZBWhySilent {
+		if n.state.Why == NZBWhyUnproven || n.state.Why == NZBWhySilent {
 			n.state.Why = ""
 		}
 		return n
@@ -402,7 +405,7 @@ func (s *Store) NZBControl(ctx context.Context, c NZBCheck, set string, n int) (
 func (s *Store) WriteNZBCheck(ctx context.Context, c NZBCheck, set string, r NZBResult, spread float64) error {
 	told := false
 	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
-		proven := r.Proof != nil && (r.Answer == NZBThere || r.Answer == NZBUnsure)
+		proven := r.Proof != nil && r.Answer == NZBThere
 		if proven {
 			if err := st.proveNZB(ctx, c, *r.Proof); err != nil {
 				return 0, err
