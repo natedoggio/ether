@@ -136,8 +136,8 @@ func (u *ShowUpdates) Next(ctx context.Context) (did bool, wait time.Duration, e
 
 // turn refreshes a show if it is time, or if its episodes are in another order
 // than at its last turn, and loads what its policy wants of the seasons nobody
-// ever opened. If that can have changed anything the show is looked at. failed is
-// what the catalogue could not do; asked reports whether it can have cost requests.
+// ever opened: all of them while something is kept by another order's ids. If that
+// can have changed anything the show is looked at. failed is what the catalogue could not do; asked reports whether it can have cost requests.
 func (u *ShowUpdates) turn(ctx context.Context, st *showUpdate, now time.Time) (asked bool, failed, err error) {
 	s := u.Store
 	sh, err := s.readShow(ctx, st.id)
@@ -172,7 +172,23 @@ func (u *ShowUpdates) turn(ctx context.Context, st *showUpdate, now time.Time) (
 			return true, failed, nil
 		}
 	}
-	if seasons := unloaded(sh.policy.Policy, list); len(seasons) > 0 {
+	rows, err := s.rowsOf(ctx, st.key, Layout{}) // whoever keeps them
+	if err != nil {
+		return asked, nil, err
+	}
+	of := foreignTo(&list)
+	foreign := func(r keptRow) bool { return of(r.key, r.story) }
+	seasons := unloaded(sh.policy.Policy, list)
+	if slices.ContainsFunc(rows, foreign) {
+		// Which episodes these are in the show's new order, all of it tells.
+		seasons = nil
+		for _, l := range list.Seasons {
+			if !l.Whole && (l.Season > 0 || slices.ContainsFunc(rows, func(r keptRow) bool { return foreign(r) && r.special() })) {
+				seasons = append(seasons, l.Season)
+			}
+		}
+	}
+	if len(seasons) > 0 {
 		var loaded int
 		loaded, failed = u.Load(limited, st.key, seasons)
 		asked, changed = asked || loaded > 0 || failed != nil, changed || loaded > 0

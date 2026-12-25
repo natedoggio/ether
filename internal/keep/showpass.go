@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -147,6 +148,19 @@ type showKeep struct {
 	none    bool // it does not stand for its profile's version
 }
 
+// foreignTo is whether what is kept at a key has the id of another provider than the one
+// that numbers the show, so that it is still to be told who it is there. TMDB's specials
+// that are shown beside the list keep theirs.
+func foreignTo(list *core.EpisodeList) func(key core.RatingKey, about Story) bool {
+	by, beside := list.Order.Normalized().Source, map[core.RatingKey]bool{}
+	for _, e := range list.Episodes {
+		beside[e.Key] = e.Beside
+	}
+	return func(key core.RatingKey, about Story) bool {
+		return about.Known() && about.By != by && !(about.By == core.MetadataTMDB && beside[key])
+	}
+}
+
 // follows reports whether an episode is kept in the show's versions.
 func (k showKeep) follows(sh showRow) bool {
 	return k.none == sh.none && (k.none || k.profile == sh.profile) && sameVersions(k.further, sh.further)
@@ -268,11 +282,13 @@ func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRo
 	by := list.Order.Normalized().Source
 	out := showToday{said: map[string]string{}}
 	out.rows, out.all = today(stored, sh.by, list)
-	out.renamed = renamed(by, stored, out.rows)
+	out.renamed = renamed(sh.by, by, stored, out.rows, list.Same)
 	choices = maps.Clone(choices)
-	for from, to := range out.renamed {
-		if choice := choices[from]; choice != "" {
-			out.said[from], choices[to] = choice, choice
+	for _, from := range slices.Sorted(maps.Keys(out.renamed)) {
+		if choice, to := choices[from], out.renamed[from]; choice != "" {
+			// What was said by its id of today was said after the change, and stays.
+			choices[to] = cmp.Or(choices[to], choice)
+			out.said[from] = choices[to]
 			delete(choices, from)
 		}
 	}
@@ -283,8 +299,8 @@ func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRo
 
 // told is a keep of the show with the id that its episode has today.
 func (t showToday) told(k showKeep) showKeep {
-	if to := t.renamed[k.about.id()]; to != "" {
-		k.about = parseStory(to, "")
+	if now := parseStory(t.renamed[k.about.id()], ""); now.Known() {
+		k.about = now
 	}
 	return k
 }
@@ -311,10 +327,9 @@ func today(stored map[core.RatingKey]memberRow, was core.MetadataSourceID, list 
 		out[e.Key] = r
 	}
 	whole, listed := map[int]bool{}, map[string]bool{}
-	all = list.Listed
+	all = core.AllThere(list.Listed, list.Seasons)
 	for _, s := range list.Seasons {
 		whole[s.Season] = s.Whole
-		all = all && (s.Whole || s.Season == 0)
 	}
 	for _, r := range out {
 		listed[r.id] = r.id != ""
@@ -327,7 +342,7 @@ func today(stored map[core.RatingKey]memberRow, was core.MetadataSourceID, list 
 		switch {
 		case r.former(by):
 			gone = all && r.season > 0
-		case was != by: // it has no id, and its number is of the other order
+		case was != by && !r.beside(by): // it has no id, and its number is of the other order
 			gone = true
 		default:
 			// Of the specials nothing is said when no season 0 is listed.
@@ -345,7 +360,7 @@ func today(stored map[core.RatingKey]memberRow, was core.MetadataSourceID, list 
 
 // listedID is who a listed episode is at the provider that numbers the show.
 func listedID(e core.ListedEpisode, order core.EpisodeOrder) string {
-	return StoryOf(&core.Title{Type: core.TypeEpisode, IDs: e.IDs, EpisodeOrder: order}).id()
+	return StoryOf(&core.Title{Type: core.TypeEpisode, Beside: e.Beside, IDs: e.IDs, EpisodeOrder: order}).id()
 }
 
 // findShow is readShow for the show with a key, the zero value if there is none.
@@ -448,8 +463,15 @@ type ShowEpisodes func(context.Context, core.RatingKey) (core.EpisodeList, error
 // write, puts the show off (ShowRetry), so that it holds up nothing: then done
 // is true beside the error. It is false if not even that could be written.
 func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisodes, pages int) (used int, done bool, err error) {
+	return s.reconcile(ctx, id, episodes, nil, pages)
+}
+
+// comparison compares what is kept of a show with the catalogue (Follower.follow).
+type comparison func(ctx context.Context, show core.RatingKey) (compared, error)
+
+func (s *Store) reconcile(ctx context.Context, id int64, episodes ShowEpisodes, compare comparison, pages int) (used int, done bool, err error) {
 	sh := showRow{looks: math.MaxInt64} // whatever they are, if it cannot be read
-	used, done, err = s.reconcileShow(ctx, id, &sh, episodes, pages)
+	used, done, err = s.reconcileShow(ctx, id, &sh, episodes, compare, pages)
 	if err == nil || errors.Is(err, ErrStale) || ctx.Err() != nil {
 		return used, done, err
 	}
@@ -466,39 +488,96 @@ func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisod
 	return used, later == nil && n > 0, errors.Join(err, later)
 }
 
-func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, episodes ShowEpisodes, pages int) (used int, done bool, err error) {
-	var sh showRow
-	stored, choices := map[core.RatingKey]memberRow{}, map[string]string{}
-	var keeps []showKeep
-	var now time.Time
-	if err := s.snapshot(ctx, func(st *Store) (err error) {
-		if sh, err = st.readShow(ctx, id); err != nil {
-			return err
-		}
-		if err := errors.Join(st.readMembers(ctx, stored, id, ``), st.readChoices(ctx, choices, id, ``)); err != nil {
-			return err
-		}
-		if keeps, err = st.readShowKeeps(ctx, id); err != nil {
-			return err
-		}
-		if err := st.readVersions(ctx, &sh, keeps); err != nil {
-			return err
-		}
-		now, err = st.DatabaseTime(ctx)
-		return err
-	}); err != nil {
-		return 0, false, err
+// toCompare reports whether something of a show can be about another episode by now: its
+// list is of another order, or what is kept of it (rows, whoever keeps them) has the id of
+// another provider, or is marked. What was said of an episode by such an id is a reason
+// too, but one nobody can tell stays for good: only when the list has changed. Where nobody
+// ever chose another order none is.
+func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]string, rows []keptRow) bool {
+	by, foreign := list.Order.Normalized().Source, foreignTo(list)
+	if sh.by != by || slices.ContainsFunc(rows, func(r keptRow) bool { return r.seen > 0 || foreign(r.key, r.story) }) {
+		return true
 	}
-	*read = sh
+	today, _ := today(stored, sh.by, *list)
+	if maps.Equal(today, stored) {
+		return false
+	}
+	known := map[string]bool{}
+	for _, r := range today {
+		known[r.who()] = !r.former(by)
+	}
+	for who := range choices {
+		if about := parseStory(who, ""); about.Known() && about.By != by && !known[who] {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, episodes ShowEpisodes, compare comparison, pages int) (used int, done bool, err error) {
+	var sh showRow
+	var stored map[core.RatingKey]memberRow
+	var choices map[string]string
+	var keeps []showKeep
+	var rows []keptRow
+	var now time.Time
 	var list *core.EpisodeList
-	if sh.kept {
-		switch l, err := episodes(ctx, sh.key); {
-		case errors.Is(err, core.ErrNotFound):
-		case err != nil:
+	var last compared
+	for {
+		stored, choices, list = map[core.RatingKey]memberRow{}, map[string]string{}, nil
+		if err := s.snapshot(ctx, func(st *Store) (err error) {
+			if sh, err = st.readShow(ctx, id); err != nil {
+				return err
+			}
+			if err := errors.Join(st.readMembers(ctx, stored, id, ``), st.readChoices(ctx, choices, id, ``)); err != nil {
+				return err
+			}
+			if keeps, err = st.readShowKeeps(ctx, id); err != nil {
+				return err
+			}
+			if err := st.readVersions(ctx, &sh, keeps); err != nil {
+				return err
+			}
+			if compare != nil && sh.kept {
+				if rows, err = st.rowsOf(ctx, sh.key, Layout{}); err != nil {
+					return err
+				}
+			}
+			now, err = st.DatabaseTime(ctx)
+			return err
+		}); err != nil {
 			return 0, false, err
-		default:
+		}
+		*read = sh
+		if !sh.kept {
+			break
+		}
+		l, err := episodes(ctx, sh.key)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return 0, false, err
+		}
+		if err == nil {
 			list = sh.today(&l)
 		}
+		if compare == nil {
+			l.Same = append(l.Same, last.same...)
+			break
+		}
+		if err != nil || l.Show != sh.key || !sh.toCompare(&l, stored, choices, rows) {
+			break
+		}
+		if last, err = compare(ctx, sh.key); err != nil {
+			return 0, false, err
+		}
+		compare = nil // and all is read again
+	}
+	if last.open && sh.kept {
+		// Nobody knows yet who an episode is in this order. All stays as it is: what the
+		// pass would do by the new list could be to that one.
+		return 0, true, s.showTx(ctx, sh, func(st *Store) error {
+			at := now.Add(cmp.Or(last.wait, showLookEvery))
+			return changed(st.db.ExecContext(ctx, `UPDATE keep_titles SET look_at=? WHERE id=? AND looks=?`, ms(at), sh.id, sh.looks))
+		})
 	}
 	p := planShow(sh, list, stored, choices, keeps, now)
 	// A page reports whether it changed anything: only then it is progress.
@@ -580,6 +659,9 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		at := now.Add(showLookEvery)
 		if !p.next.IsZero() && p.next.Before(at) {
 			at = p.next
+		}
+		if last.wait > 0 {
+			at = earliest(at, now.Add(last.wait))
 		}
 		st.touchShow(sh.id)
 		// A rank follows a press on the show, but not one that comes beside the start
@@ -897,6 +979,15 @@ func (s *Store) takeProfile(ctx context.Context, sh showRow, ids []int64) error 
 // LookAt has a kept show looked at as soon as may be: something changed that
 // its pass goes by. For a show nobody keeps it does nothing.
 func (s *Store) LookAt(ctx context.Context, show core.RatingKey) error {
+	return s.lookAt(ctx, ` AND title_key=?`, show)
+}
+
+// LookAtShows makes all kept shows due, as when a library gets another order.
+func (s *Store) LookAtShows(ctx context.Context) error {
+	return s.lookAt(ctx, ` AND look_at IS NOT NULL`)
+}
+
+func (s *Store) lookAt(ctx context.Context, where string, args ...any) error {
 	asked := false
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
@@ -907,7 +998,7 @@ func (s *Store) LookAt(ctx context.Context, show core.RatingKey) error {
 		if err != nil {
 			return err
 		}
-		n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_titles SET looks=looks+1,look_at=? WHERE scope='show' AND version_of IS NULL AND title_key=?`, ms(at), show))
+		n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_titles SET looks=looks+1,look_at=? WHERE scope='show' AND version_of IS NULL`+where, append([]any{ms(at)}, args...)...))
 		if asked = err == nil && n > 0; !asked {
 			return err
 		}

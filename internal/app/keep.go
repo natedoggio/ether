@@ -75,7 +75,7 @@ func (a *App) initKeep(installID string) {
 		AddsOn:   addsOn,
 		Profiles: a.formerProfiles,
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
-			return a.catalog.StoredEpisodeList(ctx, show)
+			return a.catalog.PlainEpisodeList(ctx, show)
 		}},
 		Repairs: &runner.Repairs{Known: a.keptLossesKnown},
 		Alerts:  &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
@@ -136,7 +136,7 @@ func behind(ctx context.Context) context.Context {
 // showUpdates has the catalogue learn what kept shows need of it. It gives way to
 // what people ask the catalogue and TMDB for.
 func (a *App) showUpdates(leader *keep.Store) *keep.ShowUpdates {
-	return &keep.ShowUpdates{Store: leader, Episodes: a.catalog.StoredEpisodeList,
+	return &keep.ShowUpdates{Store: leader, Episodes: a.catalog.PlainEpisodeList,
 		Refresh: func(ctx context.Context, show core.RatingKey) (time.Time, error) {
 			return a.catalog.RefreshSchedule(behind(ctx), show)
 		},

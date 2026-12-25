@@ -543,7 +543,7 @@ func keptRows() []keptRow {
 		}, fell: "renumbered"},
 		{name: "chosen when another provider numbered it", setup: func(s *keptSetup) { *s = packSetup(); s.title.IDs.TMDB = 7 }, record: func(h *keep.Held) {
 			h.Story = keep.Story{By: core.MetadataTVDB, ID: 8, Season: 1, Episode: 3}
-		}, hit: true},
+		}, fell: "renumbered"},
 		{name: "another episode, under the former one's outside ids", setup: func(s *keptSetup) { *s = packSetup(); s.title.IDs = core.IDs{TMDB: 7, TVDB: 8} }, record: func(h *keep.Held) {
 			h.Story = keep.Story{By: core.MetadataTMDB, ID: 6, Season: 1, Episode: 3}
 		}, fell: "renumbered"},

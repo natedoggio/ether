@@ -29,7 +29,7 @@ func (h *harness) catalogued() func(show int64, ids ...int64) {
 		Show: func(_ context.Context, show core.RatingKey) (keep.Layout, error) {
 			h.mu.Lock()
 			defer h.mu.Unlock()
-			return keep.Layout{By: core.MetadataTMDB, Episodes: shows[show], Whole: map[int]bool{1: true}, Keyed: true}, nil
+			return keep.Layout{By: core.MetadataTMDB, Episodes: shows[show], Whole: map[int]bool{1: true}, All: true, Keyed: true}, nil
 		},
 	}
 	return func(show int64, ids ...int64) {

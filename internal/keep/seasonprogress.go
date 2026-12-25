@@ -93,6 +93,7 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	type episode struct {
 		id, title, airs, hold                    int64
 		season, held, copied, aired, loss, warns int
+		marked                                   bool // its copy is another episode's
 		protocol, file                           string
 		at                                       JobOutcome
 	}
@@ -100,12 +101,15 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	var nzbs []int64
 	if err := s.each(ctx, `SELECT m.season,vu.id,k.id,CASE WHEN b.hold_id IS NULL OR `+another+` THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,m.airs_at,m.out,
  `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+titleListedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END,
- COALESCE(b.hold_id,0),b.file_path,COALESCE((SELECT h.protocol FROM keep_holds h WHERE h.id=b.hold_id),'')`+ofRowsSQL+`
+ COALESCE(b.hold_id,0),b.file_path,COALESCE((SELECT h.protocol FROM keep_holds h WHERE h.id=b.hold_id),''),CASE WHEN `+currentRenumbered+` THEN 1 ELSE 0 END`+ofRowsSQL+`
  LEFT JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting') AND j.binding_revision=b.revision`+inRowsWhere, func(rows *sql.Rows) error {
 		var e episode
 		var active int
 		var j Job
-		err := rows.Scan(&e.season, &e.id, &e.title, &e.held, &e.copied, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &active, &e.hold, &e.file, &e.protocol)
+		err := rows.Scan(&e.season, &e.id, &e.title, &e.held, &e.copied, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &active, &e.hold, &e.file, &e.protocol, &e.marked)
+		if e.marked {
+			e.held, e.copied, e.protocol = 0, 0, ""
+		}
 		e.at = JobNone
 		if j.Status = JobQueued; active != 0 {
 			_, e.at = jobOutcome(&j, 0)

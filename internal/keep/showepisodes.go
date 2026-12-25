@@ -21,9 +21,10 @@ import (
 //
 // A show has the ids of one provider at a time, the one that numbers it
 // (keep_titles.order_by). When another one does, writeList gives every id of the
-// show the new one's in one transaction, by the key both lists have it at.
-// Numbers that changed since the last look at the show, or that change at the
-// one provider while the other's order is chosen, cannot be told then.
+// show the new one's in one transaction, as far as it is proven which episode it is
+// there (core.EpisodeList.Same). The key both lists have it at does not prove it.
+// What nobody can prove keeps its id: a choice says nothing then, and what is kept
+// is for an episode that the list does not have.
 //
 // showEpisodes brings list, choices and keeps together. It is the one answer to
 // which episode a keep is about and to whether the show wants it, for a pass
@@ -56,10 +57,15 @@ func (r memberRow) who() string { return cmp.Or(r.id, keyed(r.key)) }
 func keyed(key core.RatingKey) string { return fmt.Sprintf("#%d", key) }
 
 // former reports whether the row is from the order the show had before, and its
-// key was not loaded in this one yet.
+// key was not loaded in this one yet. TMDB's specials are shown beside any other.
 func (r memberRow) former(by core.MetadataSourceID) bool {
 	who := r.about()
-	return who.Known() && who.By != by
+	return who.Known() && who.By != by && !r.beside(by)
+}
+
+// beside reports whether the row is a special of TMDB's in a list of another provider.
+func (r memberRow) beside(by core.MetadataSourceID) bool {
+	return r.season == 0 && by != core.MetadataTMDB && r.about().By == core.MetadataTMDB
 }
 
 // before is the order of the places of one episode: specials come last.
@@ -106,13 +112,10 @@ func (e *showEpisodes) find(k showKeep) (r memberRow, there, certain bool) {
 	return r, there, false
 }
 
-// place is the episode of the list that a keep, by whomever, is shown at: the one it
-// is about, or the one at its key if its id is another provider's than the list's.
+// place is the episode of the list that a keep, by whomever, is shown at: the first
+// place of the one it is about.
 func (e *showEpisodes) place(k showKeep) (r memberRow, there bool) {
-	if r, there, _ = e.find(k); !there && k.about.By != e.by {
-		r, there = e.members[k.key]
-	}
-	if there {
+	if r, there, _ = e.find(k); there {
 		r = e.members[e.places[r.who()].key]
 	}
 	return r, there
@@ -136,7 +139,9 @@ func (e *showEpisodes) choice(r memberRow) *bool {
 // works reports whether there is work for a keep: for a marked one the episode
 // at its key now (About), if that is its first place and no other title is kept
 // for it, for any other its own. One with a copy that nobody can tell the
-// episode of gets none; where nobody has ids the key tells it.
+// episode of gets none; where nobody has ids the key tells it. While a show goes over to
+// another order, its list is the one before and what it wants goes by that, also for a
+// keep that has its new id already: until the list is written each is at its old key.
 func (e *showEpisodes) works(p Policy, k showKeep, elsewhere func(Story) (bool, error)) (bool, error) {
 	if k.marked {
 		r, there := e.members[k.key]
@@ -147,18 +152,35 @@ func (e *showEpisodes) works(p Policy, k showKeep, elsewhere func(Story) (bool, 
 		return err == nil && !kept, err
 	}
 	r, there, certain := e.find(k)
+	if !there && k.about.Known() && k.about.By != e.by {
+		// It has its id in the new order, and is at its place in the list before.
+		if r, there = e.members[k.key]; !there {
+			return true, nil // Follower tells first who it is
+		}
+		return e.wants(p, r), nil
+	}
 	return there && (certain || r.id == "" || !k.held) && e.wants(p, r), nil
 }
 
-// renamed is who an episode is from now on that was somebody else before: one
-// that has another provider's id at a key today's list has too, and one that had
-// no id and has one now.
-func renamed(by core.MetadataSourceID, stored, today map[core.RatingKey]memberRow) map[string]string {
+// renamed is who an episode is from now on that was somebody else before: one of
+// another provider's order that is proven to be one of today's list, and one that had
+// no id at the same provider and has one now. was is whose ids stored has.
+func renamed(was, by core.MetadataSourceID, stored, today map[core.RatingKey]memberRow, same []core.SameEpisode) map[string]string {
 	out := map[string]string{}
-	for _, was := range inOrder(stored) {
-		now, there := today[was.key]
-		if from, to := was.who(), now.who(); there && !now.former(by) && (was.id == "" || was.former(by)) && from != to && out[from] == "" {
-			out[from] = to
+	if was == by {
+		for key, r := range stored {
+			if now, there := today[key]; there && r.id == "" && now.id != "" {
+				out[r.who()] = now.who()
+			}
+		}
+	}
+	for _, e := range same {
+		from := Story{By: e.By, ID: e.ID}.id()
+		if from == "" && e.By == was {
+			from = keyed(e.Was)
+		}
+		if now, there := today[e.Key]; there && now.id != "" && !now.former(by) && from != "" && from != now.who() {
+			out[from] = now.who()
 		}
 	}
 	return out
@@ -213,7 +235,8 @@ func (s *Store) readAbout(ctx context.Context, sh showRow, keeps []showKeep) (*s
 	for _, k := range keeps {
 		if k.about.Known() && !k.marked {
 			ids = append(ids, k.about.id())
-		} else {
+		}
+		if !k.about.Known() || k.marked || k.about.By != sh.by {
 			keys = append(keys, k.key)
 		}
 	}
@@ -246,10 +269,8 @@ func (s *Store) readAbout(ctx context.Context, sh showRow, keeps []showKeep) (*s
 	return newShowEpisodes(sh.by, rows, choices), err
 }
 
-// writeList makes today's list, and whose it is, the show's, with every id it
-// changes: those of the choices, and of whatever is kept of the show
-// (keptFrom), by whomever. Only the id changes; the number a file was chosen by
-// stays. It is one page, however long the list is, and it raises looks: whoever
+// writeList makes today's list, and whose it is, the show's, with the ids it changes
+// of the choices. What is kept got its own before (Follower). It is one page, however long the list is, and it raises looks: whoever
 // reads the show's rows one after the other sees that they are not of one list.
 func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 	for part := range slices.Chunk(p.rows, membersPage) {
@@ -270,9 +291,6 @@ func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 		if _, err := s.say(ctx, sh.id, p.renamed[from], p.said[from]); err != nil {
 			return err
 		}
-	}
-	if err := s.renameKept(ctx, sh, p.renamed); err != nil {
-		return err
 	}
 	for part := range slices.Chunk(p.drops, membersPage) { // until here their keys are the show's
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_members WHERE show_id=? AND title_key IN (`+marks(len(part))+`)`, append([]any{sh.id}, anys(part)...)...); err != nil {
@@ -311,77 +329,6 @@ func (s *Store) keptFrom(ctx context.Context, sh showRow, ids []string, do func(
 		}
 	}
 	return nil
-}
-
-// renameKept gives what is kept of a show the new ids of its episodes, in the
-// order of locks.go.
-func (s *Store) renameKept(ctx context.Context, sh showRow, renamed map[string]string) error {
-	var keeps []int64
-	if err := s.keptFrom(ctx, sh, slices.Sorted(maps.Keys(renamed)), func(id int64, _ core.RatingKey, _ string) { keeps = append(keeps, id) }); err != nil {
-		return err
-	}
-	slices.Sort(keeps)
-	keeps = slices.Compact(keeps)
-	lock := func(ids []int64) error {
-		for part := range slices.Chunk(ids, membersPage) {
-			if err := s.lockKeeps(ctx, part); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := lock(keeps); err != nil {
-		return err
-	}
-	all, err := s.allRows(ctx, keeps)
-	if err != nil {
-		return err
-	}
-	if err := lock(all[len(keeps):]); err != nil {
-		return err
-	}
-	keeps = all
-	slices.Sort(keeps)
-	for part := range slices.Chunk(keeps, membersPage) {
-		was := map[int64]string{}
-		if err := s.each(ctx, `SELECT keep_id,story FROM keep_bindings WHERE keep_id IN (`+marks(len(part))+`) ORDER BY keep_id,title_key`+store.ForUpdate(store.DialectOf(s.pool)), func(rows *sql.Rows) error {
-			var id int64
-			var story string
-			err := rows.Scan(&id, &story)
-			was[id] = story
-			return err
-		}, anys(part)...); err != nil {
-			return err
-		}
-		var evidence []string // Play compares the episodes
-		for _, id := range part {
-			to, ok := renamed[was[id]]
-			if !ok {
-				continue
-			}
-			if _, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET story=? WHERE keep_id=?`, parseStory(to, "").id(), id); err != nil {
-				return err
-			}
-			evidence = append(evidence, EvidenceKeep(id))
-		}
-		if err := s.evidence(ctx, s.db, evidence...); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// shownBy reports whether a show keeps the title and has the ids of by.
-func (s *Store) shownBy(ctx context.Context, keep int64, by core.MetadataSourceID) (yes bool, err error) {
-	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
-		return false, err
-	}
-	return yes, s.each(ctx, `SELECT COALESCE((SELECT order_by FROM keep_titles WHERE id=CAST(r.source AS BIGINT)),'') FROM keep_reasons r WHERE r.keep_id=`+titleSQL(`?`)+` AND r.reason='monitor'`, func(rows *sql.Rows) error {
-		var of core.MetadataSourceID
-		err := rows.Scan(&of)
-		yes = yes || of == by
-		return err
-	}, keep)
 }
 
 // keptUnder reads, for episodes of a show, the keys under which titles of it are
@@ -525,28 +472,28 @@ type episodeKeep struct {
 // that one, wherever it is, also one that is not in the list any more of which
 // something is still kept. One that the show's rows do not have, because no pass has
 // seen it, is looked for in list, today's stored one (nil for none). It reports the
-// episode as the show's rows have it, and what is kept of it, locked; ErrNotFound for
-// one that neither knows.
-func (s *Store) episode(ctx context.Context, sh showRow, list *core.EpisodeList, key core.RatingKey, about Story) (memberRow, []episodeKeep, error) {
+// episode as the show's rows have it, its id in today's list (now), and what is kept of
+// it, locked; ErrNotFound for one that neither knows.
+func (s *Store) episode(ctx context.Context, sh showRow, list *core.EpisodeList, key core.RatingKey, about Story) (r memberRow, now string, keeps []episodeKeep, err error) {
 	k := showKeep{key: key, about: about}
 	e, err := s.readAbout(ctx, sh, []showKeep{k})
 	if err != nil {
-		return memberRow{}, nil, err
+		return memberRow{}, "", nil, err
 	}
 	r, there, _ := e.find(k)
-	now := r.id // who it is in today's list
-	if list = sh.today(list); !there && list != nil {
-		if now, r, there, err = s.unseen(ctx, sh, *list, k); err != nil {
-			return memberRow{}, nil, err
+	now = r.id
+	if list = sh.today(list); list != nil && (!there || sh.by != "" && sh.by != list.Order.Normalized().Source) {
+		if now, r, there, err = s.unseen(ctx, sh, *list, k, r, there); err != nil {
+			return memberRow{}, "", nil, err
 		}
 	}
 	if !there {
 		r = memberRow{key: key, id: about.id()}
+		now = r.id
 	}
-	var keeps []episodeKeep
 	for range 2 { // once more when they are locked: a bind may have changed whom one is for
 		if keeps, err = s.keptOf(ctx, sh, r, now, there); err != nil {
-			return memberRow{}, nil, err
+			return memberRow{}, "", nil, err
 		}
 		if len(keeps) == 0 {
 			break
@@ -556,16 +503,16 @@ func (s *Store) episode(ctx context.Context, sh showRow, list *core.EpisodeList,
 			ids[i] = k.id
 		}
 		if err := s.lockKeeps(ctx, ids); err != nil {
-			return memberRow{}, nil, err
+			return memberRow{}, "", nil, err
 		}
 	}
 	if !there {
 		if len(keeps) == 0 {
-			return memberRow{}, nil, ErrNotFound
+			return memberRow{}, "", nil, ErrNotFound
 		}
 		r.key = keeps[len(keeps)-1].key
 	}
-	return r, keeps, nil
+	return r, now, keeps, nil
 }
 
 // keptOf reads what is kept of the episode r of a show, in its slot, by ID: by whom
@@ -630,17 +577,23 @@ func (s *Store) ownWish(ctx context.Context, tx *sql.Tx, sh showRow, r memberRow
 
 // unseen finds the episode that k is about in today's list as the next pass will
 // have it, and who it is there, now. r is the same one as the show's rows have it, by
-// whose name the pass goes on with what was said and kept of it (renamed), if they do.
-func (s *Store) unseen(ctx context.Context, sh showRow, list core.EpisodeList, k showKeep) (now string, r memberRow, there bool, err error) {
+// whose name the pass goes on with what was said and kept of it (renamed), if they do:
+// was, if it was found there already.
+func (s *Store) unseen(ctx context.Context, sh showRow, list core.EpisodeList, k showKeep, was memberRow, found bool) (now string, r memberRow, there bool, err error) {
 	stored, choices := map[core.RatingKey]memberRow{}, map[string]string{}
 	if err := errors.Join(s.readMembers(ctx, stored, sh.id, ``), s.readChoices(ctx, choices, sh.id, ``)); err != nil {
 		return "", r, false, err
 	}
 	t := sh.with(list, stored, choices)
+	if found {
+		return cmp.Or(t.renamed[was.who()], was.id), was, true, nil
+	}
 	r, there, _ = t.find(k)
 	now = r.id
-	if was, ok := stored[r.key]; there && ok && t.renamed[was.who()] == r.who() {
-		r = was
+	for _, was := range stored { // it can have been at another key
+		if there && t.renamed[was.who()] == now && now != "" {
+			return now, was, there, nil
+		}
 	}
 	return now, r, there, nil
 }

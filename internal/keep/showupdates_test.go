@@ -276,3 +276,66 @@ func TestShowUpdatesOtherOrder(t *testing.T) {
 	w.sleep(updatePause)
 	w.expect("another order", "refresh 1", 24*time.Hour)
 }
+
+// While something is kept by the ids of the order before, all of the new one is
+// loaded, whatever the policy wants of it: only all of it tells which episode is
+// which. Afterwards no more than before.
+func TestShowUpdatesLoadAnotherOrder(t *testing.T) {
+	w := newUpdateWorld(t)
+	ctx, s := t.Context(), w.Store
+	k := w.keep(1, Policy{Seasons: []int{1}}, 3)
+	w.work()
+	one := must(s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, 1), Profile: "HD"}, showReason(k.ID)))
+	must(s.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:11' WHERE keep_id=?`, one.ID))
+	turn := func(name, want string) {
+		t.Helper()
+		l := w.lists[k.TitleKey]
+		for i := range l.Seasons {
+			l.Seasons[i].Whole = false
+		}
+		check(t, s.LookAt(ctx, k.TitleKey))
+		w.sleep(updatePause)
+		if got, _ := w.work(); got != want {
+			t.Errorf("%s: asked for %q, want %q", name, got, want)
+		}
+	}
+	turn("one order", "load 1 [1]")
+	l := w.lists[k.TitleKey]
+	l.Order = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
+	w.lists[k.TitleKey] = l
+	turn("another", "refresh 1, load 1 [1 2 3]")
+	l.Seasons = append(l.Seasons, core.ListedSeason{Season: 0, Count: 2})
+	w.lists[k.TitleKey] = l
+	turn("specials that nobody asked for", "load 1 [1 2 3]")
+	must(s.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tvdb:21' WHERE keep_id=?`, one.ID))
+	turn("known there", "load 1 [1]")
+	must(s.db.ExecContext(ctx, `UPDATE keep_titles SET title_key=? WHERE id=?`, core.EpisodeKey(1, 0, 1), one.ID))
+	must(s.db.ExecContext(ctx, `UPDATE keep_bindings SET title_key=?,story='tmdb:11' WHERE keep_id=?`, core.EpisodeKey(1, 0, 1), one.ID))
+	turn("TMDB's special, at the key of another in this order", "load 1 [1 2 3 0]")
+	l.Episodes = []core.ListedEpisode{{Key: core.EpisodeKey(1, 0, 1), Episode: 1, IDs: core.IDs{TMDB: 11}, Beside: true}}
+	w.lists[k.TitleKey] = l
+	turn("TMDB's special, shown beside", "load 1 [1]")
+	own := must(s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 2, 1), Profile: "HD"}, owner))
+	must(s.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:12' WHERE keep_id=?`, own.ID))
+	turn("a person's own", "load 1 [1 2 3]")
+}
+
+// Another order for a library is one for any of its shows: all that are kept have their
+// turn, each by itself, and only one that has another order now asks for anything.
+func TestAllShowsAreLookedAt(t *testing.T) {
+	w := newUpdateWorld(t)
+	one, two := w.keep(1, Policy{Seasons: []int{1}}, 1), w.keep(2, Policy{Seasons: []int{1}}, 1)
+	w.work()
+	l := w.lists[two.TitleKey]
+	l.Order = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
+	w.lists[two.TitleKey] = l
+	before := []int64{w.looks(one), w.looks(two)}
+	check(t, w.Store.LookAtShows(t.Context()))
+	if w.looks(one) != before[0]+1 || w.looks(two) != before[1]+1 {
+		t.Errorf("looked at %d and %d, before %v", w.looks(one), w.looks(two), before)
+	}
+	w.sleep(updatePause)
+	if got, _ := w.work(); got != "refresh 2" {
+		t.Errorf("asked for %q", got)
+	}
+}

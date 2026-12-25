@@ -409,6 +409,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if key.marked, err = p.Store.Marked(ctx, j.KeepID, j.TitleKey); err != nil {
 			return runner.Result{Err: err}
 		}
+		if picked && key.marked.Confirms(about, key.episode) {
+			key.marked = keep.Marked{}
+		}
 	}
 	if exact {
 		if _, ok := keep.ParsePick(j.ResumeRelease); !ok {

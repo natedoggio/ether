@@ -22,6 +22,16 @@ import (
 // are read in one snapshot: a season that is written meanwhile is seen as it
 // was before or as it is after, never half of each.
 func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
+	return c.storedEpisodeList(ctx, show, true)
+}
+
+// PlainEpisodeList is StoredEpisodeList without the episodes of other orders that are
+// the same (Same), which cost more than all the rest.
+func (c *Catalog) PlainEpisodeList(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
+	return c.storedEpisodeList(ctx, show, false)
+}
+
+func (c *Catalog) storedEpisodeList(ctx context.Context, show core.RatingKey, same bool) (core.EpisodeList, error) {
 	if show.Kind() != core.KindShow {
 		return core.EpisodeList{}, core.ErrNotFound
 	}
@@ -44,7 +54,7 @@ func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (c
 		return core.EpisodeList{}, err
 	}
 	defer tx.Rollback()
-	return c.readEpisodeList(ctx, tx, t, out)
+	return c.readEpisodeList(ctx, tx, t, out, same)
 }
 
 // LoadSeasons loads those of a show's seasons that were never published, in the
@@ -145,7 +155,7 @@ func (c *Catalog) beginEpisodeList(ctx context.Context) (*sql.Tx, error) {
 
 // readEpisodeList adds the seasons and the episodes to a list, read from db
 // alone.
-func (c *Catalog) readEpisodeList(ctx context.Context, db identityQueryDB, t *core.Title, out core.EpisodeList) (core.EpisodeList, error) {
+func (c *Catalog) readEpisodeList(ctx context.Context, db identityQueryDB, t *core.Title, out core.EpisodeList, same bool) (core.EpisodeList, error) {
 	counts, listed, err := c.seasonCounts(ctx, db, t, out.Order)
 	if err != nil {
 		return core.EpisodeList{}, err
@@ -162,15 +172,12 @@ func (c *Catalog) readEpisodeList(ctx context.Context, db identityQueryDB, t *co
 	stored := map[int]int{}
 	for _, e := range out.Episodes {
 		stored[e.Season]++
-		if _, ok := counts[e.Season]; !ok {
-			counts[e.Season] = seasonCount{} // stored without a header
-		}
 	}
-	for season, n := range counts {
-		out.Seasons = append(out.Seasons, core.ListedSeason{Season: season, Count: max(n.episodes, 0), Whole: n.whole(stored[season])})
+	out.Seasons = listedSeasons(counts, stored)
+	if same {
+		out.Same, err = c.sameEpisodes(ctx, db, t, out.Order)
 	}
-	slices.SortFunc(out.Seasons, func(a, b core.ListedSeason) int { return cmp.Compare(a.Season, b.Season) })
-	return out, nil
+	return out, err
 }
 
 // seasonCount is what a provider's list tells of a season.
@@ -186,9 +193,35 @@ func (n seasonCount) whole(stored int) bool {
 	return n.published && n.episodes > 0 && stored >= n.episodes
 }
 
+// listedSeasons are the seasons that are counted, or stored without a header, by how
+// many episodes of each are stored.
+func listedSeasons(counts map[int]seasonCount, stored map[int]int) []core.ListedSeason {
+	out := make([]core.ListedSeason, 0, len(counts))
+	for season, n := range counts {
+		out = append(out, core.ListedSeason{Season: season, Count: max(n.episodes, 0), Whole: n.whole(stored[season]),
+			Empty: n.published && n.episodes <= 0 && stored[season] == 0})
+	}
+	for season := range stored {
+		if _, counted := counts[season]; !counted {
+			out = append(out, core.ListedSeason{Season: season})
+		}
+	}
+	slices.SortFunc(out, func(a, b core.ListedSeason) int { return cmp.Compare(a.Season, b.Season) })
+	return out
+}
+
 // seasonCounts is what is known of the seasons of a show in an order, and
 // whether they are all it has; nil for an order that was never loaded.
 func (c *Catalog) seasonCounts(ctx context.Context, db identityQueryDB, show *core.Title, order core.EpisodeOrder) (counts map[int]seasonCount, listed bool, err error) {
+	counts, listed, err = c.ownSeasonCounts(ctx, db, show, order)
+	if counts != nil && addsSpecials(show, order) {
+		counts[0] = seasonCount{} // nobody counts both
+	}
+	return counts, listed, err
+}
+
+// ownSeasonCounts is seasonCounts without what is added of TMDB's.
+func (c *Catalog) ownSeasonCounts(ctx context.Context, db identityQueryDB, show *core.Title, order core.EpisodeOrder) (counts map[int]seasonCount, listed bool, err error) {
 	counts = map[int]seasonCount{}
 	if !providerLayout(show, order) {
 		listed, err = c.canonicalSeasonCounts(ctx, db, show.Key, counts)
@@ -200,9 +233,6 @@ func (c *Catalog) seasonCounts(ctx context.Context, db identityQueryDB, show *co
 	}
 	for _, s := range seasons {
 		counts[s.Season] = seasonCount{s.EpisodeCount, s.fetched > 0}
-	}
-	if addsSpecials(show, order) {
-		counts[0] = seasonCount{} // nobody counts both
 	}
 	return counts, true, nil
 }
@@ -265,7 +295,8 @@ func (c *Catalog) episodeListQuery(show *core.Title, order core.EpisodeOrder) (s
 	return scope + `SELECT e.key,e.season,e.episode,COALESCE(own.absolute,0),
  CASE WHEN own.title<>'' AND named.key IS NULL THEN own.title ELSE t.title END,
  CASE WHEN ` + provider + `<>'manual' AND COALESCE(p.air_ts,0)=0 AND r.earliest_ts=t.released_ts THEN NULL ELSE ` + date + ` END,
- CASE WHEN e.uses_layout=1 THEN e.air_date ELSE '' END,COALESCE(d.value,''),r.earliest_ts,t.manual_type,t.tmdb_id,t.tvdb,t.imdb
+ CASE WHEN e.uses_layout=1 THEN e.air_date ELSE '' END,COALESCE(d.value,''),r.earliest_ts,t.manual_type,t.tmdb_id,t.tvdb,t.imdb,
+ CASE WHEN own.episode_key IS NULL THEN 1 ELSE 0 END
  ` + scopedEpisodeTitles + episodeDateLockJoin + `
  LEFT JOIN catalog_title_overrides named ON named.key=t.key AND named.field='title'
  LEFT JOIN catalog_episode_provider_air p ON p.key=t.key AND e.uses_layout=0
@@ -282,11 +313,12 @@ func (c *Catalog) listEpisodes(ctx context.Context, db identityQueryDB, show *co
 		return err
 	}
 	defer rows.Close()
+	adds := addsSpecials(show, out.Order)
 	for rows.Next() {
 		var e core.ListedEpisode
 		var stamp, playable sql.NullInt64
 		var plain, lock, manual string
-		if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &e.Title, &stamp, &plain, &lock, &playable, &manual, &e.IDs.TMDB, &e.IDs.TVDB, &e.IDs.IMDB); err != nil {
+		if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &e.Title, &stamp, &plain, &lock, &playable, &manual, &e.IDs.TMDB, &e.IDs.TVDB, &e.IDs.IMDB, &e.Beside); err != nil {
 			return err
 		}
 		switch {
@@ -303,7 +335,7 @@ func (c *Catalog) listEpisodes(ctx context.Context, db identityQueryDB, show *co
 		if playable.Valid {
 			e.PlayableAt = time.Unix(playable.Int64, 0).UTC()
 		}
-		e.Manual = manual != ""
+		e.Manual, e.Beside = manual != "", e.Beside && adds && e.Season == 0
 		out.Episodes = append(out.Episodes, e)
 	}
 	return rows.Err()

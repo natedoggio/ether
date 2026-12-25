@@ -28,7 +28,11 @@ func StoryOf(t *core.Title) Story {
 	if t == nil || t.Type != core.TypeEpisode {
 		return Story{}
 	}
-	s := Story{By: t.EpisodeOrder.Normalized().Source, Season: t.Season, Episode: t.Episode, Absolute: max(t.AbsoluteEpisode, 0)}
+	by := t.EpisodeOrder.Normalized().Source
+	if t.Beside {
+		by = core.MetadataTMDB // whatever numbers the rest of the show
+	}
+	s := Story{By: by, Season: t.Season, Episode: t.Episode, Absolute: max(t.AbsoluteEpisode, 0)}
 	switch s.By {
 	case core.MetadataTMDB:
 		s.ID = max(t.IDs.TMDB, 0)
@@ -87,11 +91,14 @@ func (s Story) Same(other Story) (same, told bool) {
 }
 
 // Other is the one question about a kept row, asked before anything is done
-// for it: whether the episode at its key now is proven to be another than the
-// one it was kept for. What cannot be told goes by the key.
+// for it: whether the episode at its key now counts as another than the one it was
+// kept for. An episode that another provider numbers does, until the row has that
+// provider's id: its key can be there by its number alone, and who proves that it
+// is the same gives the row the id (Follower). What nobody has an id of
+// goes by the key.
 func (s Story) Other(at Story) bool {
 	same, told := s.Same(at)
-	return told && !same
+	return told && !same || s.Known() && at.By != "" && at.By != s.By
 }
 
 // SameNumber reports whether both have one number.
@@ -102,7 +109,10 @@ func (s Story) SameNumber(other Story) bool {
 
 // Marked is what a title was marked with: a file of another episode, and the
 // torrent or NZB it is in. Zero for a title that is not marked.
-type Marked struct{ Content, File string }
+type Marked struct {
+	Content, File string
+	elsewhere     bool // the file is the one of an episode that is at another key
+}
 
 // Allows is the one rule for the content of a marked title: whether its file
 // may be taken for the title. Not the file it was marked with, which goes by
@@ -118,6 +128,14 @@ func (m Marked) Allows(content, file string) bool {
 }
 
 func fileName(file string) string { return file[strings.LastIndexAny(file, `/\`)+1:] }
+
+// Confirms reports whether a person may take the very file that a title for the episode
+// was is marked with, for the one at its key now: another provider numbers that, and
+// nobody could prove who it is. That the file is another episode's is not known then,
+// and who picks it says that it is right.
+func (m Marked) Confirms(was, at Story) bool {
+	return !m.elsewhere && was.Known() && at.By != "" && at.By != was.By
+}
 
 // bound is the story of row s once a file chosen for the episode at is bound
 // to it, and whether it may be. anew says that the row is given up to what

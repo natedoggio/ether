@@ -861,7 +861,7 @@ func (s *Service) entry(ctx context.Context, e catalog.ScheduleEntry, in *intere
 	}
 	switch t.Type {
 	case core.TypeEpisode:
-		en.episode = &core.Title{Type: t.Type, EpisodeOrder: t.EpisodeOrder, IDs: t.IDs, Season: t.Season, Episode: t.Episode, AbsoluteEpisode: t.AbsoluteEpisode}
+		en.episode = &core.Title{Type: t.Type, EpisodeOrder: t.EpisodeOrder, Beside: t.Beside, IDs: t.IDs, Season: t.Season, Episode: t.Episode, AbsoluteEpisode: t.AbsoluteEpisode}
 		en.Kind = KindEpisode
 		if episodeHasAirTime(e) {
 			en.AirAt = &air

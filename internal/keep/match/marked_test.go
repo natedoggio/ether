@@ -179,13 +179,16 @@ func TestMarkedTitleLeavesItsFile(t *testing.T) {
 		lost    bool
 		sent    []string
 		verdict runner.Verdict
+		order   bool // the show is in another provider's order: nobody can tell who it is
 	}{
-		{"another release", []core.Release{pack, next}, false, false, []string{"next"}, runner.AddsOff},
-		{"another release, the copy is lost", []core.Release{pack, next}, false, true, []string{"next"}, runner.AddsOff},
-		{"no other release", []core.Release{pack}, false, false, nil, runner.Exhausted},
-		{"no other release, the copy is lost", []core.Release{pack}, false, true, nil, runner.Exhausted},
-		{"picked", []core.Release{pack, next}, true, false, nil, runner.Exhausted},
-		{"picked, the copy is lost", []core.Release{pack, next}, true, true, nil, runner.Exhausted},
+		{"another release", []core.Release{pack, next}, false, false, []string{"next"}, runner.AddsOff, false},
+		{"another release, the copy is lost", []core.Release{pack, next}, false, true, []string{"next"}, runner.AddsOff, false},
+		{"no other release", []core.Release{pack}, false, false, nil, runner.Exhausted, false},
+		{"no other release, the copy is lost", []core.Release{pack}, false, true, nil, runner.Exhausted, false},
+		{"picked", []core.Release{pack, next}, true, false, nil, runner.Exhausted, false},
+		{"picked, the copy is lost", []core.Release{pack, next}, true, true, nil, runner.Exhausted, false},
+		{"another order", []core.Release{pack}, false, false, nil, runner.Exhausted, true},
+		{"picked in another order", []core.Release{pack, next}, true, false, nil, runner.Matched, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, j := fixture(t)
@@ -219,18 +222,36 @@ func TestMarkedTitleLeavesItsFile(t *testing.T) {
 			r.Release()
 
 			story.IDs.TMDB = 77 // another episode under the same number
+			who := "tmdb:77"
+			if tc.order {
+				story.EpisodeOrder, story.IDs.TVDB, who = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}, 77, "tvdb:77"
+			}
 			db, _ := testDBs.Load(s.Store)
 			must(db.(*sql.DB).ExecContext(ctx, `UPDATE keep_bindings SET renumbered_revision=revision,renumbered_at=1`))
 			j.BindingRevision = must(s.Store.Bindings(ctx, j.KeepID))[0].Revision
 			if tc.pick {
-				j.Reason, j.ResumeRelease = keep.ReasonPicked, keep.Pick{Version: 1, Source: "idx", Release: pack.ID, Content: fixtureHash, Target: keep.TargetKeyOf(pack.Target), Name: pack.Name, Episode: "tmdb:77"}.Encode()
+				j.Reason, j.ResumeRelease = keep.ReasonPicked, keep.Pick{Version: 1, Source: "idx", Release: pack.ID, Content: fixtureHash, Target: keep.TargetKeyOf(pack.Target), Name: pack.Name, Episode: who}.Encode()
 			}
 			if tc.lost {
 				items, p = nil, s.NewPass()
 			}
+			if tc.verdict == runner.Matched { // which is to be written down
+				must(db.(*sql.DB).ExecContext(ctx, `UPDATE keep_jobs SET status='done'`))
+				j = leaseJob(t, s, must(s.Store.AddJob(ctx, keep.Job{KeepID: j.KeepID, TitleKey: j.TitleKey, Kind: keep.JobAdd, Reason: j.Reason, ResumeRelease: j.ResumeRelease})))
+			}
 			r = p.Run(ctx, j)
 			if r.Release != nil {
 				r.Release()
+			}
+			if tc.verdict == runner.Matched {
+				if r.Verdict != runner.Matched || r.Publish == nil || len(sent) != 0 {
+					t.Fatalf("%+v, sent %q", r, sent)
+				}
+				check(t, r.Publish(ctx, s.Store, j))
+				if about, marked, err := s.Store.About(ctx, j.KeepID, j.TitleKey); err != nil || marked || about.By != core.MetadataTVDB || about.ID != 77 {
+					t.Errorf("kept for %+v, marked %t, %v", about, marked, err)
+				}
+				return
 			}
 			if !slices.Contains(r.Attempts, keep.Attempt{ReleaseID: pack.ID, Outcome: keep.WrongFile, Content: fixtureHash}) {
 				t.Errorf("nothing says why: %+v", r.Attempts)

@@ -193,7 +193,7 @@ func TestStoredEpisodeListIsWholeOnlyWithProof(t *testing.T) {
 			{"published, an episode short", true, []storedSeason{{1, 3, 2, true}}, []core.ListedSeason{{Season: 1, Count: 3}}},
 			{"whole", true, []storedSeason{{1, 2, 2, true}, {2, 1, 1, true}}, []core.ListedSeason{{Season: 1, Count: 2, Whole: true}, {Season: 2, Count: 1, Whole: true}}},
 			{"more than counted", true, []storedSeason{{1, 1, 2, true}}, []core.ListedSeason{{Season: 1, Count: 1, Whole: true}}},
-			{"announced, without an episode", true, []storedSeason{{1, 2, 2, true}, {2, 0, 0, true}}, []core.ListedSeason{{Season: 1, Count: 2, Whole: true}, {Season: 2}}},
+			{"announced, without an episode", true, []storedSeason{{1, 2, 2, true}, {2, 0, 0, true}}, []core.ListedSeason{{Season: 1, Count: 2, Whole: true}, {Season: 2, Empty: true}}},
 			{"no count", true, []storedSeason{{1, 0, 0, false}}, []core.ListedSeason{{Season: 1}}},
 			{"specials", true, []storedSeason{{0, 2, 2, true}, {1, 2, 2, true}}, []core.ListedSeason{{Season: 0, Count: 2, Whole: true}, {Season: 1, Count: 2, Whole: true}}},
 		} {
@@ -554,7 +554,7 @@ func TestStoredEpisodeListIsOneSnapshot(t *testing.T) {
 	}
 	read := func(db identityQueryDB, change func()) core.EpisodeList {
 		t.Helper()
-		l, err := c.readEpisodeList(t.Context(), &between{db, change}, title, core.EpisodeList{Show: show, Order: tmdbAired})
+		l, err := c.readEpisodeList(t.Context(), &between{db, change}, title, core.EpisodeList{Show: show, Order: tmdbAired}, true)
 		if err != nil {
 			t.Fatal(err)
 		}

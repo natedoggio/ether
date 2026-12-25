@@ -74,19 +74,20 @@ func TestSameStory(t *testing.T) {
 	}
 	here, there, bare := tale(1, 2, 5), tale(2, 2, 6), Story{By: core.MetadataTMDB, Season: 2, Episode: 6}
 	for _, tc := range []struct {
-		name       string
-		a, b       Story
-		same, told bool
+		name              string
+		a, b              Story
+		same, told, other bool
 	}{
-		{"one id", here, tale(1, 3, 1), true, true},
-		{"two ids", here, there, false, true},
-		{"two providers, equal numbers", here, tvdb(1, 2, 5), false, false},
-		{"no id", here, bare, false, false},
-		{"nothing known", Story{}, Story{}, false, false},
+		{"one id", here, tale(1, 3, 1), true, true, false},
+		{"two ids", here, there, false, true, true},
+		{"two providers, equal numbers", here, tvdb(1, 2, 5), false, false, true},
+		{"no id", here, bare, false, false, false},
+		{"nothing known", Story{}, Story{}, false, false, false},
+		{"nobody numbers it", here, Story{}, false, false, false},
 	} {
 		for _, p := range [][2]Story{{tc.a, tc.b}, {tc.b, tc.a}} {
-			if same, told := p[0].Same(p[1]); same != tc.same || told != tc.told || p[0].Other(p[1]) != (told && !same) {
-				t.Errorf("%s: same %v, told %v", tc.name, same, told)
+			if same, told := p[0].Same(p[1]); same != tc.same || told != tc.told || p[0].Other(p[1]) != tc.other {
+				t.Errorf("%s: same %v, told %v, another %v", tc.name, same, told, p[0].Other(p[1]))
 			}
 		}
 	}
@@ -101,7 +102,9 @@ func TestSameStory(t *testing.T) {
 		{"another, for a marked row", here, there, true, true, there},
 		{"without an id, for a marked row", here, bare, true, true, bare},
 		{"its id is missing", here, bare, false, true, tale(1, 2, 6)},
-		{"another provider numbers it now", here, tvdb(1, 2, 6), false, true, tvdb(1, 2, 6)},
+		{"another provider numbers it now", here, tvdb(1, 2, 6), false, false, here},
+		{"another provider numbers it now, for a marked row", here, tvdb(1, 2, 6), true, true, tvdb(1, 2, 6)},
+		{"a provider without ids numbers it now", here, Story{By: "plugin", Season: 2, Episode: 5}, false, false, here},
 		{"the row does not know", Story{}, there, false, true, there},
 	} {
 		if now, ok := tc.row.bound(tc.at, tc.marked); ok != tc.ok || now != tc.now {
@@ -136,7 +139,9 @@ func TestJudge(t *testing.T) {
 		{"nothing changed", old, true, 0, false, show{a: old}, a, stays},
 		{"without an id", number, true, 0, false, show{a: old}, a, stays},
 		{"shown under another number", old, true, 0, false, show{a: tale(11, 3, 1)}, a, stays},
-		{"another provider numbered it", tvdb, true, 0, false, show{a: new, b: tale(11, 2, 6)}, a, stays},
+		{"another provider numbered it", tvdb, true, 0, false, show{a: new, b: tale(11, 2, 6)}, a, first},
+		{"another provider numbered it, an hour later", tvdb, true, -(now - hour), false, show{a: new, b: tale(11, 2, 6)}, a, marked},
+		{"another provider numbered it, the season half written", tvdb, true, -(now - hour), true, show{a: new, b: tale(11, 2, 6)}, a, -(now - hour)},
 
 		{"shifted", old, true, 0, false, show{a: new, b: tale(11, 2, 6)}, b, stays},
 		{"shifted, the season half written", old, true, 0, true, show{a: new, b: tale(11, 2, 6)}, b, stays},
@@ -164,21 +169,21 @@ func TestJudge(t *testing.T) {
 		if tc.held {
 			r.hold = 1
 		}
-		l := Layout{By: core.MetadataTMDB, Episodes: tc.show, Whole: map[int]bool{2: !tc.half}, Keyed: true}
+		l := Layout{By: core.MetadataTMDB, Episodes: tc.show, Whole: map[int]bool{2: !tc.half}, All: !tc.half, Keyed: true}
 		if m := r.judge(l, l.places(), now); m.to != tc.goes || m.now != tc.story || m.at != tc.at {
 			t.Errorf("%s: to %d as %+v, at %d; want %d, %d", tc.name, m.to-a, m.now, m.at, tc.goes-a, tc.at)
 		}
 	}
 
 	// A key that another provider's order gives says nothing of its season.
-	l := Layout{Episodes: show{a: tale(1, 4, 1)}, Whole: map[int]bool{1: true, 4: false}}
+	l := Layout{By: core.MetadataTMDB, Episodes: show{a: tale(1, 4, 1)}, Whole: map[int]bool{1: true, 4: false}}
 	for key, want := range map[core.RatingKey]bool{a: false, core.EpisodeKey(1, 1, 9): false} {
-		if got := l.whole(key); got != want {
+		if got := l.whole(keptRow{key: key}); got != want {
 			t.Errorf("%d: whole %v", key, got)
 		}
 	}
-	l.Whole[4] = true
-	if !l.whole(a) || !l.whole(b) || (Layout{}).whole(a) {
+	l.Whole[4], l.All = true, true
+	if !l.whole(keptRow{key: a}) || !l.whole(keptRow{key: b}) || (Layout{}).whole(keptRow{key: a}) {
 		t.Error("a whole show is not, or nothing is")
 	}
 }
@@ -266,7 +271,7 @@ func (w *tellWorld) follower() Follower {
 		},
 		Show: func(_ context.Context, show core.RatingKey) (Layout, error) {
 			w.reads++
-			return Layout{By: core.MetadataTMDB, Episodes: w.shows[show], Whole: map[int]bool{2: !w.half && len(w.shows[show]) > 0}, Keyed: true}, nil
+			return Layout{By: core.MetadataTMDB, Episodes: w.shows[show], Whole: map[int]bool{2: !w.half && len(w.shows[show]) > 0}, All: !w.half && len(w.shows[show]) > 0, Keyed: true}, nil
 		},
 	}}
 }
@@ -999,7 +1004,7 @@ func TestRequestsWhileTheCatalogueFails(t *testing.T) {
 }
 
 // An episode that is still under its key is kept there, whatever else has its
-// id; one that another provider numbers now is not known, and goes by its key.
+// id. One that another provider numbers now is another until the comparison knows it.
 func TestKeepOfAnUnknownEpisode(t *testing.T) {
 	w := newTellWorld(t)
 	ctx := t.Context()
@@ -1011,7 +1016,7 @@ func TestKeepOfAnUnknownEpisode(t *testing.T) {
 		t.Errorf("beside a double: %v", err)
 	}
 	w.shows[core.ShowKey(1)][ep(1)] = Story{By: core.MetadataTVDB, ID: 11, Season: 2, Episode: 1}
-	if _, err := service.Keep(ctx, who, ep(1)); err != nil {
+	if _, err := service.Keep(ctx, who, ep(1)); !errors.Is(err, ErrRenumbered) {
 		t.Errorf("under another provider: %v", err)
 	}
 	if _, err := service.Keep(ctx, who, ep(3)); err != nil {
@@ -1459,4 +1464,80 @@ SELECT 'd'||CAST(id AS TEXT),'p','torbox','a','c','h'||CAST(id AS TEXT),'add',id
 		{"titles with work", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest", workingSQL + ` IN (?,?)`, []any{11, 12}},
 		{"jobs that end", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest", activeSQL + ` IN (?,?)`, []any{11, 12}},
 	})
+}
+
+// In another provider's order a key does not say its season, so one that is gone from
+// it is gone only from a show that is all there. The specials, of which nobody counts
+// those of two providers together, keep nothing back but themselves.
+func TestGoneFromAnotherOrder(t *testing.T) {
+	const now, hour = int64(1_900_000_000_000), int64(3_600_000)
+	given := core.RatingKey(core.AllocatedEpisodeBase + 7)
+	at := func(id int64, season, episode int) Story {
+		return Story{By: core.MetadataTVDB, ID: id, Season: season, Episode: episode}
+	}
+	for _, tc := range []struct {
+		name   string
+		key    core.RatingKey
+		story  Story
+		whole  map[int]bool
+		part   bool // some regular season is not all there
+		marked bool
+	}{
+		{"the specials are not counted", ep(5), at(9, 1, 5), map[int]bool{0: false, 1: true, 2: true}, false, true},
+		{"by a key that was given out", given, at(9, 1, 5), map[int]bool{0: false, 1: true, 2: true}, false, true},
+		{"without a number", ep(5), at(9, 0, 0), map[int]bool{0: false, 1: true}, false, true},
+		{"no specials at all", ep(5), at(9, 1, 5), map[int]bool{1: true}, false, true},
+		{"another season is not all there", ep(5), at(9, 1, 5), map[int]bool{0: false, 1: true, 2: false}, true, false},
+		{"only specials are there", ep(5), at(9, 1, 5), map[int]bool{0: true}, true, false},
+		{"a special", ep(5), at(9, 0, 5), map[int]bool{0: false, 1: true, 2: true}, false, false},
+		{"a special by its key", core.EpisodeKey(1, 0, 5), at(9, 0, 0), map[int]bool{0: false, 1: true}, false, false},
+		{"a special of a season that is counted", ep(5), at(9, 0, 5), map[int]bool{0: true, 1: true}, false, true},
+		{"TMDB's special", ep(5), Story{By: core.MetadataTMDB, ID: 9, Episode: 5}, map[int]bool{0: false, 1: true}, false, false},
+		{"a special of a third provider", ep(5), Story{By: "anidb", ID: 9, Episode: 5}, map[int]bool{0: false, 1: true}, false, false},
+		{"TMDB's episode", ep(5), Story{By: core.MetadataTMDB, ID: 9, Season: 1, Episode: 5}, map[int]bool{0: false, 1: true}, false, true},
+	} {
+		l := Layout{By: core.MetadataTVDB, Episodes: map[core.RatingKey]Story{ep(1): at(1, 1, 1)}, Whole: tc.whole, All: !tc.part}
+		m := keptRow{key: tc.key, story: tc.story, hold: 1, seen: -(now - hour)}.judge(l, l.places(), now)
+		if m.to != tc.key || (m.at == now) != tc.marked {
+			t.Errorf("%s: at %d, want it marked: %t", tc.name, m.at, tc.marked)
+		}
+	}
+}
+
+// A key that was given out says nothing of its show, and once its episode is gone the
+// catalogue does not either: who got it does. What is kept there is marked, or goes to
+// where its episode is, as with any other.
+func TestGoneFromAGivenKey(t *testing.T) {
+	own, _ := core.AllocatedKey(core.KindShow, 3)
+	for _, show := range []core.RatingKey{core.ShowKey(1), own} {
+		w := newTellWorld(t)
+		ctx := t.Context()
+		given := core.RatingKey(core.AllocatedEpisodeBase + 7)
+		must(w.db.ExecContext(ctx, `INSERT INTO catalog_allocated_child(key,show_key,parent_key,kind,season,episode) VALUES(?,?,0,?,2,3)`, given, show, core.KindEpisode))
+		k := w.ready(given, 1, tale(30, 2, 3))
+		at := func() (key core.RatingKey, marked bool) {
+			key = must(w.s.Get(ctx, k.ID)).TitleKey
+			_, marked, err := w.s.About(ctx, k.ID, key)
+			check(t, err)
+			return key, marked
+		}
+		episodes := map[core.RatingKey]Story{ep(1): tale(10, 2, 1)}
+		w.shows[show] = episodes
+		if is := must(w.follower().Store.Keeps(ctx, show)); !is {
+			t.Error("the show has nothing that is kept")
+		}
+		w.twice()
+		if key, marked := at(); key != given || !marked {
+			t.Errorf("show %d: gone it is at %d, marked %t", show, key, marked)
+		}
+		service, _ := w.service()
+		if is, _, err := service.episodeAt(ctx, given); err != nil || is.Show != show {
+			t.Errorf("a press finds show %d, %v", is.Show, err)
+		}
+		episodes[ep(2)] = tale(30, 2, 2)
+		w.check()
+		if key, marked := at(); key != ep(2) || marked {
+			t.Errorf("show %d: back it is at %d, marked %t", show, key, marked)
+		}
+	}
 }

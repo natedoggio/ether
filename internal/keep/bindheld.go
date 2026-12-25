@@ -25,13 +25,13 @@ type Vacancy struct {
 }
 
 // vacantSQL is the one rule for that, on keep_bindings b: it misses a copy, no job is at work on it and none of its adds is open, no pick waits or has
-// failed, and it was not renumbered.
+// failed, and it was not renumbered, as far as was looked at.
 const vacantSQL = missesSQL + steadySQL + ` AND NOT ` + openWorkSQL
 
 // steadySQL and openWorkSQL are what of it counts for a title with a copy as well: the
 // first is up to a person, the other passes by itself.
 const (
-	steadySQL = ` AND CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END=0
+	steadySQL = ` AND NOT ` + unsettledSQL + `
  AND NOT EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id=b.keep_id AND j.title_key=b.title_key
   AND j.status='failed' AND j.reason='` + ReasonPicked + `' AND j.binding_revision=b.revision AND j.id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=b.keep_id AND title_key=b.title_key))`
 	openWorkSQL = `(EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting'))

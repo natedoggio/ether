@@ -28,6 +28,11 @@ type showWorld struct {
 	reading func()
 	// failing is the catalogue's answer instead of the list.
 	failing error
+	// unproven are the episodes, by their TMDB ids, whose id at the other provider
+	// nobody can tell.
+	unproven map[int64]bool
+	// compared counts how often the show was compared with the catalogue.
+	compared int
 }
 
 const showNumber = 9
@@ -66,15 +71,54 @@ func (w *showWorld) episodes(_ context.Context, key core.RatingKey) (core.Episod
 		f()
 	}
 	l := w.list
-	l.Episodes = slices.Clone(l.Episodes)
+	l.Episodes, l.Same = slices.Clone(l.Episodes), w.same()
 	return l, w.failing
+}
+
+// same are the episodes of the other provider's order that are some of today's: one
+// has 8000 more for its id at TVDB than at TMDB, if it does not say both. One that is
+// in today's list twice is not told.
+func (w *showWorld) same() (out []core.SameEpisode) {
+	at := map[Story]core.RatingKey{}
+	for _, e := range w.list.Episodes {
+		tmdb, tvdb := e.IDs.TMDB, e.IDs.TVDB
+		if tmdb == 0 && tvdb != 0 {
+			tmdb = tvdb - 8000
+		} else if tvdb == 0 && tmdb != 0 {
+			tvdb = tmdb + 8000
+		}
+		if tmdb == 0 || w.unproven[tmdb] {
+			continue
+		}
+		for _, who := range []Story{{By: core.MetadataTMDB, ID: tmdb}, {By: core.MetadataTVDB, ID: tvdb}} {
+			if who.By == w.list.Order.Normalized().Source {
+				continue
+			}
+			key := e.Key
+			if _, twice := at[who]; twice {
+				key = 0
+			}
+			at[who] = key
+		}
+	}
+	for who, key := range at {
+		if key != 0 {
+			out = append(out, core.SameEpisode{By: who.By, ID: who.ID, Key: key})
+		}
+	}
+	return out
 }
 
 // pass makes passes of the given size until one is done.
 func (w *showWorld) pass(pages int) {
 	w.t.Helper()
+	plain := func(ctx context.Context, key core.RatingKey) (core.EpisodeList, error) {
+		l, err := w.episodes(ctx, key)
+		l.Same = nil // as the runner's list: only the comparison says it
+		return l, err
+	}
 	for range 200 {
-		_, done, err := w.s.ReconcileShow(w.t.Context(), w.show.ID, w.episodes, pages)
+		_, done, err := w.follower().ReconcileShow(w.t.Context(), w.show.ID, plain, pages)
 		if err != nil {
 			w.t.Fatal(err)
 		}
@@ -460,14 +504,15 @@ func TestReconcileWithoutTheList(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		break_ func(*showWorld)
+		again  time.Duration // for what is kept by the ids of the order before, sooner
 	}{
-		{"not in the catalogue", func(w *showWorld) { w.failing = core.ErrNotFound }},
+		{"not in the catalogue", func(w *showWorld) { w.failing = core.ErrNotFound }, showLookEvery},
 		{"nothing loaded in the order it is in now", func(w *showWorld) {
 			w.list = core.EpisodeList{Show: w.show.TitleKey, Order: core.EpisodeOrder{Source: core.MetadataTVDB}}
-		}},
+		}, SecondLook},
 		{"another show there", func(w *showWorld) {
 			w.list = core.EpisodeList{Show: core.ShowKey(77), Listed: true, Seasons: []core.ListedSeason{{Season: 1, Count: 1, Whole: true}}, Episodes: []core.ListedEpisode{{Key: core.EpisodeKey(77, 1, 1), Season: 1, Episode: 1, AirDate: day(1)}}}
-		}},
+		}, showLookEvery},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newShowWorld(t, Policy{All: true}, 2, 1)
@@ -478,7 +523,7 @@ func TestReconcileWithoutTheList(t *testing.T) {
 			before := w.all()
 			check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
 			w.pass(20)
-			if at, _ := w.lookAt(); w.all() != before || at != ms(w.clock.db.Add(showLookEvery)) {
+			if at, _ := w.lookAt(); w.all() != before || at != ms(w.clock.db.Add(tc.again)) {
 				t.Errorf("looks again at %v, left\n%s\nwant\n%s", fromMS(at), w.all(), before)
 			}
 			w.edit(Policy{Seasons: []int{2}}, `{"seasons":"all","future":false}`)
@@ -707,6 +752,7 @@ func TestPlanShowEpisodes(t *testing.T) {
 	type said = map[string]string
 	type keeps = []showKeep
 	first := Policy{Seasons: []int{1}}
+	unproven := func(_ *showRow, l *core.EpisodeList) { l.Same = []core.SameEpisode{} }
 	for _, tc := range []struct {
 		name     string
 		episodes []core.ListedEpisode
@@ -755,14 +801,20 @@ func TestPlanShowEpisodes(t *testing.T) {
 
 		{"another order, off", list(tvdb(1, 21)), whole, rows(101), off("tmdb:101"), nil, "write s1e1; tmdb:101 is tvdb:21 off", nil},
 		{"another order, kept", list(tvdb(1, 21)), whole, rows(101), nil, keeps{held(11, 1, "tmdb:101")}, "write s1e1; tmdb:101 is tvdb:21", nil},
-		{"another order, moved before", list(tvdb(1, 21), tvdb(2, 22)), whole, rows(102, 101), off("tmdb:102"), keeps{held(11, 1, "tmdb:101")}, "write s1e1; write s1e2; tmdb:101 is tvdb:22; tmdb:102 is tvdb:21 off", nil},
+		{"another order, moved before", list(tvdb(1, 21), tvdb(2, 22)), whole, rows(102, 101), off("tmdb:102"), keeps{held(11, 1, "tmdb:101")}, "write s1e1; write s1e2; tmdb:101 is tvdb:21; tmdb:102 is tvdb:22 off", nil},
 		{"another order, a part of it", list(tvdb(1, 21)), half, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), empty(12, 2, "tmdb:102")}, "write s1e1; tmdb:101 is tvdb:21", nil},
-		{"and the rest", list(tvdb(1, 21), tvdb(2, 22)), whole, was(nil, row(1, "tvdb:21"), row(2, "tmdb:102")), off("tmdb:102"), keeps{held(11, 1, "tvdb:21"), held(12, 2, "tmdb:102")}, "write s1e2; tmdb:102 is tvdb:22 off", nil},
+		{"and the rest", list(tvdb(1, 21), tvdb(2, 22)), whole, was(nil, row(1, "tvdb:21"), row(2, "tmdb:102")), off("tmdb:102"), keeps{held(11, 1, "tvdb:21"), held(12, 2, "tmdb:102")}, "write s1e2; tmdb:101 is tvdb:21; tmdb:102 is tvdb:22 off", nil},
 		{"another order, all of it without one", list(tvdb(1, 21)), whole, rows(101, 102), nil, keeps{held(11, 1, "tmdb:101"), empty(12, 2, "tmdb:102")}, "write s1e1; drop s1e2; tmdb:101 is tvdb:21; end-unheld 12", nil},
 		{"another order, a former row without an id", list(tvdb(1, 21)), half, was(rows(101), row(2, "")), nil, nil, "write s1e1; drop s1e2; tmdb:101 is tvdb:21; keep s1e1", nil},
 		{"another order, a former special", list(tvdb(1, 21)), whole, was(rows(101), memberRow{key: sxe(0, 1), id: "tmdb:5"}), nil, nil, "write s1e1; tmdb:101 is tvdb:21; keep s1e1", nil},
-		{"an order without ids", list(listed(1, 101), listed(2, 102)), whole, rows(101, 102), off("tmdb:102"), keeps{held(11, 1, "tmdb:101"), held(12, 2, "tmdb:102")}, "write s1e1; write s1e2; tmdb:101 is #n1; tmdb:102 is #n2 off",
+		{"an order without ids", list(listed(1, 101), listed(2, 102)), whole, rows(101, 102), off("tmdb:102"), keeps{held(11, 1, "tmdb:101"), held(12, 2, "tmdb:102")}, "write s1e1; write s1e2",
 			func(_ *showRow, l *core.EpisodeList) { l.Order.Source = "plugin" }},
+		// The key alone is no proof: what was said and is kept stays with who it was for.
+		{"another order, off, unproven", list(tvdb(1, 21)), whole, rows(101), off("tmdb:101"), nil, "write s1e1; keep s1e1", unproven},
+		{"another order, held, unproven", list(tvdb(1, 21)), whole, rows(101), nil, keeps{held(11, 1, "tmdb:101")}, "write s1e1", unproven},
+		{"another order, never held, unproven", list(tvdb(1, 21)), whole, rows(101), nil, keeps{empty(11, 1, "tmdb:101")}, "write s1e1; keep s1e1; end-unheld 11", unproven},
+		{"another order, never held, unproven as yet", list(tvdb(1, 21)), half, rows(101), nil, keeps{empty(11, 1, "tmdb:101")}, "write s1e1", unproven},
+		{"another order, proven after a pass", list(tvdb(1, 21)), whole, was(nil, row(1, "tvdb:21")), off("tmdb:101"), keeps{held(11, 1, "tmdb:101")}, "tmdb:101 is tvdb:21 off", nil},
 	} {
 		sh := showRow{id: 1, profile: "HD", kept: true, by: core.MetadataTMDB, policy: ShowPolicy{Policy: Policy{All: true}}}
 		today := &core.EpisodeList{Listed: true, Seasons: tc.seasons, Episodes: tc.episodes}
@@ -771,6 +823,11 @@ func TestPlanShowEpisodes(t *testing.T) {
 		}
 		if tc.change != nil {
 			tc.change(&sh, today)
+		}
+		if order := today.Order.Normalized().Source; order != core.MetadataTMDB && today.Same == nil {
+			for _, e := range tc.episodes {
+				today.Same = append(today.Same, core.SameEpisode{By: core.MetadataTMDB, ID: e.IDs.TMDB, Key: e.Key})
+			}
 		}
 		stored := map[core.RatingKey]memberRow{}
 		for _, r := range tc.stored {

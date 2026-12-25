@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -57,6 +58,9 @@ const needRenumbered JobOutcome = "renumbered"
 // currentRenumbered selects, on keep_bindings b, such a title.
 const currentRenumbered = `b.renumbered_revision=b.revision AND b.renumbered_at>0`
 
+// unsettledSQL is whether a title of a binding b is marked, or waits for its second look.
+const unsettledSQL = `CASE WHEN b.renumbered_revision=b.revision AND b.renumbered_at<>0 THEN 1 ELSE 0 END=1`
+
 const storiesSQL = `SELECT b.keep_id,b.title_key,b.story,b.story_number,CASE WHEN ` + currentRenumbered + ` THEN b.renumbered_at ELSE 0 END,CASE WHEN ` + currentRenumbered + ` THEN COALESCE(b.renumbered_by,0) ELSE 0 END FROM keep_bindings b`
 
 type storyNote struct {
@@ -91,6 +95,10 @@ func (s *Store) storyNotes(ctx context.Context, where string, args ...any) (map[
 // can be there soon.
 const SecondLook = time.Hour
 
+// openMost is how long after the first look nobody has to know who an episode of
+// another provider's order is. Then its row is marked, whatever is not loaded.
+const openMost = 24 * time.Hour
+
 // moveChunk bounds the rows of one statement.
 const moveChunk = 200
 
@@ -102,6 +110,9 @@ type Catalogue struct {
 	Stories func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]CatalogueStory, error)
 	// Show is all the catalogue has of a show, in one read.
 	Show func(ctx context.Context, show core.RatingKey) (Layout, error)
+	// Load asks for the rest of a show's order to be loaded, which can cost requests, and
+	// for a look at it after that. It does not wait. May be nil.
+	Load func(show core.RatingKey)
 }
 
 type CatalogueStory struct {
@@ -116,25 +127,48 @@ type Layout struct {
 	// Whole says for each season whether it has at least as many episodes as
 	// it is said to have.
 	Whole map[int]bool
+	// All: all regular seasons are there (core.AllThere).
+	All bool
 	// Keyed: the season in an episode's key is its season.
 	Keyed bool
+	// Same are the episodes of other providers' orders that are some of these.
+	Same []core.SameEpisode
 }
 
-// whole reports whether the season that has the key, or would, is whole.
-func (l Layout) whole(key core.RatingKey) bool {
-	at, there := l.Episodes[key]
+// whole reports whether the season is whole that has the episode of a row, or would.
+// Where nobody can say which one would, all regular ones have to be. That goes for an
+// episode of another provider's order too (foreign).
+//
+// The specials count for one of them alone. Where two providers' are shown together
+// nobody counts them, so one that is gone is never known to be.
+func (l Layout) whole(r keptRow) bool {
+	own := !r.story.Known() || r.story.By == l.By
+	at, there := l.Episodes[r.key]
 	switch {
-	case there:
+	case own && there:
 		return l.Whole[at.Season]
-	case l.Keyed:
-		return l.Whole[key.Season()]
+	case own && l.Keyed && !r.key.Allocated():
+		return l.Whole[r.key.Season()]
+	case r.special() && !l.Whole[0]:
+		return false
 	}
-	for _, whole := range l.Whole {
-		if !whole {
-			return false
-		}
+	return l.All
+}
+
+// special reports whether a row is known to be for a special: by the number its file
+// was chosen by, or without one by its key.
+func (r keptRow) special() bool {
+	if r.story.Season != 0 || r.story.Episode != 0 {
+		return r.story.Season == 0
 	}
-	return len(l.Whole) > 0
+	return !r.key.Allocated() && r.key.Season() == 0
+}
+
+// foreign reports whether a row still has the id of another provider's order, and is
+// none that is shown beside this one.
+func (l Layout) foreign(key core.RatingKey, story Story) bool {
+	same, _ := l.Episodes[key].Same(story)
+	return story.Known() && story.By != l.By && !same
 }
 
 // place is where an episode is, and how often the show has it.
@@ -143,12 +177,19 @@ type place struct {
 	times int
 }
 
-// places finds a show's episodes by their ids.
-func (l Layout) places() map[int64]place {
-	out := make(map[int64]place, len(l.Episodes))
+// places finds a show's episodes by who they are (Story.id), here and, as far as that
+// is proven, in the orders of other providers.
+func (l Layout) places() map[string]place {
+	out := make(map[string]place, len(l.Episodes)+len(l.Same))
 	for key, s := range l.Episodes {
 		if s.Known() {
-			out[s.ID] = place{key, out[s.ID].times + 1}
+			out[s.id()] = place{key, out[s.id()].times + 1}
+		}
+	}
+	for _, e := range l.Same {
+		if l.Episodes[e.Key].Known() && e.ID != 0 && e.By != l.By {
+			who := Story{By: e.By, ID: e.ID}.id()
+			out[who] = place{e.Key, out[who].times + 1}
 		}
 	}
 	return out
@@ -158,6 +199,25 @@ func (l Layout) places() map[int64]place {
 type Follower struct {
 	Store     *Store
 	Catalogue Catalogue
+	loads     bool // what is not loaded is asked for
+	passes    bool // the show's pass goes on after it, and writes the show's list
+}
+
+// compared is what a comparison of a show came to.
+type compared struct {
+	wait time.Duration // when to look again; 0 for never
+	// open: a row has the id of another provider's order, and is neither proven to be an
+	// episode of this one nor marked yet.
+	open bool
+	same []core.SameEpisode // Layout.Same
+}
+
+// ReconcileShow is Store.ReconcileShow, which has what is kept of the show compared
+// first where that can be about another episode by now. Follower alone gives a kept
+// episode another id, and the pass goes by what it left; it waits while a row is open.
+func (f Follower) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisodes, pages int) (used int, done bool, err error) {
+	f.passes = true
+	return f.Store.reconcile(ctx, id, episodes, f.follow, pages)
 }
 
 // RetrySoon is how soon a row held by a running job, or one that changed
@@ -196,6 +256,14 @@ func (m step) marked() bool { return m.at > 0 && m.seen <= 0 }
 
 // found reports that m takes the mark off a title that has no copy.
 func (m step) found() bool { return m.at == 0 && m.seen > 0 && m.hold == 0 }
+
+// renames reports that the row gets another provider's id for the episode it is about.
+func (m step) renames() bool {
+	return m.story.Known() && m.now.Known() && m.now.By != m.story.By
+}
+
+// touches reports that m changes what a job has at hand: the key, the mark or the id.
+func (m step) touches() bool { return m.loud() || m.renames() }
 
 // loud reports that readers and jobs have to hear of m.
 func (m step) loud() bool { return m.to != m.key || m.at > 0 != (m.seen > 0) }
@@ -272,6 +340,7 @@ const storyEndSQL = `SELECT title_key FROM keep_bindings WHERE title_key>? ORDER
 // after one (0 starts it). It returns the key to go on after, more false at
 // the end, and wait, when a row wants another look; 0 if none does.
 func (f Follower) Check(ctx context.Context, after core.RatingKey) (next core.RatingKey, more bool, wait time.Duration, err error) {
+	f.loads = f.Catalogue.Load != nil
 	s := f.Store
 	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
 		return after, false, 0, err
@@ -296,8 +365,17 @@ func (f Follower) Check(ctx context.Context, after core.RatingKey) (next core.Ra
 	return next, more, wait, err
 }
 
+// Keeps reports whether an episode of a show is kept, by whomever.
+func (s *Store) Keeps(ctx context.Context, show core.RatingKey) (bool, error) {
+	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+		return false, err
+	}
+	rows, err := s.rowsOf(ctx, show, Layout{})
+	return len(rows) > 0, err
+}
+
 // Look compares the kept titles at keys, and with one that is another episode
-// all of its show, at once.
+// all of its show, at once. A show among keys is compared itself: its order changed.
 func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Duration, err error) {
 	if ok, err := f.Store.applied(ctx, "keep", renumberStep); err != nil || !ok {
 		return 0, err
@@ -310,7 +388,14 @@ func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Du
 	if err != nil {
 		return RetrySoon, err
 	}
-	return f.compare(ctx, rows, stories)
+	wait, err = f.compare(ctx, rows, stories)
+	for _, key := range keys {
+		if key.Kind() == core.KindShow {
+			c, e := f.follow(ctx, key)
+			wait, err = sooner(wait, c.wait), errors.Join(err, e)
+		}
+	}
+	return wait, err
 }
 
 // compare gives a row that does not know its episode, as every one from
@@ -319,7 +404,7 @@ func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Du
 // it is that one: the key can be another's by now.
 func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.RatingKey]CatalogueStory) (wait time.Duration, err error) {
 	var learned []step
-	var differ []core.RatingKey
+	var differ, given []core.RatingKey
 	titles := map[int64]Story{}
 	for _, r := range rows {
 		if r.story.Known() {
@@ -337,24 +422,31 @@ func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.
 			if m := r.learns(is); m.changes() {
 				learned = append(learned, m)
 			}
-		case there && at.By != r.story.By, told && same && r.seen == 0:
+		case told && same && r.seen == 0:
 		case showOf(r.key, at, there) != 0:
 			differ = append(differ, showOf(r.key, at, there))
+		default:
+			given = append(given, r.key)
 		}
 	}
+	shows, err := f.Store.givenTo(ctx, given)
+	if err != nil {
+		wait = RetrySoon
+	}
+	differ = slices.AppendSeq(differ, maps.Values(shows))
 	if len(learned) > 0 {
 		clock, e := f.Store.DatabaseTime(ctx)
-		if err = e; err == nil {
-			err = f.Store.apply(ctx, learned, clock)
+		if e == nil {
+			e = f.Store.apply(ctx, learned, clock)
 		}
-		if err != nil {
-			wait = RetrySoon
+		if e != nil {
+			wait, err = RetrySoon, errors.Join(err, e)
 		}
 	}
 	slices.Sort(differ)
 	for _, show := range slices.Compact(differ) {
-		again, e := f.follow(ctx, show)
-		wait, err = sooner(wait, again), errors.Join(err, e)
+		c, e := f.follow(ctx, show)
+		wait, err = sooner(wait, c.wait), errors.Join(err, e)
 	}
 	return wait, err
 }
@@ -373,7 +465,7 @@ func (f Follower) stories(ctx context.Context, rows []keptRow) (map[core.RatingK
 }
 
 // showOf is the show of an episode's key; 0 for a key the catalogue does not
-// have and that does not say it.
+// have and that does not say it (givenTo).
 func showOf(key core.RatingKey, at CatalogueStory, there bool) core.RatingKey {
 	if there && at.Show != 0 {
 		return at.Show
@@ -381,14 +473,37 @@ func showOf(key core.RatingKey, at CatalogueStory, there bool) core.RatingKey {
 	return key.Parent().Parent()
 }
 
-// rowsOf reads what is kept of a show: under the keys it has, and under its
-// numbers the ones it does not have any more.
+// givenTo are the shows of episodes whose keys were given out, also of one that the
+// catalogue does not have any more: who got the key stays written down.
+func (s *Store) givenTo(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.RatingKey, error) {
+	keys = slices.DeleteFunc(slices.Clone(keys), func(key core.RatingKey) bool { return !key.Allocated() })
+	out := map[core.RatingKey]core.RatingKey{}
+	return out, inChunks(keys, func(in string, args []any) error {
+		return s.each(ctx, `SELECT key,show_key FROM catalog_allocated_child WHERE show_key<>0 AND key`+in, func(rows *sql.Rows) error {
+			var key, show core.RatingKey
+			err := rows.Scan(&key, &show)
+			out[key] = show
+			return err
+		}, args...)
+	})
+}
+
+// rowsOf reads what is kept of a show: under the keys it has or had, those that were
+// given out for it, and those of its numbers.
 func (s *Store) rowsOf(ctx context.Context, show core.RatingKey, l Layout) ([]keptRow, error) {
 	var own []core.RatingKey
 	for key := range l.Episodes {
 		if key.Allocated() {
 			own = append(own, key)
 		}
+	}
+	if err := s.each(ctx, `SELECT key FROM catalog_allocated_child WHERE show_key=? AND kind=?`, func(rows *sql.Rows) error {
+		var key core.RatingKey
+		err := rows.Scan(&key)
+		own = append(own, key)
+		return err
+	}, show, core.KindEpisode); err != nil {
+		return nil, err
 	}
 	rows, err := s.rowsAt(ctx, own)
 	if err != nil || show.Allocated() {
@@ -398,20 +513,24 @@ func (s *Store) rowsOf(ctx context.Context, show core.RatingKey, l Layout) ([]ke
 	return append(rows, numbered...), err
 }
 
-// follow brings the kept rows of a show to where their episodes are. wait is
-// when to look again.
+// follow brings the kept rows of a show to where their episodes are.
 //
 // Each move is proven by itself, so what cannot leave holds up only what
 // would take its place. All that go go in one transaction.
-func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Duration, err error) {
+//
+// While the list of a kept show is still the one of the order before, nobody goes: a row
+// is found in it by its place (showEpisodes.works). They go in the show's pass, right
+// before that writes the new list, which it does once no row is open.
+func (f Follower) follow(ctx context.Context, show core.RatingKey) (c compared, err error) {
+	c = compared{wait: RetrySoon, open: true} // for each error
 	s := f.Store
 	l, err := f.Catalogue.Show(ctx, show)
 	if err != nil {
-		return RetrySoon, err
+		return c, err
 	}
 	rows, err := s.rowsOf(ctx, show, l)
 	if err != nil {
-		return RetrySoon, err
+		return c, err
 	}
 	busy := map[int64]bool{}
 	if err := s.each(ctx, busySQL, func(rows *sql.Rows) error {
@@ -420,40 +539,65 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Du
 		busy[id] = true
 		return err
 	}); err != nil {
-		return RetrySoon, err
+		return c, err
 	}
 	clock, err := s.DatabaseTime(ctx) // the second look can be another node's
 	if err != nil {
-		return RetrySoon, err
+		return c, err
 	}
 	now, places, steps := ms(clock), l.places(), make([]step, len(rows))
+	if f.loads && !l.All && slices.ContainsFunc(rows, func(r keptRow) bool {
+		return r.story.Known() && r.story.By != l.By && places[r.story.id()].times == 0
+	}) {
+		f.Catalogue.Load(show) // who these are in the new order, all of it tells
+	}
 	for i, r := range rows {
 		steps[i] = r.judge(l, places, now)
 		steps[i].running = busy[r.keep]
 	}
 	if err := s.stayForWork(ctx, steps); err != nil {
-		return RetrySoon, err
+		return c, err
 	}
 	arrange(steps, now)
+	wait, open := time.Duration(0), false
 	for _, m := range steps {
+		unknown := l.By != "" && m.at <= 0 && l.foreign(m.to, m.now)
+		open = open || unknown
 		if m.waits {
 			wait = sooner(wait, RetrySoon)
-		} else if left := now0(m.at, now); m.at < 0 && left > 0 {
+		} else if left := now0(m.at, now, SecondLook); m.at < 0 && left > 0 {
 			wait = sooner(wait, time.Duration(left)*time.Millisecond)
+		} else if unknown {
+			wait = sooner(wait, max(time.Duration(now0(m.at, now, openMost))*time.Millisecond, RetrySoon))
+		}
+	}
+	held := false
+	if goes := func(m step) bool { return m.to != m.key }; (open || !f.passes) && slices.ContainsFunc(steps, goes) {
+		sh, err := s.findShow(ctx, show)
+		if err != nil {
+			return c, err
+		}
+		if held = sh.kept && sh.by != "" && sh.by != l.By; held {
+			for i, m := range steps {
+				if goes(m) {
+					steps[i].remain()
+				}
+			}
 		}
 	}
 	steps = slices.DeleteFunc(steps, func(m step) bool { return !m.changes() })
 	if err := s.apply(ctx, steps, clock); errors.Is(err, ErrStale) { // changed since it was read
-		return RetrySoon, nil
+		return c, nil
 	} else if err != nil {
-		return RetrySoon, err
+		return c, err
 	}
-	if slices.ContainsFunc(steps, func(m step) bool { return m.to != m.key || m.at != m.seen }) {
+	c = compared{wait, open, l.Same}
+	if held && !f.passes || slices.ContainsFunc(steps, func(m step) bool { return m.touches() || m.at != m.seen }) {
 		// Some have made room for others the show wants, or one is not right
 		// that the show may let go of: before a second look marks any.
-		return wait, s.LookAt(ctx, show)
+		return c, s.LookAt(ctx, show)
 	}
-	return wait, nil
+	return c, nil
 }
 
 // busySQL reads the running jobs, of which there are few, from an index that
@@ -491,8 +635,8 @@ func (s *Store) stayForWork(ctx context.Context, steps []step) error {
 // leavesWork reports that m must not go while its title has a job.
 func (m step) leavesWork() bool { return m.seen > 0 && m.to != m.key }
 
-// now0 is how many milliseconds are left until the second look.
-func now0(at, now int64) int64 { return SecondLook.Milliseconds() - (now + at) }
+// now0 is how many milliseconds of a time are left since the first look.
+func now0(at, now int64, most time.Duration) int64 { return most.Milliseconds() - (now + at) }
 
 // learns is the step of a row that never knew its episode: it is the one at
 // its key, unless its copy was chosen by another number.
@@ -514,22 +658,31 @@ func (r keptRow) learns(at Story) step {
 // in parts; also if its id is there twice, and nobody can say where it goes. A
 // row without a copy as well: nothing is searched for it, and only the owner can
 // say what it is for now. What cannot be told changes nothing.
-func (r keptRow) judge(l Layout, places map[int64]place, now int64) step {
+//
+// After the order of its show changed, a row whose episode is proven to be one of the
+// new order gets the id that has there. The number its file was chosen by stays. One that
+// nobody can prove to be any is marked as well, at the latest a day after the first look:
+// that says no more than that, and the mark goes with the first proof.
+func (r keptRow) judge(l Layout, places map[string]place, now int64) step {
 	m := r.stays()
-	if !r.story.Known() || r.story.By != l.By {
+	if !r.story.Known() || l.By == "" {
 		return m
 	}
 	at, there := l.Episodes[r.key]
-	m.marks = l.whole(r.key)
-	found := places[r.story.ID]
+	foreign := l.foreign(r.key, r.story)
+	m.marks = l.whole(r) || foreign && r.seen < 0 && now0(r.seen, now, openMost) <= 0
+	found := places[r.story.id()]
 	switch same, _ := at.Same(r.story); {
 	case same:
 		m.at, m.by = 0, 0
 	case found.times == 1:
 		m.to, m.at, m.by = found.key, 0, 0
+		if r.story.By != l.By {
+			m.now.By, m.now.ID = l.Episodes[found.key].By, l.Episodes[found.key].ID
+		}
 	default:
 		m.by = 0
-		if m.at = max(r.seen, 0); r.story.Other(at) || !there && l.whole(r.key) {
+		if m.at = max(r.seen, 0); r.story.Other(at) || !there && m.marks || foreign {
 			m.late(now)
 		}
 	}
@@ -543,7 +696,7 @@ func (m *step) late(now int64) {
 	switch {
 	case m.seen > 0:
 		m.at = m.seen
-	case m.seen < 0 && now0(m.seen, now) <= 0 && m.marks:
+	case m.seen < 0 && now0(m.seen, now, SecondLook) <= 0 && m.marks:
 		m.at = now
 	default:
 		m.at = cmp.Or(m.seen, -now)
@@ -586,7 +739,7 @@ func arrange(steps []step, now int64) {
 	for _, title := range titles {
 		rows, first := of[title], steps[of[title][0]]
 		switch {
-		case slices.ContainsFunc(rows, func(i int) bool { return steps[i].running && steps[i].loud() }):
+		case slices.ContainsFunc(rows, func(i int) bool { return steps[i].running && steps[i].touches() }):
 			stay(title, wait)
 		case slices.ContainsFunc(rows, func(i int) bool { return steps[i].to != first.to }):
 			stay(title, func(m *step) {
@@ -670,10 +823,13 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 		return nil
 	}
 	slices.SortFunc(steps, func(a, b step) int { return cmp.Compare(a.keep, b.keep) })
-	var moved, loud, marked, found []step
+	var moved, renamed, loud, marked, found []step
 	for _, m := range steps {
 		if m.to != m.key {
 			moved = append(moved, m)
+		}
+		if m.renames() {
+			renamed = append(renamed, m)
 		}
 		if m.loud() {
 			loud = append(loud, m)
@@ -712,7 +868,12 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 				return err
 			}
 		}
-		if err := st.settleWork(ctx, moved, marked); err != nil {
+		for _, m := range renamed {
+			if err := st.renamePick(ctx, m.keep, m.story, m.now); err != nil {
+				return err
+			}
+		}
+		if err := st.settleWork(ctx, moved, renamed, marked); err != nil {
 			return err
 		}
 		var keys []string
@@ -760,7 +921,7 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 	if keyTaken(err) {
 		return ErrStale // somebody kept that title just now
 	}
-	if err == nil && len(loud) > 0 {
+	if err == nil && len(loud)+len(renamed) > 0 {
 		s.wake(ctx)
 	}
 	return err
@@ -820,9 +981,9 @@ func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 	var keeps, moved, further []int64
 	for _, m := range steps {
 		rows[m.keep] = m
-		if keeps = append(keeps, m.keep); m.loud() && m.keep == m.title {
+		if keeps = append(keeps, m.keep); m.touches() && m.keep == m.title {
 			moved = append(moved, m.keep)
-		} else if m.loud() {
+		} else if m.touches() {
 			further = append(further, m.keep)
 		}
 	}
@@ -902,17 +1063,25 @@ func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 	return inChunks(keeps, func(in string, args []any) error { return s.lockSeasonEpisodes(ctx, `keep_id`+in, args...) })
 }
 
+// renamePick gives the releases in the jobs of a keep the new id of their episode, if they
+// were chosen for the one that the keep was for. The jobs are locked, and none runs.
+func (s *Store) renamePick(ctx context.Context, keep int64, was, now Story) error {
+	episode := func(of Story) string { return `"episode":"` + of.id() + `"` }
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET resume_release=REPLACE(resume_release,?,?) WHERE keep_id=? AND resume_release<>''`, episode(was), episode(now), keep)
+	return err
+}
+
 // settleWork makes the jobs due that waited because their title's key was
-// another episode's, or nobody's, and ends the work of what is marked. All
-// other work goes on under the new number. The choices offered for either, in
-// their own lists and in their season's, are taken back: they are for files of
-// the old number.
-func (s *Store) settleWork(ctx context.Context, moved, marked []step) error {
+// another episode's, or nobody's, also where that got the id of the one there,
+// and ends the work of what is marked. All other work goes on under the new
+// number. The choices offered for what moved or is marked, in their own lists
+// and in their season's, are taken back: they are for files of the old number.
+func (s *Store) settleWork(ctx context.Context, moved, renamed, marked []step) error {
 	for _, end := range []struct {
 		steps         []step
 		which, update string
 	}{
-		{moved, waitingSQL, releaseSet + `revision=revision+1,updated_at=? WHERE status='waiting' AND id`},
+		{slices.Concat(moved, renamed), waitingSQL, releaseSet + `revision=revision+1,updated_at=? WHERE status='waiting' AND id`},
 		{marked, activeSQL, cancelActiveSQL},
 	} {
 		var ids []int64
@@ -1001,7 +1170,7 @@ func (s *Store) Marked(ctx context.Context, keepID int64, key core.RatingKey) (m
 	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
 		return m, err
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT h.content_key,b.file_path FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.keep_id=? AND b.title_key=? AND `+currentRenumbered, keepID, int64(key)).Scan(&m.Content, &m.File)
+	err = s.db.QueryRowContext(ctx, `SELECT h.content_key,b.file_path,CASE WHEN COALESCE(b.renumbered_by,0)<>0 THEN 1 ELSE 0 END FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.keep_id=? AND b.title_key=? AND `+currentRenumbered, keepID, int64(key)).Scan(&m.Content, &m.File, &m.elsewhere)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -1040,7 +1209,7 @@ func (s *Store) asks(ctx context.Context, keepID int64, key core.RatingKey, now 
 	}
 	if seen < 0 {
 		clock, err := s.DatabaseTime(ctx)
-		if err != nil || now0(seen, ms(clock)) <= 0 {
+		if err != nil || now0(seen, ms(clock), SecondLook) <= 0 {
 			return was, err == nil, err
 		}
 	}

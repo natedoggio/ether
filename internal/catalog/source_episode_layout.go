@@ -15,6 +15,7 @@ type EpisodeCoordinate struct {
 	IDs                       core.IDs
 	Season, Episode, Absolute int
 	AirDate                   time.Time
+	Beside                    bool // a special that the order does not have (core.Title.Beside)
 }
 
 type EpisodeLayout struct {
@@ -22,6 +23,12 @@ type EpisodeLayout struct {
 	Seasons  map[int]core.RatingKey
 	Episodes []EpisodeCoordinate
 	Complete map[int]bool
+	// Only StoredLayout reads these. Listed are the seasons by what is stored of them,
+	// and All that all regular ones are there. Keyed: the season in an episode's key is
+	// its season.
+	Listed     []core.ListedSeason
+	All, Keyed bool
+	Same       []core.SameEpisode
 }
 
 func providerLayout(show *core.Title, order core.EpisodeOrder) bool {
@@ -157,7 +164,7 @@ func (c *Catalog) addCanonicalSpecials(ctx context.Context, show *core.Title, or
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var ep EpisodeCoordinate
+		ep := EpisodeCoordinate{Beside: true}
 		var date int64
 		if err := rows.Scan(&ep.Key, &ep.Episode, &ep.ParentKey, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &date); err != nil {
 			return err

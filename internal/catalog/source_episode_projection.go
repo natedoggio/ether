@@ -283,7 +283,7 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 			if isSeason == 2 {
 				e.AirDate = t.EpisodeAirDate
 				applyEpisodeCoordinate(t, e)
-				t.SeasonTitle = name
+				t.SeasonTitle, t.Beside = name, true
 			} else if isSeason == 3 {
 				t.ChildCount, t.LeafCount = count, count
 			} else if isSeason == 1 {
