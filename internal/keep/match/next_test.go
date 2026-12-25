@@ -20,10 +20,11 @@ func TestNext(t *testing.T) {
 				wantAgain = sooner(wantAgain, c.until)
 			}
 		}
-		// The candidate that is taken: nothing of a better quality is there, can go, is
-		// waited for or can be had without proof, and nothing of its own
-		// quality is preferred to it. For one that is there nothing counts from the
-		// quality on that is waited for, unless that waits as every NZB does.
+		// The candidate that is taken: nothing of a better quality is there, can go or is
+		// waited for, and nothing of its own quality is preferred to it. For one that is
+		// there nothing counts from the quality on that is waited for, unless that waits
+		// as every NZB does. One without proof is taken if there is nothing else of any
+		// quality, taken or waited for.
 		first := map[int]int{}
 		for i, c := range all {
 			if _, ok := first[c.quality]; !ok {
@@ -43,11 +44,14 @@ func TestNext(t *testing.T) {
 			for k, o := range all {
 				better, same := first[o.quality] < first[c.quality], o.quality == c.quality
 				switch {
+				case c.state == unproven:
+					if o.state != notNow && o.state != spent && (o.state != unproven || better || same && k < i) {
+						ok = false
+					}
 				case c.state == there && o.state != there && first[o.quality] >= waited:
-				case better && (o.state == there || o.state == canGo || o.state == busy || o.state == waits || o.state == unproven),
+				case better && (o.state == there || o.state == canGo || o.state == busy || o.state == waits),
 					same && k < i && o.state == c.state,
-					same && c.state != there && o.state == there,
-					same && c.state == unproven && (o.state == canGo || o.state == busy || o.state == waits):
+					same && c.state != there && o.state == there:
 					ok = false
 				}
 			}

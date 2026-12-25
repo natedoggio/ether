@@ -75,14 +75,14 @@ type nzbEnd struct {
 	outcome string    // what became of it (keep.NZBRefused and the others)
 	until   time.Time // without an outcome: when it may be tried again
 	// undecided: this round said nothing of the release. nzbRounds of them
-	// put it behind the others of its quality.
+	// put it behind the others.
 	undecided bool
 	all       bool  // the wait is for every NZB, and no round
 	err       error // the step failed, and nothing is said
 }
 
 // nzbRounds is how often a release may leave open whether it can be had
-// before the others of its quality, and then all others, go first.
+// before all others go first.
 const nzbRounds = 3
 
 // nzbs reports whether Keep takes Usenet copies here now.
@@ -269,9 +269,10 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	} else if !ok {
 		return ended(keep.AttemptUnfit)
 	}
-	if lost, err := p.Store.LostNZB(ctx, key, member.Name, u.Set()); err != nil {
+	lost, here, err := p.Store.LostNZB(ctx, key, member.Name, u.Set())
+	if err != nil {
 		return fail(err)
-	} else if lost {
+	} else if here {
 		return ended(keep.NZBIncomplete)
 	}
 	over, err := u.Turn.choose(ctx)
@@ -294,6 +295,8 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		return decision{}, nil, nzbEnd{until: p.now.Add(nzbAgain), all: true} // no provider answers
 	case neverTold(got.Why) == "":
 		return wait(got.Why) // a provider is locked, slow or full, or somebody plays
+	case lost:
+		return ended(keep.NZBIncomplete) // without a proof it stays that
 	case !accept:
 		return ended(keep.NZBUnproven)
 	}

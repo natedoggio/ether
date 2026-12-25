@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +64,7 @@ func TestNZBCheckNext(t *testing.T) {
 		"trouble on another set":                 {trouble(day, 30*time.Minute), {after: 25 * time.Hour, set: "o", result: troubled, on: "s", status: present, due: 30 * time.Minute, whole: true, why: NZBWhyTrouble}},
 		"found on another set":                   {{after: day, set: "o", result: sample, on: "o", status: present, seen: true, due: 30 * day}},
 		"no answer on another set":               {{after: day, set: "o", on: "s", status: present, due: 30 * time.Minute, why: NZBWhySilent}},
-		"not to be proven":                       {{after: day, result: unsure, on: "s", status: present, due: 30 * day, why: NZBWhyUnproven}, good},
+		"not to be proven":                       {{after: day, result: unsure, on: "s", status: present, due: 30 * day, why: NZBWhyUnproven}, {after: day, result: sample, on: "s", status: present, seen: true, due: 30 * day, why: NZBWhyUnproven}, good},
 		"not to be proven after a missing article": {first, {after: time.Hour, result: unsure, on: "s", status: present, missed: true, due: 30 * time.Minute, whole: true, why: NZBWhyUnproven},
 			{after: 30 * time.Minute, result: gone, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
 		"cannot be read": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, {after: 7*day - 20*time.Minute, result: unread, on: "s", status: present, due: 20 * time.Minute, why: NZBWhyUnread},
@@ -253,7 +254,7 @@ func TestNZBUnprovenIsNotReady(t *testing.T) {
 	p.clock.db = p.clock.db.Add(7 * day)
 	p.look(key, "a.mkv", "o", unsure)
 	wantLosses(t, p.s, "lost and not proven", "1 articles due")
-	if !must(p.s.LostNZB(ctx, key, "a.mkv", "o")) {
+	if _, here, err := p.s.LostNZB(ctx, key, "a.mkv", "o"); err != nil || !here {
 		t.Error("taken again")
 	}
 
@@ -303,6 +304,175 @@ func TestNZBUnprovenIsNotReady(t *testing.T) {
 	}
 	p.look(key, "b.mkv", "o", NZBResult{Answer: NZBThere, Whole: true, Proof: &proof})
 	p.state(films[0], "o", "ready")
+}
+
+// What is known of a file after an answer is the same whether a look at it says so or the
+// check before another title is bound to it. Without proof nothing gets better by it, and
+// nobody is bound to a file that is lost.
+func TestNZBEvidenceOfAnotherTitle(t *testing.T) {
+	const day = 24 * time.Hour
+	gone, unsure := NZBResult{Answer: NZBGone, Whole: true, Article: &NZBArticle{ID: "x"}}, NZBResult{Answer: NZBUnsure, Whole: true}
+	for _, tc := range []struct {
+		name   string
+		before func(p *posts, key vault.Key)
+		// The title that had the file before, on the present providers "s": its state, why
+		// it is in doubt, and when the file was seen there. After a check that found
+		// it, all are "ready '' now".
+		unproven string
+		lost     bool // and so nobody else gets it
+		due      bool // a look that was due is still made
+	}{
+		{name: "seen", before: func(*posts, vault.Key) {}, unproven: "ready 'unproven' before"},
+		{name: "unproven", before: func(p *posts, key vault.Key) {
+			must(p.db.ExecContext(p.t.Context(), `UPDATE keep_routes SET seen_at=0`))
+			p.look(key, "a.mkv", "s", unsure)
+		}, unproven: "ready 'unproven' never"},
+		{name: "missed", before: func(p *posts, key vault.Key) { p.look(key, "a.mkv", "s", gone) }, unproven: "not-held/unconfirmed 'unproven' before", due: true},
+		{name: "lost", before: func(p *posts, key vault.Key) { p.miss(key, "a.mkv", "s") }, unproven: "needs-you/gone-from-account 'articles-missing' before", lost: true},
+		{name: "seen on others", before: func(p *posts, key vault.Key) {
+			p.look(key, "a.mkv", "o", NZBResult{Answer: NZBThere, Whole: true})
+		}, unproven: "not-held/unconfirmed 'unproven' never"},
+		{name: "unproven on others", before: func(p *posts, key vault.Key) {
+			p.look(key, "a.mkv", "o", unsure)
+		}, unproven: "ready 'unproven' before", due: true},
+		{name: "missed on others", before: func(p *posts, key vault.Key) {
+			p.look(key, "a.mkv", "o", NZBResult{Answer: NZBThere, Whole: true})
+			p.look(key, "a.mkv", "o", gone)
+		}, unproven: "not-held/unconfirmed 'unproven' never", due: true},
+		{name: "lost on others", before: func(p *posts, key vault.Key) { p.miss(key, "a.mkv", "o") }, unproven: "not-held/unconfirmed 'articles-missing' never", lost: true},
+		{name: "a play missed an article", before: func(p *posts, key vault.Key) {
+			must(p.s.MissedArticle(p.t.Context(), key, &NZBArticle{File: 1, ID: "played"}, []string{"a.mkv"}))
+		}, unproven: "ready 'unproven' before", due: true},
+	} {
+		for _, proven := range []bool{true, false} {
+			for _, by := range []string{"a look", "a binding"} {
+				t.Run(fmt.Sprintf("%s, %s, proven %v", tc.name, by, proven), func(t *testing.T) {
+					p := newPosts(t)
+					set := "s"
+					p.lossesOf(&set)
+					key, films := p.keep("s", "a.mkv")
+					begin := p.clock.db
+					tc.before(p, key)
+					p.clock.db = begin.Add(day / 2)
+					known := must(p.s.nzbChecks(t.Context(), nzbSelect))[0].State
+					p.n++
+					other := must(p.s.Add(t.Context(), Keep{TitleKey: core.MovieKey(p.n)}, owner))
+					says := func(k Keep) string {
+						r, seen := p.row(k, "s"), "never"
+						if r.NZB == nil {
+							return r.State.String()
+						}
+						switch at := r.NZB.SeenAt; {
+						case at.Equal(p.clock.db):
+							seen = "now"
+						case at.Equal(begin):
+							seen = "before"
+						case !at.IsZero():
+							seen = at.String()
+						}
+						return fmt.Sprintf("%s '%s' %s", r.State, r.NZB.Why, seen)
+					}
+					want := tc.unproven
+					if proven {
+						want = "ready '' now"
+					} else if tc.lost && by == "a binding" {
+						want = says(films[0]) // nothing was written
+					}
+					if by == "a look" {
+						r := unsure
+						if proven {
+							r.Answer = NZBThere
+						}
+						p.look(key, "a.mkv", "s", r)
+					} else if err := p.bind(other, key, "a.mkv", "s", proven); !proven && tc.lost != errors.Is(err, ErrStale) || (proven || !tc.lost) && err != nil {
+						t.Fatal("bound:", err)
+					}
+					if got := says(films[0]); got != want {
+						t.Errorf("%s, want %s", got, want)
+					}
+					if by == "a look" {
+						return
+					}
+					if got := says(other); !proven && tc.lost != (got == "not-held/looking") || (proven || !tc.lost) && got != want {
+						t.Errorf("the other title: %s, want %s", got, want)
+					}
+					if tc.lost && !proven {
+						return
+					}
+					// It is asked for what it was to find out.
+					if c, _, ok := p.next("s"); ok != tc.due || ok && (c.State.Whole != known.Whole || !reflect.DeepEqual(c.State.Article, known.Article)) {
+						t.Errorf("due %v: %+v", ok, c)
+					}
+				})
+			}
+		}
+	}
+	// Nothing was known of the file.
+	for want, proven := range map[string]bool{"": true, NZBWhyUnproven: false} {
+		p := newPosts(t)
+		key, _ := p.keep("s", "a.mkv")
+		p.n++
+		k := must(p.s.Add(t.Context(), Keep{TitleKey: core.MovieKey(p.n)}, owner))
+		check(t, p.v.SetLayout(t.Context(), key, vault.Layout{Container: "raw", Members: []vault.Member{postedFile("a.mkv", 0), postedFile("b.mkv", 1<<20)}}))
+		check(t, p.bind(k, key, "b.mkv", "s", proven))
+		if r := p.row(k, "s"); r.State.Kind != Ready || r.NZB.Why != want || r.NZB.SeenAt.IsZero() == proven || r.NZB.Next.Sub(p.clock.db) != day {
+			t.Errorf("proven %v: %s, %+v", proven, r.State, r.NZB)
+		}
+	}
+}
+
+// When a file was last found whole, on the providers that it counts as found on: only a look
+// at every article says so, and the check before a title is bound to it is one.
+func TestNZBFoundWhole(t *testing.T) {
+	there, sample := NZBResult{Answer: NZBThere, Whole: true}, NZBResult{Answer: NZBThere}
+	unsure, gone := NZBResult{Answer: NZBUnsure, Whole: true}, NZBResult{Answer: NZBGone, Whole: true, Article: &NZBArticle{ID: "x"}}
+	p := newPosts(t)
+	key, _ := p.keep("s", "a.mkv")
+	bound := p.clock.db
+	said := func(name, set string, want time.Time) {
+		t.Helper()
+		found := must(p.s.nzbChecks(t.Context(), nzbSelect))[0]
+		if got := must(p.s.nzbCopies(t.Context(), []int64{found.Hold}, set))[found.Hold][found.Item].found; !got.Equal(want) {
+			t.Errorf("%s, on %q: found whole at %v, want %v", name, set, got, want)
+		}
+	}
+	look := func(set string, r NZBResult) time.Time {
+		p.clock.db = p.clock.db.Add(time.Hour)
+		p.look(key, "a.mkv", set, r)
+		return p.clock.db
+	}
+	said("bound", "s", bound)
+	said("bound", "o", time.Time{})
+	look("s", sample)
+	said("a sample", "s", bound)
+	whole := look("s", there)
+	said("all of it", "s", whole)
+	look("s", unsure)
+	said("no proof", "s", whole)
+	look("o", unsure)
+	said("no proof on others", "s", whole)
+	look("o", sample)
+	said("a sample on others", "o", time.Time{})
+	whole = look("o", there)
+	said("all of it on others", "o", whole)
+	must(p.s.MissedArticle(t.Context(), key, nil, []string{"a.mkv"}))
+	said("a play missed something", "o", time.Time{})
+	whole = look("o", there)
+	said("and it is there", "o", whole)
+	look("o", gone)
+	said("missing", "o", time.Time{})
+
+	// One that was taken without proof was never found.
+	p = newPosts(t)
+	key, films := p.keep("s", "a.mkv")
+	check(t, p.v.SetLayout(t.Context(), key, vault.Layout{Container: "raw", Members: []vault.Member{postedFile("b.mkv", 0)}}))
+	check(t, p.bind(films[0], key, "b.mkv", "s", false))
+	said("taken without proof", "s", time.Time{})
+	p.look(key, "b.mkv", "s", sample)
+	said("and a sample of it", "s", time.Time{})
+	if n := p.row(films[0], "s").NZB; n.Why != NZBWhyUnproven {
+		t.Errorf("a sample ends the doubt: %+v", n)
+	}
 }
 
 func TestNextNZBLook(t *testing.T) {
@@ -361,15 +531,26 @@ func (p *posts) keep(set string, files ...string) (key vault.Key, films []Keep) 
 
 func (p *posts) publish(k Keep, key vault.Key, file, set string) {
 	p.t.Helper()
+	check(p.t, p.bind(k, key, file, set, true))
+}
+
+// bind binds k to a file after a check of every article on set, which found it or could not
+// prove it.
+func (p *posts) bind(k Keep, key vault.Key, file, set string, proven bool) error {
+	p.t.Helper()
 	ctx := p.t.Context()
 	j := must(p.s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobAdd}))
-	b := Binding{FilePath: file, FileSize: 1 << 20, BoundBy: BoundByMatch}
+	b := Binding{FilePath: file, FileSize: 1 << 20, BoundBy: BoundByMatch, Unproven: !proven}
 	if !b.Verify(ctx, p.v, key) {
 		p.t.Fatal("not covered")
 	}
-	check(p.t, p.s.Publish(ctx, j, Hold{ReleaseID: string(key), Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key)},
-		Route{ProviderID: UsenetProvider, AccountFP: set, ItemID: NZBItem(file), Origin: OriginServed, Status: RoutePresent, Selection: Selection{Paths: []string{file}}, SeenAt: p.clock.db, CheckedAt: p.clock.db, CheckAgain: p.clock.db.Add(24 * time.Hour)}, b))
+	r := Route{ProviderID: UsenetProvider, AccountFP: set, ItemID: NZBItem(file), Origin: OriginServed, Status: RoutePresent, Selection: Selection{Paths: []string{file}}, CheckedAt: p.clock.db, CheckAgain: p.clock.db.Add(24 * time.Hour)}
+	if proven {
+		r.SeenAt = p.clock.db
+	}
+	err := p.s.Publish(ctx, j, Hold{ReleaseID: string(key), Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key)}, r, b)
 	must(p.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, j.ID))
+	return err
 }
 
 func (p *posts) next(set string) (NZBCheck, time.Duration, bool) {

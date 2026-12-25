@@ -85,8 +85,8 @@ func TestNZBLost(t *testing.T) {
 	}{{"a.mkv", "s", 0, true}, {"b.mkv", "s", 0, false}, {"a.mkv", "o", 0, false}, {"a.mkv", "s", 7 * 24 * time.Hour, false}} {
 		now := p.clock.db
 		p.clock.db = now.Add(tc.later)
-		if got := must(p.s.LostNZB(ctx, key, tc.file, tc.set)); got != tc.want {
-			t.Errorf("%+v: %v", tc, got)
+		if lost, here, err := p.s.LostNZB(ctx, key, tc.file, tc.set); err != nil || here != tc.want || lost != (tc.file == "a.mkv") {
+			t.Errorf("%+v: lost %v, here %v, %v", tc, lost, here, err)
 		}
 		p.clock.db = now
 	}

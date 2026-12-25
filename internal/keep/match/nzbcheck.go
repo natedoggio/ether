@@ -87,7 +87,8 @@ var errGaveWay = errors.New("keep: the check of a kept NZB gives way")
 //
 // It asks for the sample a play begins with, and for every article where that is
 // not enough: one was missing last time, a play missed one, the sample misses one
-// now, or the file is described otherwise than when it was checked.
+// now, the last answer proved nothing, or the file is described otherwise than when it
+// was checked.
 func (s Sources) CheckNZB(ctx context.Context, c keep.NZBCheck, set string) (r keep.NZBResult, counts bool, err error) {
 	u := s.Usenet
 	if u == nil || u.Look == nil || set == "" {
@@ -140,7 +141,7 @@ func (s Sources) lookAtNZB(ctx context.Context, c keep.NZBCheck, set string) (r 
 		r.Proof = &b
 	}
 	ask := NZBAsk{Member: rec.Layout.Members[slices.IndexFunc(rec.Layout.Members, func(m vault.Member) bool { return m.Name == c.File })],
-		Whole: c.State.Whole || lost || c.Second(set) || !same, Round: c.State.Round, First: c.State.Article}
+		Whole: c.State.Whole || lost || c.Second(set) || c.Doubtful() || !same, Round: c.State.Round, First: c.State.Article}
 	for {
 		var got NZBAnswer
 		if r.Answer, got, err = s.askNZB(ctx, rec, ask, set); err != nil {

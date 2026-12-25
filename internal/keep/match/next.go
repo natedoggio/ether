@@ -15,7 +15,7 @@ const (
 	there          // another version of the title has it, or gets it: no add of its own
 	busy           // as every NZB until a known time: somebody plays, or no provider answers
 	waits          // until a known time, and its quality is worth the wait, but for what is there
-	unproven       // only without a proof that it is whole
+	unproven       // only without a proof that it is whole, and so after all others
 	notNow         // not taken now, and nothing lesser waits for it
 	spent          // never by this job
 )
@@ -30,8 +30,11 @@ type choice struct {
 // next is the candidate to take now, -1 for none. all is ranked, and qualities
 // come in the order of their best candidate, though they may be mixed. Of a
 // quality, the best that can go is taken; if none can and one is waited for,
-// nothing lesser is taken either; else the best without proof. again is the
-// earliest time one of the others may be taken.
+// nothing lesser is taken either. again is the earliest time one of the others
+// may be taken.
+//
+// What nobody can prove comes after all that is there, can go or is waited for, of
+// whatever quality: a lesser copy that is whole can still be upgraded.
 //
 // What another version has goes before the others of its quality, for it costs no add. It
 // is taken once none of a higher one can go now, also while one of those is waited for: a
@@ -50,7 +53,7 @@ func next(all []choice) (take int, again time.Time) {
 		}
 		return -1
 	}
-	seen, waited := map[int]bool{}, false
+	seen, waited, last := map[int]bool{}, false, -1
 	for _, c := range all {
 		if seen[c.quality] {
 			continue
@@ -68,14 +71,15 @@ func next(all []choice) (take int, again time.Time) {
 		if best(c.quality, busy) >= 0 {
 			return -1, again
 		}
-		if waited = best(c.quality, waits) >= 0; waited {
-			continue // only for what is there
-		}
-		if take = best(c.quality, unproven); take >= 0 {
-			return take, again
+		waited = best(c.quality, waits) >= 0 // from here on only for what is there
+		if last < 0 {
+			last = best(c.quality, unproven)
 		}
 	}
-	return -1, again
+	if waited {
+		return -1, again
+	}
+	return last, again
 }
 
 // choices is what j may do with each candidate, after what this step has
