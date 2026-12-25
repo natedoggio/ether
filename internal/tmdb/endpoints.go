@@ -451,7 +451,7 @@ func (c *Client) TVDetailsFresh(ctx context.Context, id int64) (*TVDetails, erro
 type UserListPage struct {
 	Page         int            `json:"page"`
 	TotalPages   int            `json:"total_pages"`
-	TotalResults int            `json:"total_results"`
+	TotalResults *int           `json:"total_results"` // nil if it is not said
 	Results      []UserListItem `json:"results"`
 	Items        []UserListItem `json:"items"`
 }

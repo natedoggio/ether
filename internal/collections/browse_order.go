@@ -163,7 +163,7 @@ ALTER TABLE collections_specs ADD COLUMN browse_mode INTEGER NOT NULL DEFAULT -1
 }
 
 func backfillBrowseOrder(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT `+specColsBeforePartialBuild+`,0,-1 FROM collections_specs`)
+	rows, err := tx.QueryContext(ctx, `SELECT `+specColsBeforePartialBuild+`,0,-1,'' FROM collections_specs`)
 	if err != nil {
 		return err
 	}

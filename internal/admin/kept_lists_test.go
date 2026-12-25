@@ -250,6 +250,27 @@ func TestKeptListsForAPage(t *testing.T) {
 	if by := list["by"].(map[string]any); list["name"] != "Westerns" || list["readAt"] == nil || list["newAt"] == nil || !strings.HasPrefix(by["name"].(string), "Person ") {
 		t.Errorf("its row: %v", list)
 	}
+	asked := 0
+	f.svc.Person = func(context.Context, int64) (string, error) { asked++; return "Somebody", nil }
+	for _, token := range []string{f.read, f.manage, "owner"} {
+		for _, q := range []string{"", "?source=collection:1"} {
+			asked = 0
+			row := f.lists(token, "GET", q, "", 200)["lists"].([]any)[0].(map[string]any)
+			if _, told := row["by"]; told != (token == "owner") || (asked == 1) != told {
+				t.Errorf("who switched it on, for %s: %v, %d names read", map[bool]string{true: "the owner", false: "another"}[token == "owner"], row["by"], asked)
+			}
+		}
+	}
+	again := func(token string) map[string]any {
+		return f.lists(token, "PUT", "", fmt.Sprintf(`{"source":"collection:1","seen":1,"revision":%.0f}`, list["revision"]), 200)["list"].(map[string]any)
+	}
+	asked = 0
+	if list = again(f.manage); list["by"] != nil || asked != 0 {
+		t.Errorf("switched on again by another than the owner: %v, %d names read", list, asked)
+	}
+	if list = again("owner"); list["by"] == nil {
+		t.Errorf("and by the owner: %v", list)
+	}
 	id := fmt.Sprintf("/%.0f", list["id"])
 	for _, c := range []struct {
 		err      error

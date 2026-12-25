@@ -518,7 +518,8 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 	if fresh && !retryPartial {
 		return ms, nil
 	}
-	if ms == nil && !row.lastBuilt.IsZero() && (row.buildHash != "" || published) {
+	resting := s.resting(row)
+	if ms == nil && !row.lastBuilt.IsZero() && (row.buildHash != "" || published || resting) {
 		keys, itemRefs, unshared, err := s.loadMembersWithRefs(ctx, row.id)
 		if err != nil {
 			return nil, err
@@ -545,7 +546,7 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 		return nil, errNotBuilt
 	}
 	bk := buildKey{row.id, row.rawSpec}
-	if hasPartialBuild && !retryPartial || !hasPartialBuild && s.recentlyFailed(bk) {
+	if hasPartialBuild && !retryPartial || !hasPartialBuild && (resting || s.recentlyFailed(bk)) {
 		if ms != nil {
 			return ms, nil
 		}
@@ -640,6 +641,8 @@ var errBuildSuperseded = errors.New("collection changed during build")
 type refusedBuildError struct {
 	error
 	progress int
+	// matching: all that is missing are answers of TMDB, and each try gets some.
+	matching bool
 }
 
 func (e refusedBuildError) Unwrap() error { return e.error }
@@ -647,6 +650,7 @@ func (e refusedBuildError) Unwrap() error { return e.error }
 type buildFlightResult struct {
 	members *memberSet
 	fresh   bool
+	pressed bool
 }
 
 // build evaluates a row and persists the result. Concurrent builds of the
@@ -658,19 +662,19 @@ func (s *Service) build(ctx context.Context, row *specRow) (*memberSet, error) {
 
 func (s *Service) buildWithViewerAirBudget(ctx context.Context, row *specRow, viewerAirBuild bool) (*memberSet, error) {
 	bk := buildKey{row.id, row.rawSpec}
-	fresh := freshLists(ctx)
+	fresh, press := freshLists(ctx), Pressed(ctx)
 	for {
 		result, err := s.flights.DoDetached(ctx, bk, func(ctx context.Context) (*buildFlightResult, error) {
 			ctx, cancel := context.WithTimeout(ctx, evaluationBudget(row.spec))
 			defer cancel()
 			ms, err := s.buildNow(ctx, row, viewerAirBuild)
 			s.noteBuild(row, bk, ms, err, viewerAirBuild)
-			return &buildFlightResult{members: ms, fresh: fresh}, err
+			return &buildFlightResult{members: ms, fresh: fresh, pressed: press}, err
 		})
 		if result == nil {
 			return nil, err
 		}
-		if !fresh || result.fresh {
+		if (!fresh || result.fresh) && (!press || result.pressed) {
 			if err == nil && result.members.deferredKeys && ctx.Value(scanBuildKey{}) == nil {
 				keys, _, err := s.loadMembers(ctx, row.id)
 				if err != nil {
@@ -697,7 +701,11 @@ func (s *Service) buildWithViewerAirBudget(ctx context.Context, row *specRow, vi
 // the next read does not retry at once.
 func (s *Service) noteBuild(row *specRow, bk buildKey, ms *memberSet, err error, viewerAirBuild bool) {
 	addon := pluginAddonID(row.spec) != ""
-	if (addon || row.partialBuild || err == nil && ms.partialBuild) && !errors.Is(err, context.Canceled) {
+	lists := !addon && fromLists(row.spec)
+	var refused refusedBuildError
+	if lists && !row.partialBuild && !row.lastBuilt.IsZero() && errors.As(err, &refused) && !refused.matching {
+		s.restBuild(row)
+	} else if (addon || lists || row.partialBuild || err == nil) && !errors.Is(err, context.Canceled) {
 		firstFailure := s.recordRefresh(row, ms, err)
 		if err != nil && addon {
 			if firstFailure {
@@ -785,10 +793,17 @@ func (s *Service) evaluateBuild(ctx context.Context, row *specRow, viewerAirBuil
 	}
 	res, err := s.evaluate(ctx, row.spec, evalOptions{seed: row.spec.Name, persist: persist, prior: prior, boundAirFetch: viewerAirBuild})
 	if err != nil {
+		if errors.As(err, new(refusedBuildError)) && fromLists(row.spec) && !row.lastBuilt.IsZero() {
+			s.saveWarnings(ctx, row, []string{"The titles of the last build are kept: " + err.Error()})
+		}
 		return nil, err
 	}
 	if res.partialList != "" && (!row.lastBuilt.IsZero() || len(res.keys) == 0) {
-		return nil, refusedBuildError{&partialListError{msg: res.partialList}, res.progress()}
+		return nil, refusedBuildError{error: &partialListError{msg: res.partialList}, progress: res.progress()}
+	}
+	if why := emptied(ctx, row, res); why != "" {
+		s.saveWarnings(ctx, row, res.warnings)
+		return nil, refusedBuildError{error: &keptBuildError{why: why}, progress: res.progress()}
 	}
 	// A useful partial list can seed a collection. saveBuildWithRefs checks
 	// last_built_at in the write transaction before publishing it.
@@ -830,6 +845,7 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 	unchanged := ctx.Value(scanBuildKey{}) != nil && !freshLists(ctx) && resolved == row.rawSpec &&
 		!row.lastBuilt.IsZero() && !row.partialBuild && !res.incomplete && res.partialList == "" &&
 		len(res.keys) == 0 && res.itemCount() == 0 && res.hash == row.buildHash && res.changeEpoch == 0 && res.changePos == 0 &&
+		!fromLists(row.spec) && // that a list is empty still is news to who reads it (ReadStoredList)
 		s.storedEmptyBuildMatches(ctx, row, res.warnings)
 	changedAt := row.changedAt
 	var itemRefs []string
@@ -840,7 +856,7 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 		prevKeys := s.previousBuildKeys(ctx, row)
 		addedCount, removedCount = diffCollectionKeys(prevKeys, res.keys)
 		var err error
-		changedAt, itemRefs, err = s.saveBuildWithRefs(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at, res.incomplete, res.partialList != "", memberSave{sortKeys: res.sortKeys, changeEpoch: res.changeEpoch, changePos: res.changePos})
+		changedAt, itemRefs, err = s.saveBuildWithRefs(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at, res.incomplete, res.partialList != "", memberSave{sortKeys: res.sortKeys, changeEpoch: res.changeEpoch, changePos: res.changePos, listsRead: res.lists.String()})
 		if err != nil {
 			if errors.Is(err, errIncompleteBuild) && pluginAddonID(row.spec) == "" {
 				s.log.Warn("collections: kept the saved build", "id", row.publicID(), "warnings", res.warnings)
@@ -849,7 +865,10 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 				s.saveWarnings(ctx, row, res.warnings)
 				err = &keptBuildError{why: res.keepWhy}
 			}
-			return nil, refusedBuildError{err, res.progress()}
+			if !errors.Is(err, errIncompleteBuild) {
+				return nil, err
+			}
+			return nil, refusedBuildError{error: err, progress: res.progress(), matching: res.matching}
 		}
 		if res.changePos > 0 {
 			s.advanceDeltaConsumer(ctx, res.changeEpoch)

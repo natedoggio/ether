@@ -80,6 +80,19 @@ func requireUsableSnapshot(snapshot core.WatchlistSnapshot) error {
 	return nil
 }
 
+type pressedKey struct{}
+
+// withPress says that a person asked for the sync and waits for it.
+func withPress(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pressedKey{}, true)
+}
+
+// errEmptyUnsaid is why a watchlist keeps its titles (core.WatchlistSnapshot.Unsaid).
+var errEmptyUnsaid = errors.New("The watchlist answered with nothing, but does not say that it is empty. Its titles are kept until somebody syncs it by hand")
+
+// errNoFriends is why the watchlists of friends are kept when there is none any more.
+var errNoFriends = errors.New("Plex answered with no friends at all. Their watchlists are kept until somebody syncs them by hand")
+
 type Notifier interface {
 	TitleAvailable(context.Context, string) error
 }
@@ -835,7 +848,7 @@ func (s *Service) syncSource(ctx context.Context, viewer *core.User, name string
 		// limit cannot establish which keys are absent.
 		const limit = 1000
 		titles, readErr := source.Watchlist(ctx, viewer.ID, limit)
-		snapshot = core.WatchlistSnapshot{Titles: titles, Observed: len(titles), Complete: titles != nil && len(titles) < limit}
+		snapshot = core.WatchlistSnapshot{Titles: titles, Observed: len(titles), Complete: titles != nil && len(titles) < limit, Unsaid: len(titles) == 0}
 		err = readErr
 	}
 	var unlinked interface{ NotConnected() bool }

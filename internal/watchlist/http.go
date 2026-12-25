@@ -153,7 +153,7 @@ func (s *Service) Router() http.Handler {
 		r.Put("/items/{key}", writeMembership(MembershipWrite, true))
 		r.Delete("/items/{key}", writeMembership(MembershipWrite, false))
 		r.Post("/sync", func(w http.ResponseWriter, r *http.Request) {
-			ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+			ctx, cancel := context.WithTimeout(withPress(r.Context()), time.Minute)
 			defer cancel()
 			result := SyncResult{}
 			syncErr := s.syncViewer(ctx, viewer(r), &result)

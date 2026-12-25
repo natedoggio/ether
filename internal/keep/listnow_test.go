@@ -493,6 +493,35 @@ func TestNotThereAtTheBeginning(t *testing.T) {
 	}
 }
 
+// What a confirmed beginning does not have can be behind what was read of a longer list:
+// then it was on it before, and is no addition when it moves up.
+func TestNotReadAtTheBeginning(t *testing.T) {
+	ctx, held := t.Context(), core.MovieKey(1)
+	for longer, want := range map[bool]ListState{true: ListLeft, false: ListKept} {
+		w := newListsWorld(t, ListChoice{}, held)
+		read := w.feeder.Read
+		w.feeder.Read = func(ctx context.Context, source string) (ListReading, error) {
+			in, err := read(ctx, source)
+			in.Longer = longer
+			return in, err
+		}
+		w.svc.ReadSource = w.feeder.Read
+		w.feed()
+		w.hold(held)
+		check(t, w.svc.SwitchOffList(ctx, keeper, w.list.ID))
+		w.feed()
+		w.has = []core.RatingKey{other}
+		must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "a:1", Now: true}))
+		w.feed()
+		w.has = []core.RatingKey{other, held}
+		check(t, w.s.LookAtList(ctx, "a:1"))
+		w.feed()
+		if got := w.states()[held]; got != want {
+			t.Errorf("it goes on %t: %q, want %q", longer, got, want)
+		}
+	}
+}
+
 // Letting go while a title is only missing does not make it an addition.
 func TestLetGoOfWhatIsMissing(t *testing.T) {
 	ctx := t.Context()
@@ -604,6 +633,26 @@ func TestSeesOtherViewersList(t *testing.T) {
 	}
 	if _, err := w.svc.SourceNow(ctx, actor(5), "b:1"); !errors.Is(err, ErrForbidden) {
 		t.Errorf("without the right for sources: %v", err)
+	}
+}
+
+// Who switched a list on is told to the owner, and to nobody else.
+func TestWhoSwitchedAListOn(t *testing.T) {
+	ctx := t.Context()
+	w := newListsWorld(t, ListChoice{}, films(1, 5)...)
+	w.svc.ReadSource = w.feeder.Read
+	w.feed()
+	for _, c := range []struct {
+		who  Principal
+		told int64
+	}{{Principal{ID: 7, Owner: true}, keeper.ID}, {actor(6, "sources.view"), 0}, {actor(6, "sources.manage"), 0}, {actor(keeper.ID, "sources.manage"), 0}} {
+		lists, now := must(w.svc.Lists(ctx, c.who)), must(w.svc.SourceNow(ctx, c.who, "a:1"))
+		if len(lists) != 1 || lists[0].By != c.told || now.List == nil || now.List.By != c.told {
+			t.Errorf("%+v is told %+v and %+v", c.who, lists, now.List)
+		}
+	}
+	if l := must(w.svc.SwitchOnList(ctx, actor(6, "sources.manage"), ListChoice{Source: "a:1"})); l.By != 0 || must(w.s.ListAt(ctx, "a:1")).By != keeper.ID {
+		t.Errorf("whoever changes it is told %+v", l)
 	}
 }
 

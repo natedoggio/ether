@@ -1134,6 +1134,7 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 	const maxItems = 10000
 	var items []watchlistItem
 	pages, total, pageSize := 0, -1, 0
+	var count core.ListCount
 	type identity struct {
 		kind core.MediaType
 		ids  traktIDs
@@ -1174,8 +1175,12 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 		if pages > maxPages || total > maxItems || snapshot.Observed > maxItems {
 			return snapshot, nil
 		}
+		blank := 0
 		for _, it := range batch {
 			title, kind := it.title()
+			if (kind != "" || it.Type == "") && (title == nil || title.Title == "" && title.IDs == (traktIDs{})) {
+				blank++
+			}
 			if title == nil || title.IDs == (traktIDs{}) {
 				continue
 			}
@@ -1190,6 +1195,10 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 			seen[key] = true
 		}
 		items = append(items, batch...)
+		if count.Pages = pages; total >= 0 {
+			count.Total = &total
+		}
+		count.Page(len(batch), blank, page < pages)
 		if page >= pages {
 			if total >= 0 && total != snapshot.Observed {
 				return snapshot, errors.New("Trakt watchlist did not match its reported total")
@@ -1202,8 +1211,10 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 	}
 	var err error
 	snapshot.Titles, err = c.watchlistTitles(ctx, items, len(items), true)
-	snapshot.Complete = err == nil
-	return snapshot, err
+	if err != nil {
+		return snapshot, err
+	}
+	return snapshot, snapshot.Finish("Trakt watchlist", &count)
 }
 
 func (c *Client) watchlistPage(ctx context.Context, userID int64, path string) ([]watchlistItem, http.Header, error) {

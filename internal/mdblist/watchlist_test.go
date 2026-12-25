@@ -107,3 +107,45 @@ func TestWatchlistAccount(t *testing.T) {
 		t.Fatalf("a snapshot without the key: %v", err)
 	}
 }
+
+// An empty watchlist is one with a total of none.
+func TestEmptyWatchlistIsSaid(t *testing.T) {
+	for body, unsaid := range map[string]bool{`{"items":[],"total":0}`: false, `{"items":[]}`: true, `[]`: true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+		got, err := src.WatchlistSnapshot(context.Background(), 1)
+		if err != nil || !got.Complete || got.Unsaid != unsaid {
+			t.Errorf("%s: %+v, %v", body, got, err)
+		}
+		srv.Close()
+	}
+}
+
+// A watchlist of items that name no title was not read. With some of them it takes no title
+// away.
+func TestWatchlistItemsOfNothing(t *testing.T) {
+	for body, capped := range map[string]bool{`[{}]`: false, `[null]`: false, `{"items":[{"id":0}],"total":1}`: false, `[{},{"title":"A name alone"}]`: true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+		if got, err := src.WatchlistSnapshot(t.Context(), 1); (err == nil) != capped || got.Complete || got.Capped != capped || err != nil && !strings.Contains(err.Error(), "none of its entries") {
+			t.Errorf("%s: %+v, %v", body, got, err)
+		}
+		srv.Close()
+	}
+}
+
+// A page with nothing on it before all have come is a break.
+func TestWatchlistPageOfNothing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("offset") == "0" {
+			_, _ = w.Write([]byte(`{"items":[{"title":"A name alone"}],"total":2}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[],"total":2}`))
+	}))
+	defer srv.Close()
+	src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+	if got, err := src.WatchlistSnapshot(t.Context(), 1); err == nil || got.Complete || got.Capped {
+		t.Errorf("%+v, %v", got, err)
+	}
+}

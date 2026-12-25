@@ -70,7 +70,7 @@ func (h *Handler) startCollectionRebuild(id string) string {
 	job := &collectionRebuild{id: id, done: make(chan struct{})}
 	jobs.jobs[token] = job
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(collections.WithPress(context.Background()), 5*time.Minute)
 		defer cancel()
 		job.spec, job.err = h.deps.Collections.Rebuild(ctx, id)
 		if job.err == nil {

@@ -34,7 +34,8 @@ type sourceDiff struct {
 }
 
 // reconcileSource applies observed titles within the scope and removes absent
-// memberships only for complete snapshots. Existing rows retain their history.
+// memberships only for complete snapshots. Existing rows retain their history. An empty
+// one that nothing confirms is errEmptyUnsaid, and the caller stores nothing.
 func (s *Service) reconcileSource(ctx context.Context, tx *sql.Tx, scope sourceScope, snapshot core.WatchlistSnapshot, allowed func(*core.Title) bool, feedOrder bool) (sourceDiff, error) {
 	query := `SELECT user_id,item_key FROM watchlist_items WHERE source=?`
 	args := []any{scope.source}
@@ -58,6 +59,9 @@ func (s *Service) reconcileSource(ctx context.Context, tx *sql.Tx, scope sourceS
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return sourceDiff{}, err
+	}
+	if snapshot.Unsaid && len(existing) > 0 && ctx.Value(pressedKey{}) != true {
+		return sourceDiff{}, errEmptyUnsaid
 	}
 
 	diff := sourceDiff{keys: make(map[core.RatingKey]bool, len(snapshot.Titles))}

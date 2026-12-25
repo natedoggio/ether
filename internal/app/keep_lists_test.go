@@ -165,6 +165,14 @@ func TestKeptLists(t *testing.T) {
 	partial(1)
 	read(picked, false, film, other)
 	partial(0)
+	for lists, longer := range map[string]bool{`{"goesOn":true}`: true, `{}`: false} {
+		if _, err := db.ExecContext(ctx, `UPDATE collections_specs SET lists_read=? WHERE id=?`, lists, id); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(picked, true, film, other); got.Longer != longer || !got.InOrder {
+			t.Errorf("%s: %+v", lists, got)
+		}
+	}
 	kind(`"traktList"`, `"titles"`)
 
 	looked(watched, func() error {

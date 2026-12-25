@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -609,6 +610,9 @@ func TestCollectionRebuildStatus(t *testing.T) {
 	started := make(chan struct{})
 	finish := make(chan struct{})
 	studio.rebuild = func(ctx context.Context, id string) (*core.CollectionSpec, error) {
+		if !collections.Pressed(ctx) {
+			t.Error("a rebuild that a person asked for does not say so")
+		}
 		close(started)
 		<-finish
 		return studio.GetSpec(ctx, id)

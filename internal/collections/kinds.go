@@ -113,6 +113,24 @@ func (g *Gather) keepFor(format string, args ...any) {
 	}
 }
 
+// nothing warns of a list without titles. said: its service says so.
+func (g *Gather) nothing(warning string, said bool) {
+	g.Warn("%s", warning)
+	g.Res.silent = !said
+}
+
+// longer warns that a list goes on after the titles that are used.
+func (g *Gather) longer(warning string) {
+	g.Warn("%s", warning)
+	g.Res.longer = true
+}
+
+// gaps warns that not all of a list came. What did is used.
+func (g *Gather) gaps(warning string) {
+	g.Warn("%s", warning)
+	g.Res.gaps = true
+}
+
 func (g *Gather) Warn(format string, args ...any) {
 	g.Res.warnings = append(g.Res.warnings, fmt.Sprintf(format, args...))
 }
@@ -828,14 +846,28 @@ func (k externalKind) Gather(g *Gather) {
 		}
 	}
 	refs, err := k.fetch(g.Svc, g.Ctx, g.Src, want)
+	g.external(refs, err)
+}
+
+// external takes what was read of an external list.
+func (g *Gather) external(refs []extRef, err error) {
+	mdblist := g.Src.Kind == "mdblist"
+	said := errors.Is(err, errListEmpty)
+	if said {
+		err = nil
+	}
 	var note *listNote
 	if errors.As(err, &note) {
 		err = nil
 		switch {
 		case g.Strict:
-		case want.sample:
+		case note.sample:
 			g.Incomplete()
 			g.Warn("This preview reads only the first %d titles of %s; the collection reads on", len(refs), sourceName(g.Src))
+		case note.longer:
+			g.longer(note.msg)
+		case note.gaps:
+			g.gaps(note.msg)
 		default:
 			g.Warn("%s", note.msg)
 		}
@@ -843,7 +875,7 @@ func (k externalKind) Gather(g *Gather) {
 			return
 		}
 	}
-	if err != nil && k.id == "mdblist" && freshLists(g.Ctx) {
+	if err != nil && mdblist && freshLists(g.Ctx) {
 		g.Fail(err)
 		return
 	}
@@ -855,11 +887,11 @@ func (k externalKind) Gather(g *Gather) {
 		return
 	}
 	if len(refs) == 0 {
-		if k.id == "mdblist" {
-			g.Warn("%s", extend.T("Couldn't read any titles from this MDBList link. The list is empty.").Source)
+		if mdblist {
+			g.nothing(extend.T("Couldn't read any titles from this MDBList link. The list is empty.").Source, said)
 			return
 		}
-		g.Warn("%s is empty", sourceName(g.Src))
+		g.nothing(sourceName(g.Src)+" is empty", said)
 		return
 	}
 	titles, unresolved, pending := g.resolveExternal(refs)
@@ -868,6 +900,7 @@ func (k externalKind) Gather(g *Gather) {
 		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
 	}
 	if pending > 0 {
+		g.Res.matching = !g.Res.incomplete
 		g.keepFor("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
 	}
 }
@@ -898,24 +931,5 @@ func (stevenLuKind) Validate(ve *ValidationError, path string, src core.Collecti
 }
 func (stevenLuKind) Gather(g *Gather) {
 	refs, err := g.Svc.fetchStevenLu(g.Ctx, g.Src.List)
-	var partial *partialListError
-	if !g.Strict && errors.As(err, &partial) && len(refs) > 0 {
-		g.Incomplete()
-		g.Warn("%v", err)
-	} else if err != nil {
-		g.SourceError("%v", err)
-		return
-	}
-	if len(refs) == 0 {
-		g.Warn("%s is empty", sourceName(g.Src))
-		return
-	}
-	titles, unresolved, pending := g.resolveExternal(refs)
-	g.Res.titles = titles
-	if unresolved > 0 {
-		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
-	}
-	if pending > 0 {
-		g.keepFor("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
-	}
+	g.external(refs, err)
 }

@@ -3,9 +3,11 @@ package trakt
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,5 +116,75 @@ func TestWatchlistFailsWhenALaterPageFails(t *testing.T) {
 	c, _ := watchlistServer(t, watchlistFilms(114), 2)
 	if got, err := c.Watchlist(context.Background(), 1, 200); err == nil {
 		t.Fatalf("read %d titles without an error", len(got))
+	}
+}
+
+// An empty watchlist is one that Trakt counts no items in.
+func TestEmptyWatchlistIsSaid(t *testing.T) {
+	for count, unsaid := range map[string]bool{"0": false, "": true} {
+		c, _ := watchlistServer(t, watchlistFilms(0), 0)
+		headers := c.http.Transport
+		if headers == nil {
+			headers = http.DefaultTransport
+		}
+		c.http.Transport = countedTransport{headers, count}
+		got, err := c.WatchlistSnapshot(context.Background(), 1)
+		if err != nil || !got.Complete || got.Unsaid != unsaid {
+			t.Errorf("count %q: %+v, %v", count, got, err)
+		}
+	}
+}
+
+// A watchlist of entries that name no title was not read. With some of them it takes no
+// title away.
+func TestWatchlistEntriesOfNothing(t *testing.T) {
+	c, _ := watchlistServer(t, []watchlistItem{{}}, 0)
+	if got, err := c.WatchlistSnapshot(t.Context(), 1); err == nil || got.Complete || got.Capped || !strings.Contains(err.Error(), "none of its entries") {
+		t.Errorf("one of nothing: %+v, %v", got, err)
+	}
+	c, _ = watchlistServer(t, append(watchlistFilms(0), watchlistItem{Type: "movie"}, watchlistItem{Type: "person"}), 0)
+	if got, err := c.WatchlistSnapshot(t.Context(), 1); err != nil || got.Complete || !got.Capped {
+		t.Errorf("one of nothing among others: %+v, %v", got, err)
+	}
+}
+
+// countedTransport has the answers say this count.
+type countedTransport struct {
+	next  http.RoundTripper
+	count string
+}
+
+func (c countedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := c.next.RoundTrip(r)
+	if err == nil {
+		resp.Header.Del("X-Pagination-Item-Count")
+		if c.count != "" {
+			resp.Header.Set("X-Pagination-Item-Count", c.count)
+		}
+	}
+	return resp, err
+}
+
+// hollowPage has one page come with nothing on it.
+type hollowPage struct {
+	next http.RoundTripper
+	page string
+}
+
+func (h hollowPage) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := h.next.RoundTrip(r)
+	if err == nil && r.URL.Query().Get("page") == h.page {
+		_ = resp.Body.Close()
+		resp.Body, resp.ContentLength = io.NopCloser(strings.NewReader("[]")), 2
+	}
+	return resp, err
+}
+
+// A page with nothing on it before the last one is a break.
+func TestWatchlistPageOfNothing(t *testing.T) {
+	c, _ := watchlistServer(t, watchlistFilms(250), 0)
+	c.http.Transport = hollowPage{http.DefaultTransport, "2"}
+	if got, err := c.WatchlistSnapshot(t.Context(), 1); err == nil || got.Complete || got.Capped {
+		t.Errorf("%d entries, complete %t, %v", got.Observed, got.Complete, err)
 	}
 }

@@ -26,6 +26,7 @@ type watchWorld struct {
 	marks string
 	// linked: the readings have a second account.
 	linked bool
+	longer bool // ListReading.Longer
 }
 
 func newWatchWorld(t *testing.T) *watchWorld {
@@ -44,7 +45,7 @@ func newWatchWorld(t *testing.T) *watchWorld {
 		if w.linked {
 			stamp["another account"] = mark
 		}
-		return ListReading{Titles: w.has[source], Stamp: stamp, Settled: true}, nil
+		return ListReading{Titles: w.has[source], Stamp: stamp, Settled: true, Longer: w.longer}, nil
 	}
 	w.svc.ViewerOf = func(source string) (id int64) {
 		fmt.Sscanf(source, "watchlist:%d", &id)
@@ -202,6 +203,25 @@ func TestWatchlistTakesBack(t *testing.T) {
 	// Put on it again: a no still stands, and what nobody answered is asked for again.
 	w.add(child, no, open)
 	w.wantAsked("added again", child, 603)
+}
+
+// A title that is not in what was read of a watchlist that goes on is still asked for.
+func TestWatchlistLongerThanItsReading(t *testing.T) {
+	for _, longer := range []bool{false, true} {
+		w := newWatchWorld(t)
+		w.asks(child, true)
+		w.turn()
+		film := core.MovieKey(601)
+		w.add(child, film)
+		w.longer = longer
+		for range listGoneReadings + 1 {
+			w.clock.db = w.clock.db.Add(listGoneAfter)
+			w.remove(child, film)
+		}
+		if got := len(w.asked(child)) == 1; got != longer {
+			t.Errorf("goes on: %t, asked for: %t", longer, got)
+		}
+	}
 }
 
 // A no stands until somebody allows the title. Then the watchlist asks for it again by
