@@ -1,10 +1,13 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -45,7 +48,8 @@ func (f *seasonFixture) follow() {
 			return out, nil
 		},
 		Show: func(context.Context, core.RatingKey) (Layout, error) {
-			l := Layout{By: core.MetadataTMDB, Episodes: map[core.RatingKey]Story{}, Whole: map[int]bool{1: true, 2: true}, All: true, Keyed: true}
+			by := cmp.Or(f.order, core.MetadataTMDB)
+			l := Layout{By: by, Episodes: map[core.RatingKey]Story{}, Whole: map[int]bool{1: true, 2: true}, All: !f.notAll, Keyed: by == core.MetadataTMDB, Same: f.same}
 			for key, t := range f.titles {
 				l.Episodes[key] = StoryOf(t)
 			}
@@ -131,5 +135,147 @@ func TestSeasonPickIsForItsEpisode(t *testing.T) {
 	p, ok := ParsePick(jobs[len(jobs)-1].ResumeRelease)
 	if !ok || !p.Season || p.Episode != "tmdb:20" {
 		t.Errorf("the pick is %+v", p)
+	}
+}
+
+// tvdb puts the show in the other provider's order, with each episode at its key.
+func (f *seasonFixture) tvdb() {
+	f.order = core.MetadataTVDB
+	for key, was := range f.titles {
+		now := *was
+		now.IDs = core.IDs{TVDB: 8000 + int64(key%1e6)}
+		now.EpisodeOrder = core.EpisodeOrder{Source: f.order, Kind: core.OrderAired}
+		f.titles[key], f.same = &now, append(f.same, core.SameEpisode{By: core.MetadataTMDB, ID: was.IDs.TMDB, Key: key})
+	}
+}
+
+// While nobody can tell who an episode is in another order, and not all of that is there,
+// nothing is looked for in its place for a day: not for a person, and not beside others.
+func TestAskedWhileOpen(t *testing.T) {
+	for _, hours := range []time.Duration{0, 2, 25} {
+		n, _ := newNumberedSeason(t)
+		f := &autoFixture{seasonFixture: n}
+		f.sources(n)
+		ctx := t.Context()
+		for ep := 1; ep <= 3; ep++ {
+			f.waits(ep)
+		}
+		f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+			return core.KeepReview{Eligible: []core.Release{singleRow(12, 2)}}, nil
+		}
+		old := f.press(2).Eligible[0].Token
+		f.asked = nil
+		f.tvdb()
+		f.part, f.same = core.SourceAnswered, slices.DeleteFunc(f.same, func(e core.SameEpisode) bool { return e.Key == seasonEp(2) })
+		f.notAll = true
+		f.follow()
+		f.clock.db = f.clock.db.Add(hours * time.Hour)
+		f.clock.t = f.clock.db
+		open := hours < 24
+		refused := func(what string, err error) {
+			t.Helper()
+			if (err != nil) != open || open && !errors.Is(err, ErrRenumbered) {
+				t.Errorf("%s after %d hours: %v", what, hours, err)
+			}
+		}
+		if _, err := f.svc.Pick(ctx, f.manager, seasonEp(2), old); !errors.Is(err, ErrChoiceStale) {
+			t.Errorf("the old list after %d hours: %v", hours, err)
+		}
+		anew := func() { // as if the season had never been searched
+			must(f.db.ExecContext(ctx, `DELETE FROM keep_season_candidates`))
+			must(f.db.ExecContext(ctx, `DELETE FROM keep_season_searches`))
+			f.asked = nil
+		}
+		anew()
+		f.auto(1)
+		if len(f.asked) != 1 || slices.Contains(f.asked[0], 2) == open {
+			t.Errorf("the season by itself after %d hours: ranked for %v", hours, f.asked)
+		}
+		anew()
+		f.press(1)
+		if len(f.asked) != 1 || slices.Contains(f.asked[0], 2) == open {
+			t.Errorf("a season's search after %d hours: ranked for %v", hours, f.asked)
+		}
+		_, err := f.svc.SearchSeason(ctx, f.manager, seasonEp(2))
+		if errors.Is(err, ErrBusy) {
+			err = nil
+		}
+		refused("pressed on it", err)
+		got, err := f.svc.SearchCandidates(ctx, f.manager, seasonEp(2))
+		refused("its own list", err)
+		if !open {
+			_, err = f.svc.Pick(ctx, f.manager, seasonEp(2), got.Eligible[0].Token)
+			refused("a pick", err)
+			continue
+		}
+		_, err = f.svc.Act(ctx, f.manager, seasonEp(2), ActionSearch)
+		refused("a search", err)
+	}
+}
+
+// A list on the screen, the title's own or its season's, stays good when another order
+// numbers the show and it is proven that the episode is the same.
+func TestPickAfterTheOrderChanged(t *testing.T) {
+	for _, own := range []bool{true, false} {
+		f, _ := newNumberedSeason(t)
+		f.waits(2)
+		f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+			return core.KeepReview{Eligible: []core.Release{singleRow(12, 2)}}, nil
+		}
+		var token string
+		if own {
+			token = must(f.svc.SearchCandidates(t.Context(), f.manager, seasonEp(2))).Eligible[0].Token
+		} else {
+			token = f.press(2).Eligible[0].Token
+		}
+		f.tvdb()
+		f.follow()
+		now := StoryOf(f.titles[seasonEp(2)]).id()
+		if about, _, err := f.s.About(t.Context(), f.kept[2].ID, seasonEp(2)); err != nil || about.id() != now {
+			t.Fatalf("it is kept for %s, %v", about.id(), err)
+		}
+		if _, err := f.svc.Pick(t.Context(), f.manager, seasonEp(2), token); err != nil {
+			t.Errorf("own list %t: %v", own, err)
+			continue
+		}
+		jobs := must(f.s.Jobs(t.Context(), f.kept[2].ID))
+		if p, ok := ParsePick(jobs[len(jobs)-1].ResumeRelease); !ok || p.Season == own || p.Episode != now {
+			t.Errorf("own list %t: the pick is %+v, want one for %s", own, p, now)
+		}
+	}
+}
+
+// A season that works off its list goes on with it when another order numbers the show:
+// the episodes that are proven keep what was found for them, and it is not searched again.
+func TestSeasonGoesOnInAnotherOrder(t *testing.T) {
+	h := newHousehold(t)
+	h.offers = func(e core.ListedEpisode) string { return fmt.Sprintf("e%d:2", e.Episode) }
+	k := h.keep(1, 12)
+	for turned(h.seasons.Next(t.Context())) {
+	}
+	if open := h.missing(); open != 12 || len(h.searches) != 1 || len(h.sent) != 0 {
+		t.Fatalf("%d missing, %d searches, sent %v", open, len(h.searches), h.sent)
+	}
+	var same []core.SameEpisode
+	for key, e := range h.episode {
+		same = append(same, core.SameEpisode{By: core.MetadataTMDB, ID: e.IDs.TMDB, Key: key})
+		e.IDs = core.IDs{TVDB: e.IDs.TMDB + 8000}
+		h.episode[key] = e
+	}
+	h.order = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
+	f := Follower{Store: h.s, Catalogue: Catalogue{Show: func(_ context.Context, show core.RatingKey) (Layout, error) {
+		l := Layout{By: h.order.Source, Episodes: map[core.RatingKey]Story{}, Whole: map[int]bool{1: true}, All: true, Same: same}
+		for _, e := range h.list(show).Episodes {
+			l.Episodes[e.Key] = Story{By: h.order.Source, ID: e.IDs.TVDB, Season: e.Season, Episode: e.Episode}
+		}
+		return l, nil
+	}}}
+	check(t, h.s.LookAt(t.Context(), k.TitleKey))
+	if _, done, err := f.ReconcileShow(t.Context(), k.ID, func(_ context.Context, show core.RatingKey) (core.EpisodeList, error) { return h.list(show), nil }, 50); err != nil || !done {
+		t.Fatal(done, err)
+	}
+	h.days(2, k)
+	if len(h.searches) != 1 || len(h.sent) != 12 || h.missing() != 0 {
+		t.Errorf("%d searches, sent %v, %d missing", len(h.searches), h.sent, h.missing())
 	}
 }

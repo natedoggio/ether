@@ -59,6 +59,7 @@ type reconState struct {
 	storyAfter core.RatingKey
 	storyAt    time.Time
 	storyWait  time.Duration
+	storyDay   time.Time // the next walk of a day (keep.Follower.Daily)
 	storyTries int
 }
 

@@ -99,6 +99,15 @@ const SecondLook = time.Hour
 // another provider's order is. Then its row is marked, whatever is not loaded.
 const openMost = 24 * time.Hour
 
+// openFor is how long after its first look a row is open at most that is kept for the
+// episode of, in a show that by numbers now.
+func openFor(of Story, by core.MetadataSourceID) time.Duration {
+	if of.Known() && of.By != by {
+		return openMost
+	}
+	return SecondLook
+}
+
 // moveChunk bounds the rows of one statement.
 const moveChunk = 200
 
@@ -199,8 +208,12 @@ func (l Layout) places() map[string]place {
 type Follower struct {
 	Store     *Store
 	Catalogue Catalogue
-	loads     bool // what is not loaded is asked for
-	passes    bool // the show's pass goes on after it, and writes the show's list
+	// Daily: Check is part of the day's one walk, and not of one that is made again for
+	// what is not settled. Only that has an order loaded for a row that is marked: who it
+	// is can be in what is still to come, but nobody waits for it.
+	Daily  bool
+	loads  bool // what is not loaded is asked for
+	passes bool // the show's pass goes on after it, and writes the show's list
 }
 
 // compared is what a comparison of a show came to.
@@ -547,7 +560,7 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (c compared, 
 	}
 	now, places, steps := ms(clock), l.places(), make([]step, len(rows))
 	if f.loads && !l.All && slices.ContainsFunc(rows, func(r keptRow) bool {
-		return r.story.Known() && r.story.By != l.By && places[r.story.id()].times == 0
+		return (r.seen <= 0 || f.Daily) && r.story.Known() && r.story.By != l.By && places[r.story.id()].times == 0
 	}) {
 		f.Catalogue.Load(show) // who these are in the new order, all of it tells
 	}
@@ -568,7 +581,7 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (c compared, 
 		} else if left := now0(m.at, now, SecondLook); m.at < 0 && left > 0 {
 			wait = sooner(wait, time.Duration(left)*time.Millisecond)
 		} else if unknown {
-			wait = sooner(wait, max(time.Duration(now0(m.at, now, openMost))*time.Millisecond, RetrySoon))
+			wait = sooner(wait, max(time.Duration(now0(m.at, now, openFor(m.now, l.By)))*time.Millisecond, RetrySoon))
 		}
 	}
 	held := false
@@ -670,7 +683,7 @@ func (r keptRow) judge(l Layout, places map[string]place, now int64) step {
 	}
 	at, there := l.Episodes[r.key]
 	foreign := l.foreign(r.key, r.story)
-	m.marks = l.whole(r) || foreign && r.seen < 0 && now0(r.seen, now, openMost) <= 0
+	m.marks = l.whole(r) || foreign && r.seen < 0 && now0(r.seen, now, openFor(r.story, l.By)) <= 0
 	found := places[r.story.id()]
 	switch same, _ := at.Same(r.story); {
 	case same:
@@ -869,7 +882,7 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 			}
 		}
 		for _, m := range renamed {
-			if err := st.renamePick(ctx, m.keep, m.story, m.now); err != nil {
+			if err := st.renameWritten(ctx, m); err != nil {
 				return err
 			}
 		}
@@ -1063,12 +1076,26 @@ func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 	return inChunks(keeps, func(in string, args []any) error { return s.lockSeasonEpisodes(ctx, `keep_id`+in, args...) })
 }
 
-// renamePick gives the releases in the jobs of a keep the new id of their episode, if they
-// were chosen for the one that the keep was for. The jobs are locked, and none runs.
-func (s *Store) renamePick(ctx context.Context, keep int64, was, now Story) error {
+// renameWritten gives all that is written down for a keep under the id of its episode the
+// new one: the releases in its jobs (Pick), and the lists offered for it, its own
+// (candidateRows) and its season's (seasonRanked). What names another episode stays. The
+// rows are locked (lockSteps), and none of the jobs runs.
+func (s *Store) renameWritten(ctx context.Context, m step) error {
 	episode := func(of Story) string { return `"episode":"` + of.id() + `"` }
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET resume_release=REPLACE(resume_release,?,?) WHERE keep_id=? AND resume_release<>''`, episode(was), episode(now), keep)
-	return err
+	for _, of := range []struct {
+		table, column string
+		step          int
+	}{{`keep_jobs`, `resume_release`, 1}, {`keep_candidates`, `candidates`, 22}, {`keep_season_candidates`, `ranked`, seasonStep}} {
+		if ok, err := s.applied(ctx, "keep", of.step); err != nil {
+			return err
+		} else if !ok {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE `+of.table+` SET `+of.column+`=REPLACE(`+of.column+`,?,?) WHERE keep_id=? AND `+of.column+`<>''`, episode(m.story), episode(m.now), m.keep); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // settleWork makes the jobs due that waited because their title's key was
@@ -1200,8 +1227,8 @@ func (s *Store) ChosenFor(ctx context.Context, titles []core.RatingKey) (map[str
 
 // asks refuses with ErrRenumbered what is asked of a title for the episode at
 // its key, now, while the title is kept for another. givenUp says that the
-// title may be given up to this one: it is marked, or was seen to be another
-// an hour ago.
+// title may be given up to this one: it is marked, or was open for as long as it may be
+// (openFor).
 func (s *Store) asks(ctx context.Context, keepID int64, key core.RatingKey, now Story) (was Story, givenUp bool, err error) {
 	was, seen, err := s.about(ctx, keepID, key)
 	if err != nil || !was.Other(now) || seen > 0 {
@@ -1209,7 +1236,7 @@ func (s *Store) asks(ctx context.Context, keepID int64, key core.RatingKey, now 
 	}
 	if seen < 0 {
 		clock, err := s.DatabaseTime(ctx)
-		if err != nil || now0(seen, ms(clock), SecondLook) <= 0 {
+		if err != nil || now0(seen, ms(clock), openFor(was, now.By)) <= 0 {
 			return was, err == nil, err
 		}
 	}

@@ -52,6 +52,8 @@ type household struct {
 	reads    []string // the torrents whose files were read for others
 	names    map[string]string
 	added    map[int64]bool // the jobs whose send is in sent
+
+	order core.EpisodeOrder // of the shows
 }
 
 func newHousehold(t *testing.T) *household {
@@ -80,7 +82,7 @@ func (h *household) term() {
 	svc.Season = func(t *core.Title) (int, bool) { return t.Season, true }
 	svc.CatalogTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 		e := h.episode[key]
-		return &core.Title{Key: key, Type: core.TypeEpisode, IDs: e.IDs, ShowTitle: "Harbour", Season: e.Season, Episode: e.Episode, Released: e.AirDate}, nil
+		return &core.Title{Key: key, Type: core.TypeEpisode, IDs: e.IDs, ShowTitle: "Harbour", Season: e.Season, Episode: e.Episode, Released: e.AirDate, EpisodeOrder: h.order}, nil
 	}
 	svc.ReviewSeason = func(ctx context.Context, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
 		var profiles []string
@@ -200,7 +202,7 @@ func (h *household) pass(k Keep) {
 
 // list is what the catalogue has of a show.
 func (h *household) list(show core.RatingKey) core.EpisodeList {
-	l := core.EpisodeList{Show: show, Listed: true}
+	l := core.EpisodeList{Show: show, Listed: true, Order: h.order}
 	for _, e := range h.episode {
 		if e.Key.Parent().Parent() == show {
 			l.Episodes = append(l.Episodes, e)

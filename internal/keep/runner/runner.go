@@ -828,7 +828,9 @@ func (w worker) checkStories(ctx context.Context, now time.Time) {
 	}
 	for range storySteps {
 		w.seams.note("stories")
-		next, more, wait, err := w.follower().Check(ctx, w.rs.storyAfter)
+		f := w.follower()
+		f.Daily = !now.Before(w.rs.storyDay)
+		next, more, wait, err := f.Check(ctx, w.rs.storyAfter)
 		report(ctx, err)
 		if wait > 0 && (w.rs.storyWait == 0 || wait < w.rs.storyWait) {
 			w.rs.storyWait = wait
@@ -840,6 +842,9 @@ func (w worker) checkStories(ctx context.Context, now time.Time) {
 		}
 		if w.rs.storyAfter = next; more {
 			continue
+		}
+		if f.Daily {
+			w.rs.storyDay = now.Add(storyEvery)
 		}
 		if w.rs.storyAfter, w.rs.storyAt = 0, now.Add(storyEvery); w.rs.storyWait == 0 {
 			w.rs.storyTries = 0
