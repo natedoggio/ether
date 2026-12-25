@@ -19,15 +19,28 @@ type traktAnswers struct {
 	films map[string][]int
 	says  map[string]bool // it counts its entries
 	hides int             // and this many more than come
+	cut   map[string]bool // its first page of two is empty
 	asked int
+	then  func() // done once, while the next answer is waited for
 }
 
 func (l *traktAnswers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	l.asked++
+	if then := l.then; then != nil {
+		l.then = nil
+		then()
+	}
 	_, name, _ := strings.Cut(strings.TrimSuffix(r.URL.Path, "/items"), "/lists/")
 	var items []string
 	for _, n := range l.films[name] {
 		items = append(items, fmt.Sprintf(`{"type":"movie","movie":{"title":"Film %d","year":2000,"ids":{"tmdb":%d}}}`, n, 700000+n))
+	}
+	if len(items) > 0 {
+		w.Header().Set("X-Pagination-Page-Count", "1")
+	}
+	if l.cut[name] {
+		w.Header().Set("X-Pagination-Page-Count", "2")
+		items = nil
 	}
 	if l.says[name] {
 		w.Header().Set("X-Pagination-Item-Count", strconv.Itoa(len(items)+l.hides))
@@ -285,6 +298,103 @@ func TestRefusedBuildRests(t *testing.T) {
 				passes(48 * time.Hour)
 				kept("later")
 			})
+		}
+	}
+}
+
+// A press is for the collection as it is then. One that comes during the build of an edit
+// is built after that, and an edit ends one that is still waiting.
+func TestPressAndEdit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		do       func(f *longListFixture, l *traktAnswers, id string) error
+		believed bool
+	}{
+		{"a press while an edit is built", func(f *longListFixture, l *traktAnswers, id string) error {
+			var pressed error
+			l.then = func() { pressed = f.svc.BulkAction(f.t.Context(), []string{id}, "rebuild")[0] }
+			_, err := f.svc.EditMembers(f.t.Context(), id, []core.RatingKey{core.MovieKey(700009)}, nil, nil)
+			f.svc.RunDue(f.t.Context())
+			f.wantStored(id, filmRange(1, 3)) // the edit does not believe the list
+			return errors.Join(err, pressed)
+		}, true},
+		{"titles picked by hand after a press", func(f *longListFixture, _ *traktAnswers, id string) error {
+			err := f.svc.BulkAction(f.t.Context(), []string{id}, "rebuild")[0]
+			_, edit := f.svc.EditMembers(f.t.Context(), id, []core.RatingKey{core.MovieKey(700009)}, nil, nil)
+			return errors.Join(err, edit)
+		}, false},
+		{"another order after a press", func(f *longListFixture, _ *traktAnswers, id string) error {
+			err := f.svc.BulkAction(f.t.Context(), []string{id}, "rebuild")[0]
+			sp := f.row(id).view()
+			sp.Sort = "title"
+			_, edit := f.svc.UpdateSpec(f.t.Context(), id, sp)
+			return errors.Join(err, edit)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, l, id := newTraktLists(t, "a")
+			f.mustRun(id, true)
+			l.films["a"], f.now = nil, f.now.Add(25*time.Hour)
+			if err := tc.do(f, l, id); err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				f.now = f.now.Add(time.Minute)
+				f.svc.RunDue(t.Context())
+			}
+			if films, _ := f.stored(id); slices.Contains(films, 1) == tc.believed {
+				t.Errorf("films %v", films)
+			}
+		})
+	}
+}
+
+// A build that is refused before its time keeps the regular one.
+func TestEarlyRefusalKeepsTheTime(t *testing.T) {
+	f := newLongListFixture(t, 3, 0)
+	down, asked := false, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if asked++; down {
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, `[{"mediatype":"movie","tmdb_id":700001,"title":"Film 1"}]`)
+	}))
+	defer srv.Close()
+	f.svc.bases.MDBList = srv.URL
+	id := f.create(core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/alice/a?sort=rank&order=asc"})
+	f.svc.RunDue(t.Context())
+	built := f.now
+	down = true
+	for _, at := range []struct {
+		hour  int
+		press bool
+		want  int
+	}{{6, true, 1}, {7, false, 0}, {23, false, 0}, {25, false, 1}, {26, false, 0}} {
+		asked, f.now = 0, built.Add(time.Duration(at.hour)*time.Hour)
+		if at.press {
+			if errs := f.svc.BulkAction(t.Context(), []string{id}, "rebuild"); errs[0] != nil {
+				t.Fatal(errs)
+			}
+		}
+		if f.svc.RunDue(t.Context()); asked != at.want {
+			t.Errorf("asked %d times after %d hours, want %d", asked, at.hour, at.want)
+		}
+	}
+}
+
+// Titles that are still being matched hurry nothing beside a list that was cut off.
+func TestMatchingBesideACutOffList(t *testing.T) {
+	for _, cut := range []bool{false, true} {
+		f, l, id := newTraktLists(t, "a", "b")
+		f.svc.RunDue(t.Context())
+		f.tmdb.films, l.films["a"], l.cut = 250, filmRange(1, 250), map[string]bool{"b": cut}
+		f.now = f.now.Add(25 * time.Hour)
+		f.svc.RunDue(t.Context())
+		f.wantStored(id, filmRange(1, 6))
+		retry, waits := f.svc.nextRefresh(f.row(id))
+		if long := retry.next.Sub(f.now) > time.Hour; !waits || long != cut {
+			t.Errorf("cut off %t: tried again in %v", cut, retry.next.Sub(f.now))
 		}
 	}
 }

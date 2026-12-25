@@ -593,9 +593,9 @@ func (s *Service) writeSpecUpdateOn(ctx context.Context, tx *sql.Tx, id int64, s
 		args = append(args, string(wj))
 	}
 	if !keepBuild {
-		q += `,build_hash=''`
+		q += `,build_hash='',rebuild_pressed=0` // whoever pressed did so for what it was
 		if expected != nil {
-			q += `,rebuild_queued=1,rebuild_pressed=0`
+			q += `,rebuild_queued=1`
 		}
 	}
 	q += ` WHERE id=?`

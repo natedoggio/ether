@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/schedule"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func rotatingCollection(spec core.CollectionSpec) bool {
@@ -392,7 +393,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		}
 		if err != nil {
 			if forced && lists && ctx.Err() == nil && !errors.Is(err, errBuildSuperseded) {
-				s.leaveQueue(ctx, row) // it was tried, and waits now as any other
+				s.leaveQueue(ctx, row, pressed[row.id]) // it was tried, and waits now as any other
 			} else if forced {
 				s.noteAsked(row.id)
 			}
@@ -407,7 +408,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			continue
 		}
 		if forced {
-			s.leaveQueue(ctx, row)
+			s.leaveQueue(ctx, row, pressed[row.id])
 		}
 		if ms == nil {
 			noteDue(row.id, time.Time{})
@@ -432,8 +433,10 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 	return built
 }
 
-func (s *Service) leaveQueue(ctx context.Context, row *specRow) {
-	if _, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=0,rebuild_pressed=0 WHERE id=?`, row.id); err != nil {
+// leaveQueue takes out of the queue what was tried. Who pressed during the build of an
+// edit, or edited during that of a press, still has a build of their own to come.
+func (s *Service) leaveQueue(ctx context.Context, row *specRow, pressed bool) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=0,rebuild_pressed=0 WHERE id=? AND rebuild_pressed=?`, row.id, store.BoolInt(pressed)); err != nil {
 		s.log.Warn("collections: clear queued rebuild", "id", row.publicID(), "err", err)
 	}
 }

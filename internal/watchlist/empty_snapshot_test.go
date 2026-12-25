@@ -228,7 +228,7 @@ func TestWatchlistWithAGap(t *testing.T) {
 		{"nothing before the last page", "plex", []string{plex(`,"totalSize":3`, film), plex(`,"totalSize":3`)}, false, false},
 		{"one of nothing", "a friend's", []string{community("false", "", item, `{"id":"","type":"MOVIE"}`)}, false, true},
 		{"only that", "a friend's", []string{community("false", "", `{"id":""}`)}, false, false},
-		{"nothing on the last page", "a friend's", []string{community("true", "a", item), community("false", "")}, true, false},
+		{"nothing on the last page", "a friend's", []string{community("true", "a", item), community("false", "")}, false, true},
 		{"nothing before the last page", "a friend's", []string{community("true", "a", item), community("true", "b"), community("false", "", item)}, false, false},
 	} {
 		t.Run(tc.source+" "+tc.name, func(t *testing.T) {
