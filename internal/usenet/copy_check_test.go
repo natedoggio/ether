@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -762,6 +763,23 @@ func TestCopyCheckClaimsThatFailTwice(t *testing.T) {
 	late, mid := ids[len(ids)-1], ids[copyCheckWindow+copyCheckWindow/2]
 	real := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == late || id == mid })
 	liar, onlyLate := copyStore{has: real, claims: []string{mid, late}}, copyStore{has: []string{late}}
+	// Taken twice on the liar's word before mid gives it away.
+	hidden := ids[40]
+	worse := copyStore{has: slices.DeleteFunc(slices.Clone(real), func(id string) bool { return id == hidden }), claims: []string{hidden, mid, late}}
+	denies := func(cmd, id string, nth int) *nntptest.Fault {
+		if cmd != "STAT" || id != hidden {
+			return nil
+		}
+		return &nntptest.Fault{Code: 430, Text: "no such article"}
+	}
+	var spent atomic.Bool
+	later := func(cmd, id string, nth int) *nntptest.Fault { // its quota is used up with late
+		if spent.Load() {
+			return &nntptest.Fault{Code: 502, Text: "download quota used up, retry after 600 seconds"}
+		}
+		spent.Store(cmd == "BODY")
+		return nil
+	}
 	quota := func(cmd, id string, nth int) *nntptest.Fault {
 		if id == late {
 			return nil
@@ -779,6 +797,9 @@ func TestCopyCheckClaimsThatFailTwice(t *testing.T) {
 		{"another that has everything", []copyStore{liar, {has: ids}}, core.CopyOK},
 		{"a third that has everything", []copyStore{liar, onlyLate, {has: ids}}, core.CopyOK},
 		{"a third that is locked", []copyStore{liar, onlyLate, {locked: true}}, core.CopyUnclear},
+		{"a backup denies one and serves it", []copyStore{worse, {has: ids, backfill: true, fault: denies}}, core.CopyOK},
+		{"a backup lacks one", []copyStore{worse, {has: slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == hidden }), backfill: true}}, core.CopyMissing},
+		{"another over its quota later", []copyStore{worse, {has: ids, fault: later}}, core.CopyUnclear},
 		{"another over its quota", []copyStore{liar, {has: ids, fault: quota}}, core.CopyUnclear},
 	} {
 		f, _ := copyFetcher(t, tc.stores, nil)

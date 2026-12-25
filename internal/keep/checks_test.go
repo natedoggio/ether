@@ -258,10 +258,13 @@ func TestNZBUnprovenIsNotReady(t *testing.T) {
 	}
 
 	// Its miss stays while other providers are asked, whatever they say short of having it,
-	// and the title is not ready when the first ones come back. They have to say it.
-	for _, answer := range []NZBAnswer{NZBUnsure, NZBSilent} {
-		key, films := p.keep("s", fmt.Sprintf("d%d.mkv", answer))
-		file := fmt.Sprintf("d%d.mkv", answer)
+	// and the title is not ready when the first ones come back. They have to say it, and
+	// whoever shows or plays it hears of it.
+	told := 0
+	defer p.s.OnEvidence(func(context.Context, []string) { told++ })()
+	for i, answer := range []NZBAnswer{NZBUnsure, NZBSilent, NZBUnsure} {
+		file := fmt.Sprintf("d%d.mkv", i)
+		key, films := p.keep("s", file)
 		p.look(key, file, "s", gone)
 		p.look(key, file, "o", NZBResult{Answer: answer, Whole: true})
 		p.state(films[0], "o", "not-held/unconfirmed")
@@ -269,10 +272,20 @@ func TestNZBUnprovenIsNotReady(t *testing.T) {
 		if n := p.row(films[0], "s").NZB; n.Why != NZBWhyMissing || !n.Next.IsZero() {
 			t.Errorf("back again: %+v", n)
 		}
-		p.look(key, file, "s", unsure)
-		p.state(films[0], "s", "not-held/unconfirmed")
+		if i == 2 {
+			p.look(key, file, "s", unsure)
+			p.state(films[0], "s", "not-held/unconfirmed")
+		}
+		told = 0
 		p.look(key, file, "s", NZBResult{Answer: NZBThere, Whole: true})
-		p.state(films[0], "s", "ready")
+		if p.state(films[0], "s", "ready"); told == 0 {
+			t.Error("nobody hears that it is ready again")
+		}
+		told = 0
+		p.look(key, file, "s", NZBResult{Answer: NZBThere, Whole: true})
+		if told != 0 {
+			t.Error("told of nothing")
+		}
 	}
 
 	// Described otherwise since, the new description is not proven by it.

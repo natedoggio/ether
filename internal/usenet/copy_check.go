@@ -35,8 +35,9 @@ import (
 //   - A "yes" that another provider contradicts is confirmed by a body read,
 //     and so is every "yes" of a provider caught claiming a missing body. What
 //     was taken on such a provider's word before is asked again, once; when
-//     that word fails a second time only the other providers are asked for it,
-//     and without one that has it the check is unclear.
+//     that word fails a second time the other providers are asked for it, and
+//     only bodies count: one that is served, or refused by every provider.
+//     With no other provider to ask the check is unclear.
 //   - It uses what playback learned about the providers and teaches playback
 //     nothing: no miss is cached, and no STAT trust, pipeline depth or tier
 //     rotation changes. The circuit breaker hears only what a provider says
@@ -79,7 +80,8 @@ type copyCheck struct {
 	// many body reads in a row bore their claims out.
 	doubt map[*pool]bool
 	held  map[*pool]int
-	// served counts the bodies a provider served after denying them.
+	// served counts the bodies a provider served after denying them, or after
+	// its word for them failed twice.
 	served map[*pool]int
 	// single marks the providers that do not take bundled STATs, unread the
 	// articles taken on a provider's word, again those to be asked again.
@@ -123,9 +125,11 @@ type copyListing struct {
 
 type copyNo struct {
 	proven bool // the body was refused, not only the STAT
-	broken bool // it has the article, and nobody can read it, or its word for it failed twice
-	at     time.Time
-	conn   *Conn // the one that said so
+	broken bool // it has the article, and nobody can read it
+	// claimed: it said to have it, on a word that failed twice.
+	claimed bool
+	at      time.Time
+	conn    *Conn // the one that said so
 }
 
 // CheckCopy implements core.CopyChecker.
@@ -285,7 +289,7 @@ func (c *copyCheck) speaks(l *copyListing, p *pool, proven bool) bool {
 		return false
 	}
 	for q, n := range l.no {
-		if !c.down[q] && !n.broken && (n.proven || !proven) && q.backbone() == b {
+		if !c.down[q] && !n.broken && (n.proven || !proven && !n.claimed) && q.backbone() == b {
 			return true
 		}
 	}
@@ -354,11 +358,10 @@ func (c *copyCheck) caught(p *pool) {
 	for _, a := range c.unread[p] {
 		a.present = false
 		if a.retaken {
-			// No word of p for it counts any more, so nobody can prove it gone.
-			a.unclear = true
+			// No word of p for it counts any more.
 			for _, l := range a.listings {
 				if l.no[p] == nil {
-					l.no[p] = &copyNo{broken: true}
+					l.no[p] = &copyNo{claimed: true}
 				}
 			}
 			if c.next(a) == nil {
@@ -409,8 +412,8 @@ func (c *copyCheck) window(ctx context.Context, arts []*copyArticle, first bool)
 	}
 }
 
-// prove tries by body what was only denied to a STAT, so that a is gone at
-// every provider, or found.
+// prove tries by body what was only denied to a STAT, or claimed on a word that
+// failed twice, so that a is gone at every provider, or found.
 func (c *copyCheck) prove(ctx context.Context, a *copyArticle) {
 	for _, l := range a.listings {
 		for _, p := range c.pools {
@@ -419,7 +422,7 @@ func (c *copyCheck) prove(ctx context.Context, a *copyArticle) {
 				continue
 			}
 			if c.served[p] >= copyDenialsServed {
-				a.unclear, a.denied = true, true
+				a.unclear, a.denied = true, a.denied || !n.claimed
 				continue // another provider may still serve it
 			}
 			if c.wait(ctx, n.at.Add(copySecondLook)) != nil || c.halted(ctx) {

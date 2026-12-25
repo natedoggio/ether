@@ -432,6 +432,23 @@ func (s *Store) NZBControl(ctx context.Context, c NZBCheck, set string, n int) (
 	return out, nil
 }
 
+// nzbWord is what the lists and Play are told of a copy: where it was found, and which
+// providers lack it since.
+type nzbWord struct {
+	status     RouteStatus
+	set        string
+	lacks      bool   // set does
+	lacksAsked string // the one asked last, if it does
+}
+
+func (c NZBCheck) word() nzbWord {
+	w := nzbWord{status: c.Status, set: c.Set, lacks: !c.missedOn(c.Set).IsZero()}
+	if !c.missedOn(c.Asked).IsZero() {
+		w.lacksAsked = c.Asked
+	}
+	return w
+}
+
 // WriteNZBCheck writes down what a look at c on set found. ErrStale: the route, or
 // the stored NZB, is not as it was read, and what was found counts for nothing.
 func (s *Store) WriteNZBCheck(ctx context.Context, c NZBCheck, set string, r NZBResult, spread float64) error {
@@ -464,7 +481,8 @@ func (s *Store) WriteNZBCheck(ctx context.Context, c NZBCheck, set string, r NZB
 		if err := st.lockHoldRoutes(ctx, holds...); err != nil {
 			return 0, err
 		}
-		if told || proven || n.set != c.Set || n.missed.IsZero() != c.missed.IsZero() || n.asked != c.Asked && !c.missed.IsZero() {
+		after := NZBCheck{Set: n.set, Asked: n.asked, Status: n.status, missed: n.missed, State: n.state}
+		if proven || after.word() != c.word() {
 			if err := st.evidence(ctx, st.db, EvidenceHold(c.Hold)); err != nil {
 				return 0, err
 			}
