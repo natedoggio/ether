@@ -40,6 +40,9 @@ func PackEpisodes(v vault.Store) func(ctx context.Context, rows []core.Release, 
 		}
 		has := make([]bool, len(titles))
 		for i, r := range rows {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
 			if r.Target == nil {
 				continue
 			}

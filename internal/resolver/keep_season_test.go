@@ -80,19 +80,27 @@ func reviewSeason(ctx context.Context, s interface {
 func TestSeasonReviewsWaitForAPlay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Service{now: time.Now}
-		for _, tc := range []struct{ plays, time, waits time.Duration }{{0, time.Minute, 0}, {2950 * time.Millisecond, time.Minute, 3 * time.Second}, {3 * time.Second, time.Second, time.Second}} {
+		for _, tc := range []struct{ plays, time, waits time.Duration }{
+			{0, time.Minute, 0},
+			{2950 * time.Millisecond, time.Minute, 3 * time.Second},
+			{3 * time.Second, time.Second, time.Second},
+			{time.Hour, 5 * time.Minute, playsFirstFor}, // somebody always starts one
+		} {
 			began := time.Now()
 			ctx, stop := context.WithTimeout(t.Context(), tc.time)
 			if tc.plays > 0 {
 				s.plays.now.Store(1)
 				time.AfterFunc(tc.plays, func() { s.plays.now.Store(0) })
 			}
-			s.playsFirst(ctx)
+			left := playsFirstFor
+			for range 3 { // episodes
+				s.playsFirst(ctx, &left)
+			}
 			if took := time.Since(began); took != tc.waits {
 				t.Errorf("%+v: waited %s", tc, took)
 			}
 			stop()
-			time.Sleep(time.Minute)
+			time.Sleep(time.Hour)
 		}
 	})
 }

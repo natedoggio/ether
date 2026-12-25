@@ -1019,19 +1019,14 @@ func TestSeasonOutOfTimeInTwoProfiles(t *testing.T) {
 	}
 }
 
-// A press takes the place of all lists of its season. An episode that it had no time for is
-// due again: nothing is left that it could be got from.
-func TestSeasonPressOutOfTime(t *testing.T) {
-	notInABubble(t)
-	f := newAutoFixture(t)
-	const last, reached = seasonPart + 20, 40
-	all := f.long(last)
-	in := last
+// timed has the sources find a release for each episode of a search, and the time be over
+// before the one after the first in. It is a bubble's clock that ends it.
+func (f *autoFixture) timed(in *int) {
 	f.svc.ReviewSeason = func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
 		core.NoteSourceAnswer(ctx, core.SourceAnswered, time.Time{})
 		for i, e := range of {
 			r := core.KeepSeasonReview{KeepReview: core.KeepReview{Ranked: true, Eligible: []core.Release{singleRow(e.Title.Episode, e.Title.Episode)}}}
-			if i >= in {
+			if i >= *in {
 				<-ctx.Done()
 				r = core.KeepSeasonReview{Err: ctx.Err()}
 			}
@@ -1041,19 +1036,98 @@ func TestSeasonPressOutOfTime(t *testing.T) {
 		}
 		return nil
 	}
-	must(searchAuto(t.Context(), f.svc, 1, missingEps(all...)))
-	in, f.clock.db = reached, f.clock.db.Add(time.Hour)
-	synctest.Test(t, func(t *testing.T) { must(f.svc.SearchSeason(context.Background(), f.manager, seasonEp(1))) })
-	for _, c := range []struct {
-		n           int
-		list, again bool
-	}{{1, true, false}, {reached, true, false}, {reached + 1, false, true}, {last, false, true}} {
-		w := f.wait(c.n)
-		w.Out, w.Kept = testEpoch.AddDate(-1, 0, 0), testEpoch
-		at, more := w.Next()
-		if again := more && !at.After(f.clock.db); again != c.again || (len(f.read(c.n).Eligible) == 1) != c.list {
-			t.Errorf("episode %d: due again %t (%+v), list %+v", c.n, again, w, f.read(c.n))
+}
+
+// due reports whether a search in the background is due for the episode now.
+func (f *autoFixture) due(n int) bool {
+	f.Helper()
+	w := f.wait(n)
+	w.Out, w.Kept = testEpoch.AddDate(-1, 0, 0), testEpoch
+	at, more := w.Next()
+	return more && !at.After(f.clock.db)
+}
+
+// A press takes the place of all lists of its season. An episode that it had no time for is
+// due again if it had a release to get: nothing is left that it could be got from. One
+// that had none, or none any more, waits as it did.
+func TestSeasonPressOutOfTime(t *testing.T) {
+	notInABubble(t)
+	const last, reached = seasonPart + 20, 40
+	for _, tc := range []struct {
+		name   string
+		empty  bool          // its search had found nothing
+		after  time.Duration // the press
+		titles bool          // the time for the titles is over after so many
+		again  bool
+	}{
+		{name: "a list", after: time.Hour, again: true},
+		{name: "a list, and no time for the titles", after: time.Hour, titles: true, again: true},
+		{name: "an empty list", empty: true, after: time.Hour},
+		{name: "an old list", after: listFor},
+	} {
+		f := newAutoFixture(t)
+		all := f.long(last)
+		in := last
+		f.timed(&in)
+		search := f.svc.ReviewSeason
+		if tc.empty {
+			f.svc.ReviewSeason = func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
+				return search(ctx, of, func(r core.KeepSeasonReview) error { r.Eligible = nil; return use(r) })
+			}
 		}
+		must(searchAuto(t.Context(), f.svc, 1, missingEps(all...)))
+		// Its three searches are over, so that nothing but a lost list has it searched for.
+		must(f.db.ExecContext(t.Context(), `UPDATE keep_season_candidates SET searches=3`))
+		f.svc.ReviewSeason, f.clock.db = search, f.clock.db.Add(tc.after)
+		if in = reached; tc.titles {
+			in = last
+			catalogue, read := f.svc.CatalogTitle, 0
+			f.svc.CatalogTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+				if read++; read > reached {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return catalogue(ctx, key)
+			}
+		}
+		synctest.Test(t, func(t *testing.T) { must(f.svc.SearchSeason(context.Background(), f.manager, seasonEp(1))) })
+		for _, n := range []int{1, reached - 2, reached + 1, last} {
+			if had := n <= reached; f.due(n) != (tc.again && !had) || (len(f.read(n).Eligible) == 1) != had {
+				t.Errorf("%s: episode %d: counted %+v, list %+v", tc.name, n, f.wait(n), f.read(n))
+			}
+		}
+	}
+}
+
+// A search in the background that runs out of time makes no episode due before its time,
+// also not those that it had beside the ones that were: they would take turns for ever.
+func TestSeasonOutOfTimeAgain(t *testing.T) {
+	notInABubble(t)
+	f := newAutoFixture(t)
+	const last, reached = seasonPart + 20, 60
+	all := f.long(last)
+	in := reached
+	f.timed(&in)
+	search := func() (got SeasonSearch) {
+		synctest.Test(t, func(t *testing.T) { got = must(searchAuto(context.Background(), f.svc, 1, missingEps(all...))) })
+		return got
+	}
+	if got := search(); len(got.Ranked) != reached {
+		t.Fatalf("%d ranked", len(got.Ranked))
+	}
+	// An hour later the others are tried again. Those of before are beside them, and too late.
+	f.clock.db = f.clock.db.Add(time.Hour)
+	if got := search(); !got.Started || len(got.Ranked) != reached || got.Ranked[len(got.Ranked)-1] != seasonEp(last) {
+		t.Fatalf("%d ranked: %v", len(got.Ranked), got.Ranked)
+	}
+	for _, n := range all {
+		if w := f.wait(n); f.due(n) || w.Searches != 1 {
+			t.Errorf("episode %d: %+v", n, w)
+		}
+	}
+	f.clock.db = f.clock.db.Add(2 * time.Hour)
+	if got := search(); got.Started {
+		t.Errorf("a third search: %+v", got)
 	}
 }
 

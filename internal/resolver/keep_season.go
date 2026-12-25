@@ -52,9 +52,10 @@ func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepS
 	}
 	var ended error
 	err := s.seasonForKeep(ctx, episodes[0].Title, profiles, func(ctx context.Context, rank seasonRank) {
+		left := playsFirstFor
 		for _, e := range episodes {
 			if core.FewRequests(ctx) {
-				s.playsFirst(ctx)
+				s.playsFirst(ctx, &left)
 			}
 			var r core.KeepSeasonReview
 			r.Eligible, r.Err = rank(ctx, e.Title, e.Profile, &r.KeepReview)
@@ -66,14 +67,19 @@ func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepS
 	return cmp.Or(err, ended)
 }
 
-// playsFirst waits while a Play starts here: ranking a long season takes minutes of one
-// core, and nobody waits for one in the background.
-func (s *Service) playsFirst(ctx context.Context) {
-	for s.PlayStarts() {
+// playsFirstFor is how long a search in the background waits for Plays in all. Where somebody
+// always starts one it goes on after that beside them: other shows wait for it.
+const playsFirstFor = 30 * time.Second
+
+// playsFirst waits while a Play starts here, and takes that off left: ranking a long season
+// takes minutes of one core, and nobody waits for one in the background.
+func (s *Service) playsFirst(ctx context.Context, left *time.Duration) {
+	const step = 100 * time.Millisecond
+	for ; *left > 0 && s.PlayStarts(); *left -= step {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(step):
 		}
 	}
 }

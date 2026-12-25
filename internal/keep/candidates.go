@@ -452,13 +452,15 @@ func (s Service) savedNZBs(ctx context.Context, rows []core.Release) map[string]
 	if len(rows) == 0 || s.SavedNZBs == nil {
 		return nil
 	}
-	saved, err := s.SavedNZBs(ctx, rows)
-	if err != nil || len(saved) != len(rows) {
-		return nil
-	}
 	out := make(map[string]bool, len(rows))
-	for i, r := range rows {
-		out[r.ID] = saved[i]
+	for some := range slices.Chunk(rows, 1000) { // a statement has several parameters for each
+		saved, err := s.SavedNZBs(ctx, some)
+		if err != nil || len(saved) != len(some) {
+			return nil
+		}
+		for i, r := range some {
+			out[r.ID] = saved[i]
+		}
 	}
 	return out
 }

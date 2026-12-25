@@ -165,7 +165,7 @@ func TestSeasonAuto(t *testing.T) {
 	if !got.Started || got.Outcome != SeasonAnswered || !slices.Equal(got.Ranked, seasonEps(2)) || !slices.Equal(got.NotRanked, seasonEps(3, 4)) {
 		t.Fatalf("%+v", got)
 	}
-	if !reflect.DeepEqual(f.asked, [][]int{{1, 2}}) || !f.few[0] {
+	if !reflect.DeepEqual(f.asked, [][]int{{2, 1}}) || !f.few[0] {
 		t.Errorf("ranked for %v, few %v", f.asked, f.few)
 	}
 	if l := f.read(2); l.State != CandidatesReady || len(l.Eligible) != 3 || l.Eligible[0].Token == "" || !l.NextSearchAt.IsZero() {
@@ -484,7 +484,7 @@ func TestSeasonAutoBeside(t *testing.T) {
 	f.clock.db = f.clock.db.Add(candidateWindow)
 	before := map[int]SeasonWait{1: f.wait(1), 3: f.wait(3), 4: f.wait(4)}
 	got := f.auto(1, 2, 3)
-	if !got.Started || !slices.Equal(got.Ranked, seasonEps(2)) || !slices.Equal(got.NotRanked, seasonEps(1, 3)) || f.searched.Load() != 2 || !slices.Equal(f.asked[1], []int{1, 2}) {
+	if !got.Started || !slices.Equal(got.Ranked, seasonEps(2)) || !slices.Equal(got.NotRanked, seasonEps(1, 3)) || f.searched.Load() != 2 || !slices.Equal(f.asked[1], []int{2, 1}) {
 		t.Fatalf("%+v, ranked for %v", got, f.asked)
 	}
 	if l := f.read(1); l.State != CandidatesReady || !slices.Equal(names(l.Eligible), names(first.Eligible)) {

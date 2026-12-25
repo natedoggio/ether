@@ -227,12 +227,12 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 		return out, err
 	}
 	out := SeasonSearch{Started: true}
-	episodes := s.rankedEpisodes(ctx, season, nil, slices.Concat(auto.chosen, auto.beside))
+	episodes, _ := s.rankedEpisodes(ctx, season, nil, slices.Concat(auto.chosen, auto.beside))
 	if !slices.ContainsFunc(episodes, auto.due) { // none that it would be counted for
 		err = s.Store.finishSeason(ctx, season, id, seasonEnd{auto: auto})
 	} else {
 		var end seasonEnd
-		end, _, err = s.runSeason(ctx, season, id, episodes, auto)
+		end, _, err = s.runSeason(ctx, season, id, episodes, nil, auto)
 		if out.Why = end.answers.Refusals(); end.noSource() {
 			out.Why = []string{UnaskedNoSource}
 		}
