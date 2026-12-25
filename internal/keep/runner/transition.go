@@ -112,6 +112,9 @@ type Result struct {
 	// Search is the search this step ran, if it answered, for the title's
 	// history: recorded with the result unless BeginDispatch recorded it.
 	Search *keep.HistorySearch
+	// Searched: a source answered a search of this step, wherever that is recorded for the
+	// history (keep.SearchedAt).
+	Searched bool
 	// Versions are the jobs of the title's other versions that the step's search was for as
 	// well. They run next, while what it found is at hand.
 	Versions []keep.Job
@@ -444,6 +447,13 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 		j.Outcome, j.WaitingSince = keep.JobWaiting, time.Time{}
 		return j
+	}
+	if !picked && !season && !repairs && !upgrade && !fed && j.Status == keep.JobParked && j.Outcome == keep.JobWaiting {
+		at := keep.SearchedAt(before.ResumeRelease)
+		if r.Searched {
+			at = e.now
+		}
+		j.ResumeRelease = keep.WithSearchedAt(j.ResumeRelease, at)
 	}
 	j.StopSelection(r.SelectionStop, r.StopUntil)
 	switch {

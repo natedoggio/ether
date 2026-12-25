@@ -551,7 +551,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		// Keep's own refusals the search met, recorded with the verdict.
 		d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
 		if d.result.Search != nil {
-			d.result.Search.Coverage = d.result.Coverage
+			d.result.Search.Coverage, d.result.Searched = d.result.Coverage, true
 		}
 		if ctx.Err() != nil {
 			return runner.Result{Err: ctx.Err()}

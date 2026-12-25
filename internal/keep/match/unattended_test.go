@@ -126,18 +126,7 @@ func TestNoSearchForWantOfAPlace(t *testing.T) {
 				return h.now.Add(none)
 			}
 			look := func() {
-				j = must(s.Store.Job(ctx, j.ID))
-				j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "node", h.now.Add(time.Hour)
-				j = must(s.Store.UpdateJob(ctx, j))
-				r := s.NewPass().Run(ctx, j)
-				must(s.Store.Advance(ctx, j, "node", 0, func(tx *keep.Store, j keep.Job, now time.Time, _ bool) (keep.Job, error) {
-					next, err := runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, now)
-					if err != nil {
-						return next, err
-					}
-					return next, tx.RecordStep(ctx, j, next, runner.SearchSaid(next, r), now)
-				}))
-				j = must(s.Store.Job(ctx, j.ID))
+				j = waitStep(t, s, j, h.now)
 				if j.Outcome != keep.JobWaiting || j.Reason != keep.ReasonWaitingForSlot || !j.WaitingSince.Equal(executionTime) {
 					t.Fatalf("at %s: %+v", h.now.Sub(executionTime), j)
 				}
@@ -158,5 +147,57 @@ func TestNoSearchForWantOfAPlace(t *testing.T) {
 				t.Errorf("after a day %d more searches", searches-before)
 			}
 		})
+	}
+}
+
+// waitStep has j looked at once now, and writes down what the step says as the runner does.
+func waitStep(t *testing.T, s Sources, j keep.Job, now time.Time) keep.Job {
+	t.Helper()
+	ctx := t.Context()
+	j = must(s.Store.Job(ctx, j.ID))
+	j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "node", now.Add(time.Hour)
+	j = must(s.Store.UpdateJob(ctx, j))
+	r := s.NewPass().Run(ctx, j)
+	must(s.Store.Advance(ctx, j, "node", 0, func(tx *keep.Store, j keep.Job, now time.Time, _ bool) (keep.Job, error) {
+		next, err := runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, now)
+		if err != nil {
+			return next, err
+		}
+		return next, tx.RecordStep(ctx, j, next, runner.SearchSaid(next, r), now)
+	}))
+	return must(s.Store.Job(ctx, j.ID))
+}
+
+// The search of the day is this version's own, by its job. What the history shows of the
+// title is for people: another version's search, that every version of the title is told of,
+// puts off none of this one's, and a history that is gone brings none sooner.
+func TestSearchForAPlaceIsTheVersionsOwn(t *testing.T) {
+	const none, days = 10 * time.Minute, 4
+	for name, history := range map[string]string{
+		"another version is searched for all the time": `UPDATE keep_history SET version='4k',at=?`,
+		"the history is gone":                          `DELETE FROM keep_history WHERE at<=?`,
+	} {
+		s, j := execution(t)
+		ctx, db := t.Context(), dbOf(s.Store)
+		must(db.ExecContext(ctx, `UPDATE keep_reasons SET reason=? WHERE keep_id=?`, keep.ReasonList, j.KeepID))
+		h := newHousehold(t, &s, "one")
+		s.Download = func() bool { return true }
+		var searches []time.Duration
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			searches = append(searches, h.now.Sub(executionTime))
+			return rankedRows(1), nil
+		}
+		s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, until(h.now.Add(none), core.ErrWaitingForSlot)
+		}
+		s.Place = func(context.Context, string) time.Time { return h.now.Add(none) }
+		for h.now.Before(executionTime.Add(days * 24 * time.Hour)) {
+			must(db.ExecContext(ctx, history, h.now.UnixMilli()))
+			j = waitStep(t, s, j, h.now)
+			h.now = j.WaitUntil
+		}
+		if len(searches) != days {
+			t.Errorf("%s: searched after %v, want once in each of %d days", name, searches, days)
+		}
 	}
 }

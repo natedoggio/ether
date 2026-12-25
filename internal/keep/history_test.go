@@ -610,6 +610,22 @@ func TestHistoryDecidesNothing(t *testing.T) {
 	if len(seen) != 4 {
 		t.Fatalf("the scan found %v", seen)
 	}
+	// In history.go too only these read the table, for a row of its own or for people.
+	reads := map[string]bool{"versionSQL": true, "repeatSearch": true, "unsent": true, "readTitleEvents": true}
+	file, err := parser.ParseFile(token.NewFileSet(), "history.go", nil, parser.SkipObjectResolution)
+	check(t, err)
+	for _, d := range file.Decls {
+		f, ok := d.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && strings.Contains(lit.Value, "FROM keep_history") && strings.Contains(lit.Value, "SELECT") && !reads[f.Name.Name] {
+				t.Errorf("%s reads keep_history", f.Name.Name)
+			}
+			return true
+		})
+	}
 }
 
 // With the table gone, any statement on it fails. Play's record, a healthy

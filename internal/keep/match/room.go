@@ -137,8 +137,8 @@ func (p *pass) waitsForPlace(ctx context.Context, j keep.Job, now time.Time) (r 
 	if alone, err := p.unattended(ctx, j); err != nil || !alone {
 		return r, false, err
 	}
-	if at, err := p.Store.SearchedAt(ctx, j.TitleKey); err != nil || !now.Before(at.Add(searchForPlace)) {
-		return r, false, err
+	if !now.Before(keep.SearchedAt(j.ResumeRelease).Add(searchForPlace)) {
+		return r, false, nil
 	}
 	if p.load(ctx, now) != nil {
 		return r, false, nil // what follows says so
