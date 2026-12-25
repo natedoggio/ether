@@ -472,28 +472,28 @@ type episodeKeep struct {
 // that one, wherever it is, also one that is not in the list any more of which
 // something is still kept. One that the show's rows do not have, because no pass has
 // seen it, is looked for in list, today's stored one (nil for none). It reports the
-// episode as the show's rows have it, and what is kept of it, locked; ErrNotFound for
-// one that neither knows.
-func (s *Store) episode(ctx context.Context, sh showRow, list *core.EpisodeList, key core.RatingKey, about Story) (memberRow, []episodeKeep, error) {
+// episode as the show's rows have it, its id in today's list (now), and what is kept of
+// it, locked; ErrNotFound for one that neither knows.
+func (s *Store) episode(ctx context.Context, sh showRow, list *core.EpisodeList, key core.RatingKey, about Story) (r memberRow, now string, keeps []episodeKeep, err error) {
 	k := showKeep{key: key, about: about}
 	e, err := s.readAbout(ctx, sh, []showKeep{k})
 	if err != nil {
-		return memberRow{}, nil, err
+		return memberRow{}, "", nil, err
 	}
 	r, there, _ := e.find(k)
-	now := r.id // who it is in today's list
-	if list = sh.today(list); !there && list != nil {
-		if now, r, there, err = s.unseen(ctx, sh, *list, k); err != nil {
-			return memberRow{}, nil, err
+	now = r.id
+	if list = sh.today(list); list != nil && (!there || sh.by != "" && sh.by != list.Order.Normalized().Source) {
+		if now, r, there, err = s.unseen(ctx, sh, *list, k, r, there); err != nil {
+			return memberRow{}, "", nil, err
 		}
 	}
 	if !there {
 		r = memberRow{key: key, id: about.id()}
+		now = r.id
 	}
-	var keeps []episodeKeep
 	for range 2 { // once more when they are locked: a bind may have changed whom one is for
 		if keeps, err = s.keptOf(ctx, sh, r, now, there); err != nil {
-			return memberRow{}, nil, err
+			return memberRow{}, "", nil, err
 		}
 		if len(keeps) == 0 {
 			break
@@ -503,16 +503,16 @@ func (s *Store) episode(ctx context.Context, sh showRow, list *core.EpisodeList,
 			ids[i] = k.id
 		}
 		if err := s.lockKeeps(ctx, ids); err != nil {
-			return memberRow{}, nil, err
+			return memberRow{}, "", nil, err
 		}
 	}
 	if !there {
 		if len(keeps) == 0 {
-			return memberRow{}, nil, ErrNotFound
+			return memberRow{}, "", nil, ErrNotFound
 		}
 		r.key = keeps[len(keeps)-1].key
 	}
-	return r, keeps, nil
+	return r, now, keeps, nil
 }
 
 // keptOf reads what is kept of the episode r of a show, in its slot, by ID: by whom
@@ -577,13 +577,17 @@ func (s *Store) ownWish(ctx context.Context, tx *sql.Tx, sh showRow, r memberRow
 
 // unseen finds the episode that k is about in today's list as the next pass will
 // have it, and who it is there, now. r is the same one as the show's rows have it, by
-// whose name the pass goes on with what was said and kept of it (renamed), if they do.
-func (s *Store) unseen(ctx context.Context, sh showRow, list core.EpisodeList, k showKeep) (now string, r memberRow, there bool, err error) {
+// whose name the pass goes on with what was said and kept of it (renamed), if they do:
+// was, if it was found there already.
+func (s *Store) unseen(ctx context.Context, sh showRow, list core.EpisodeList, k showKeep, was memberRow, found bool) (now string, r memberRow, there bool, err error) {
 	stored, choices := map[core.RatingKey]memberRow{}, map[string]string{}
 	if err := errors.Join(s.readMembers(ctx, stored, sh.id, ``), s.readChoices(ctx, choices, sh.id, ``)); err != nil {
 		return "", r, false, err
 	}
 	t := sh.with(list, stored, choices)
+	if found {
+		return cmp.Or(t.renamed[was.who()], was.id), was, true, nil
+	}
 	r, there, _ = t.find(k)
 	now = r.id
 	for _, was := range stored { // it can have been at another key

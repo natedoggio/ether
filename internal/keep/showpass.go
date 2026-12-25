@@ -284,9 +284,11 @@ func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRo
 	out.rows, out.all = today(stored, sh.by, list)
 	out.renamed = renamed(sh.by, by, stored, out.rows, list.Same)
 	choices = maps.Clone(choices)
-	for from, to := range out.renamed {
-		if choice := choices[from]; choice != "" {
-			out.said[from], choices[to] = choice, choice
+	for _, from := range slices.Sorted(maps.Keys(out.renamed)) {
+		if choice, to := choices[from], out.renamed[from]; choice != "" {
+			// What was said by its id of today was said after the change, and stays.
+			choices[to] = cmp.Or(choices[to], choice)
+			out.said[from] = choices[to]
 			delete(choices, from)
 		}
 	}
@@ -487,16 +489,22 @@ func (s *Store) reconcile(ctx context.Context, id int64, episodes ShowEpisodes, 
 }
 
 // toCompare reports whether something of a show can be about another episode by now: its
-// list is of another order, or a keep, or what was said of an episode, has the id of
-// another provider, or a keep is marked. Where nobody ever chose another order none is.
-func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]string, keeps []showKeep) bool {
+// list is of another order, or what is kept of it (rows, whoever keeps them) has the id of
+// another provider, or is marked. What was said of an episode by such an id is a reason
+// too, but one nobody can tell stays for good: only when the list has changed. Where nobody
+// ever chose another order none is.
+func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]string, rows []keptRow) bool {
 	by, foreign := list.Order.Normalized().Source, foreignTo(list)
-	if sh.by != by || slices.ContainsFunc(keeps, func(k showKeep) bool { return k.marked || foreign(k.key, k.about) }) {
+	if sh.by != by || slices.ContainsFunc(rows, func(r keptRow) bool { return r.seen > 0 || foreign(r.key, r.story) }) {
 		return true
 	}
+	today, _ := today(stored, sh.by, *list)
+	if maps.Equal(today, stored) {
+		return false
+	}
 	known := map[string]bool{}
-	for _, r := range stored {
-		known[r.who()] = true
+	for _, r := range today {
+		known[r.who()] = !r.former(by)
 	}
 	for who := range choices {
 		if about := parseStory(who, ""); about.Known() && about.By != by && !known[who] {
@@ -511,6 +519,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 	var stored map[core.RatingKey]memberRow
 	var choices map[string]string
 	var keeps []showKeep
+	var rows []keptRow
 	var now time.Time
 	var list *core.EpisodeList
 	var last compared
@@ -528,6 +537,11 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			}
 			if err := st.readVersions(ctx, &sh, keeps); err != nil {
 				return err
+			}
+			if compare != nil && sh.kept {
+				if rows, err = st.rowsOf(ctx, sh.key, Layout{}); err != nil {
+					return err
+				}
 			}
 			now, err = st.DatabaseTime(ctx)
 			return err
@@ -549,7 +563,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			l.Same = append(l.Same, last.same...)
 			break
 		}
-		if err != nil || l.Show != sh.key || !sh.toCompare(&l, stored, choices, keeps) {
+		if err != nil || l.Show != sh.key || !sh.toCompare(&l, stored, choices, rows) {
 			break
 		}
 		if last, err = compare(ctx, sh.key); err != nil {

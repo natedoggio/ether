@@ -112,8 +112,13 @@ func (w *showWorld) same() (out []core.SameEpisode) {
 // pass makes passes of the given size until one is done.
 func (w *showWorld) pass(pages int) {
 	w.t.Helper()
+	plain := func(ctx context.Context, key core.RatingKey) (core.EpisodeList, error) {
+		l, err := w.episodes(ctx, key)
+		l.Same = nil // as the runner's list: only the comparison says it
+		return l, err
+	}
 	for range 200 {
-		_, done, err := w.follower().ReconcileShow(w.t.Context(), w.show.ID, w.episodes, pages)
+		_, done, err := w.follower().ReconcileShow(w.t.Context(), w.show.ID, plain, pages)
 		if err != nil {
 			w.t.Fatal(err)
 		}

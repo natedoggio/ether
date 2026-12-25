@@ -414,26 +414,33 @@ var partNumbers = []string{
 }
 
 // withoutNumbers is a title without any number in it, and without the words for a part.
+// Digits never count, also where they are written together with a word ("Ep01").
 func withoutNumbers(title string) string {
-	return strings.Join(slices.DeleteFunc(strings.Fields(title), func(word string) bool { return isNumber(word) || partWords[word] }), " ")
+	words := slices.DeleteFunc(strings.Fields(title), ordinal.MatchString)
+	words = strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsNumber(r) {
+			return -1
+		}
+		return r
+	}, strings.Join(words, " ")))
+	return strings.Join(slices.DeleteFunc(words, func(word string) bool { return isNumber(word) || partWords[word] }), " ")
 }
 
 // hasName reports whether a title says more than which number an episode has, or what
 // kind of episode it is: something is left of it without the numbers and those words.
 // Several episodes can have such a title in turn, as the lists are changed.
 func hasName(title string) bool {
-	return slices.ContainsFunc(strings.Fields(title), func(word string) bool { return !isNumber(word) && !labelWords[word] && !partWords[word] })
+	return slices.ContainsFunc(strings.Fields(withoutNumbers(title)), func(word string) bool { return !labelWords[word] })
 }
 
-// isNumber reports whether a word of a title is a number, in digits, also with what makes
-// it an ordinal ("4th"), in words, or in Roman, Chinese or Japanese ones, also with the
-// word for an episode that is written together with it.
+// isNumber reports whether a word of a title without its digits is a number, in words or
+// in Roman, Chinese or Japanese ones, also with the word for an episode that is written
+// together with it.
 func isNumber(word string) bool {
-	return numberWords[word] || romanNumber.MatchString(word) || ordinal.MatchString(word) || strings.TrimFunc(word, func(r rune) bool {
-		return unicode.IsDigit(r) || strings.ContainsRune(hanNumbers, r)
-	}) == ""
+	return numberWords[word] || romanNumber.MatchString(word) || strings.Trim(word, hanNumbers) == ""
 }
 
+// ordinal is a number with what makes it an ordinal ("4th").
 var ordinal = regexp.MustCompile(`^[0-9]+\pL{1,4}$`)
 
 var romanNumber = regexp.MustCompile(`^x{0,3}(ix|iv|v?i{0,3})$`)
@@ -468,5 +475,6 @@ special specials preview previews trailer teaser recap recaps finale final pilot
 behind scenes making of featurette interview interviews clip clips deleted blooper bloopers reunion highlights compilation introduction intro prologue epilogue
 to be announced determined confirmed tba tbd tbc untitled unknown title
 folge kapitel staffel sonderfolge spezial chapitre épisode saison spécial speciale capitulo capítulo episodio episódio temporada stagione especial capitolo aflevering hoofdstuk avsnitt afsnit odcinek bolum bölüm
+エピソード 에피소드
 the a an and in on for der die das le la les el los las il lo gli l de du des o os as`)
 )

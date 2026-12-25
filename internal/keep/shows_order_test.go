@@ -1,10 +1,12 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -768,6 +770,10 @@ func TestWantsWhileOpen(t *testing.T) {
 	w.exec(`INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,'tmdb:1001','off')`, w.show.ID)
 	expect("off", false, stays)
 	w.exec(`DELETE FROM keep_show_choices WHERE episode='tmdb:1001'`)
+	// Only lists keep it that let it go: what is held stays, and nothing is wanted.
+	w.exec(`UPDATE keep_reasons SET reason=? WHERE keep_id=?`, ReasonLeft, w.show.ID)
+	expect("left", false, stays, second)
+	w.exec(`UPDATE keep_reasons SET reason=? WHERE keep_id=?`, keeper.reason().Reason, w.show.ID)
 	// A narrower policy.
 	w.exec(`UPDATE keep_titles SET monitor=?,looks=looks+1 WHERE id=?`, string(must(json.Marshal(ShowPolicy{Policy: Policy{Seasons: []int{2}}}))), w.show.ID)
 	expect("narrowed", false, stays, second)
@@ -794,6 +800,7 @@ func TestOrderWithoutEpisodes(t *testing.T) {
 	held, empty := w.find(sxe(1, 1)), w.find(sxe(1, 2))
 	before := w.members()
 	w.tvdb(nil, false)
+	w.list.Episodes = []core.ListedEpisode{{Key: sxe(0, 1), Episode: 1, IDs: core.IDs{TMDB: 500}, Beside: true, AirDate: day(1)}} // that is TMDB's
 	expect := func(name string, marked bool) {
 		t.Helper()
 		w.pass(20)
@@ -837,11 +844,122 @@ func TestPassComparesOnlyAfterASwitch(t *testing.T) {
 	w.unproven = map[int64]bool{1002: true}
 	w.tmdb([]int64{1001, 1002}, nil)
 	expect("another order", 1)
-	expect("a choice nobody can tell the episode of", 1)
+	expect("a choice nobody can tell the episode of, and nothing new", 0)
 	w.unproven = nil
-	expect("which is proven now", 1)
+	w.tmdb([]int64{1001, 1002, 1003}, nil)
+	expect("the list has changed, and it is proven", 1)
 	expect("all is told", 0)
+	own := must(w.s.Add(t.Context(), Keep{TitleKey: sxe(1, 3), Profile: "HD"}, owner))
+	w.exec(`DELETE FROM keep_reasons WHERE keep_id=? AND reason='monitor'`, own.ID)
+	w.exec(`UPDATE keep_bindings SET story='tvdb:9003' WHERE keep_id=?`, own.ID)
+	expect("a person's own", 1)
 	if said := w.said(); said["tmdb:1002"] != choiceOff {
 		t.Errorf("said %v", said)
+	}
+}
+
+// What a person said of an episode by its id in one order is carried over once it is
+// proven who that is in the other, and stays until then, also when the list is all there.
+// What was said by the new id came later, and stays. Nothing is compared for it again
+// while the list is the same.
+func TestChoiceGoesToAnotherOrder(t *testing.T) {
+	said := []string{"", choiceOn, choiceOff}
+	for _, special := range []bool{false, true} {
+		for _, proven := range []string{"at once", "later", "never"} {
+			for _, old := range said {
+				for _, new := range said {
+					name := fmt.Sprintf("special %t, proven %s, %q before and %q after", special, proven, old, new)
+					w := newShowWorld(t, Policy{Seasons: []int{1}}, 1)
+					season, id := 2, int64(2001)
+					if special {
+						season, id = 0, 500
+					}
+					tmdb, tvdb := fmt.Sprint("tmdb:", id), fmt.Sprint("tvdb:", id+8000)
+					// order has the show in one, with the season of the episode or without.
+					order := func(by core.MetadataSourceID, whole bool) {
+						ids := func(n int64) core.IDs {
+							if by == core.MetadataTVDB {
+								return core.IDs{TVDB: n + 8000}
+							}
+							return core.IDs{TMDB: n}
+						}
+						w.list.Order.Source = by
+						w.list.Seasons = []core.ListedSeason{{Season: 1, Count: 1, Whole: true}, {Season: season, Count: 1, Whole: whole}}
+						w.list.Episodes = []core.ListedEpisode{{Key: sxe(1, 1), Season: 1, Episode: 1, IDs: ids(1001), AirDate: day(1)}}
+						if whole {
+							n := 1
+							if by == core.MetadataTVDB {
+								n = 2 // so that nothing takes its place
+							}
+							w.list.Episodes = append(w.list.Episodes, core.ListedEpisode{Key: sxe(season, n), Season: season, Episode: n, IDs: ids(id), AirDate: day(1)})
+						}
+						check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
+						w.pass(20)
+					}
+					say := func(who, choice string) {
+						if choice != "" {
+							w.exec(`INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,?,?)`, w.show.ID, who, choice)
+						}
+					}
+					order(core.MetadataTVDB, true)
+					say(tvdb, old)
+					say(tmdb, new)
+					both := w.said()
+					if proven != "at once" {
+						w.unproven = map[int64]bool{id: true}
+						order(core.MetadataTMDB, false)
+						if got := w.said(); !maps.Equal(got, both) {
+							t.Errorf("%s: not proven yet, and said %v", name, got)
+						}
+					}
+					if proven == "later" {
+						w.unproven = nil
+					}
+					order(core.MetadataTMDB, true)
+					want, now := both, new
+					if proven != "never" {
+						want, now = map[string]string{}, cmp.Or(new, old)
+						if now != "" {
+							want[tmdb] = now
+						}
+					}
+					if got := w.said(); !maps.Equal(got, want) || (w.keptFor(tmdb) == 1) != (now == choiceOn) {
+						t.Errorf("%s: said %v, want %v; %s", name, got, want, w.byTheShow())
+					}
+					w.compared = 0
+					order(core.MetadataTMDB, true)
+					if w.compared != 0 {
+						t.Errorf("%s: compared again", name)
+					}
+				}
+			}
+		}
+	}
+}
+
+// While a show is open an episode is switched off by any of its ids, and by its key,
+// also one that is kept by its new id already. That is the last word on it. For one
+// that is open nothing is looked for.
+func TestOffWhileOpen(t *testing.T) {
+	for _, id := range []string{"", "tmdb:1001", "tvdb:9001"} {
+		w := newShowWorld(t, Policy{All: true}, 2)
+		ctx := t.Context()
+		w.pass(20)
+		w.hold(sxe(1, 1))
+		open := []int64{w.find(sxe(1, 2)).ID}
+		if n := len(must(w.s.Vacancies(ctx, open))); n != 1 {
+			t.Fatalf("%d vacancies", n)
+		}
+		w.unproven = map[int64]bool{1002: true}
+		w.tvdb(numbered(1, 2), true)
+		w.pass(20)
+		if w.keptFor("tvdb:9001") != 1 || w.keptFor("tmdb:1002") != 1 || len(must(w.s.Vacancies(ctx, open))) != 0 {
+			t.Fatalf("%s, %v", w.byTheShow(), must(w.s.Vacancies(ctx, open)))
+		}
+		w.exec(`INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,'tvdb:9001','on')`, w.show.ID)
+		must(Service{Store: w.s, Episodes: w.episodes}.ChooseEpisode(ctx, actor(2, "sources.manage"), w.show.TitleKey, sxe(1, 1), id, false))
+		if said := w.said(); w.keptFor("tvdb:9001") != 0 || !maps.Equal(said, map[string]string{"tmdb:1001": choiceOff}) {
+			t.Errorf("by %q: said %v, kept %s", id, said, w.byTheShow())
+		}
 	}
 }

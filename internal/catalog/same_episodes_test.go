@@ -48,6 +48,7 @@ func TestPairEpisodes(t *testing.T) {
 		want     string // the letters that are proven
 		part     bool   // the first season of was is not whole
 		partial  bool   // the second one of was is not
+		lacking  bool   // the specials of was are not
 		unloaded bool   // the first season of now is not whole
 		missing  bool   // another one of now is not
 		bonus    bool   // the specials of now are not
@@ -60,6 +61,10 @@ func TestPairEpisodes(t *testing.T) {
 		{name: "another season of the new list is not whole", was: list{"a s1e1 2020-01-01 Home"}, now: list{"a s1e1 2020-01-02 Home"}, missing: true},
 		{name: "ordinals", was: list{"a s1e4 2020-01-01 4th Episode", "b s1e5 2020-01-02 Episode 5th"}, now: list{"b s1e4 2020-01-01 4th Episode", "c s1e5 2020-01-02 Episode 5th"}},
 		{name: "a word for episode that nobody knows", was: list{"a s1e1 2020-01-01 1. r\u00e9sz", "b s1e2 2020-01-02 2. r\u00e9sz", "c s1e3 2020-01-03 Jakso 3", "d s1e4 2020-01-04 Jakso 4"}, now: list{"b s1e1 2020-01-02 1. r\u00e9sz", "c s1e2 2020-01-03 2. r\u00e9sz", "d s1e3 2020-01-04 Jakso 3", "e s1e4 2020-01-05 Jakso 4"}},
+		{name: "numbers written together with a word", was: list{"a s1e1 2020-01-01 Episode1", "b s1e2 2020-01-02 Ep02", "c s1e3 2020-01-03 \u30a8\u30d4\u30bd\u30fc\u30c91", "d s1e4 2020-01-04 \u30a8\u30d4\u30bd\u30fc\u30c92", "e s1e5 2020-01-05 \uc5d0\ud53c\uc18c\ub4dc\u0663", "f s1e6 2020-01-06 Jakso6", "g s1e7 2020-01-07 Jakso7"}, now: list{"b s1e1 2020-01-02 Episode1", "c s1e2 2020-01-03 Ep02", "d s1e3 2020-01-04 \u30a8\u30d4\u30bd\u30fc\u30c91", "e s1e4 2020-01-05 \u30a8\u30d4\u30bd\u30fc\u30c92", "f s1e5 2020-01-06 \uc5d0\ud53c\uc18c\ub4dc\u0663", "g s1e6 2020-01-07 Jakso6", "h s1e7 2020-01-08 Jakso7"}},
+		{name: "the only one with a label", was: list{"a s1e1 2020-01-01 \u30a8\u30d4\u30bd\u30fc\u30c91", "b s1e2 2020-01-02 Home"}, now: list{"b s1e1 2020-01-02 \u30a8\u30d4\u30bd\u30fc\u30c91", "x s1e2 2020-01-03 Harbour"}},
+		{name: "specials that are not whole", was: list{"a s0e1 2020-01-01 Home"}, now: list{"a s0e1 2020-01-01 Home"}, lacking: true},
+		{name: "a season in days, another one of the old list is not whole", was: weekly(1, day, 7, 4, 'a', ""), now: weekly(1, day, 7, 4, 'a', ""), want: "abcd", partial: true},
 		{name: "a name and numbers", was: list{"a s1e1 2020-01-01 The One With Two Parts", "b s1e2 2020-01-08 4 Days Out"}, now: list{"b s1e1 2020-01-08 4 Days Out", "a s1e2 2020-01-01 The One With Two Parts"}, want: "ab"},
 		{name: "no name", was: list{"a s1e1 2020-01-01 Pilot", "b s1e2 2020-01-08 Episode I", "c s1e3 2020-01-15 To Be Confirmed", "d s1e4 2020-01-22 Kapitel Eins", "e s1e5 2020-01-29 \u7b2c\u4e00\u8a71", "f s1e6 2020-02-05 Part 2", "g s1e7 2020-02-12 Season Finale"},
 			now: list{"b s1e1 2020-01-01 Pilot", "a s1e2 2020-01-08 Episode I", "d s1e3 2020-01-15 To Be Confirmed", "c s1e4 2020-01-22 Kapitel Eins", "f s1e5 2020-01-29 \u7b2c\u4e00\u8a71", "e s1e6 2020-02-05 Part 2", "x s1e7 2020-02-19 Season Finale"}},
@@ -150,7 +155,7 @@ func TestPairEpisodes(t *testing.T) {
 		was, a := read(tc.was)
 		now, b := read(tc.now)
 		got := map[byte]byte{}
-		for i, j := range pairEpisodes(factList{was, map[int]bool{0: true, 1: !tc.part, 2: !tc.partial}, !tc.part && !tc.partial}, factList{now, map[int]bool{0: !tc.bonus, 1: !tc.unloaded, 2: true}, !tc.unloaded && !tc.missing}) {
+		for i, j := range pairEpisodes(factList{was, map[int]bool{0: !tc.lacking, 1: !tc.part, 2: !tc.partial}, !tc.part && !tc.partial}, factList{now, map[int]bool{0: !tc.bonus, 1: !tc.unloaded, 2: true}, !tc.unloaded && !tc.missing}) {
 			got[a[i]] = b[j]
 		}
 		want := map[byte]byte{}
