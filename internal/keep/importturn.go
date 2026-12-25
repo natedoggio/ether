@@ -98,9 +98,11 @@ func (s *Store) bindFound(ctx context.Context, show int64, b ImportBinding, vaca
 
 const (
 	// importWait is how long a title is put off whose account or server did not answer,
-	// importSoon after a first failure of another kind.
-	importWait = 10 * time.Minute
-	importSoon = time.Minute
+	// importSoon after a first failure of another kind. For an account it is twice as long
+	// each time in a row, up to importWaitMost, or until the accounts change (AccountsEdited).
+	importWait     = 10 * time.Minute
+	importWaitMost = 24 * time.Hour
+	importSoon     = time.Minute
 	// importTries is how often a title is read there before it is left out.
 	importTries = 3
 	// importTurns is how often in a row bringing a title in can fail before its copies are
@@ -456,7 +458,7 @@ func (s *Store) endShowImport(ctx context.Context, r importRow) error {
 }
 
 func (s *Store) stepImport(ctx context.Context, r importRow, step int) error {
-	r.Waits = nil
+	r.Waits, r.Waited = nil, 0
 	detail, err := json.Marshal(r.ImportTitle)
 	if err != nil {
 		return err
@@ -469,18 +471,72 @@ func (s *Store) stepImport(ctx context.Context, r importRow, step int) error {
 	return err
 }
 
+// AccountsEdited has the titles that wait for an account looked for at once, and their
+// waits begin anew: somebody edited the accounts. What was read of them counts no more.
+func (i *Imports) AccountsEdited(ctx context.Context) error {
+	s := i.Store
+	if err := s.importReady(ctx); errors.Is(err, ErrPending) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	i.Forget()
+	const waiting = ` FROM keep_imports WHERE step>? AND after_at>0 AND detail LIKE '%"waits":[%'`
+	var sources []string
+	if err := s.each(ctx, `SELECT DISTINCT source`+waiting, func(rows *sql.Rows) error {
+		var source string
+		err := rows.Scan(&source)
+		sources = append(sources, source)
+		return err
+	}, ImportReady); err != nil {
+		return err
+	}
+	for _, source := range sources {
+		if err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+			st := s.WithTx(tx)
+			if err := st.lockImport(ctx, tx, source); err != nil {
+				return err
+			}
+			var rest []importRow
+			if err := st.each(ctx, `SELECT `+importColumns+waiting+` AND source=? ORDER BY id`, func(rows *sql.Rows) error {
+				r, err := scanImport(rows)
+				rest = append(rest, r)
+				return err
+			}, ImportReady, source); err != nil {
+				return err
+			}
+			for _, r := range rest {
+				r.Waits, r.Waited = nil, 0
+				detail, err := json.Marshal(r.ImportTitle)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE keep_imports SET after_at=0,detail=? WHERE id=?`, string(detail), r.id); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // putOffImport does what comes after a failure, and returns what is to be told of it.
 func (s *Store) putOffImport(ctx context.Context, r importRow, now time.Time, why error) (told, err error) {
 	wait, next, try := importWait, tryAgain, 1
 	if r.tries == 0 && r.step <= ImportHistory || errors.Is(why, ErrStale) {
 		wait = importSoon
 	}
-	told, r.Waits = why, nil
+	waited := r.Waited
+	told, r.Waits, r.Waited = why, nil, 0
 	if r.step >= ImportConfirmed {
 		next = r.after(why)
 		var unread *AccountsUnread
 		if errors.As(why, &unread) {
-			r.Waits, try = unread.Providers, 0
+			wait = min(importWait<<min(waited, 10), importWaitMost)
+			r.Waits, r.Waited, try = unread.Providers, waited+1, 0
 		}
 	}
 	switch { // without %w: one that was stale is told of too

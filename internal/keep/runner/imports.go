@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -16,6 +17,8 @@ import (
 type Imports struct {
 	// Term makes what a term works with, on the leader's store.
 	Term func(*keep.Store) *keep.Imports
+
+	edited atomic.Bool // AccountsChanged, not yet seen to (keep.Imports.AccountsEdited)
 }
 
 // importLoop does one piece of an import after the other until ctx ends, and sleeps
@@ -32,7 +35,17 @@ func (r Runner) importLoop(ctx context.Context, w worker, wake *signal) {
 			}
 			continue
 		}
-		did, wait, err := term.Next(debrid.WithKeepReadings(ctx, w.store.DatabaseTime, w.remember))
+		var did bool
+		var wait time.Duration
+		var err error
+		if r.Imports.edited.Swap(false) {
+			if err = term.AccountsEdited(ctx); err != nil {
+				r.Imports.edited.Store(true)
+			}
+		}
+		if err == nil {
+			did, wait, err = term.Next(debrid.WithKeepReadings(ctx, w.store.DatabaseTime, w.remember))
+		}
 		if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
 			report(ctx, err)
 			return
