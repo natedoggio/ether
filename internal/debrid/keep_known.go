@@ -373,7 +373,6 @@ func (k *keepKnown) items(hash string, seen ...ObservedItem) (out []ObservedItem
 	return slices.CompactFunc(out, func(a, b ObservedItem) bool { return a.ID != "" && a.Hash == b.Hash && a.known() == b.known() })
 }
 
-// user is the account's, as far as Ether has met it.
 // belongs notes whom the service names as the user behind the key, asked at the given time
 // or later. If it is another than before, nothing that was read or learned of the first is
 // left at once, whatever becomes of the reading that asked.
@@ -398,6 +397,7 @@ func (k *keepKnown) isUser(user string) bool {
 	return user == "" || now == "" || now == user
 }
 
+// user is the account's, as far as Ether has met it.
 func (k *keepKnown) user() string {
 	k.mu.Lock()
 	defer k.mu.Unlock()
