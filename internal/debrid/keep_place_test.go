@@ -504,6 +504,46 @@ func TestKeepCountServesForAMinute(t *testing.T) {
 	}
 }
 
+// With two places free one add that nobody waits for goes, and the next leaves the other
+// place, though time goes on between all that Ether does: the add that began the count comes
+// on top of it. So does one that is under way when a count begins, for the service may not
+// show it yet, and it does not if it never left.
+func TestKeepAddsComeOnTopOfTheCount(t *testing.T) {
+	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox} {
+		start := func() (*lifecycleAccount, *Service, *keepKnown) {
+			f := newLifecycle(t, kind, "ready")
+			f.clock.step = time.Millisecond
+			f.downloading.Store(keepADActiveShare - 2)
+			f.magnets.Store("/torrents/activeCount", lookupAnswer{200, fmt.Sprintf(`{"nb":%d,"limit":%d}`, keepADActiveShare-2, keepADActiveShare)})
+			s := keepAll(f.service(store.OpenTest(t), nil))
+			k := s.active()[0].keepKnown()
+			k.notePlan(keepADActiveShare)
+			return f, s, k
+		}
+		f, s, _ := start()
+		for n := range 3 {
+			f.hash.Store(keepHash(n + 1))
+			_, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(n + 1), Name: "Film"}, Download: true, Unattended: true}))
+			if n == 0 && err != nil || n > 0 && !errors.Is(err, ErrKeepNoPlace) || f.adds.Load() != 1 {
+				t.Errorf("%s: add %d: %d adds, %v", kind, n+1, f.adds.Load(), err)
+			}
+			f.clock.add(10 * time.Second) // as far apart as every service wants them
+		}
+		for _, left := range []bool{true, false} {
+			_, s, k := start()
+			k.adds()
+			if at := s.KeepPlaceAt(t.Context(), "account"); at.IsZero() {
+				t.Errorf("%s: a place beside an add under way", kind)
+			}
+			k.addEnds(left)
+			k.noPlace = time.Time{}
+			if at := s.KeepPlaceAt(t.Context(), "account"); at.IsZero() == left {
+				t.Errorf("%s: after it left, %t: no place until %s", kind, left, at)
+			}
+		}
+	}
+}
+
 // A list of TorBox that is longer than Ether reads is no count, and is not begun again
 // before the longest wait: a person's add needs those requests.
 func TestKeepCountOfATooLongList(t *testing.T) {

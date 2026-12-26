@@ -622,7 +622,7 @@ func TestKeepUnderWayForAnotherUser(t *testing.T) {
 		name("one")()
 		clean := func(after string) {
 			t.Helper()
-			if k := e.keepKnown(); k.placesNamed() != 3 || len(k.items("")) != 0 || len(k.want) != 0 || len(k.sent) != 0 {
+			if k := e.keepKnown(); k.placesNamed() != 3 || len(k.items("")) != 0 || len(k.want) != 0 || k.sent != 0 {
 				t.Errorf("%s, %s: %d places, items %+v", kind, after, k.placesNamed(), k.items(""))
 			}
 		}

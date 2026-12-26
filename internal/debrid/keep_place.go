@@ -99,9 +99,11 @@ func (s *Service) keepRead(ctx context.Context, e *entry, k *keepKnown, read fun
 }
 
 // keepCount is one count of an account's downloads. The one of a service that does not say
-// how many places it has has none.
+// how many places it has has none. ended are Keep's adds that were over when it began: it
+// shows them, and every other comes on top of it.
 type keepCount struct {
 	places, active int
+	ended          int
 	began          time.Time
 }
 
@@ -109,7 +111,9 @@ type keepCount struct {
 // every service: the answers are whole, the numbers can be, a list is a list and was read to
 // its end, and each row of it could be read.
 func (s *Service) keepCounted(ctx context.Context, e *entry, k *keepKnown) (keepCount, error) {
-	c := keepCount{began: s.now()}
+	k.mu.Lock()
+	c := keepCount{ended: k.ended, began: s.now()}
+	k.mu.Unlock()
 	err := s.keepRead(ctx, e, k, func(ctx context.Context) error {
 		var states []ObservedState
 		switch p := e.p.(type) {
@@ -217,28 +221,28 @@ func (k *keepKnown) placeAt(now time.Time) (until time.Time, counted bool) {
 	return end, true // Keep itself has taken the others since
 }
 
-// leaves reports that one more add leaves a place, by the last count and Keep's adds since.
-// The caller holds the lock.
+// leaves reports that one more add leaves a place, by the last count and those adds of Keep
+// that were not over when it began. The caller holds the lock.
 func (k *keepKnown) leaves() bool {
-	active := k.count.active
-	for _, at := range k.sent {
-		if !at.Before(k.count.began) {
-			active++
-		}
-	}
-	return keepPlaceFor(cmp.Or(k.count.places, k.places, k.planned, keepPlacesLeast), active)
+	return keepPlaceFor(cmp.Or(k.count.places, k.places, k.planned, keepPlacesLeast), k.count.active+k.sent-k.count.ended)
 }
 
-// adds notes that an add of Keep that may download leaves at the given time, or, unless it
-// left, that it does not.
-func (k *keepKnown) adds(at time.Time, leaves bool) {
+// adds notes that an add of Keep that may download is about to leave. Its end is to be noted
+// too (addEnds).
+func (k *keepKnown) adds() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.sent = slices.DeleteFunc(k.sent, func(old time.Time) bool { return old.Before(k.count.began) })
-	if leaves {
-		k.sent = append(k.sent, at)
-	} else if i := slices.IndexFunc(k.sent, at.Equal); i >= 0 {
-		k.sent = slices.Delete(k.sent, i, i+1)
+	k.sent++
+}
+
+// addEnds notes that such an add is over. One that did not leave never was.
+func (k *keepKnown) addEnds(left bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if left {
+		k.ended++
+	} else {
+		k.sent--
 	}
 }
 

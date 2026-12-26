@@ -69,7 +69,8 @@ type keepKnown struct {
 	noPlace   time.Time     // until when nothing unattended is added that may download (keepWaitsForPlace)
 	placeWait time.Duration // the last wait for that (noteNoPlace)
 	count     keepCount     // the last count of its downloads
-	sent      []time.Time   // Keep's adds since that may download
+	sent      int           // Keep's adds that may download: those that left or are about to
+	ended     int           // and those of them that are over (keepCount.ended)
 }
 
 // keepTurns admits one reader at a time for the whole list and one for the newest page,

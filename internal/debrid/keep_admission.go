@@ -557,10 +557,16 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if err != nil {
 		return rcpt, err
 	}
-	if download {
-		account.adds(now, true)
-	}
 	t := newKeepTicket(providerID, rcpt.CredentialFP, hash, e.api, !download)
+	if download {
+		account.adds()
+		defer func() {
+			t.mu.Lock()
+			left := t.granted
+			t.mu.Unlock()
+			account.addEnds(left)
+		}()
+	}
 	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = class, req.Purpose, &s.keepAdds, req.Recheck, e.playWaiting, s.keepBeforeSend
 	t.authorize, t.authorizeSelect = req.Authorize, req.AuthorizeSelect
 	t.closing = s.keepEntryClosing(providerID, e, account)
@@ -599,9 +605,6 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if !granted {
 		// No add request went out: the allowance is given back.
 		rerr = s.refundKeepAdd(wctx, e, reserved)
-		if download {
-			account.adds(now, false)
-		}
 	}
 	if vetoed != nil {
 		return rcpt, errors.Join(fmt.Errorf("%w: %w", ErrKeepVetoed, vetoed), rerr)
