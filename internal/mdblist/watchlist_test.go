@@ -134,6 +134,22 @@ func TestWatchlistItemsOfNothing(t *testing.T) {
 	}
 }
 
+// A watchlist of which not one item can be used is like an empty one that MDBList does not
+// call empty. One among others is left out.
+func TestWatchlistOfNothingUsable(t *testing.T) {
+	const film, usable = `{"title":"A Film","mediatype":"movie","imdb_id":"tt1"}`, `{"title":"Another","mediatype":"movie","tmdb_id":5}`
+	for body, unsaid := range map[string]bool{
+		`{"items":[` + film + `],"total":1}`: true, `[` + film + `]`: true, `[{"title":"A Film","tmdb_id":5}]`: true, `[` + film + `,` + usable + `]`: false,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+		if got, err := src.WatchlistSnapshot(t.Context(), 1); err != nil || !got.Complete || got.Capped || got.Unsaid != unsaid || unsaid != (len(got.Titles) == 0) {
+			t.Errorf("%s: %+v, %v", body, got, err)
+		}
+		srv.Close()
+	}
+}
+
 // A page with nothing on it before all have come is a break.
 func TestWatchlistPageOfNothing(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

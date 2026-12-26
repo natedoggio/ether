@@ -83,6 +83,8 @@ func TestSilentListAmongOthers(t *testing.T) {
 		want  []int
 	}{
 		{"both had titles", nil, func(l *traktAnswers) { l.films["b"] = nil }, false, "(list 2 of this collection)", filmRange(1, 6)},
+		{"nobody knows any of its titles", nil, func(l *traktAnswers) { l.films["b"] = []int{98, 99} }, false, "(list 2 of this collection)", filmRange(1, 6)},
+		{"nobody knew any of its titles before", func(l *traktAnswers) { l.films["b"] = []int{98, 99} }, func(l *traktAnswers) { l.films["a"] = filmRange(1, 2) }, false, "", filmRange(1, 2)},
 		{"the other one had none", func(l *traktAnswers) { l.films["a"] = nil }, func(l *traktAnswers) { l.films["a"], l.films["b"] = filmRange(1, 3), nil },
 			false, "(list 2 of this collection)", filmRange(4, 6)},
 		{"this one had none", func(l *traktAnswers) { l.films["a"] = nil }, func(l *traktAnswers) { l.films["b"] = filmRange(4, 5) }, false, "", filmRange(4, 5)},

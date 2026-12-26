@@ -111,8 +111,11 @@ func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapsho
 			if err != nil {
 				return snapshot, fmt.Errorf("Plex watchlist metadata: %w", err)
 			}
-			if title != nil {
+			switch kind := core.MediaType(item.Type); {
+			case title != nil:
 				snapshot.Titles = append(snapshot.Titles, *title)
+			case kind == core.TypeMovie || kind == core.TypeShow || kind == "":
+				count.Left++
 			}
 		}
 		count.Page(n, blank, false)

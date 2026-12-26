@@ -134,6 +134,9 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 		}
 		blank := 0
 		for _, item := range page {
+			if !item.usable() {
+				count.Left++
+			}
 			if item.blank() {
 				blank++
 			} else if seen[item.identity()] {
@@ -164,6 +167,15 @@ type watchlistIdentity struct {
 	kind core.MediaType
 	id   int64
 	item watchlistItem
+}
+
+// usable reports whether the item gives a title (watchlistTitles), or is said to be neither
+// a film nor a show.
+func (it watchlistItem) usable() bool {
+	if _, ok := watchlistMediaType(it); !ok {
+		return strings.TrimSpace(it.MediaType+it.Type) != ""
+	}
+	return firstPositiveInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB, it.ID) > 0
 }
 
 // blank reports whether the item says nothing by which a title can be found.

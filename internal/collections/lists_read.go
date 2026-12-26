@@ -39,7 +39,7 @@ func (l listsRead) String() string {
 	return string(b)
 }
 
-// silentList is a list that answered with nothing, though its service does not say that
+// silentList is a list that answered with nothing that can be used, though its service does not say that
 // it is empty.
 type silentList struct {
 	id      string // listID
@@ -62,7 +62,7 @@ func (res *buildResult) noteList(sources []core.CollectionSource, at int, r sour
 	}
 	res.lists.GoesOn = res.lists.GoesOn || r.longer
 	res.lists.Gaps = res.lists.Gaps || r.gaps
-	if len(r.keys)+len(r.titles)+r.matched > 0 {
+	if !r.silent && len(r.keys)+len(r.titles)+r.matched > 0 {
 		res.lists.Had = append(res.lists.Had, listID(src))
 	}
 	if r.silent {
@@ -87,7 +87,7 @@ func emptied(ctx context.Context, row *specRow, res *buildResult) (why string) {
 		if known && !slices.Contains(before.Had, l.id) || !known && slices.Contains(row.warnings, res.warnings[l.warning]) {
 			continue
 		}
-		says := l.name + " answered with nothing, but its service does not say that it is empty; rebuild the collection if it is"
+		says := l.name + " answered with nothing that can be used, but its service does not say that it is empty; rebuild the collection if it is"
 		res.warnings[l.warning] = "The titles of the last build are kept: " + says
 		if why == "" {
 			why = says

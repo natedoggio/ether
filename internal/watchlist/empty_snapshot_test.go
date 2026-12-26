@@ -20,6 +20,7 @@ import (
 // unless the source counts none or a person asked for the sync.
 func TestEmptyWatchlistAnswers(t *testing.T) {
 	const listed = `{"MediaContainer":{"size":1,"totalSize":1,"Metadata":[{"type":"movie","guid":"plex://movie/5d7768265af944001f1f6976","Guid":[{"id":"tmdb://1"}]}]}}`
+	const unknown = `{"MediaContainer":{"size":1,"totalSize":1,"Metadata":[{"type":"movie","title":"A Film","guid":"plex://movie/x","Guid":[{"id":"tmdb://9"}]}]}}`
 	const friend = "plex-community:f"
 	community := func(nodes string) string {
 		return `{"data":{"userV2":{"watchlist":{"nodes":[` + nodes + `],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`
@@ -31,6 +32,11 @@ func TestEmptyWatchlistAnswers(t *testing.T) {
 		{"Plex counts none", "plex", listed, `{"MediaContainer":{"size":0,"totalSize":0,"Metadata":[]}}`, false, true},
 		{"Plex without a count", "plex", listed, `{"MediaContainer":{"size":0,"Metadata":[]}}`, false, false},
 		{"Plex without a count, by hand", "plex", listed, `{"MediaContainer":{"size":0,"Metadata":[]}}`, true, true},
+		{"Plex with nothing that can be used", "plex", listed, unknown, false, false},
+		{"Plex with nothing that can be used, by hand", "plex", listed, unknown, true, true},
+		{"Plex without a film or show", "plex", listed, `{"MediaContainer":{"size":1,"totalSize":1,"Metadata":[{"type":"season","guid":"plex://season/x"}]}}`, false, true},
+		{"a friend's with nothing that can be used", friend, community(`{"id":"tmdb://1","type":"MOVIE"}`), community(`{"id":"tmdb://9","type":"MOVIE"}`), false, false},
+		{"a friend's with nothing that can be used, by hand", friend, community(`{"id":"tmdb://1","type":"MOVIE"}`), community(`{"id":"tmdb://9","type":"MOVIE"}`), true, true},
 		{"a friend's", friend, community(`{"id":"tmdb://1","type":"MOVIE"}`), community(""), false, false},
 		{"a friend's, by hand", friend, community(`{"id":"tmdb://1","type":"MOVIE"}`), community(""), true, true},
 	} {

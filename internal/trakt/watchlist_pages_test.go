@@ -148,6 +148,34 @@ func TestWatchlistEntriesOfNothing(t *testing.T) {
 	}
 }
 
+// A watchlist of films and shows of which not one can be used is like an empty one that
+// Trakt does not call empty. One among others is left out, and what is no film or show was
+// never on it.
+func TestWatchlistOfNothingUsable(t *testing.T) {
+	film := func(title string, ids traktIDs) watchlistItem {
+		return watchlistItem{Type: "movie", Movie: &traktTitle{Title: title, IDs: ids}}
+	}
+	show := watchlistItem{Type: "show", Show: &traktTitle{Title: "A Show", IDs: traktIDs{Trakt: 8, TVDB: 9}}}
+	person, season := watchlistItem{Type: "person"}, watchlistItem{Type: "season"}
+	for name, tc := range map[string]struct {
+		items  []watchlistItem
+		titles int
+		unsaid bool
+	}{
+		"without an id":           {[]watchlistItem{film("A Film", traktIDs{Trakt: 7}), show}, 0, true},
+		"a name alone":            {[]watchlistItem{film("A Film", traktIDs{})}, 0, true},
+		"and a person":            {[]watchlistItem{show, person}, 0, true},
+		"one of them can be used": {append(watchlistFilms(1), film("A Film", traktIDs{Trakt: 7})), 1, false},
+		"no film or show":         {[]watchlistItem{person, season}, 0, false},
+	} {
+		c, _ := watchlistServer(t, tc.items, 0)
+		got, err := c.WatchlistSnapshot(t.Context(), 1)
+		if err != nil || !got.Complete || got.Capped || got.Unsaid != tc.unsaid || len(got.Titles) != tc.titles {
+			t.Errorf("%s: %+v, %v", name, got, err)
+		}
+	}
+}
+
 // countedTransport has the answers say this count.
 type countedTransport struct {
 	next  http.RoundTripper

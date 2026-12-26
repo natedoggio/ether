@@ -113,7 +113,8 @@ func (g *Gather) keepFor(format string, args ...any) {
 	}
 }
 
-// nothing warns of a list without titles. said: its service says so.
+// nothing warns of a list without titles that can be used. said: its service says that it
+// has none.
 func (g *Gather) nothing(warning string, said bool) {
 	g.Warn("%s", warning)
 	g.Res.silent = !said
@@ -902,6 +903,8 @@ func (g *Gather) external(refs []extRef, err error) {
 	if pending > 0 {
 		g.Res.matching = !g.Res.incomplete
 		g.keepFor("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
+	} else if core.NothingUsable(len(titles), unresolved) {
+		g.Res.silent = true // as its last warning says
 	}
 }
 
