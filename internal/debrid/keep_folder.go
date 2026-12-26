@@ -65,12 +65,20 @@ func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title) b
 	if KeepFileShow(file) != "" {
 		return false
 	}
-	known := append([]string{t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle, t.SeasonTitle}, t.ShowAlternativeTitles...)
+	known := append([]string{t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle}, t.ShowAlternativeTitles...)
 	if rel.Target != nil {
 		known = append(known, rel.Target.ShowTitles...)
 	}
+	// Only the show's own titles are its name whatever they say ("1883", "24"). "Season 1" of
+	// the season or the release is every show's.
+	if releaseparse.ShowIn(t.SeasonTitle) != "" {
+		known = append(known, t.SeasonTitle)
+	}
 	listed := len(known)
-	known = append(known, releaseparse.Parse(rel.Name).Title, KeepFileShow(rel.Name))
+	if released := releaseparse.Parse(rel.Name).Title; releaseparse.ShowIn(released) != "" {
+		known = append(known, released)
+	}
+	known = append(known, KeepFileShow(rel.Name))
 	return inAnotherFolder(file, files, known[:listed], known)
 }
 

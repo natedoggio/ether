@@ -13,8 +13,8 @@ import (
 // of the wanted show. Which names say one: TestFolderNames.
 func TestOfAnotherShow(t *testing.T) {
 	rel := core.Release{Name: "Signal.S01.1080p.WEB-DL-GRP", Target: &core.ReleaseTarget{Season: 1, Episode: 4}}
-	title := &core.Title{Type: core.TypeEpisode, Season: 1, Episode: 4, AbsoluteEpisode: 17, ShowTitle: "Signal", ShowAlternativeTitles: []string{"Das Zeichen"}}
-	for _, tc := range []struct {
+	title := core.Title{Type: core.TypeEpisode, Season: 1, Episode: 4, AbsoluteEpisode: 17, ShowTitle: "Signal", ShowAlternativeTitles: []string{"Das Zeichen"}}
+	rows := []struct {
 		file    string
 		beside  []string
 		another bool
@@ -64,17 +64,41 @@ func TestOfAnotherShow(t *testing.T) {
 		// The show in the name of a file beside the folder says nothing of the folder.
 		{"Harbour Lights/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
 		{"Harbour Lights/S01E04.mkv", []string{"More/Signal.S01E03.mkv"}, false},
+		{"Harbour Lights/S01E04.mkv", []string{"Season 1/S01E03.mkv"}, false}, // nor does one that says no show
 		// Nothing is known to be the show's.
 		{"The Harbour/04.mkv", []string{"The Tides/09.mkv"}, false},
 		{"Harbour Lights/S01E04.mkv", []string{"Harbour Lights/S01E03.mkv"}, false},
 		{"Harbour Lights/Season 1/S01E04.mkv", []string{"Harbour Lights/Season 2/S02E04.mkv", "Harbour Lights/Extras/interview.mkv"}, false},
-	} {
-		files := []File{{Path: tc.file, Size: 1 << 30}}
-		for _, f := range tc.beside {
-			files = append(files, File{Path: f, Size: 1 << 30})
+		// Folders for the seasons below those of both shows.
+		{"Harbour Lights/Staffel 2/S01E04.mkv", []string{"Signal/Staffel 2/S01E03.mkv"}, true},
+		{"Harbour Lights/Specials/S01E04.mkv", []string{"Signal/Specials/S01E03.mkv"}, true},
+		{"Harbour Lights/Volume One/S01E04.mkv", []string{"Signal/Volume One/S01E03.mkv"}, true},
+	}
+	// What the catalogue calls the season changes nothing of that: "Season 1" is no name of
+	// the show, and neither is what the release is called if that says none.
+	for _, season := range []string{"", "Season 1", "Staffel 2", "Specials", "Volume One", "The Long Winter"} {
+		for _, name := range []string{rel.Name, "Season 1 1080p WEB-DL-GRP"} {
+			rel, title := rel, title
+			rel.Name, title.SeasonTitle = name, season
+			for _, tc := range rows {
+				files := []File{{Path: tc.file, Size: 1 << 30}}
+				for _, f := range tc.beside {
+					files = append(files, File{Path: f, Size: 1 << 30})
+				}
+				if got := ofAnotherShow(tc.file, files, rel, &title); got != tc.another {
+					t.Errorf("season %q, release %q: %s beside %q: %t", season, name, tc.file, tc.beside, got)
+				}
+			}
 		}
-		if got := ofAnotherShow(tc.file, files, rel, title); got != tc.another {
-			t.Errorf("%s beside %q: %t", tc.file, tc.beside, got)
+	}
+	// One that has a name is known as the show's: its folder is, also where it lies in
+	// another show's, which is not told apart.
+	title.SeasonTitle = "The Long Winter"
+	for file, another := range map[string]bool{"The Long Winter/S01E04.mkv": false, "Harbour Lights/S01E04.mkv": true, "Harbour Lights/The Long Winter/S01E04.mkv": false} {
+		for _, own := range []string{"Signal/S01E03.mkv", "The Long Winter/S01E03.mkv"} {
+			if got := ofAnotherShow(file, []File{{Path: file, Size: 1 << 30}, {Path: own, Size: 1 << 30}}, rel, &title); got != another {
+				t.Errorf("%s beside %s: %t", file, own, got)
+			}
 		}
 	}
 }
