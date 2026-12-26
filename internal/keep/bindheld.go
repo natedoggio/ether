@@ -256,6 +256,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 		b.KeepID, b.TitleKey, b.HoldID, b.BoundBy, b.BoundAt = f.KeepID, f.TitleKey, h.ID, cmp.Or(f.Binding.BoundBy, BoundByMatch), s.now()
 		b.KeepRevision, b.Revision = f.KeepRevision, f.revision
 		if f.Over != nil {
+			b.Beside = f.Over.revision
 			if err := s.noteReplaced(ctx, b); err != nil {
 				return nil, err
 			}

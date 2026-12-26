@@ -324,7 +324,7 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		d.routes[0].SeenAt = at
 	}
 	if p.up != nil {
-		d.release, d.binding.Better = r, p.up.why
+		d.release, d.binding.Better, d.binding.Beside = r, p.up.why, p.up.held.Revision
 	}
 	return d, drop, nzbEnd{}
 }

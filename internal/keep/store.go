@@ -134,7 +134,10 @@ type Binding struct {
 	// Better comes with the choice of an upgrade: why the copy is better than the one
 	// it replaces. Without it the two were not compared, and the title is only bound
 	// if it has lost its own meanwhile.
-	Better   core.KeepWhy
+	Better core.KeepWhy
+	// Beside comes with Better: the revision of the binding with the copy it was compared
+	// with. Beside another one it has to be compared again.
+	Beside   int64
 	upgrades bool // set by the store from the job
 	// Story comes with a choice: what its file was chosen for. It has to be
 	// what the title is kept for. Reads leave it out (TitleRow.Story).

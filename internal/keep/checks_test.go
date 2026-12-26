@@ -646,6 +646,60 @@ func TestNZBSaysAnotherSize(t *testing.T) {
 	}
 }
 
+// A new size is a change of the copy, a new description alone is none. The mark of a
+// renumbered title and the work that is under way, whatever it is, are still about it.
+func TestNZBOfAnotherSizeIsARevision(t *testing.T) {
+	was := postedFile("a.mkv", 0)
+	bigger, elsewhere := was, postedFile("a.mkv", 7)
+	bigger.Size = 2 << 20
+	for name, now := range map[string]vault.Member{"the size": bigger, "the description": elsewhere} {
+		t.Run(name, func(t *testing.T) {
+			ctx, p := t.Context(), newPosts(t)
+			key, films := p.keep("s", "a.mkv")
+			p.n++
+			films = append(films, must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(p.n)}, owner)))
+			check(t, p.v.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{now}}))
+			check(t, p.bind(films[1], key, "a.mkv", "s", true)) // as it is now
+			var jobs []Job
+			var before []int64
+			for _, k := range films {
+				j := must(p.s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobRetry, Batch: "b"}))
+				must(p.db.ExecContext(ctx, `UPDATE keep_jobs SET status='running',owner_node='n',lease_until=? WHERE id=?`, ms(p.clock.db.Add(time.Hour)), j.ID))
+				jobs, before = append(jobs, must(p.s.Job(ctx, j.ID))), append(before, must(p.s.Bindings(ctx, k.ID))[0].Revision)
+			}
+			must(p.db.ExecContext(ctx, `UPDATE keep_bindings SET renumbered_revision=revision`))
+			for _, when := range []string{"proven", "proven again"} {
+				must(p.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=1`))
+				c, _, ok := p.next("s")
+				if !ok {
+					t.Fatal(when, "nothing to look at")
+				}
+				check(t, p.s.WriteNZBCheck(ctx, c, "s", NZBResult{Answer: NZBThere, Whole: true, Proof: p.proof(key, "a.mkv")}, 1))
+				for i, k := range films {
+					want := before[i]
+					if i == 0 && now.Size != was.Size {
+						want++
+					}
+					if b := must(p.s.Bindings(ctx, k.ID))[0]; b.Revision != want || b.FileSize != now.Size {
+						t.Errorf("%s: title %d has revision %d and %d bytes, want %d and %d", when, i, b.Revision, b.FileSize, want, now.Size)
+					}
+				}
+			}
+			var marked int
+			check(t, p.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_bindings WHERE renumbered_revision=revision`).Scan(&marked))
+			if marked != len(films) {
+				t.Errorf("%d marked", marked)
+			}
+			must(p.db.ExecContext(ctx, `UPDATE keep_bindings SET renumbered_revision=NULL`))
+			for i, j := range jobs {
+				if err := p.s.CheckLease(ctx, j); err != nil {
+					t.Errorf("the work for title %d: %v", i, err)
+				}
+			}
+		})
+	}
+}
+
 // A file that has several routes is what the one on the present providers says, else the
 // newest, whoever reads it, and has that one alone after the next check.
 func TestNZBOneRoute(t *testing.T) {
