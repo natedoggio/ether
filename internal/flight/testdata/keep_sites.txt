@@ -47,6 +47,7 @@ debrid.hostBackoffState.recovered outside Requests to a debrid media host wait o
 debrid.keepPermit.c lane Only Keep's own readers of an account wait for one another, each leaving on its own context; Play never takes the permit.
 debrid.limiter.wake quota Spare provider capacity and upstream throttles.
 debrid.listFlight.done outside Inventory reads list directly without shared Find.
+debrid.pendingRemoval.gone outside Matching never adds or removes an item of an account.
 debrid.providerMediaBudget.changed outside Inventory reads do not open media streams or wait for media connections.
 debrid.rdRead.done outside Inventory reads pages directly without shared Find.
 debrid.remoteFile.addonChanged outside No media streaming, acquisition or add claims during matching.
