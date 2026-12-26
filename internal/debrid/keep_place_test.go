@@ -41,6 +41,7 @@ func sayCached(t *testing.T, f *lifecycleAccount, says func(hash string) (status
 // it is, when asked (TorBox). A person's add is never held back for a place, nor is anything on
 // an account with one.
 func TestKeepLeavesAPlace(t *testing.T) {
+	db, cases := store.OpenTest(t), 0 // one for all, where each case is an account of its own
 	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox} {
 		for _, places := range []int{0, 1, 2, keepADActiveShare} { // 0: nobody knows
 			for _, free := range []int{0, 1, 2} {
@@ -51,7 +52,10 @@ func TestKeepLeavesAPlace(t *testing.T) {
 					for _, cached := range []bool{false, true} {
 						f := newLifecycle(t, kind, "ready")
 						asks := sayCached(t, f, func(string) (int, string) { return 200, `{"name":"Film"}` })
-						s := keepAll(f.service(store.OpenTest(t), nil))
+						cases++
+						id := fmt.Sprint("account ", cases)
+						f.key = testKey + id
+						s := keepAll(f.serviceAs(db, nil, id))
 						active := max(places, 2) - free
 						switch kind {
 						case config.DebridRealDebrid:
@@ -67,7 +71,7 @@ func TestKeepLeavesAPlace(t *testing.T) {
 							if places > 0 {
 								f.magnets.Store("/torrents/createtorrent", lookupAnswer{200, fmt.Sprintf(`{"success":true,"data":{"torrent_id":77,"active_limit":%d}}`, places)})
 							}
-							if _, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(9), Name: "Film"}})); err != nil {
+							if _, err := s.AcquireForKeep(t.Context(), id, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(9), Name: "Film"}})); err != nil {
 								t.Fatal(err)
 							}
 							f.magnets.Delete("/torrents/createtorrent")
@@ -79,7 +83,7 @@ func TestKeepLeavesAPlace(t *testing.T) {
 							if cached {
 								rel.DebridCached = []string{kind}
 							}
-							_, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true, Unattended: unattended}))
+							_, err := s.AcquireForKeep(t.Context(), id, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true, Unattended: unattended}))
 							return err
 						}
 						adds := f.adds.Load()
@@ -127,6 +131,7 @@ func TestKeepLeavesAPlace(t *testing.T) {
 // knows how many places there are, one download is as many as may be. What a person waits for
 // goes on whatever the count is.
 func TestKeepCountsPlacesWhole(t *testing.T) {
+	db, cases := store.OpenTest(t), 0 // one for all, where each case is an account of its own
 	rows := func(n int, row string) (out []string) {
 		for i := range n {
 			out = append(out, fmt.Sprintf(row, 2000+i, 2000+i))
@@ -205,17 +210,19 @@ func TestKeepCountsPlacesWhole(t *testing.T) {
 				}
 				return true
 			})
-			s := keepAll(f.service(store.OpenTest(t), nil))
+			cases++
+			f.key = fmt.Sprint(testKey, cases)
+			s := keepAll(f.serviceAs(db, nil, fmt.Sprint("account ", cases)))
 			s.active()[0].keepKnown().notePlan(tc.plan)
 			return f, s
 		}
 		_, s := start(false)
-		if at := s.KeepPlaceAt(t.Context(), "account"); at.IsZero() == tc.waits {
+		if at := s.KeepPlaceAt(t.Context(), s.active()[0].config().ID); at.IsZero() == tc.waits {
 			t.Errorf("%s, %s: no place until %s", tc.kind, tc.name, at)
 		}
 		for _, unattended := range []bool{true, false} {
 			f, s := start(!unattended)
-			_, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(1), Name: "Film"}, Download: true, Unattended: unattended}))
+			_, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(1), Name: "Film"}, Download: true, Unattended: unattended}))
 			if waits := tc.waits && unattended; waits != (f.adds.Load() == 0) || waits != errors.Is(err, errKeepPaced) || !waits && err != nil {
 				t.Errorf("%s, %s, unattended %t: %d adds, %v", tc.kind, tc.name, unattended, f.adds.Load(), err)
 			}
