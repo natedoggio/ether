@@ -65,7 +65,9 @@ type Result struct {
 	ReleaseDate    time.Time
 	WaitProviderID string
 	WaitAccountFP  string
-	SelectionStop  string
+	// NoPlace: it waits for that account to have a download place for what nobody waits for.
+	NoPlace       bool
+	SelectionStop string
 	// StopUntil, with a SelectionStop, is when the title is tried again;
 	// zero waits for evidence only.
 	StopUntil time.Time
@@ -391,10 +393,10 @@ func resolve(j keep.Job, e event) keep.Job {
 	default:
 		if r.Verdict == AccountUnreadable || r.Unread {
 			j.Reason = keep.ReasonAccountUnreadable
-		} else if r.WaitAccountFP == "" && errors.Is(r.Err, core.ErrWaitingForSlot) {
+		} else if (r.WaitAccountFP == "" || r.NoPlace) && errors.Is(r.Err, core.ErrWaitingForSlot) {
 			j.Reason = keep.ReasonWaitingForSlot
 		}
-		if since.IsZero() || !picked && prior != j.Reason {
+		if since.IsZero() || !picked && prior != j.Reason && !(r.NoPlace && before.Outcome == keep.JobWaitedTooLong) {
 			since = e.now
 		}
 		j.WaitingSince = since
@@ -467,7 +469,9 @@ func resolve(j keep.Job, e event) keep.Job {
 	if r.Anew && j.Status == keep.JobParked {
 		j.CountAnew()
 	}
-	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
+	if j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate); j.Outcome == keep.JobWaitedTooLong {
+		j.Reason = "" // the outcome says it, as for any account
+	}
 	if picked && (j.Status == keep.JobParked || j.Status == keep.JobFailed) {
 		j.Reason = keep.ReasonPicked
 	}
