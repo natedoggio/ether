@@ -42,7 +42,7 @@ var siteHomes = map[Site]string{
 	SiteShare:             "newznab/api_limits.go Client.speculativeRoom",
 	SiteCeiling:           "newznab/store.go Client.reserve",
 	SitePace:              "newznab/pacer.go paceClassFor",
-	SiteCacheOnly:         "newznab/client.go Client.Search",
+	SiteCacheOnly:         "newznab/client.go Client.search",
 	SiteRescueClient:      "newznab/client.go Client.SearchRescue",
 	SiteRescueManager:     "newznab/manager.go Manager.SearchRescueWith",
 	SiteGrab:              "newznab/client.go Client.fetchNZB",
