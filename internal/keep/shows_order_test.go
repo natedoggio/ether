@@ -1182,30 +1182,41 @@ func TestPickEndsWithTheMark(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		held, cleared bool
-		gone          bool // the show lets go of it
+		gone          bool     // the show lets go of it
+		of            []string // the versions that the picks were for
 	}{
-		{"with a copy", true, false, false}, {"without one", false, false, true}, {"a person had ended it", true, true, false},
+		{"with a copy", true, false, false, []string{AutoSlot}}, {"without one", false, false, true, []string{AutoSlot}}, {"a person had ended it", true, true, false, []string{AutoSlot}},
+		{"of the second version", false, false, true, []string{"uhd"}}, {"of both", false, false, true, []string{AutoSlot, "uhd"}},
 	} {
 		w := newShowWorld(t, Policy{Seasons: []int{1}}, 2)
 		w.pins()
 		ctx := t.Context()
+		if slices.Contains(tc.of, "uhd") {
+			keptIn(t, w.s, w.show.TitleKey, []Version{{AutoSlot, "HD"}, {"uhd", "4K"}})
+		}
 		w.pass(20)
 		k := w.find(sxe(1, 1))
 		if tc.held {
 			w.hold(sxe(1, 1))
 		}
 		pick := Pick{Version: 1, Source: "idx", Release: "r", Content: hashB, Name: "A.Show.S01E01.1080p", Size: 7, Episode: "tmdb:1001"}
-		j := must(w.s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobRetry, Reason: ReasonPicked, ResumeRelease: pick.Encode()}))
-		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='waiting',due_at=? WHERE id=?`, ms(w.clock.db.Add(9*time.Hour)), j.ID)
+		var is []string
+		for _, version := range tc.of {
+			of := versionRow(t, w.s, k.TitleKey, version)
+			w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL WHERE keep_id=?`, of.ID)
+			j := must(w.s.AddJob(ctx, Job{KeepID: of.ID, TitleKey: k.TitleKey, Kind: JobRetry, Reason: ReasonPicked, ResumeRelease: pick.Encode()}))
+			w.exec(`UPDATE keep_jobs SET status='waiting',outcome='waiting',due_at=? WHERE id=?`, ms(w.clock.db.Add(9*time.Hour)), j.ID)
+			is = append(is, strings.TrimSpace(`A.Show.S01E01.1080p 7 renumbered {"was":"tmdb:1001"} `+keepVersion(version)))
+		}
 		if tc.cleared {
 			check(t, Service{Store: w.s, Episodes: w.episodes}.ClearPick(ctx, keeper, k.TitleKey))
 		}
 		told := func(of core.RatingKey) (out []string) {
-			check(t, w.s.each(ctx, `SELECT name,size,result,detail FROM keep_history WHERE title_key=? AND event=?`, func(rows *sql.Rows) error {
-				var name, result, detail string
+			check(t, w.s.each(ctx, `SELECT name,size,result,detail,version FROM keep_history WHERE title_key=? AND event=? ORDER BY version`, func(rows *sql.Rows) error {
+				var name, result, detail, version string
 				var size int64
-				err := rows.Scan(&name, &size, &result, &detail)
-				out = append(out, fmt.Sprintf("%s %d %s %s", name, size, result, detail))
+				err := rows.Scan(&name, &size, &result, &detail, &version)
+				out = append(out, strings.TrimSpace(fmt.Sprintf("%s %d %s %s %s", name, size, result, detail, version)))
 				return err
 			}, int64(of), EventPickEnded))
 			return out
@@ -1219,7 +1230,6 @@ func TestPickEndsWithTheMark(t *testing.T) {
 		w.clock.db = w.clock.db.Add(SecondLook + time.Minute)
 		w.pass(20)
 		w.pass(20)
-		is := []string{`A.Show.S01E01.1080p 7 renumbered {"was":"tmdb:1001"}`}
 		want, wantShow, wantName := is, []string(nil), pick.Name
 		if tc.gone {
 			wantShow = is

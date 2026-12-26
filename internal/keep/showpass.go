@@ -964,16 +964,21 @@ func (s *Store) letGo(ctx context.Context, sh showRow, ids []int64, unheld bool)
 }
 
 // tellPicksOf tells of the marked ones of titles that a show lets go of which release a
-// person had picked for them: the show's history has it, for the title is not there any more.
+// person had picked for them, in any version: the show's history has it, for the title is
+// not there any more.
 func (s *Store) tellPicksOf(ctx context.Context, sh showRow, titles []int64) error {
+	rows, err := s.allRows(ctx, titles)
+	if err != nil {
+		return err
+	}
 	var events []HistoryEvent
-	if err := s.each(ctx, `SELECT b.title_key,b.keep_id,j.resume_release FROM keep_bindings b JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key WHERE b.keep_id IN (`+marks(len(titles))+`) AND `+currentRenumbered+`
+	if err := s.each(ctx, `SELECT b.title_key,b.keep_id,j.resume_release FROM keep_bindings b JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key WHERE b.keep_id IN (`+marks(len(rows))+`) AND `+currentRenumbered+`
  AND j.id=(SELECT MAX(o.id) FROM keep_jobs o WHERE o.keep_id=b.keep_id AND o.title_key=b.title_key) AND j.reason='`+ReasonPicked+`' AND j.status='cancelled' AND j.outcome='`+string(needRenumbered)+`' ORDER BY b.keep_id`, func(rows *sql.Rows) error {
 		e, err := endedPickEvent(rows)
-		e.Title, e.Keep = sh.key, 0
+		e.Title = sh.key // and the version of the row (HistoryEvent.Version)
 		events = append(events, e)
 		return err
-	}, anys(titles)...); err != nil {
+	}, anys(rows)...); err != nil {
 		return err
 	}
 	return s.recordNow(ctx, events...)
