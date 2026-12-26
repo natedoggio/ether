@@ -351,6 +351,11 @@ func TestNZBEvidenceOfAnotherTitle(t *testing.T) {
 			p.look(key, "a.mkv", "o", unsure)
 			p.look(key, "a.mkv", "o", NZBResult{Answer: NZBUnread})
 		}, unproven: "ready 'unproven' before", due: true},
+		{name: "two more routes", before: func(p *posts, _ vault.Key) { p.routes("s", "a", "z") }, unproven: "ready 'unproven' before"},
+		{name: "two more routes, all on others", before: func(p *posts, key vault.Key) {
+			p.look(key, "a.mkv", "o", NZBResult{Answer: NZBThere, Whole: true})
+			p.routes("o", "a", "z")
+		}, unproven: "not-held/unconfirmed 'unproven' never"},
 	} {
 		for _, proven := range []bool{true, false} {
 			for _, by := range []string{"a look", "a binding"} {
@@ -506,6 +511,37 @@ func TestNZBFoundWhole(t *testing.T) {
 	}
 }
 
+// A file that has several routes is what the one on the present providers says, else the
+// newest, whoever reads it, and has that one alone after the next check.
+func TestNZBOneRoute(t *testing.T) {
+	for _, on := range []string{"s", "o"} {
+		ctx, p := t.Context(), newPosts(t)
+		key, films := p.keep("s", "a.mkv")
+		there := NZBResult{Answer: NZBThere, Whole: true}
+		if on != "s" {
+			p.look(key, "a.mkv", on, there)
+		}
+		p.routes(on, "a", "z")
+		if lost, _, err := p.s.LostNZB(ctx, key, "a.mkv", "s"); err != nil || lost {
+			t.Errorf("on %q: lost %v, %v", on, lost, err)
+		}
+		p.state(films[0], on, "ready")
+		if n := p.row(films[0], "s").NZB; n.Moved != (on == "o") {
+			t.Errorf("on %q: %+v", on, n)
+		}
+		must(p.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=1`))
+		c, _, ok := p.next("s")
+		if !ok || c.Set != on || c.Status != RoutePresent {
+			t.Fatalf("on %q: next %v: %+v", on, ok, c)
+		}
+		check(t, p.s.WriteNZBCheck(ctx, c, "s", there, 1))
+		p.state(films[0], "s", "ready")
+		if left := must(p.s.nzbChecks(ctx, nzbRoutes)); len(left) != 1 || left[0].Set != "s" {
+			t.Errorf("on %q: %+v", on, left)
+		}
+	}
+}
+
 func TestNextNZBLook(t *testing.T) {
 	const day = 24 * time.Hour
 	for _, tc := range []struct{ age, want time.Duration }{{time.Hour, day}, {-time.Hour, day}, {5 * day, 5 * day}, {400 * day, 30 * day}} {
@@ -563,6 +599,15 @@ func (p *posts) keep(set string, files ...string) (key vault.Key, films []Keep) 
 func (p *posts) publish(k Keep, key vault.Key, file, set string) {
 	p.t.Helper()
 	check(p.t, p.bind(k, key, file, set, true))
+}
+
+// routes gives the file with a route on one set older ones on others, where it was lost.
+func (p *posts) routes(on string, others ...string) {
+	p.t.Helper()
+	for i, set := range others {
+		must(p.db.ExecContext(p.t.Context(), `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,selection,origin,status,seen_at,updated_at,next_due,checked_set,checked_at,check_state)
+ SELECT hold_id,provider_id,CAST(? AS TEXT),item_id,selection,origin,'gone',seen_at,updated_at-?,next_due,CAST(? AS TEXT),checked_at-?,check_state FROM keep_routes WHERE account_fp=?`, set, i+1, set, i+1, on))
+	}
 }
 
 // bind binds k to a file after a check of every article on set, which found it or could not

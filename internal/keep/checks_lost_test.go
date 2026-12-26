@@ -33,9 +33,9 @@ func (p *posts) miss(key vault.Key, file, set string) {
 
 func (p *posts) look(key vault.Key, file, set string, r NZBResult) {
 	p.t.Helper()
-	found := must(p.s.nzbChecks(p.t.Context(), nzbSelect+` AND h.vault_key=? AND r.item_id=?`, key, NZBItem(file)))
-	if len(found) != 1 {
-		p.t.Fatalf("%d of %s", len(found), file)
+	found := must(p.s.nzbChecks(p.t.Context(), nzbSelect+` AND h.vault_key=? AND r.item_id=? ORDER BY r.checked_at DESC`, key, NZBItem(file)))
+	if len(found) == 0 {
+		p.t.Fatal("none of", file)
 	}
 	check(p.t, p.s.WriteNZBCheck(p.t.Context(), found[0], set, r, 1))
 }
