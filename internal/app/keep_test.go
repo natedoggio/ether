@@ -135,10 +135,10 @@ func TestKeepStartup(t *testing.T) {
 	if st, ok := a.keepStatus(ctx).(map[string]any); !ok || st["ready"] == nil {
 		t.Fatalf("status %v", a.keepStatus(ctx))
 	}
-	// A standalone server takes Keep adds on Real-Debrid and TorBox
-	// accounts only; with no account configured nothing wakes.
+	// A standalone server takes Keep adds on accounts of these kinds; with
+	// no account configured nothing wakes.
 	st := a.keepStatus(ctx).(map[string]any)
-	if adds, ok := st["adds"].(keepAddStatus); !ok || !slices.Equal(adds.Kinds, []string{"realdebrid", "torbox"}) || adds.Clustered || adds.Available || adds.Providers == nil {
+	if adds, ok := st["adds"].(keepAddStatus); !ok || !slices.Equal(adds.Kinds, []string{"realdebrid", "torbox", "alldebrid", "offcloud"}) || adds.Clustered || adds.Available || adds.Providers == nil {
 		t.Fatalf("adds status %+v", st["adds"])
 	}
 	if r.AddsOn == nil || r.AddsOn() {

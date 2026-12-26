@@ -118,6 +118,7 @@ type Service struct {
 	wake                 chan struct{}
 	cacheSeeded          bool
 	rowLimit             int // retainedRows, smaller in tests
+	searchedLimit        int // searchedRows, smaller in tests
 	discoveryDemand      atomic.Bool
 	discoveryReport      atomic.Int64
 	hasGateTable         bool
@@ -164,15 +165,16 @@ func New(d Deps) (*Service, error) {
 		d.Logger = slog.Default()
 	}
 	s := &Service{
-		db:           d.DB,
-		cfg:          d.Config,
-		d:            d,
-		now:          d.Now,
-		log:          d.Logger,
-		verdictQueue: verdictQueue{behind: true},
-		rowLimit:     retainedRows,
-		wake:         make(chan struct{}, 1),
-		revisitWake:  make(chan struct{}, 1),
+		db:            d.DB,
+		cfg:           d.Config,
+		d:             d,
+		now:           d.Now,
+		log:           d.Logger,
+		verdictQueue:  verdictQueue{behind: true},
+		rowLimit:      retainedRows,
+		searchedLimit: searchedRows,
+		wake:          make(chan struct{}, 1),
+		revisitWake:   make(chan struct{}, 1),
 	}
 	// Grandfather the existing catalogue once. The boundary stays fixed so
 	// an episode covered by this policy never becomes visible by ageing out.
@@ -655,7 +657,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 			// Head polls run on the feed's interval. An open gap (or
 			// catch-up) continues every minute in between, within the
 			// allowance left after today's head polls.
-			scheduled := st.polled == 0 || schedule.Due(s.now(), time.Unix(st.polled, 0), headPollInterval(f, live, st, s.now()))
+			scheduled := st.polled == 0 || schedule.Due(s.now(), time.Unix(st.polled, 0), headPollInterval(f, live, s.polledFeeds(live), st, s.now()))
 			resume := !scheduled && st.gap && !f.SinglePage && schedule.Due(s.now(), time.Unix(st.checked, 0), time.Minute)
 			if resume {
 				if resume, err = s.pageRoom(ctx, f, live); err != nil {

@@ -14,7 +14,8 @@ import (
 )
 
 // The leader reads what former profiles lead to from the settings as they are, the
-// store what is gone, and the leader is woken when a name comes or goes and only then.
+// store what is gone. The leader is woken when a name comes or goes, and once by each edit of
+// the profiles for the titles that wait for a full account.
 func TestKeptProfileNames(t *testing.T) {
 	a := newKeptApp(t)
 	ctx, s := t.Context(), a.keepRunner.Store
@@ -42,15 +43,15 @@ func TestKeptProfileNames(t *testing.T) {
 		t.Fatal("something to move at first")
 	}
 	save(func(q *config.Quality) { q.Profiles[0].MaxHeight = 720 })
-	if woken != 0 {
-		t.Error("woken by another setting")
+	if woken != 1 { // the titles that wait for a full account search by the rules of now
+		t.Errorf("woken %d times by another height", woken)
 	}
 	save(func(q *config.Quality) { q.Profiles[0].Name = "Other" })
-	if woken != 1 || gone() != 1 {
+	if woken != 3 || gone() != 1 { // for these, and for the name
 		t.Errorf("woken %d times, %d gone", woken, gone())
 	}
 	save(func(q *config.Quality) { q.FormerProfiles = []config.FormerProfile{{From: name, To: "Other"}} })
-	if want := []keep.ProfileMove{{From: name, To: "Other"}}; woken != 2 || gone() != 0 || !slices.Equal(a.keepRunner.Profiles(), want) {
+	if want := []keep.ProfileMove{{From: name, To: "Other"}}; woken != 5 || gone() != 0 || !slices.Equal(a.keepRunner.Profiles(), want) {
 		t.Errorf("woken %d times, %d gone, %v", woken, gone(), a.keepRunner.Profiles())
 	}
 }

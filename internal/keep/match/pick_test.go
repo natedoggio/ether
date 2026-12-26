@@ -116,7 +116,7 @@ func TestPickExecution(t *testing.T) {
 			j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(picked).encode()
 			j = must(s.Store.UpdateJob(ctx, j))
 			want := pickOf(picked)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				if tc.search != nil {
 					return tc.search(rows)
 				}
@@ -177,7 +177,7 @@ func TestPickAddsSwitchedOn(t *testing.T) {
 	rows, picked := pickRows()
 	j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(picked).encode()
 	j = must(s.Store.UpdateJob(ctx, j))
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 	on := false
 	var added []string
 	s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
@@ -227,7 +227,7 @@ func TestPickGoneWithOpenAdd(t *testing.T) {
 			}
 			j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(picked).encode()
 			j = must(s.Store.UpdateJob(ctx, j))
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				check(t, authorize(ctx, id, q))
 				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepPending, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
@@ -236,7 +236,7 @@ func TestPickGoneWithOpenAdd(t *testing.T) {
 			if j.Outcome != keep.JobDownloading || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 1 {
 				t.Fatalf("pending: %+v", j)
 			}
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows[:3], nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows[:3], nil }
 			if tc.renumbered {
 				now := episode
 				now.Episode, now.IDs.TMDB = 7, 5
@@ -330,7 +330,7 @@ func TestPickOnBoundTitle(t *testing.T) {
 			rows, _ := pickRows()
 			picked := tc.pick(rows)
 			heldItems(&s, rows[3].TorrentInfoHash(), rows[4].TorrentInfoHash())
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows[3:], nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows[3:], nil }
 			j = finish(t, s, j, s.NewPass().Run(ctx, j))
 			old := must(s.Store.Bindings(ctx, j.KeepID))[0]
 			if j.Status != keep.JobDone || old.ReleaseID != rows[3].ID || old.BoundBy != keep.BoundByMatch {
@@ -340,7 +340,9 @@ func TestPickOnBoundTitle(t *testing.T) {
 			if next.BindingRevision != old.Revision {
 				t.Fatalf("job revision %d, binding %d", next.BindingRevision, old.Revision)
 			}
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return append(rows, picked), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return append(rows, picked), nil
+			}
 			next = leaseJob(t, s, next)
 			r := s.NewPass().Run(ctx, next)
 			if r.Verdict != runner.Matched {

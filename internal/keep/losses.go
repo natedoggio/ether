@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -76,6 +77,8 @@ const (
 	lossArticles = "articles"
 )
 
+// Another one, lossRefused, is of no account (refused.go).
+
 // What an open loss rests for (keep_losses.why), and how one ended.
 const (
 	lossFailedCopy = "failed"            // its copy failed: only another release would help
@@ -96,7 +99,7 @@ const (
 	lossWait       = "account-wait"      // the account can take nothing for now, or named a time
 	lossWaitLong   = "account-wait-long" // so for more than a day after the loss; shown as the other
 	lossDaily      = "once-a-day"        // it has had its try for the day
-	lossAllowance  = "its-turn"          // the account had its repairs for now
+	lossItsTurn    = "its-turn"          // an older server's: it is put back now
 	lossAnother    = "another"           // it goes on with another release (anotherSQL)
 	lossBack       = "back"              // the title has a copy
 	lossReplaced   = "replaced"          // it is bound to another torrent
@@ -356,6 +359,8 @@ func (s *Store) changeLosses(ctx context.Context, c lossChange) error {
 			l, is := open[f.keep]
 			same := is && l.hold == hold
 			switch {
+			case same && !l.endsByRoute():
+				continue // what the accounts say changes nothing for it
 			case has && is: // the turn ends it
 				if l.why != lossBack {
 					if _, err := s.db.ExecContext(ctx, `UPDATE keep_losses SET due=0,why=? WHERE id=?`, lossBack, l.id); err != nil {
@@ -399,14 +404,15 @@ func (s *Store) changeLosses(ctx context.Context, c lossChange) error {
 // thawed selects the losses that waited for an account to be believed again.
 const thawed = `account_fp=? AND why='` + lossFrozen + `'`
 
-// openLoss writes a new row, due now, with which loss of the title this is.
+// openLoss writes a new row, due now, with which loss of the title this is. It was found
+// now, unless l says when.
 func (s *Store) openLoss(ctx context.Context, l openLoss, now time.Time) error {
-	if l.cause != lossFailed && l.at != 0 {
+	if (l.cause == lossGone || l.cause == lossArticles) && l.at != 0 {
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)+1 FROM keep_losses WHERE keep_id=? AND cause IN ('gone','articles') AND at>? AND at<=?`, l.keep, ms(now.Add(-LossWindow)), ms(now)).Scan(&l.times); err != nil {
 			return err
 		}
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,found_at,due) VALUES(?,?,?,?,?,?,?,0) ON CONFLICT DO NOTHING`, l.keep, l.hold, l.account, l.cause, l.at, l.times, ms(now))
+	_, err := s.db.ExecContext(ctx, `INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,found_at,due) VALUES(?,?,?,?,?,?,?,0) ON CONFLICT DO NOTHING`, l.keep, l.hold, l.account, l.cause, l.at, l.times, cmp.Or(l.found, ms(now)))
 	return err
 }
 
@@ -497,23 +503,6 @@ func (s *Store) lockLosses(ctx context.Context, content string, keeps ...int64) 
 	return err
 }
 
-// lockLossesOf locks the open losses of what is kept of an episode, for a writer
-// that changes one keep after another, with the season's row in between (locks.go).
-func (s *Store) lockLossesOf(ctx context.Context, keeps []episodeKeep) error {
-	if ok, err := s.lossesKnown(ctx); err != nil || !ok || len(keeps) == 0 {
-		return err
-	}
-	ids := make([]int64, len(keeps))
-	for i, k := range keeps {
-		ids[i] = k.id
-	}
-	ids, err := s.allRows(ctx, ids)
-	if err == nil {
-		_, err = s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND keep_id IN (`+marks(len(ids))+`)`, anys(ids)...)
-	}
-	return err
-}
-
 // endLosses ends the open losses of keeps that end.
 func (s *Store) endLosses(ctx context.Context, keeps []int64) error {
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
@@ -549,8 +538,8 @@ func (s *Store) pruneLosses(ctx context.Context, now time.Time) (int64, error) {
 }
 
 // pruneRepairs deletes the records of torrents that nothing counts any more, all at
-// once: an account begins ten in six hours at most (repairPlaces). It takes the
-// leadership first (locks.go).
+// once: there are no more than losses in the window. It takes the leadership first
+// (locks.go).
 func (s *Store) pruneRepairs(ctx context.Context, now time.Time) error {
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
 		return err

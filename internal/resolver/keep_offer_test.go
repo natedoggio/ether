@@ -36,7 +36,7 @@ func TestOfferedForKeep(t *testing.T) {
 	}
 	found := map[string][2]*core.Release{}
 	for i, title := range episodes {
-		rows, err := s.SearchSeasonForKeep(t.Context(), title, "1080p", "idx")
+		rows, err := s.SearchSeasonForKeep(t.Context(), title, core.KeepAsker{Profile: "1080p"}, "idx")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -67,7 +67,7 @@ func TestOfferedForKeep(t *testing.T) {
 			}
 		}
 		for i, title := range episodes {
-			rows, err := s.OfferedForKeep(t.Context(), title, "1080p", offer)
+			rows, err := s.OfferedForKeep(t.Context(), title, core.KeepAsker{Profile: "1080p"}, offer)
 			if err != nil {
 				t.Fatal(r.Name, err)
 			}
@@ -86,7 +86,7 @@ func TestOfferedForKeep(t *testing.T) {
 	offer := carried(*found[pack.Name][0])
 	refused := func(name string) {
 		t.Helper()
-		if rows, err := s.OfferedForKeep(t.Context(), episodes[0], "1080p", offer); err != nil || len(rows) != 0 {
+		if rows, err := s.OfferedForKeep(t.Context(), episodes[0], core.KeepAsker{Profile: "1080p"}, offer); err != nil || len(rows) != 0 {
 			t.Errorf("%s: %v %v", name, names(rows), err)
 		}
 	}
@@ -97,7 +97,7 @@ func TestOfferedForKeep(t *testing.T) {
 	if err := s.setTitleBlock(t.Context(), episodes[0], pack.ID, pack.Name, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := s.OfferedForKeep(t.Context(), episodes[0], "1080p", offer); err != nil || len(rows) != 1 {
+	if rows, err := s.OfferedForKeep(t.Context(), episodes[0], core.KeepAsker{Profile: "1080p"}, offer); err != nil || len(rows) != 1 {
 		t.Fatalf("unblocked: %v %v", names(rows), err)
 	}
 	if _, err := s.PinWithFallback(t.Context(), episodes[0].Key, "", *found[several.Name][0], "", false); err != nil {
@@ -113,7 +113,7 @@ func TestOfferedForKeep(t *testing.T) {
 	if _, err := s.PinWithFallback(t.Context(), episodes[0].Key, "", same, "", false); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := s.OfferedForKeep(t.Context(), episodes[0], "1080p", offer); err != nil || len(rows) != 1 || rows[0].TorrentInfoHash() != offer.InfoHash {
+	if rows, err := s.OfferedForKeep(t.Context(), episodes[0], core.KeepAsker{Profile: "1080p"}, offer); err != nil || len(rows) != 1 || rows[0].TorrentInfoHash() != offer.InfoHash {
 		t.Errorf("itself pinned: %+v %v", rows, err)
 	}
 	if s.KeepBars(episodes[0].Key, offer) {
@@ -122,8 +122,9 @@ func TestOfferedForKeep(t *testing.T) {
 	if err := s.setTitleBlock(t.Context(), episodes[0], pack.ID, pack.Name, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !s.KeepBars(episodes[0].Key, offer) {
-		t.Error("a block is not seen")
+	refused("itself pinned, and blocked")
+	if s.KeepBars(episodes[0].Key, offer) {
+		t.Error("barred by a block, which is asked for otherwise")
 	}
 	// The pin does not make it fit: that is an answer, not a missing one.
 	large := *found[pack.Name][0]
@@ -132,14 +133,24 @@ func TestOfferedForKeep(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused("pinned, but does not fit")
-	if _, err := s.OfferedForKeep(t.Context(), episodes[1], "deleted", offer); err != ErrUnknownProfile {
+	if _, err := s.OfferedForKeep(t.Context(), episodes[1], core.KeepAsker{Profile: "deleted"}, offer); err != ErrUnknownProfile {
 		t.Errorf("a missing profile: %v", err)
 	}
-	if _, err := s.OfferedForKeep(core.WithExplicitPlay(t.Context()), episodes[1], "1080p", offer); err != core.ErrNotFound {
+	if _, err := s.OfferedForKeep(core.WithExplicitPlay(t.Context()), episodes[1], core.KeepAsker{Profile: "1080p"}, offer); err != core.ErrNotFound {
 		t.Errorf("for a Play: %v", err)
 	}
 	if len(idx.asked) != 0 {
 		t.Errorf("asked %+v", idx.asked)
+	}
+	// A pinned NZB bars every other one, and none by another name of the same.
+	posting := core.Release{Protocol: core.ProtocolUsenet, ID: "x", IndexerID: "news", GUID: "one", Name: several.Name}
+	if _, err := s.PinWithFallback(t.Context(), episodes[1].Key, "", posting, "", false); err != nil {
+		t.Fatal(err)
+	}
+	third := posting
+	third.GUID = "two"
+	if posting.ID = "y"; s.KeepBars(episodes[1].Key, posting) || !s.KeepBars(episodes[1].Key, third) || !s.KeepBars(episodes[1].Key, offer) {
+		t.Error("the pin of an NZB counts wrongly")
 	}
 }
 
@@ -152,7 +163,7 @@ func TestOfferedNZBForKeep(t *testing.T) {
 		Name: "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", Size: 2000 << 20, Private: true}
 	offered := func(name string, want bool) (row core.Release) {
 		t.Helper()
-		rows, err := s.OfferedForKeep(t.Context(), title, "1080p", offer)
+		rows, err := s.OfferedForKeep(t.Context(), title, core.KeepAsker{Profile: "1080p"}, offer)
 		if err != nil || len(rows) != 0 != want {
 			t.Fatalf("%s: %+v %v", name, rows, err)
 		}
@@ -198,12 +209,12 @@ func TestOfferedForKeepByIndexer(t *testing.T) {
 		h := newSourceHouse(t, func(c *config.Config) { c.Keep.Enabled = true })
 		h.profile(func(p *core.QualityProfile) { p.ReleaseRules = plainRule(tc.action, "indexer", tc.name) })
 		h.titles["tor"] = "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP"
-		found, err := h.SearchForKeep(t.Context(), matrixTitle(), "1080p")
+		found, err := h.SearchForKeep(t.Context(), matrixTitle(), core.KeepAsker{Profile: "1080p"})
 		if err != nil || len(found) == 1 != tc.want {
 			t.Fatalf("%s %s: found %+v %v", tc.action, tc.name, found, err)
 		}
 		offer := core.Release{Protocol: core.ProtocolTorrent, IndexerID: "tor", ID: "one", InfoHash: strings.Repeat("a", 40), Name: h.titles["tor"], Size: 8e9}
-		rows, err := h.OfferedForKeep(t.Context(), matrixTitle(), "1080p", offer)
+		rows, err := h.OfferedForKeep(t.Context(), matrixTitle(), core.KeepAsker{Profile: "1080p"}, offer)
 		if err != nil || len(rows) == 1 != tc.want {
 			t.Errorf("%s %s: offered %+v %v", tc.action, tc.name, rows, err)
 		}

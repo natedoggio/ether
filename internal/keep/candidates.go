@@ -201,7 +201,7 @@ func (s Service) Candidates(ctx context.Context, p Principal, key core.RatingKey
 	var out Candidates
 	err := s.Store.snapshot(ctx, func(st *Store) error {
 		var err error
-		out, err = st.candidates(ctx, key)
+		out, err = st.candidates(ctx, key, s.version)
 		return err
 	})
 	return out, err
@@ -225,10 +225,11 @@ func (s Service) SearchCandidates(ctx context.Context, p Principal, key core.Rat
 		if ok, err := st.applied(ctx, "keep", 22); err != nil || !ok {
 			return cmp.Or(err, ErrPending)
 		}
-		var err error
-		if k, err = st.Find(ctx, key, ScopeTitle, AutoSlot); err != nil {
+		rows, err := st.pressedRows(ctx, key, s.version)
+		if err != nil {
 			return err
 		}
+		k = rows[0]
 		if err = cmp.Or(s.profileGone(k), st.eligible(ctx, k.ID)); err != nil {
 			return err
 		}
@@ -334,7 +335,7 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 		return err
 	}
 	episode := StoryOf(t)
-	if _, _, err := s.Store.asks(ctx, k.ID, key, episode); err != nil {
+	if _, _, err := s.Store.asks(ctx, k.ID, episode); err != nil {
 		return s.refused(key, err)
 	}
 	if t.IsFutureRelease(now) {
@@ -342,7 +343,7 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 	}
 	var found core.KeepReview
 	held, coverage, err := s.searchAndRead(ctx, func(ctx context.Context) (err error) {
-		found, err = s.Review(ctx, t, k.Profile)
+		found, err = s.Review(ctx, t, k.Asker())
 		return err
 	})
 	partial, err := reviewOutcome(found, err)
@@ -661,24 +662,24 @@ func (s *Store) bindingRevision(ctx context.Context, id int64, key core.RatingKe
 	return r, err
 }
 
-// strictPin reports a strict pin on the title, as Page reads pins.
+// strictPin reports a strict pin on the title that counts, as Page reads pins.
 func (s *Store) strictPin(ctx context.Context, key core.RatingKey) (bool, error) {
 	var yes bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM resolver_pins WHERE rating_key=? AND fallback=0)`, key).Scan(&yes)
-	return yes, err
+	return yes && !s.pinBlocked(key), err
 }
 
 // candidates reads the stored review of one film or episode with the
 // binding it is judged against.
-func (s *Store) candidates(ctx context.Context, key core.RatingKey) (Candidates, error) {
+func (s *Store) candidates(ctx context.Context, key core.RatingKey, version string) (Candidates, error) {
 	if ok, err := s.applied(ctx, "keep", 22); err != nil || !ok {
 		return Candidates{}, cmp.Or(err, ErrPending)
 	}
-	k, err := s.Find(ctx, key, ScopeTitle, AutoSlot)
+	rows, err := s.pressedRows(ctx, key, version)
 	if err != nil {
 		return Candidates{}, err
 	}
-	l, err := s.titleList(ctx, k, key)
+	l, err := s.titleList(ctx, rows[0], key)
 	if err != nil {
 		return Candidates{}, err
 	}

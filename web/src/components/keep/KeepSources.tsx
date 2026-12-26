@@ -2,13 +2,11 @@ import { toast } from "@braedonsaunders/appkit-ui";
 import { useState } from "react";
 import { t } from "../../i18n";
 import { api } from "../../lib/api";
-import { maySearch, nobodyLeft, sourcesIncomplete } from "../../lib/releaseSources";
+import { HOUSEHOLD, furtherVersions } from "../../lib/keptVersions";
+import { keepLeavesNobody, sourcesIncomplete } from "../../lib/releaseSources";
 import type { EtherConfig, ReleaseSources } from "../../lib/types";
 import { SaveBar, useDraft } from "../SaveBar";
 import { Note, SourceChoice, useSourceRows } from "./SourceChoice";
-
-/** The version every kept title has (config.KeepVersionHousehold). */
-const HOUSEHOLD = "household";
 
 /** Where Keep takes copies from, within what each title's profile allows. */
 export function KeepSources({
@@ -19,10 +17,8 @@ export function KeepSources({
   /** Reads the settings again. */
   onSaved: () => Promise<void>;
 }) {
-  const versions = config.keep?.versions ?? [];
-  const saved: { sources?: ReleaseSources } = {
-    sources: versions.find((v) => v.id === HOUSEHOLD)?.sources ?? undefined,
-  };
+  const household = config.keep?.versions?.find((v) => v.id === HOUSEHOLD);
+  const saved: { sources?: ReleaseSources } = { sources: household?.sources ?? undefined };
   const { draft, setDraft, dirty, reset } = useDraft(saved);
   const rows = useSourceRows();
   const [saving, setSaving] = useState(false);
@@ -30,24 +26,25 @@ export function KeepSources({
   const sources = draft?.sources;
   // Profiles that leave somebody to ask, but nobody whom Keep may use too.
   const among = rows.data;
-  const empty =
-    !among || sourcesIncomplete(sources) || nobodyLeft(among, sources)
-      ? []
-      : (config.quality.profiles ?? []).filter((p) => {
-          const asks = (...own: (ReleaseSources | undefined)[]) =>
-            among.some((row) => row.enabled && maySearch(row, p.sources, ...own));
-          return asks() && !asks(sources);
-        });
+  const empty = among
+    ? (config.quality.profiles ?? []).filter((p) => keepLeavesNobody(among, p.sources, sources))
+    : [];
 
   async function save() {
     if (sourcesIncomplete(sources)) return;
     setSaving(true);
     setError(null);
     try {
+      // Others can have changed them since this page was opened.
+      const versions = (await api.getConfig()).keep?.versions ?? [];
+      const household = versions.find((v) => v.id === HOUSEHOLD);
       const others = versions.filter((v) => v.id !== HOUSEHOLD);
       // The server changes this field alone, and leaves the switch as it is.
       await api.putSection("keep", {
-        versions: sources ? [{ id: HOUSEHOLD, sources }, ...others] : others,
+        versions:
+          sources || household?.name
+            ? [{ ...household, id: HOUSEHOLD, sources }, ...others]
+            : others,
       });
       toast.success(t("Saved"));
       await onSaved();
@@ -63,9 +60,14 @@ export function KeepSources({
       <SourceChoice
         id="keep-sources"
         title={t("Keep takes copies from")}
-        description={t(
-          "For kept titles only, and only within what their quality profile allows. Copies that are there already stay.",
-        )}
+        description={[
+          t(
+            "For kept titles only, and only within what their quality profile allows. Copies that are there already stay.",
+          ),
+          ...(furtherVersions(config).length
+            ? [t("This also goes for every version without a choice of its own.")]
+            : []),
+        ].join(" ")}
         everything={{ kinds: t("As the profile"), indexers: t("As the profile") }}
         value={sources}
         rows={rows.data}

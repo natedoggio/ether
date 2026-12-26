@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,8 +23,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
-// longLists serves one numbered list as a Trakt list and as a Letterboxd
-// list, a hundred films to a page. Film n is TMDB movie 700000+n.
+// longLists serves one numbered list as a Trakt list, as a Letterboxd list and as one of
+// MDBList, a hundred films to a page. Film n is TMDB movie 700000+n.
 type longLists struct {
 	films []int
 	shows int   // shows named in front of the films, on Trakt only
@@ -35,14 +36,19 @@ type longLists struct {
 
 func (l *longLists) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	n := 1
+	mdblist := r.URL.Path == "/lists/alice/long/json" || r.URL.Path == "/lists/share/long/json"
 	trakt := r.URL.Path == "/users/alice/lists/long/items"
 	if trakt {
 		n, _ = strconv.Atoi(r.URL.Query().Get("page"))
 	} else if rest, ok := strings.CutPrefix(r.URL.Path, "/alice/list/long/page/"); ok {
 		n, _ = strconv.Atoi(strings.TrimSuffix(rest, "/"))
-	} else if r.URL.Path != "/alice/list/long/" {
+	} else if r.URL.Path != "/alice/list/long/" && !mdblist {
 		http.NotFound(w, r)
 		return
+	}
+	if mdblist {
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		n = offset/100 + 1
 	}
 	l.asked = append(l.asked, n)
 	if n == l.fail {
@@ -68,6 +74,14 @@ func (l *longLists) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Pagination-Page-Count", strconv.Itoa(pages))
 		if l.counts {
 			w.Header().Set("X-Pagination-Item-Count", strconv.Itoa(len(entries)))
+		}
+		_ = json.NewEncoder(w).Encode(items)
+		return
+	}
+	if mdblist {
+		items := make([]map[string]any, len(films))
+		for i, f := range films {
+			items[i] = map[string]any{"id": 700000 + f, "title": fmt.Sprintf("Film %d", f), "mediatype": "movie", "release_year": 2000}
 		}
 		_ = json.NewEncoder(w).Encode(items)
 		return
@@ -145,7 +159,8 @@ func newLongListFixture(t *testing.T, known, maxItems int) *longListFixture {
 	}
 	t.Cleanup(cat.Close)
 	f.svc, err = New(db, cat, nil, WithNow(clock), WithTMDB(client),
-		WithExternalBases(ExternalBases{TraktAPI: srv.URL, Letterboxd: srv.URL, ListMaxItems: maxItems}),
+		WithExternalBases(ExternalBases{TraktAPI: srv.URL, Letterboxd: srv.URL, ListMaxItems: maxItems,
+			MDBList: srv.URL, MDBListPageSize: 100, MDBListMaxItems: maxItems}),
 		WithTraktConfig(func() config.Trakt { return config.Trakt{ClientID: "client-123"} }))
 	if err != nil {
 		t.Fatal(err)
@@ -179,6 +194,14 @@ var longListSources = map[string]core.CollectionSource{
 	"Trakt":      {Kind: "traktList", URL: "https://trakt.tv/users/alice/lists/long"},
 	"Letterboxd": {Kind: "letterboxdList", URL: "https://letterboxd.com/alice/list/long/"},
 }
+
+// cutListSources are those that are read up to a limit and used without what is beyond it.
+var cutListSources = func() map[string]core.CollectionSource {
+	all := maps.Clone(longListSources)
+	all["MDBList"] = core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/alice/long"}
+	all["MDBList, shared by a link"] = core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/share/long"}
+	return all
+}()
 
 func filmRange(from, to int) []int {
 	var out []int
@@ -277,8 +300,9 @@ func TestLongExternalListsAreReadToTheEnd(t *testing.T) {
 }
 
 func TestExternalListLongerThanEtherReadsKeepsRefreshing(t *testing.T) {
-	for name, src := range longListSources {
+	for name, src := range cutListSources {
 		t.Run(name, func(t *testing.T) {
+			name, _, _ := strings.Cut(name, ",")
 			f := newLongListFixture(t, 400, 250)
 			f.lists.films = filmRange(2, 400)
 			id := f.create(src)

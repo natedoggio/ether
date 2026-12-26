@@ -2,7 +2,6 @@ package match
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -14,15 +13,20 @@ import (
 // A full account is passed over: the next one in the owner's order is asked at
 // once, and only if none is left the job waits (keep.NoRoom). That an account is
 // full is what it said to an add that was sent, and every job of the household
-// knows it (keep.Store.FullAccounts). One that takes none for a moment by what is
-// said before a send is waited for, as is a full one that has room soon.
+// knows it (keep.Store.FullAccounts). One that takes none for a moment (waitedFor) is
+// waited for, full or paused.
 
 const (
-	// waitedFor is how soon a full account has to have room for a title to wait
-	// for it. Copies should not scatter over the accounts for a few minutes.
-	waitedFor = 15 * time.Minute
-	// fullFor is how long an account is taken to be full that names no time.
+	// waitedFor is how soon an account that is full or paused has to take adds again for
+	// a title to wait for it. Copies should not scatter over the accounts for a few minutes.
+	waitedFor = keep.AccountWaited
+	// fullFor is how long an account is taken to be full whose space is used up, if it
+	// names no time: somebody has to delete something first.
 	fullFor = keep.HeldFor
+	// activeFullFor is that for one that has too many downloads now. One of them ends by
+	// itself, often within minutes, and it need not be Keep's. It is more than waitedFor,
+	// so that the next account is asked meanwhile.
+	activeFullFor = 30 * time.Minute
 )
 
 // takes reports that a title waits for the account a to take an add.
@@ -66,27 +70,52 @@ func (r rooms) with(takers []string, credential string, until time.Time) rooms {
 	return r
 }
 
-// besides reports that an account other than credential is full, and so was not
-// asked for what that one said no to.
-func (r rooms) besides(credential string) bool {
-	for full := range r.full {
-		if full != credential {
-			return true
-		}
-	}
-	return false
+// nameWait has r say for which account the title waits, from the first minute on, and what that
+// has to take: "" if something else may be had for the title before.
+func (p *pass) nameWait(r *runner.Result, a debrid.KeepInventory, need string, released time.Time) {
+	r.WaitProviderID, r.WaitAccountFP, r.WaitNeed, r.ReleaseDate = a.ProviderID, a.Fingerprint, need, released
 }
 
-// nameFull has r say which full account the title waits for: the first in the
-// owner's order, though another may have room before it. So a title goes on
-// waiting for the same one, and is warned of in time, and all wait for one.
-func (p *pass) nameFull(r *runner.Result, w *walk) {
-	for _, a := range p.accounts {
-		if takes(a) && !w.rooms.full[a.CredentialFP].IsZero() {
-			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, w.released
-			return
+// nameFull is that for the full account that has room first, of several the first in the
+// owner's order.
+func (p *pass) nameFull(r *runner.Result, w *walk, need string) {
+	first := -1
+	for i, a := range p.accounts {
+		if at := w.rooms.full[a.CredentialFP]; takes(a) && !at.IsZero() && (first < 0 || at.Before(w.rooms.full[p.accounts[first].CredentialFP])) {
+			first = i
 		}
 	}
+	if first >= 0 {
+		p.nameWait(r, p.accounts[first], need, w.released)
+	}
+}
+
+// needOf is what an account has to take that did not take an add for why.
+func needOf(why error) string {
+	if debrid.KeepNeedsDownload(why) {
+		return keep.NeedDownload
+	}
+	return keep.NeedAdd
+}
+
+// waitsSince is since when the title waits for an account without a break, now if it does
+// not yet. An upgrade has a copy to play, and holds on to no account (soon).
+func (p *pass) waitsSince() time.Time {
+	j := p.job
+	switch {
+	case p.up != nil:
+		return p.now.Add(-waitedFor)
+	case j.WaitsSince().IsZero() || j.WaitsSince().After(p.now):
+		return p.now
+	}
+	return j.WaitsSince()
+}
+
+// waitsFor reports that an account that said err, and was sent nothing, takes the add at
+// another time.
+func waitsFor(err error) bool {
+	is := debrid.KeepPreSendOf(err)
+	return is == debrid.KeepPreSendWait || is == debrid.KeepPreSendLater
 }
 
 // waitForRoom ends a step in which nothing is left but torrents that a full
@@ -99,8 +128,7 @@ func (p *pass) waitForRoom(j keep.Job, r runner.Result, w *walk, rel *core.Relea
 	if !again.IsZero() && again.Before(until) {
 		until, why = again, &keep.ExcludedError{Until: again}
 	} else {
-		p.nameFull(&r, w)
-		r.Anew = j.CountsAnew()
+		p.nameFull(&r, w, keep.NeedAdd)
 	}
 	r.Err = &core.SourceCooldownError{Until: until, Cause: why}
 	if j.Kind == keep.JobSeason || p.repairs || p.up != nil {
@@ -109,66 +137,18 @@ func (p *pass) waitForRoom(j keep.Job, r runner.Result, w *walk, rel *core.Relea
 	return r
 }
 
-// saidNo is what an account said no to an add that was sent, while a full one was
-// not asked (keep.Settlement.No); "" if that is about the content.
+// saidNo is what an account said no to an add that was sent, where that is about
+// the account alone (keep.Settlement.No); "" if it is about the content.
 func saidNo(err error) string {
 	switch debrid.KeepNoOf(err) {
 	case debrid.KeepNoBlocked:
 		return keep.NoBlocked
 	case debrid.KeepNoDeclined:
 		return keep.NoDeclined
+	case debrid.KeepNoTooLarge:
+		return keep.NoTooLarge
 	case debrid.KeepNoUncached:
 		return keep.NoUncached
 	}
 	return ""
-}
-
-// searchForPlace is how often a title that waits for a download place is searched for all the
-// same: what is cached or on Usenet by then needs none.
-const searchForPlace = 24 * time.Hour
-
-// waitsForPlace says that a job goes on waiting for a download place without another search:
-// nobody waits for its title, and no account that may take its add has a place. An account
-// that a download of the title has failed on already is not one of them. It goes on waiting
-// for the account it has waited for, or the first in the owner's order, which is warned of
-// in time.
-func (p *pass) waitsForPlace(ctx context.Context, j keep.Job, released, now time.Time) (r runner.Result, waits bool, err error) {
-	waited := j.Outcome == keep.JobWaiting && j.Reason == keep.ReasonWaitingForSlot || j.Outcome == keep.JobWaitedTooLong
-	if p.Place == nil || !waited || !p.downloads() {
-		return r, false, nil
-	}
-	if alone, err := p.unattended(ctx, j); err != nil || !alone {
-		return r, false, err
-	}
-	if !now.Before(keep.SearchedAt(j.ResumeRelease).Add(searchForPlace)) {
-		return r, false, nil
-	}
-	if p.load(ctx, now) != nil {
-		return r, false, nil // what follows says so
-	}
-	rooms, err := p.rooms(ctx, now)
-	if err != nil {
-		return r, false, err
-	}
-	var until time.Time
-	for _, a := range p.accounts {
-		if !takes(a) || p.repairs && a.Fingerprint != p.repair.Account ||
-			slices.ContainsFunc(j.Attempts, func(t keep.Attempt) bool { return t.Account == a.Fingerprint }) {
-			continue
-		}
-		at := rooms.full[a.CredentialFP]
-		if at.IsZero() {
-			at = p.Place(ctx, a.ProviderID)
-		}
-		if at.IsZero() {
-			return r, false, nil
-		}
-		until = sooner(until, at)
-		if r.WaitAccountFP == "" || a.Fingerprint == j.WaitAccountFP {
-			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, released
-		}
-	}
-	r.NoPlace = true
-	r.Err = &core.SourceCooldownError{Until: until, Cause: core.ErrWaitingForSlot}
-	return r, !until.IsZero(), nil
 }

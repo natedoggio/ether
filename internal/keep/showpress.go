@@ -83,11 +83,16 @@ func (s Service) PressShow(ctx context.Context, p Principal, key core.RatingKey,
 	if list == nil && (in == nil || in.KeepID == 0) {
 		return out, ErrNotCatalogued
 	}
-	profile, lacking := s.profile(ctx, p, key)
+	show := Keep{TitleKey: key, Scope: ScopeShow, Slot: AutoSlot}
+	var lacking error
+	if show.Profile, lacking = s.profile(ctx, p, key); in != nil && in.KeepID == 0 && in.Profile != nil {
+		show.Profile, lacking = *in.Profile, nil
+	}
+	show = s.inVersions(ctx, show)
 	err = s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		out = KeptShow{}
 		st := s.Store.WithTx(tx)
-		k, err := st.pressShow(ctx, p.reason(), Keep{TitleKey: key, Scope: ScopeShow, Slot: AutoSlot, Profile: profile}, lacking, in, list)
+		k, err := st.pressShow(ctx, p.reason(), show, lacking, in, list)
 		if err != nil {
 			return err
 		}
@@ -129,9 +134,6 @@ func (s *Store) pressShow(ctx context.Context, r Reason, k Keep, lacking error, 
 	case errors.Is(err, ErrNotFound) && in.KeepID == 0:
 		if in.Wish != nil {
 			whole.Policy = *in.Wish
-		}
-		if in.Profile != nil {
-			k.Profile, lacking = *in.Profile, nil
 		}
 		// Nothing was locked: somebody can keep it before this does.
 		return s.keepShowAs(ctx, k, whole, r, lacking, true)

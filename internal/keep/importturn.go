@@ -20,7 +20,8 @@ import (
 // of the leader, and used by one goroutine. Each piece ends in one transaction, so an
 // import that is cut off anywhere goes on where it was.
 type Imports struct {
-	Store *Store // the leader's (AsLeader)
+	Store *Store   // the leader's (AsLeader)
+	Takes WhoTakes // as of Lists, of a title that a person wants
 	// Resolve is the title's key by its ids, ErrNotFound if there is none by them; any
 	// other error says that nobody could tell.
 	Resolve func(ctx context.Context, show bool, ids core.IDs) (core.RatingKey, error)
@@ -236,7 +237,7 @@ func (i *Imports) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		}
 		i.forgotten = now
 	}
-	room, err := i.room(ctx, now)
+	room, from, err := i.room(ctx, now)
 	if err != nil {
 		return false, 0, err
 	}
@@ -245,7 +246,7 @@ func (i *Imports) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		return false, 0, err
 	}
 	if r == nil {
-		if !next.IsZero() {
+		if next = earliest(next, from); !next.IsZero() {
 			wait = max(next.Sub(now), time.Millisecond)
 		}
 		return false, wait, nil
@@ -271,12 +272,8 @@ func (i *Imports) Next(ctx context.Context) (did bool, wait time.Duration, err e
 // room reports whether a title may be kept now that is not on the accounts: while there
 // is little work of any kind (Lists.room). Its job is a person's, so that nothing else
 // lets those of others go first.
-func (i *Imports) room(ctx context.Context, now time.Time) (bool, error) {
-	if i.AddsOn != nil && !i.AddsOn() {
-		return false, nil
-	}
-	work, err := i.Store.allWork(ctx, now)
-	return err == nil && i.filling.room(work), err
+func (i *Imports) room(ctx context.Context, now time.Time) (bool, time.Time, error) {
+	return roomFor(ctx, i.AddsOn, i.Takes, &i.filling, i.Store.allWork, now)
 }
 
 // importNextSQL is when the next row of a step is due that waits: by the index
@@ -432,7 +429,7 @@ func (s *Store) endShowImport(ctx context.Context, r importRow) error {
 		if err := s.lockKeeps(ctx, off); err != nil {
 			return err
 		}
-		if _, err := s.lockAllOf(ctx, off); err != nil {
+		if _, err := s.lockTitles(ctx, off, titleLocks{}); err != nil {
 			return err
 		}
 	}

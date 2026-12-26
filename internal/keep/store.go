@@ -52,7 +52,7 @@ func scopeOf(key core.RatingKey) Scope {
 
 // AutoSlot is the slot of a title's first row, which a Keep press makes, and the name of
 // the version it stands for (versions.go).
-const AutoSlot = "auto"
+const AutoSlot = core.KeepFirstVersion
 
 // Keep is one kept title in one slot, which it has for as long as it is kept.
 type Keep struct {
@@ -71,6 +71,7 @@ type Keep struct {
 	// the first one alone, with Profile. One that is kept stays in its own, whoever
 	// keeps it as well. It is not read.
 	Versions []Version
+	unready  error // why it cannot be kept in them now
 	// Several says that the title has rows of further versions. Get and Find read it.
 	Several bool
 
@@ -139,6 +140,9 @@ type Binding struct {
 	// with. Beside another one it has to be compared again.
 	Beside   int64
 	upgrades bool // set by the store from the job
+	// ChosenAt comes with a person's pick: when they made it, however long it took to get.
+	// Reads leave it out.
+	ChosenAt time.Time
 	// Story comes with a choice: what its file was chosen for. It has to be
 	// what the title is kept for. Reads leave it out (TitleRow.Story).
 	Story Story
@@ -219,9 +223,8 @@ type Job struct {
 	Status          JobStatus
 	Outcome         JobOutcome
 	Reason          string
-	Adds            int  // adds sent, against the per-job cap
-	anew            bool // CountAnew
-	Tried           int  // releases tried
+	Adds            int // releases an add was sent of, against the per-job cap
+	Tried           int // releases tried
 	Attempts        []Attempt
 	RetryAt         time.Time
 	OwnerNode       string
@@ -231,6 +234,10 @@ type Job struct {
 	WaitingSince    time.Time
 	WaitProviderID  string
 	WaitAccountFP   string    // the account blocking this add, independent of the pick
+	WaitSkip        string    // the accounts that are not asked for that, comma-joined (Stand)
+	WaitNeed        string    // what that has to take (NeedAdd), if the title waits for nothing else
+	tries           int       // how many it may use (TriesLeft), 0 for FirstTries
+	OthersUntil     time.Time // when it waits no more for the adds of other versions (OthersWait); zero before the first
 	Found           bool      // settlement recorded an eligible release its add did not put on an account
 	FlagAt          time.Time // deadline for showing the wait, never a dispatch time
 	SelectionStop   string    // safe reason why the provider needs a file selection
@@ -285,14 +292,20 @@ type Store struct {
 	// approves is who said yes to the requests that titles are kept for
 	// (Service.AnswerRequest).
 	approves int64
+	// removals are the items that were asked about before the transaction, the only ones
+	// that a former copy is taken back from (lookForRemovals).
+	removals map[accountItem]removal
 }
 
 // changeHook is shared by a store and its transaction views.
 type changeHook struct {
-	repairs RepairEnv                      // SetRepairs
-	profile func(string) bool              // SetProfiles
-	sources func(string) (has, known bool) // SetSeasonSources
-	usenet  func(string) bool              // SetUsenetSources
+	repairs RepairEnv                              // SetRepairs
+	profile func(string) bool                      // SetProfiles
+	sources func(core.KeepAsker) (has, known bool) // SetSeasonSources
+	usenet  func(core.KeepAsker) bool              // SetUsenetSources
+	means   func() (adds, nzbs bool)               // SetSeasonMeans
+	tries   triesSetting                           // SetTries
+	walks   atomic.Int64                           // Walks.says
 	mu      sync.Mutex
 	local   []*func(context.Context)
 	inTx    []*func(context.Context, *sql.Tx) error
@@ -315,6 +328,7 @@ type changeHook struct {
 	listLeft  []*func()
 	listShows []*func([]int64)
 	told      atomic.Uint64 // Store.Told
+	asked     nextAsked
 }
 
 type txEvidence struct {
@@ -714,6 +728,9 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 				}
 			}
 			if n > 0 && len(k.Versions) > 0 {
+				if k.unready != nil {
+					return k.unready
+				}
 				st := s.WithTx(tx)
 				if _, err := st.setVersions(ctx, []int64{got.ID}, k.Versions); err != nil {
 					return err
@@ -746,8 +763,9 @@ func sameMonitor(saved json.RawMessage, requested string) bool {
 	return bytes.Equal(savedJSON.Bytes(), requestedJSON.Bytes())
 }
 
-// A second principal needs no profile lookup. Lock the same parent as
-// RemoveReason, so a concurrent last removal cannot strand this reason.
+// A second principal needs no profile lookup: the keep it returns has that of the first
+// version that stands. Lock the same parent as RemoveReason, so a concurrent last
+// removal cannot strand this reason.
 func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error) {
 	var existing Keep
 	taken := false
@@ -762,8 +780,34 @@ func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error)
 		if err := s.WithTx(tx).keptAs(ctx, existing, k.story); err != nil {
 			return err
 		}
-		if taken, err = s.insertReason(ctx, tx, existing, r, ms(s.now()), rand.Text()); err != nil || !taken {
+		var behind, fed []int64
+		if r.Reason != ReasonList {
+			if behind, fed, err = s.WithTx(tx).openWithin(ctx, existing.ID); err != nil {
+				return err
+			}
+			if r.Reason == ReasonMonitor {
+				behind = nil // its show goes by its own reasons
+			}
+		}
+		if taken, err = s.insertReason(ctx, tx, existing, r, ms(s.now()), rand.Text()); err != nil {
 			return err
+		}
+		pressed, err := s.WithTx(tx).press(ctx, behind)
+		if err != nil {
+			return err
+		}
+		taken = taken || pressed
+		rows, err := s.WithTx(tx).pressedRows(ctx, k.TitleKey, "")
+		if err != nil {
+			return err
+		}
+		if len(fed) > 0 {
+			if err := s.WithTx(tx).hurryOffers(ctx, `id IN (`+marks(len(fed))+`)`, anys(fed)...); err != nil {
+				return err
+			}
+		}
+		if existing.Profile = rows[0].Profile; !taken {
+			return nil
 		}
 		return s.notify(ctx, tx)
 	})
@@ -773,10 +817,10 @@ func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error)
 	return existing, err
 }
 
-// keptAs refuses a Keep press for the episode now on a title that is kept for
+// keptAs refuses a Keep press for the episode now on the title k that is kept for
 // another one.
 func (s *Store) keptAs(ctx context.Context, k Keep, now Story) error {
-	was, _, err := s.about(ctx, k.ID, k.TitleKey)
+	was, _, err := s.aboutTitle(ctx, k.ID)
 	if err == nil && was.Other(now) {
 		err = ErrRenumbered
 	}
@@ -806,6 +850,11 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 		}
 	}
 	st.tellList()
+	if was.several && k.Scope == ScopeTitle {
+		if _, err := st.lockTitles(ctx, []int64{k.ID}, titleLocks{}); err != nil {
+			return false, err
+		}
+	}
 	up, err := st.rerankKeep(ctx, k.ID, k.Scope)
 	if err != nil {
 		return false, err
@@ -840,7 +889,7 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 	// person, but what the season does for it, for whichever version, is not the
 	// season's any more.
 	for _, id := range all {
-		j, err := activeJob(ctx, tx, id, k.TitleKey)
+		j, err := s.activeJob(ctx, tx, id, k.TitleKey)
 		if err == nil && j.Kind == JobSeason {
 			return true, s.takeUp(ctx, tx, k, batch, was)
 		}
@@ -934,7 +983,7 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 				return err
 			}
 			if err == nil && is.show && was.listed && !is.listed { // it goes by the show's versions from now on
-				err = st.versionsSet(ctx, id, false)
+				err = st.versionsSet(ctx, false, id)
 			}
 			if left = err == nil && was.own && !is.own; !left {
 				return err
@@ -981,9 +1030,9 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 // endKeeps ends titles whose last reason, r, has gone, in all their versions, with
 // their bindings and jobs, in the caller's transaction, which has locked their first
 // rows in ID order and publishes the change. All of them at once: ended one after the
-// other, the second's jobs would be locked after the first's holds (lockAllOf).
+// other, the second's jobs would be locked after the first's holds.
 func (s *Store) endKeeps(ctx context.Context, ids []int64, r Reason) error {
-	all, err := s.lockAllOf(ctx, ids)
+	all, err := s.lockTitles(ctx, ids, titleLocks{})
 	if err != nil {
 		return err
 	}
@@ -1020,63 +1069,6 @@ func (s *Store) endRows(ctx context.Context, ids []int64) error {
 		}
 	}
 	return nil
-}
-
-// lockAllOf locks what there is of titles whose first rows are locked in ID order: their
-// further rows, and of all of these the jobs, bindings, holds, routes and open losses,
-// each table for all of them before the next (locks.go). It returns the rows. Whoever
-// changes several keeps in turn and may end one of them calls it before the first.
-func (s *Store) lockAllOf(ctx context.Context, titles []int64) (all []int64, err error) {
-	if len(titles) == 0 {
-		return nil, nil
-	}
-	if all, err = s.allRows(ctx, titles); err != nil {
-		return nil, err
-	}
-	if len(all) > len(titles) {
-		if err := s.lockKeeps(ctx, all[len(titles):]); err != nil {
-			return nil, err
-		}
-	}
-	if err := s.lockWork(ctx, all); err != nil {
-		return nil, err
-	}
-	return all, s.lockCopies(ctx, all)
-}
-
-// lockWork locks the jobs and bindings of rows, which are locked.
-func (s *Store) lockWork(ctx context.Context, ids []int64) error {
-	if store.DialectOf(s.pool) != store.Postgres {
-		return nil
-	}
-	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
-	if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id`+in, args...); err != nil {
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, `SELECT title_key FROM keep_bindings WHERE keep_id`+in+` ORDER BY keep_id,title_key FOR UPDATE`, args...)
-	return err
-}
-
-// lockCopies locks the holds of rows whose bindings are locked, and more, with their
-// routes, and the open losses of the rows.
-func (s *Store) lockCopies(ctx context.Context, ids []int64, more ...int64) error {
-	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
-	holds, err := s.readIDs(ctx, `SELECT DISTINCT hold_id FROM keep_bindings WHERE keep_id`+in+` AND hold_id IS NOT NULL`, args...)
-	if err != nil {
-		return err
-	}
-	holds = slices.Compact(slices.Sorted(slices.Values(append(holds, more...))))
-	if err := s.lockHolds(ctx, holds...); err != nil {
-		return err
-	}
-	if err := s.lockHoldRoutes(ctx, holds...); err != nil {
-		return err
-	}
-	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
-		return err
-	}
-	_, err = s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND keep_id`+in, args...)
-	return err
 }
 
 // Get returns keep id.

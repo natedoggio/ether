@@ -99,7 +99,7 @@ func TestListedShow(t *testing.T) {
 	edit(ShowEdit{Auto: &on})
 	l.pass(20)
 	l.exec(`UPDATE keep_seasons SET look_at=NULL,waits=?`, SeasonWaitsRelease)
-	st, _, _, err := l.s.lookAtSeason(ctx, seasonKey{l.show.TitleKey, 1}, true, nil)
+	st, _, _, err := l.s.lookAtSeason(ctx, seasonKey{l.show.TitleKey, 1}, seasonMeans{adds: true})
 	check(t, err)
 	st.waits = SeasonWaitsRelease
 	check(t, l.s.tx(ctx, func(tx *sql.Tx) error { _, err := l.s.WithTx(tx).writeSeason(ctx, st); return err }))

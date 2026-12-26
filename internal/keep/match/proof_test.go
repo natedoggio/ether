@@ -122,7 +122,9 @@ func TestRewriteKeepsProofs(t *testing.T) {
 				row.Private = via != moreFile
 				row.ID, row.IndexerID, row.Name = "tracker-1", "tracker", "Signal.S01.1080p.WEB"
 				s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return title(ep), nil }
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{row}, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+					return []core.Release{row}, nil
+				}
 				job := keep.Job{Kind: keep.JobAdd}
 				if via == added {
 					job = keep.Job{KeepID: keeps[2], TitleKey: title(2).Key, Kind: keep.JobRetry, Reason: keep.ReasonPicked, ResumeRelease: privatePick(row)}

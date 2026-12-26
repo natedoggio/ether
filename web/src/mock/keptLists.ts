@@ -182,7 +182,6 @@ export function createKeptListsMock(scene?: KeptListScene) {
           upcoming: shows * 2,
           episodesUnknown: 0,
         },
-        days: Math.ceil((seasons * 2) / (24 * 60)),
       };
       return ok(preview);
     }

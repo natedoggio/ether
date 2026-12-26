@@ -162,17 +162,32 @@ func fromCinema(t *core.Title, r core.Release) bool {
 // whoever found it, a search or a feed.
 func (f Film) tooEarly(t *core.Title, r core.Release) bool { return !f.Home && fromCinema(t, r) }
 
-type searcher = func(context.Context, *core.Title, string) ([]core.Release, error)
+// waits reports whether the job j, which has no release of its own, does not search for the film by
+// now: Ether does not by itself, and nobody asked for this look, or a source has answered it.
+func (f Film) waits(j keep.Job) bool {
+	_, answered := j.Answer()
+	return !f.Search && (j.Kind != keep.JobRetry || answered)
+}
+
+type searcher = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error)
 
 // takes is search for what Keep takes of the feeds for the film (Fed).
 func (f Film) takes(search searcher) searcher {
-	return func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
+	return func(ctx context.Context, t *core.Title, as core.KeepAsker) ([]core.Release, error) {
 		since, takes := f.Fed(t)
 		if takes == nil {
 			return nil, nil // its date is another now
 		}
-		rows, err := search(core.WithHomeSince(ctx, since), t, profile)
+		rows, err := search(core.WithHomeSince(ctx, since), t, as)
 		return slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return !takes(r) }), err
+	}
+}
+
+// home is search without what is from a cinema, while the film t has no home release yet.
+func (f Film) home(search searcher) searcher {
+	return func(ctx context.Context, t *core.Title, as core.KeepAsker) ([]core.Release, error) {
+		rows, err := search(ctx, t, as)
+		return slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return f.tooEarly(t, r) }), err
 	}
 }
 
@@ -184,8 +199,8 @@ type look struct {
 	waits  bool
 	search searcher
 	found  []keep.Pick // by the search a person asked for (keep.Job.Answer)
-	// fed: the job tries what the feeds brought alone (keep.Job.Fed), and asks no
-	// indexer as long as it does. told: an upgrade goes on with what its search found.
+	// fed: the job tries what the feeds brought alone, or a season's NZBs (keep.Job.Tries),
+	// and asks no indexer as long as it does. told: an upgrade goes on with what its search found.
 	fed, told bool
 }
 
@@ -194,13 +209,11 @@ type look struct {
 // it; a Keep press asks for no search. While an add is open nobody searches for
 // a film that waits. With an error only waits is to be relied on.
 func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sending bool, now time.Time) (look, error) {
-	l := look{film: Film{Out: true, Home: true, Search: true}, search: p.Search}
-	if p.several && !exact && p.up == nil && p.Version != nil {
-		l.search = p.searchVersion
-	}
-	fed, ok := j.Fed()
+	l := look{film: Film{Out: true, Home: true, Search: true}, search: p.search}
+	p.film = l.film
+	tries, ok := j.Tries()
 	if l.fed = ok && !exact; l.fed {
-		l.search = p.again(fed)
+		l.search = p.again(tries)
 	}
 	if p.Home == nil || t.Type != core.TypeMovie {
 		if p.up != nil {
@@ -210,6 +223,7 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 	}
 	rules, err := p.Home(ctx, t)
 	l.film = SearchFrom(t, rules, now)
+	p.film = l.film
 	if p.up != nil {
 		return p.lookBetter(j, l), err
 	}
@@ -229,26 +243,22 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 		l.found, l.search = found, p.Stored
 	}
 	if search := l.search; search != nil && !l.film.Home && !rules.Pinned {
-		l.search = func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
-			rows, err := search(ctx, t, profile)
-			return slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return l.film.tooEarly(t, r) }), err
-		}
+		l.search = l.film.home(search)
 	} else if search == nil {
-		l.search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
+		l.search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return nil, nil }
 	}
 	return l, err
 }
-
-// askedNZBs is how many NZBs are written down of a search, beside keep.MaxAdds
-// torrents. Trying one costs a download from the indexer's daily share.
-const askedNZBs = 10
 
 // asked is the search a person asked for. What it finds is written down before
 // anything is done with it. An upgrade writes down what is better than its copy, and
 // goes on with that. With a look more to come (gaps.go) nothing is written down.
 func (p *pass) asked(j keep.Job) searcher {
-	return func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
-		out, err := p.review(ctx, t, profile)
+	return func(ctx context.Context, t *core.Title, as core.KeepAsker) ([]core.Release, error) {
+		outside := ctx
+		ctx, answers := core.WithSourceAnswers(ctx)
+		out, err := p.review(ctx, t, as)
+		core.NoteSourceAnswers(outside, answers)
 		v := out.Verdict(err)
 		if p.up != nil {
 			var berr error
@@ -259,35 +269,18 @@ func (p *pass) asked(j keep.Job) searcher {
 		if v != core.KeepReviewComplete && v != core.KeepReviewPartial {
 			return out.Eligible, err
 		}
-		var found []keep.Pick
-		torrents, nzbs := 0, 0
-		for _, r := range out.Eligible {
-			if r.Target != nil { // what its source said; the rest is the title's
-				r.Target = &core.ReleaseTarget{PackID: r.Target.PackID, FileName: r.Target.FileName, ReportedIDs: r.Target.ReportedIDs}
-			}
-			f := keep.FoundPick(r)
-			switch {
-			case r.Protocol == core.ProtocolTorrent && torrentHash(f.Content) && torrents < keep.MaxAdds:
-				torrents++
-			case r.Protocol == core.ProtocolUsenet && nzbs < askedNZBs && p.nzbs():
-				later, ok := p.Usenet.Later(r)
-				if !ok {
-					continue // it could not be asked for later
-				}
-				nzbs++
-				f.Protocol, f.Content, f.GUID, f.Link = keep.UsenetProtocol, "", later.GUID, later.NZBURL
-			default:
-				continue
-			}
-			found = append(found, f)
+		var later func(core.Release) (core.Release, bool)
+		if p.nzbs() {
+			later = p.Usenet.Later
 		}
-		if len(found) == 0 && looksMore(j, err, p.now) || holdsOff(j, err, p.now) {
+		found := keep.FoundPicks(out.Eligible, later)
+		if len(found) == 0 && looksMore(j, err, p.now) && !gapFor(p.list, gapOf(err)).Until.IsZero() || holdsOff(j, err, p.now) {
 			return out.Eligible, err
 		}
 		if missed(err) {
 			err = core.ErrSourceUnavailable // the job goes by the answer now, and asks nobody again
 		}
-		if nerr := p.Store.NoteAnswer(ctx, j, found); nerr != nil {
+		if nerr := p.Store.NoteAnswer(ctx, j, found, p.nobody && answers.SparedFor(nil)); nerr != nil {
 			return nil, nerr
 		}
 		return out.Eligible, err
@@ -296,13 +289,13 @@ func (p *pass) asked(j keep.Job) searcher {
 
 // again ranks what an earlier search found, without asking a source.
 func (p *pass) again(found []keep.Pick) searcher {
-	return func(ctx context.Context, t *core.Title, profile string) (out []core.Release, _ error) {
+	return func(ctx context.Context, t *core.Title, as core.KeepAsker) (out []core.Release, _ error) {
 		if p.Offered == nil {
 			return nil, nil
 		}
 		for _, f := range found {
 			r := offered(f)
-			rows, err := p.Offered(ctx, t, profile, r.release())
+			rows, err := p.Offered(ctx, t, as, r.release())
 			if err != nil {
 				return nil, err
 			}
@@ -323,9 +316,9 @@ func (p *pass) follow(ctx context.Context, j keep.Job) runner.Result {
 // person found, then takes a copy that Ether's library knows and an account has.
 // Without either, r is what becomes of the job: it follows an add or a download,
 // or waits for the film.
-func (p *pass) wait(ctx, step, long context.Context, j keep.Job, t *core.Title, profile string, prior Resume, l look, now time.Time) (d decision, r runner.Result, found bool) {
+func (p *pass) wait(ctx, step, long context.Context, j keep.Job, t *core.Title, as core.KeepAsker, prior Resume, l look, now time.Time) (d decision, r runner.Result, found bool) {
 	try := func(search searcher, prior Resume) (over bool) {
-		d = p.match(ctx, search, t, profile, prior, false, now)
+		d = p.match(ctx, search, t, as, prior, false, now)
 		d.result.Search = nil // nobody was asked
 		switch {
 		case ctx.Err() != nil:
@@ -346,7 +339,7 @@ func (p *pass) wait(ctx, step, long context.Context, j keep.Job, t *core.Title, 
 			return d, r, found
 		}
 		if p.Add != nil && len(d.candidates) > 0 {
-			r = p.execute(step, long, j, t, profile, d, now)
+			r = p.execute(step, long, j, t, as.Profile, d, now)
 			if p.took != nil {
 				return *p.took, r, true
 			}
@@ -358,5 +351,5 @@ func (p *pass) wait(ctx, step, long context.Context, j keep.Job, t *core.Title, 
 	if try(l.search, prior) {
 		return d, r, found
 	}
-	return d, runner.Result{Verdict: runner.Unreleased, ReleaseDate: l.film.From, ResumeRelease: onlyWaits(d.result.ResumeRelease)}, false
+	return d, runner.Result{Verdict: runner.Unreleased, ReleaseDate: l.film.From, ResumeRelease: keep.OnlyWaits(d.result.ResumeRelease)}, false
 }

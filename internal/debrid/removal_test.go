@@ -248,6 +248,9 @@ func removalWireOperation(n, parent ast.Node) bool {
 		case `"DELETE"`, `"/v4/magnet/delete"`, `"/cloud/remove"`, `"/queued/controlqueued"`, `"/torrents/controltorrent"`, pluginRemovePath:
 			kv, ok := parent.(*ast.KeyValueExpr)
 			return ok && kv.Value == x
+		case `"/cloud/remove/"`: // followed by the id
+			_, ok := parent.(*ast.BinaryExpr)
+			return ok
 		case `"delete"`:
 			kv, ok := parent.(*ast.KeyValueExpr)
 			if !ok || kv.Value != x {

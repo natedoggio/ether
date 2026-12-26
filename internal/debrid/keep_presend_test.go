@@ -1,6 +1,8 @@
 package debrid
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -8,9 +10,12 @@ import (
 	"go/token"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -19,8 +24,8 @@ import (
 
 // keepPreSendSentinels is every sentinel error of this package and every
 // core error it uses, with the class a Keep add that returned it before
-// sending gets. A new sentinel must be added here, and a row added to
-// keepPreSend when it must not abort.
+// sending gets. A new sentinel must be added here, with a row in keepPreSend
+// if such an add can give it. One without a row is KeepPreSendUnnamed.
 var keepPreSendSentinels = []struct {
 	name  string
 	err   error
@@ -67,6 +72,9 @@ var keepPreSendSentinels = []struct {
 	// KeepPreSendUnread
 	{"ErrAuth", ErrAuth, KeepPreSendUnread},
 	{"errKeepLogin", errKeepLogin, KeepPreSendUnread},
+	{"errKeepUnproven", errKeepUnproven, KeepPreSendUnread},
+	{"errKeepCacheUnread", errKeepCacheUnread, KeepPreSendUnread},
+	{"errCloudCache", errCloudCache, KeepPreSendUnnamed},
 	{"core.ErrDebridAuth", core.ErrDebridAuth, KeepPreSendUnread},
 	// KeepPreSendHeld
 	{"errKeepHeld", errKeepHeld, KeepPreSendHeld},
@@ -82,138 +90,150 @@ var keepPreSendSentinels = []struct {
 	{"core.ErrStoredLimit", core.ErrStoredLimit, KeepPreSendWait},
 	// KeepPreSendSpent
 	{"ErrKeepSendCap", ErrKeepSendCap, KeepPreSendSpent},
-	// KeepPreSendAbort
+	// KeepPreSendAbort, KeepPreSendLater and those that no add is known to give before its send
+	{"ErrKeepRecord", ErrKeepRecord, KeepPreSendAbort},
+	{"errKeepAccountPaused", errKeepAccountPaused, KeepPreSendLater},
 	{"core.ErrDownloadQueued", core.ErrDownloadQueued, KeepPreSendAbort},
-	{"ErrAccountsChanged", ErrAccountsChanged, KeepPreSendAbort},
-	{"ErrGone", ErrGone, KeepPreSendAbort},
-	{"ErrHeldUnavailable", ErrHeldUnavailable, KeepPreSendAbort},
+	{"ErrAccountsChanged", ErrAccountsChanged, KeepPreSendLater},
+	{"ErrGone", ErrGone, KeepPreSendUnnamed},
+	{"ErrHeldUnavailable", ErrHeldUnavailable, KeepPreSendUnnamed},
 	{"ErrKeepDenied", ErrKeepDenied, KeepPreSendAbort},
 	{"ErrKeepInvalid", ErrKeepInvalid, KeepPreSendAbort},
 	{"ErrKeepVetoed", ErrKeepVetoed, KeepPreSendAbort},
-	{"ErrListIncomplete", ErrListIncomplete, KeepPreSendAbort},
+	{"ErrListIncomplete", ErrListIncomplete, KeepPreSendLater},
 	{"ErrFilesIncomplete", ErrFilesIncomplete, KeepPreSendRefused},
 	{"errKeepUnusable", errKeepUnusable, KeepPreSendRefused},
-	{"ErrPending", ErrPending, KeepPreSendAbort},
-	{"ErrPlayCacheDeferred", ErrPlayCacheDeferred, KeepPreSendAbort},
-	{"ErrProviderMediaRefused", ErrProviderMediaRefused, KeepPreSendAbort},
-	{"ErrRateLimited", ErrRateLimited, KeepPreSendAbort},
-	{"ErrTorrentDescriptorDeferred", ErrTorrentDescriptorDeferred, KeepPreSendAbort},
-	{"ErrTransient", ErrTransient, KeepPreSendAbort},
-	{"ErrTransport", ErrTransport, KeepPreSendAbort},
-	{"ErrUnsupported", ErrUnsupported, KeepPreSendAbort},
-	{"errADList", errADList, KeepPreSendAbort},
-	{"errAPIResponseTooLarge", errAPIResponseTooLarge, KeepPreSendAbort},
-	{"errBackgroundUndecided", errBackgroundUndecided, KeepPreSendAbort},
-	{"errBodyStalled", errBodyStalled, KeepPreSendAbort},
-	{"errClaimAbandoned", errClaimAbandoned, KeepPreSendAbort},
-	{"errClaimBusy", errClaimBusy, KeepPreSendAbort},
-	{"errClaimDropped", errClaimDropped, KeepPreSendAbort},
-	{"errDeadHostCandidate", errDeadHostCandidate, KeepPreSendAbort},
-	{"errDuplicateTorrent", errDuplicateTorrent, KeepPreSendAbort},
-	{"errFileMissing", errFileMissing, KeepPreSendAbort},
-	{"errFirstByteStalled", errFirstByteStalled, KeepPreSendAbort},
-	{"errHeldAmbiguous", errHeldAmbiguous, KeepPreSendAbort},
-	{"errHeldLinkSize", errHeldLinkSize, KeepPreSendAbort},
-	{"errHeldLinkStale", errHeldLinkStale, KeepPreSendAbort},
-	{"errHeldNotChosen", errHeldNotChosen, KeepPreSendAbort},
-	{"errHeldNotReady", errHeldNotReady, KeepPreSendAbort},
-	{"errHeldNotSelected", errHeldNotSelected, KeepPreSendAbort},
-	{"errHeldOtherItem", errHeldOtherItem, KeepPreSendAbort},
-	{"errKeepClaimOther", errKeepClaimOther, KeepPreSendAbort},
+	{"ErrPending", ErrPending, KeepPreSendLater},
+	{"ErrPlayCacheDeferred", ErrPlayCacheDeferred, KeepPreSendUnnamed},
+	{"ErrProviderMediaRefused", ErrProviderMediaRefused, KeepPreSendUnnamed},
+	{"ErrRateLimited", ErrRateLimited, KeepPreSendLater},
+	{"ErrTorrentDescriptorDeferred", ErrTorrentDescriptorDeferred, KeepPreSendUnnamed},
+	{"ErrTransient", ErrTransient, KeepPreSendLater},
+	{"ErrTransport", ErrTransport, KeepPreSendLater},
+	{"ErrUnsupported", ErrUnsupported, KeepPreSendUnnamed},
+	{"errADList", errADList, KeepPreSendUnnamed},
+	{"errAPIResponseTooLarge", errAPIResponseTooLarge, KeepPreSendUnnamed},
+	{"errBackgroundUndecided", errBackgroundUndecided, KeepPreSendLater},
+	{"errBodyStalled", errBodyStalled, KeepPreSendUnnamed},
+	{"errClaimAbandoned", errClaimAbandoned, KeepPreSendUnnamed},
+	{"errClaimBusy", errClaimBusy, KeepPreSendLater},
+	{"errClaimDropped", errClaimDropped, KeepPreSendUnnamed},
+	{"errDeadHostCandidate", errDeadHostCandidate, KeepPreSendUnnamed},
+	{"errDuplicateTorrent", errDuplicateTorrent, KeepPreSendUnnamed},
+	{"errFileMissing", errFileMissing, KeepPreSendUnnamed},
+	{"errFirstByteStalled", errFirstByteStalled, KeepPreSendUnnamed},
+	{"errHeldAmbiguous", errHeldAmbiguous, KeepPreSendUnnamed},
+	{"errHeldLinkSize", errHeldLinkSize, KeepPreSendUnnamed},
+	{"errHeldLinkStale", errHeldLinkStale, KeepPreSendUnnamed},
+	{"errHeldNotChosen", errHeldNotChosen, KeepPreSendUnnamed},
+	{"errHeldNotReady", errHeldNotReady, KeepPreSendUnnamed},
+	{"errHeldNotSelected", errHeldNotSelected, KeepPreSendUnnamed},
+	{"errHeldOtherItem", errHeldOtherItem, KeepPreSendUnnamed},
+	{"errKeepClaimOther", errKeepClaimOther, KeepPreSendUnnamed},
 	{"errKeepClosed", errKeepClosed, KeepPreSendAbort},
-	{"errKeepItemFailed", errKeepItemFailed, KeepPreSendAbort},
-	{"errKeepItemGone", errKeepItemGone, KeepPreSendAbort},
-	{"errKeepLeftover", errKeepLeftover, KeepPreSendAbort},
-	{"errKeepLinkRefused", errKeepLinkRefused, KeepPreSendAbort},
-	{"errKeepLookupAccount", errKeepLookupAccount, KeepPreSendAbort},
-	{"errKeepLookupAnswer", errKeepLookupAnswer, KeepPreSendAbort},
-	{"errKeepLookupID", errKeepLookupID, KeepPreSendAbort},
-	{"errKeepNoClaim", errKeepNoClaim, KeepPreSendAbort},
-	{"errKeepNotQueued", errKeepNotQueued, KeepPreSendAbort},
-	{"errKeepOtherOp", errKeepOtherOp, KeepPreSendAbort},
-	{"errKeepPaced", errKeepPaced, KeepPreSendAbort},
-	{"errKeepPlayWaiting", errKeepPlayWaiting, KeepPreSendAbort},
-	{"errKeepReadSlow", errKeepReadSlow, KeepPreSendAbort},
-	{"errKeepSecondAdd", errKeepSecondAdd, KeepPreSendAbort},
-	{"errKeepSelectCap", errKeepSelectCap, KeepPreSendAbort},
-	{"errKeepSelectOwner", errKeepSelectOwner, KeepPreSendAbort},
+	{"errKeepItemFailed", errKeepItemFailed, KeepPreSendUnnamed},
+	{"errKeepItemGone", errKeepItemGone, KeepPreSendUnnamed},
+	{"errKeepLeftover", errKeepLeftover, KeepPreSendLater},
+	{"errKeepLinkRefused", errKeepLinkRefused, KeepPreSendUnnamed},
+	{"errKeepLookupAccount", errKeepLookupAccount, KeepPreSendUnnamed},
+	{"errKeepLookupAnswer", errKeepLookupAnswer, KeepPreSendUnnamed},
+	{"errKeepLookupID", errKeepLookupID, KeepPreSendUnnamed},
+	{"errKeepNoClaim", errKeepNoClaim, KeepPreSendUnnamed},
+	{"errKeepNotQueued", errKeepNotQueued, KeepPreSendUnnamed},
+	{"errKeepOtherOp", errKeepOtherOp, KeepPreSendUnnamed},
+	{"errKeepPaced", errKeepPaced, KeepPreSendLater},
+	{"errKeepDownload", errKeepDownload, KeepPreSendLater},
+	{"errKeepPlayWaiting", errKeepPlayWaiting, KeepPreSendLater},
+	{"errKeepReadSlow", errKeepReadSlow, KeepPreSendUnnamed},
+	{"errKeepSecondAdd", errKeepSecondAdd, KeepPreSendUnnamed},
+	{"errKeepSelectCap", errKeepSelectCap, KeepPreSendUnnamed},
+	{"errKeepSelectOwner", errKeepSelectOwner, KeepPreSendUnnamed},
 	{"errKeepDownloadOff", errKeepDownloadOff, KeepPreSendAbort},
-	{"errKeepListChanged", errKeepListChanged, KeepPreSendAbort},
-	{"errKeepRow", errKeepRow, KeepPreSendAbort},
+	{"errKeepListChanged", errKeepListChanged, KeepPreSendLater},
+	{"errKeepRow", errKeepRow, KeepPreSendLater},
 	{"errKeepUnadmitted", errKeepUnadmitted, KeepPreSendAbort},
-	{"errKeepUnbound", errKeepUnbound, KeepPreSendAbort},
-	{"errKeepInHistory", errKeepInHistory, KeepPreSendAbort},
-	{"ErrKeepRequestsSpent", ErrKeepRequestsSpent, KeepPreSendAbort},
-	{"errKeepUnconfirmed", errKeepUnconfirmed, KeepPreSendAbort},
-	{"errLinkExpired", errLinkExpired, KeepPreSendAbort},
-	{"errLinkMoved", errLinkMoved, KeepPreSendAbort},
-	{"errListNotCounted", errListNotCounted, KeepPreSendAbort},
-	{"errListOpen", errListOpen, KeepPreSendAbort},
-	{"errKeepNoFile", errKeepNoFile, KeepPreSendAbort},
-	{"errListUnsettled", errListUnsettled, KeepPreSendAbort},
-	{"errMalformedProviderLink", errMalformedProviderLink, KeepPreSendAbort},
-	{"errMissingContentRange", errMissingContentRange, KeepPreSendAbort},
-	{"errOtherItem", errOtherItem, KeepPreSendAbort},
-	{"errProviderCredentialEcho", errProviderCredentialEcho, KeepPreSendAbort},
-	{"errRDAddUnconfirmed", errRDAddUnconfirmed, KeepPreSendAbort},
-	{"errRDGoneListed", errRDGoneListed, KeepPreSendAbort},
-	{"errRDNoLink", errRDNoLink, KeepPreSendAbort},
-	{"errRDHashChanged", errRDHashChanged, KeepPreSendAbort},
-	{"errRDHeadUnread", errRDHeadUnread, KeepPreSendAbort},
-	{"errRDListBudget", errRDListBudget, KeepPreSendAbort},
-	{"errRDListCountMissing", errRDListCountMissing, KeepPreSendAbort},
-	{"errRDListUnknown", errRDListUnknown, KeepPreSendAbort},
-	{"errRDRowUnread", errRDRowUnread, KeepPreSendAbort},
-	{"errRemovalKept", errRemovalKept, KeepPreSendAbort},
-	{"errRemovalQuery", errRemovalQuery, KeepPreSendAbort},
-	{"errRunCancelled", errRunCancelled, KeepPreSendAbort},
+	{"errKeepUnbound", errKeepUnbound, KeepPreSendUnnamed},
+	{"ErrKeepRequestsSpent", ErrKeepRequestsSpent, KeepPreSendLater},
+	{"errKeepUnconfirmed", errKeepUnconfirmed, KeepPreSendLater},
+	{"errLinkExpired", errLinkExpired, KeepPreSendLater},
+	{"errLinkMoved", errLinkMoved, KeepPreSendLater},
+	{"errListNotCounted", errListNotCounted, KeepPreSendUnnamed},
+	{"errListOpen", errListOpen, KeepPreSendLater},
+	{"errListUnsettled", errListUnsettled, KeepPreSendUnnamed},
+	{"errMalformedProviderLink", errMalformedProviderLink, KeepPreSendLater},
+	{"errMissingContentRange", errMissingContentRange, KeepPreSendLater},
+	{"errOtherItem", errOtherItem, KeepPreSendUnnamed},
+	{"errProviderCredentialEcho", errProviderCredentialEcho, KeepPreSendLater},
+	{"errRDAddUnconfirmed", errRDAddUnconfirmed, KeepPreSendLater},
+	{"errRDGoneListed", errRDGoneListed, KeepPreSendUnnamed},
+	{"errRDNoLink", errRDNoLink, KeepPreSendUnnamed},
+	{"errRDHashChanged", errRDHashChanged, KeepPreSendUnnamed},
+	{"errRDHeadUnread", errRDHeadUnread, KeepPreSendUnnamed},
+	{"errRDListBudget", errRDListBudget, KeepPreSendUnnamed},
+	{"errRDListCountMissing", errRDListCountMissing, KeepPreSendUnnamed},
+	{"errRDListUnknown", errRDListUnknown, KeepPreSendLater},
+	{"errRDRowUnread", errRDRowUnread, KeepPreSendLater},
+	{"errRemovalKept", errRemovalKept, KeepPreSendUnnamed},
+	{"errRemovalTouched", errRemovalTouched, KeepPreSendUnnamed},
+	{"errTrialUnread", errTrialUnread, KeepPreSendUnnamed},
+	{"errRemovalQuery", errRemovalQuery, KeepPreSendUnnamed},
+	{"errRunCancelled", errRunCancelled, KeepPreSendUnnamed},
+	{"errSpeedDialBusy", errSpeedDialBusy, KeepPreSendUnnamed},
+	{"core.ErrArticleCorrupt", core.ErrArticleCorrupt, KeepPreSendUnnamed},
+	{"core.ErrArticleMissing", core.ErrArticleMissing, KeepPreSendUnnamed},
+	{"core.ErrBudgetExhausted", core.ErrBudgetExhausted, KeepPreSendLater},
+	{"core.ErrDebridAddPaced", core.ErrDebridAddPaced, KeepPreSendLater},
+	{"core.ErrDebridThrottled", core.ErrDebridThrottled, KeepPreSendLater},
+	{"core.ErrDownloadWaiting", core.ErrDownloadWaiting, KeepPreSendUnnamed},
+	{"core.ErrForegroundOnly", core.ErrForegroundOnly, KeepPreSendLater},
+	{"core.ErrNoTorrentSources", core.ErrNoTorrentSources, KeepPreSendUnnamed},
+	{"core.ErrNotAvailable", core.ErrNotAvailable, KeepPreSendUnnamed},
+	{"core.ErrOriginalLost", core.ErrOriginalLost, KeepPreSendLater},
+	{"core.ErrPrepareSlow", core.ErrPrepareSlow, KeepPreSendUnnamed},
+	{"core.ErrPreparing", core.ErrPreparing, KeepPreSendUnnamed},
+	{"core.ErrScopedQueueBusy", core.ErrScopedQueueBusy, KeepPreSendUnnamed},
+	{"core.ErrSourceUnavailable", core.ErrSourceUnavailable, KeepPreSendLater},
+	{"core.ErrStreamLimit", core.ErrStreamLimit, KeepPreSendUnnamed},
+	{"core.ErrWaitingForSlot", core.ErrWaitingForSlot, KeepPreSendLater},
+	{"errServerAsked", errServerAsked, KeepPreSendUnnamed},
+	{"errServerStillFails", errServerStillFails, KeepPreSendLater},
+	{"errKeepNoFile", errKeepNoFile, KeepPreSendLater},
 	// The account clean-up's own: it adds nothing.
-	{"ErrCleanupCluster", ErrCleanupCluster, KeepPreSendAbort},
-	{"ErrCleanupImport", ErrCleanupImport, KeepPreSendAbort},
-	{"ErrCleanupNoKeep", ErrCleanupNoKeep, KeepPreSendAbort},
-	{"ErrCleanupNotReady", ErrCleanupNotReady, KeepPreSendAbort},
-	{"ErrCleanupPins", ErrCleanupPins, KeepPreSendAbort},
-	{"ErrCleanupSlow", ErrCleanupSlow, KeepPreSendAbort},
-	{"ErrCleanupUnavailable", ErrCleanupUnavailable, KeepPreSendAbort},
-	{"ErrCleanupUnknownPin", ErrCleanupUnknownPin, KeepPreSendAbort},
-	{"errCleanupBusy", errCleanupBusy, KeepPreSendAbort},
-	{"errCleanupUndecided", errCleanupUndecided, KeepPreSendAbort},
+	{"ErrCleanupBackup", ErrCleanupBackup, KeepPreSendUnnamed},
+	{"ErrCleanupChoice", ErrCleanupChoice, KeepPreSendUnnamed},
+	{"ErrCleanupCluster", ErrCleanupCluster, KeepPreSendUnnamed},
+	{"ErrCleanupImport", ErrCleanupImport, KeepPreSendUnnamed},
+	{"ErrCleanupNoKeep", ErrCleanupNoKeep, KeepPreSendUnnamed},
+	{"ErrCleanupNotReady", ErrCleanupNotReady, KeepPreSendUnnamed},
+	{"ErrCleanupOff", ErrCleanupOff, KeepPreSendUnnamed},
+	{"ErrCleanupPins", ErrCleanupPins, KeepPreSendUnnamed},
+	{"ErrCleanupPreview", ErrCleanupPreview, KeepPreSendUnnamed},
+	{"ErrCleanupSlow", ErrCleanupSlow, KeepPreSendUnnamed},
+	{"ErrCleanupUnavailable", ErrCleanupUnavailable, KeepPreSendUnnamed},
+	{"ErrCleanupUnconfirmed", ErrCleanupUnconfirmed, KeepPreSendUnnamed},
+	{"ErrCleanupUnknownPin", ErrCleanupUnknownPin, KeepPreSendUnnamed},
+	{"ErrCleanupUnsupported", ErrCleanupUnsupported, KeepPreSendUnnamed},
+	{"errCleanupBusy", errCleanupBusy, KeepPreSendLater},
+	{"errCleanupInUse", errCleanupInUse, KeepPreSendLater},
+	{"errCleanupUndecided", errCleanupUndecided, KeepPreSendLater},
 	// The account restore's own: the matcher makes none of its adds.
-	{"ErrRestoreAccount", ErrRestoreAccount, KeepPreSendAbort},
-	{"ErrRestoreCluster", ErrRestoreCluster, KeepPreSendAbort},
-	{"ErrRestoreDownloads", ErrRestoreDownloads, KeepPreSendAbort},
-	{"ErrRestoreListing", ErrRestoreListing, KeepPreSendAbort},
-	{"ErrRestorePartial", ErrRestorePartial, KeepPreSendAbort},
-	{"ErrRestorePrivate", ErrRestorePrivate, KeepPreSendAbort},
-	{"ErrRestoreUnavailable", ErrRestoreUnavailable, KeepPreSendAbort},
-	{"errRestoreChoice", errRestoreChoice, KeepPreSendAbort},
-	{"errRestoreConverting", errRestoreConverting, KeepPreSendAbort},
-	{"errRestoreFailed", errRestoreFailed, KeepPreSendAbort},
-	{"errRestoreNotOurs", errRestoreNotOurs, KeepPreSendAbort},
-	{"errRestoreRecord", errRestoreRecord, KeepPreSendAbort},
-	{"errRestoreSentLately", errRestoreSentLately, KeepPreSendAbort},
-	{"errRestoreTaken", errRestoreTaken, KeepPreSendAbort},
-	{"errRestoreUnfinished", errRestoreUnfinished, KeepPreSendAbort},
-	{"errStoredRows", errStoredRows, KeepPreSendAbort},
-	{"errServerAsked", errServerAsked, KeepPreSendAbort},
-	{"errServerStillFails", errServerStillFails, KeepPreSendAbort},
-	{"errSpeedDialBusy", errSpeedDialBusy, KeepPreSendAbort},
-	{"core.ErrArticleCorrupt", core.ErrArticleCorrupt, KeepPreSendAbort},
-	{"core.ErrArticleMissing", core.ErrArticleMissing, KeepPreSendAbort},
-	{"core.ErrBudgetExhausted", core.ErrBudgetExhausted, KeepPreSendAbort},
-	{"core.ErrDebridAddPaced", core.ErrDebridAddPaced, KeepPreSendAbort},
-	{"core.ErrDebridThrottled", core.ErrDebridThrottled, KeepPreSendAbort},
-	{"core.ErrDownloadWaiting", core.ErrDownloadWaiting, KeepPreSendAbort},
-	{"core.ErrForegroundOnly", core.ErrForegroundOnly, KeepPreSendAbort},
-	{"core.ErrNoTorrentSources", core.ErrNoTorrentSources, KeepPreSendAbort},
-	{"core.ErrNotAvailable", core.ErrNotAvailable, KeepPreSendAbort},
-	{"core.ErrOriginalLost", core.ErrOriginalLost, KeepPreSendAbort},
-	{"core.ErrPrepareSlow", core.ErrPrepareSlow, KeepPreSendAbort},
-	{"core.ErrPreparing", core.ErrPreparing, KeepPreSendAbort},
-	{"core.ErrScopedQueueBusy", core.ErrScopedQueueBusy, KeepPreSendAbort},
-	{"core.ErrSourceUnavailable", core.ErrSourceUnavailable, KeepPreSendAbort},
-	{"core.ErrStreamLimit", core.ErrStreamLimit, KeepPreSendAbort},
-	{"core.ErrWaitingForSlot", core.ErrWaitingForSlot, KeepPreSendAbort},
+	{"ErrAccountAmbiguous", ErrAccountAmbiguous, KeepPreSendUnnamed},
+	{"ErrRestoreAccount", ErrRestoreAccount, KeepPreSendUnnamed},
+	{"ErrRestoreCluster", ErrRestoreCluster, KeepPreSendUnnamed},
+	{"ErrRestoreDownloads", ErrRestoreDownloads, KeepPreSendUnnamed},
+	{"ErrRestoreListing", ErrRestoreListing, KeepPreSendUnnamed},
+	{"ErrRestorePartial", ErrRestorePartial, KeepPreSendUnnamed},
+	{"ErrRestorePrivate", ErrRestorePrivate, KeepPreSendUnnamed},
+	{"ErrRestoreUnavailable", ErrRestoreUnavailable, KeepPreSendUnnamed},
+	{"errRestoreChoice", errRestoreChoice, KeepPreSendUnnamed},
+	{"errRestoreConverting", errRestoreConverting, KeepPreSendUnnamed},
+	{"errRestoreFailed", errRestoreFailed, KeepPreSendUnnamed},
+	{"errRestoreNotOurs", errRestoreNotOurs, KeepPreSendUnnamed},
+	{"errRestoreRecord", errRestoreRecord, KeepPreSendUnnamed},
+	{"errRestoreSentLately", errRestoreSentLately, KeepPreSendUnnamed},
+	{"errRestoreTaken", errRestoreTaken, KeepPreSendLater},
+	{"errRestoreUnfinished", errRestoreUnfinished, KeepPreSendUnnamed},
+	{"errStoredRows", errStoredRows, KeepPreSendUnnamed},
 }
 
 // Every sentinel error is classified: a new one fails here until it is
@@ -285,6 +305,42 @@ func TestKeepPreSendCoversEverySentinel(t *testing.T) {
 	}
 }
 
+// What ends a job's step is this server's own, and this list has all of it. Anything
+// else that an add gives before its send is about its account, and the others have
+// their turn: another error may come in here only if it is none of an account's.
+func TestKeepPreSendEndsAStep(t *testing.T) {
+	ends := []string{"ErrKeepDenied", "ErrKeepInvalid", "ErrKeepRecord", "ErrKeepSendCap", "ErrKeepVetoed", "core.ErrDownloadQueued", "errKeepClosed", "errKeepDownloadOff", "errKeepPrivate", "errKeepUnadmitted"}
+	var got []string
+	for _, e := range keepPreSendSentinels {
+		if e.class == KeepPreSendAbort || e.class == KeepPreSendSpent {
+			got = append(got, e.name)
+		}
+	}
+	if slices.Sort(got); !slices.Equal(got, ends) {
+		t.Errorf("these end a step:\n %v, want\n %v", got, ends)
+	}
+	rows := 0
+	for _, row := range keepPreSend {
+		if row.class == KeepPreSendAbort || row.class == KeepPreSendSpent {
+			rows++
+		}
+	}
+	if rows != len(ends) {
+		t.Errorf("%d rows end a step, %d are listed", rows, len(ends))
+	}
+	// Beside those the database, by its own word. A timeout alone is the account's.
+	for err, want := range map[error]KeepPreSend{
+		fmt.Errorf("claim: %w", &pgconn.PgError{Code: "57P01"}): KeepPreSendAbort,
+		fmt.Errorf("claim: %w", sql.ErrConnDone):                KeepPreSendAbort,
+		context.DeadlineExceeded:                                KeepPreSendLater,
+		errors.New("something new"):                             KeepPreSendUnnamed,
+	} {
+		if got := KeepPreSendOf(err); got != want {
+			t.Errorf("%v: class %d, want %d", err, got, want)
+		}
+	}
+}
+
 // No row of keepPreSend is hidden by an earlier one of another class.
 func TestKeepPreSendRowsReachable(t *testing.T) {
 	for _, row := range keepPreSend {
@@ -320,20 +376,20 @@ func TestKeepPreSendOf(t *testing.T) {
 		{&core.SourceCooldownError{Until: time.Now(), Cause: errKeepLogin}, KeepPreSendUnread},
 		{ErrKeepAddsOff, KeepPreSendOff},
 		{&core.SourceCooldownError{Until: time.Now(), Cause: errKeepHeld}, KeepPreSendHeld},
-		{errKeepLeftover, KeepPreSendAbort},
+		{errKeepLeftover, KeepPreSendLater},
 		{keepWaitError("realdebrid", time.Now()), KeepPreSendWait},
 		{core.ErrDownloadLimit, KeepPreSendWait},
 		{ErrKeepSendCap, KeepPreSendSpent},
-		{nil, KeepPreSendAbort},
+		{nil, KeepPreSendUnnamed},
 		{keepInvalid("no authorization"), KeepPreSendAbort},
 		{fmt.Errorf("%w: %w", ErrKeepDenied, ErrBlockedHash), KeepPreSendAbort},
 		{fmt.Errorf("%w: %w", ErrKeepVetoed, ErrBlockedHash), KeepPreSendAbort},
 		{errors.Join(errKeepClosed, core.ErrNotCached), KeepPreSendAbort},
-		{errKeepPaced, KeepPreSendAbort},
-		{core.ErrWaitingForSlot, KeepPreSendAbort},
-		{ErrRateLimited, KeepPreSendAbort},
-		{ErrTransport, KeepPreSendAbort},
-		{errors.New("unknown"), KeepPreSendAbort},
+		{errKeepPaced, KeepPreSendLater},
+		{core.ErrWaitingForSlot, KeepPreSendLater},
+		{ErrRateLimited, KeepPreSendLater},
+		{ErrTransport, KeepPreSendLater},
+		{errors.New("unknown"), KeepPreSendUnnamed},
 	} {
 		if got := KeepPreSendOf(c.err); got != c.want {
 			t.Errorf("%v: %d, want %d", c.err, got, c.want)

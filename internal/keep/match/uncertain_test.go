@@ -121,9 +121,9 @@ func TestUncertainAddRule(t *testing.T) {
 			account: []uaAccount{{cov: debrid.CoverageFailed}, {cov: debrid.CoverageFailed}, miss},
 			sends:   []string{"r000", "r000"}, outcomes: []string{"unconfirmed-miss"}, observed: 2},
 		{name: "unconfirmed misses up to the cap: three per release, then exhausted", candidates: 5, receipt: uncertain,
-			account: slices.Repeat([]uaAccount{miss}, keep.MaxAdds),
+			account: slices.Repeat([]uaAccount{miss}, keep.FirstTries),
 			sends:   []string{"r000", "r000", "r000", "r001", "r001", "r001", "r002", "r002", "r002", "r003"}, verdict: runner.Exhausted,
-			outcomes: slices.Repeat([]string{"unconfirmed-miss"}, keep.MaxAdds), observed: 3},
+			outcomes: slices.Repeat([]string{"unconfirmed-miss"}, keep.FirstTries), observed: 3},
 		{name: "another item in an unknown state: the same release again", candidates: 3, receipt: uncertain, account: []uaAccount{odd(strings.Repeat("f", 40))},
 			sends: []string{"r000", "r000"}, outcomes: []string{"unconfirmed-miss"}, observed: 3},
 		{name: "this release in an unknown state: stays open, nothing sent", candidates: 3, receipt: uncertain, account: []uaAccount{odd(rankedHash(0))},
@@ -136,10 +136,10 @@ func TestUncertainAddRule(t *testing.T) {
 			sends: []string{"r000"}, verdict: runner.Downloading, outcomes: []string{"unconfirmed-miss"}, observed: 2},
 		{name: "recorded id names other content: another add's item downloading: the add closes, nothing sent", candidates: 3, receipt: pending,
 			account: []uaAccount{{cov: debrid.CoverageComplete, rows: held, lookup: debrid.KeepLookup{Answer: debrid.KeepPresent, Hash: rankedHash(9), State: debrid.ObservedTransfer}}},
-			sends:   []string{"r000"}, verdict: runner.Downloading, outcomes: []string{"sent", "unconfirmed-miss"}, adds: 1, observed: 1},
+			sends:   []string{"r000"}, verdict: runner.Downloading, outcomes: []string{"sent", "unconfirmed-miss"}, adds: 1, observed: 2},
 		{name: "recorded id names other content, hash not on the account: spent", candidates: 3, receipt: pending,
 			account: []uaAccount{{cov: debrid.CoverageComplete, lookup: debrid.KeepLookup{Answer: debrid.KeepPresent, Hash: rankedHash(9), State: debrid.ObservedTransfer}}},
-			sends:   []string{"r000", "r001"}, outcomes: []string{"sent", "not-arrived", "sent"}, adds: 2, observed: 1},
+			sends:   []string{"r000", "r001"}, outcomes: []string{"sent", "not-arrived", "sent"}, adds: 2, observed: 2},
 		{name: "failed by-id lookup: waits, the hash is not read", candidates: 3, receipt: pending,
 			account: []uaAccount{{cov: debrid.CoverageComplete, rows: held, lookup: debrid.KeepLookup{Answer: debrid.KeepUnknown, Err: errors.New("throttled")}}},
 			sends:   []string{"r000"}, open: "item", verdict: runner.Downloading, outcomes: []string{"sent"}},
@@ -147,7 +147,7 @@ func TestUncertainAddRule(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return rankedRows(tc.candidates), nil
 			}
 			a := s.Inventories(ctx)[0]
@@ -271,7 +271,7 @@ func TestUncertainAddRekept(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
 			rows := rankedRows(3)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 			var sends []string
 			refused := 0
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {

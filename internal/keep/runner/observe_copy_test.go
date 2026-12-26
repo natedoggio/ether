@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -81,10 +82,13 @@ func TestObserveNewCopy(t *testing.T) {
 		config.DebridAllDebrid: {
 			"GET /v4/user, GET /v4.1/magnet/status, GET /v4.1/magnet/status 9, POST /v4/magnet/files 9",
 			"GET /v4/user, GET /v4.1/magnet/status", "GET /v4/user, GET /v4.1/magnet/status"},
+		config.DebridOffcloud: {
+			"GET /account/info, GET /cloud/history, POST /cloud/status 1, GET /cloud/explore/1, POST /cloud/status 9, GET /cloud/explore/9",
+			"GET /account/info, GET /cloud/history, POST /cloud/status 1, GET /cloud/explore/1", "GET /account/info, GET /cloud/history"},
 	}
 	for _, kind := range []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridAllDebrid, config.DebridOffcloud, config.DebridTorrin} {
 		table := append(slices.Clone(rows), failedRows...)
-		proves := kind != config.DebridOffcloud && kind != config.DebridTorrin
+		proves := kind != config.DebridTorrin
 		if !proves {
 			table = failedRows
 		}
@@ -108,6 +112,11 @@ func TestObserveNewCopy(t *testing.T) {
 							id = s
 						}
 					}
+					if r.URL.Path == "/cloud/status" {
+						var of struct{ RequestID string }
+						_ = json.NewDecoder(r.Body).Decode(&of)
+						id = of.RequestID
+					}
 					sent = append(sent, strings.TrimSpace(r.Method+" "+r.URL.Path+" "+strings.TrimSuffix(id, path.Base(r.URL.Path))))
 					status, body, header := http.StatusOK, "", http.Header{}
 					if id != "" {
@@ -130,6 +139,7 @@ func TestObserveNewCopy(t *testing.T) {
 							config.DebridRealDebrid: `,{"id":7,"path":"/Extra.mkv","bytes":7,"selected":0},{"id":7,"path":"/extra.mkv","selected":0}`,
 							config.DebridTorBox:     `,{"id":7,"name":"Extra.mkv","size":7},{"id":7,"name":"extra.mkv","zipped":true}`,
 							config.DebridAllDebrid:  `,{"n":"Extra.mkv","s":7},{"n":"extra.mkv","s":7}`,
+							config.DebridOffcloud:   `,{"path":"Extra.mkv","size":7},{"path":"extra.mkv","size":7}`,
 						}
 					}
 					user := "owner"
@@ -162,7 +172,7 @@ func TestObserveNewCopy(t *testing.T) {
 						}
 					}
 					all := strings.Join(listed, ",")
-					if has("partial") && id == "" && r.URL.Path != "/user" && r.URL.Path != "/user/me" && r.URL.Path != "/v4/user" {
+					if has("partial") && id == "" && r.URL.Path != "/user" && r.URL.Path != "/user/me" && r.URL.Path != "/v4/user" && r.URL.Path != "/account/info" {
 						status = http.StatusPartialContent
 					}
 					switch exists := has(id); {
@@ -178,10 +188,14 @@ func TestObserveNewCopy(t *testing.T) {
 						body = `{"email":"` + user + `"}`
 					case r.URL.Path == "/cloud/history", r.URL.Path == "/api/jobs":
 						body = "[" + all + "]"
-					case r.URL.Path == "/cloud/status":
-						body = `{"status":"downloaded"}`
+					case r.URL.Path == "/cloud/status" && exists:
+						body = item(id)
+					case r.URL.Path == "/cloud/status" && has(id+"!"):
+						body = item(id + "!")
+					case r.URL.Path == "/cloud/status", r.URL.Path == "/cloud/explore/"+id && !exists && !has(id+"!"):
+						status, body = http.StatusNotFound, `{"error":"Transfer not found"}`
 					case r.URL.Path == "/cloud/explore/"+id && exists:
-						body = `[{"id":"1","path":"` + name + `","url":"https://offcloud.example/x"` + size + `}]`
+						body = `[{"id":"1","path":"` + name + `","url":"https://offcloud.example/x"` + size + `}` + more[kind] + `]`
 					case r.URL.Path == "/api/jobs/"+id && exists:
 						body = item(id)
 					case r.URL.Path == "/queued/getqueued":

@@ -110,7 +110,8 @@ func (a *App) storedCollection(ctx context.Context, id int64) (keep.ListReading,
 	case l.ByHand && len(l.Titles) == 0: // a build that finds it empty again keeps its time
 		mark = markOfNow()
 	}
-	return keep.ListReading{Name: l.Name, Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial, Longer: l.Longer, InOrder: l.InOrder, Gaps: l.Gaps, Here: l.ByHand}, nil
+	return keep.ListReading{Name: l.Name, Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial, Longer: l.Longer, InOrder: l.InOrder, Gaps: l.Gaps,
+		Here: l.ByHand, Exact: l.ByHand && !l.Partial && !l.Unnamed, Hidden: l.Hidden}, nil
 }
 
 // markOfNow is the mark of what is each time as it is now.
@@ -124,6 +125,7 @@ func (a *App) storedWatchlist(ctx context.Context, viewer int64) (keep.ListReadi
 	out := keep.ListReading{Titles: l.Titles, Stamp: keep.ListStamp{}, Settled: true}
 	if len(l.Sources) == 0 { // it is only here, and each time as it is now
 		out.Stamp["ether"] = markOfNow()
+		out.Here, out.Exact = true, true
 	}
 	for _, s := range l.Sources {
 		out.Stamp[s.Name+" "+s.Account] = s.Mark
@@ -146,10 +148,10 @@ func (a *App) keptListNeeds(ctx context.Context) ([]keep.ListNeed, error) {
 	if a.availability != nil {
 		feeds = len(a.availability.PolledFeeds())
 	}
-	return listNeeds(nodes, a.keepOn(), a.cfg.Read().Availability.Monitor, feeds, a.debrid != nil && a.debrid.KeepAddsAvailable()), nil
+	return listNeeds(nodes, a.keepOn(), a.cfg.Read().Availability.Monitor, feeds, a.canKeep()), nil
 }
 
-func listNeeds(nodes []cluster.Node, keepOn, monitor bool, feeds int, addsOn bool) (missing []keep.ListNeed) {
+func listNeeds(nodes []cluster.Node, keepOn, monitor bool, feeds int, canKeep bool) (missing []keep.ListNeed) {
 	if !keepOn {
 		missing = append(missing, keep.ListNeedKeep)
 	}
@@ -163,7 +165,7 @@ func listNeeds(nodes []cluster.Node, keepOn, monitor bool, feeds int, addsOn boo
 	if feeds == 0 {
 		missing = append(missing, keep.ListNeedFeed)
 	}
-	if !addsOn {
+	if !canKeep {
 		missing = append(missing, keep.ListNeedAccount)
 	}
 	return missing

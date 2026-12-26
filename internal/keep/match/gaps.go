@@ -37,6 +37,17 @@ func holdsOff(j keep.Job, err error, now time.Time) bool {
 	return gapOf(err).Near && looksMore(j, err, now)
 }
 
+// gapFor is what a step for a title of a list (keep.Job.OfList) makes of the gap of its
+// search. Such a title waits only for a source whose turn is near, as Ether keeps its pace:
+// any other is lost for this search. If no source answered nothing is lost: the title waits
+// in its list until one can be asked (Walks), or, after its turn there, by itself.
+func gapFor(list bool, gap core.KeepGapError) core.KeepGapError {
+	if list && !gap.Near && !gap.Nobody {
+		gap.Until = time.Time{}
+	}
+	return gap
+}
+
 // looksMore reports whether j is looked at once more for the source that the search of err
 // went without, if that came to nothing. Whether only lists want its title is not known
 // here: then its next search would be later still.

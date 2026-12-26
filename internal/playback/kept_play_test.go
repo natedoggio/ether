@@ -253,7 +253,12 @@ func newKeptCopyWorld(t *testing.T, name string, title core.RatingKey, story kee
 		Routes: []keep.HeldRoute{{ProviderID: "rd", AccountFP: "acct", CredentialFP: w.svc.KeepCredentials()["rd"], ItemID: "kept", Status: keep.RoutePresent}}}
 	idx := debrid.NewIndexer(keptPlayIndexer{releases: []core.Release{w.twin, other}}, w.svc)
 	w.res = resolver.New(idx, keptPlayHealth{}, nil, w.cfg, resolver.Options{Vault: lib,
-		KeptCopy:        func(k core.RatingKey) (keep.Held, bool) { return held, k == held.TitleKey },
+		KeptCopies: func(k core.RatingKey, into []keep.Held) []keep.Held {
+			if k != held.TitleKey {
+				return into
+			}
+			return append(into, held)
+		},
 		KeptCredentials: w.svc.KeepCredentials,
 		FetchHeld:       debrid.NewIndexer(keptPlayIndexer{}, w.svc).FetchHeld,
 	})

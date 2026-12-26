@@ -64,18 +64,21 @@ type keepKnown struct {
 
 	reads map[string]time.Time // an open add (LastKeepReading): asked for its own reading
 
+	hinted bool          // the last add of Keep went as one that is cached (keepHinted)
+	turned [2]keepTurned // it takes no add, or no download (noteTurned)
+
 	places    int           // how many torrents it downloads at a time, 0 before an answer to an add named that
 	planned   int           // and by its plan (torBoxPlaces), 0 before the account was read
 	noPlace   time.Time     // until when nothing unattended is added that may download (keepWaitsForPlace)
-	placeWait time.Duration // the last wait for that (noteNoPlace)
+	placeWait time.Duration // the last wait for that (noneFor)
 	count     keepCount     // the last count of its downloads
 	sent      int           // Keep's adds that may download: those that left or are about to
 	ended     int           // and those of them that are over (keepCount.ended)
 }
 
-// keepTurns admits one reader at a time for the whole list and one for the newest page,
-// whoever is behind the key.
-type keepTurns struct{ reading, paging keepPermit }
+// keepTurns admits one reader at a time for the whole list, one for the newest page and one
+// for the count of its downloads, whoever is behind the key.
+type keepTurns struct{ reading, paging, counting keepPermit }
 
 func newKeepKnown() *keepKnown { return &keepKnown{keepTurns: &keepTurns{}} }
 
@@ -156,6 +159,17 @@ func (it ObservedItem) known() keepRowKey { return keepRowKey{it.Kind, cmp.Or(it
 func (k *keepKnown) learn(it ObservedItem, at time.Time) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if it.Hash == "" && it.State != ObservedFailed { // the answer left it out (KeepLookup.Names)
+		rows := []ObservedItem{k.changes[it.known()].ObservedItem}
+		if rows = append(rows, k.page.rows...); k.last != nil {
+			rows = append(rows, k.last.known...)
+		}
+		i := slices.IndexFunc(rows, func(r ObservedItem) bool { return r.known() == it.known() && r.Hash != "" })
+		if i < 0 {
+			return
+		}
+		it.Hash = rows[i].Hash
+	}
 	k.note(it, at)
 }
 
@@ -256,7 +270,7 @@ func (k *keepKnown) beyond(limit map[ItemKind]bool, read map[keepRowKey]bool) (r
 	}
 	for i, r := range k.last.known {
 		if limit[r.Kind] && i >= end[r.Kind] {
-			if rows = append(rows, r); len(rows) == rdListMaxRows {
+			if rows = append(rows, r); len(rows) == keepListMaxRows {
 				break
 			}
 		}
@@ -332,18 +346,31 @@ func (k *keepKnown) left(p Provider, err error, now time.Time) bool {
 
 // leftNow is left for what the last read said.
 func (k *keepKnown) leftNow(p Provider, now time.Time) bool {
+	failed, left := k.failing(p, now)
+	return failed && left
+}
+
+// failing reports whether the last read failed that keeps the account from being used, and
+// if so whether nobody waits for it any more.
+func (k *keepKnown) failing(p Provider, now time.Time) (failed, left bool) {
 	k.mu.Lock()
 	err := k.unread(p, now).err
 	k.mu.Unlock()
-	return err != nil && k.left(p, err, now)
+	return err != nil, err != nil && k.left(p, err, now)
 }
 
 // lastFor is the last reading, for an open add that may use one it did not ask
 // for. It is nil once in keepReadingLife: the add then has the account read,
-// again until a reading succeeds.
+// again until a reading succeeds. Without an add it is the last one that counts.
 func (k *keepKnown) lastFor(add string, now time.Time) *keepSnapshot {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if add == "" {
+		if k.serves(now) {
+			return k.last
+		}
+		return nil
+	}
 	at, ok := k.reads[add]
 	if ok && k.last != nil && now.Before(at.Add(keepReadingLife)) && !k.last.began.Before(at) {
 		return k.last
@@ -387,6 +414,17 @@ func (k *keepKnown) items(hash string, seen ...ObservedItem) (out []ObservedItem
 		return cmp.Or(cmp.Compare(a.Hash, b.Hash), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.ID, b.ID), cmp.Compare(a.State, b.State))
 	})
 	return slices.CompactFunc(out, func(a, b ObservedItem) bool { return a.ID != "" && a.Hash == b.Hash && a.known() == b.known() })
+}
+
+// met reports that torrent id is or was on the account as far as Ether knows. An
+// add that is answered with it did not make it.
+func (k *keepKnown) met(id string) bool {
+	key := keepRowKey{ObservedTorrent, id}
+	is := func(r ObservedItem) bool { return r.known() == key }
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	_, changed := k.changes[key]
+	return changed || k.last != nil && slices.ContainsFunc(k.last.known, is) || slices.ContainsFunc(k.page.rows, is)
 }
 
 // user is the account's, as far as Ether has met it.
@@ -621,6 +659,9 @@ func (s *Service) keepState(ctx context.Context, e *entry, current func() bool, 
 	}
 	k := e.keepKnown()
 	l := s.lookupKeepItem(ctx, e, kind, id)
+	if l.Answer == KeepPresent && l.Hash == "" && current() {
+		k.learn(ObservedItem{kind, id, hash, l.State}, l.At)
+	}
 	if IsKeepNotQueued(l.Err) {
 		// It became a torrent or is gone: only the list tells.
 		k.missed(hash)

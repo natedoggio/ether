@@ -63,9 +63,11 @@ func TestSeasonForKeepLeavesOutTheOldShow(t *testing.T) {
 		}
 	}
 	for name, take := range map[string]func() ([]core.Release, error){
-		"a search": func() ([]core.Release, error) { return s.SearchForKeep(t.Context(), newLanterns(1), "1080p") },
+		"a search": func() ([]core.Release, error) {
+			return s.SearchForKeep(t.Context(), newLanterns(1), core.KeepAsker{Profile: "1080p"})
+		},
 		"an offer": func() ([]core.Release, error) {
-			return s.OfferedForKeep(t.Context(), newLanterns(1), "1080p", oldLanterns()[1])
+			return s.OfferedForKeep(t.Context(), newLanterns(1), core.KeepAsker{Profile: "1080p"}, oldLanterns()[1])
 		},
 	} {
 		if rows, err := take(); err != nil || len(rows) != 0 {
@@ -150,7 +152,7 @@ func TestHeldSeasonOfAnOldShow(t *testing.T) {
 		held := vault.ReleaseFor(vault.Entry{Key: vault.TorrentKey(lanternRow("held", "", 1).InfoHash), Kind: vault.KindTorrent,
 			Name: "Paper.Lanterns.S01.1080p.WEB-DL.x264-GRP", Size: 30000 << 20, Added: tc.stored, Health: vault.HealthOK})
 		for _, title := range []*core.Title{first, last} {
-			rows, err := s.RankHeldForKeep(t.Context(), title, "1080p", []core.Release{held})
+			rows, err := s.RankHeldForKeep(t.Context(), title, core.KeepAsker{Profile: "1080p"}, []core.Release{held})
 			if err != nil || len(rows) != tc.want {
 				t.Errorf("stored %s, episode %d: %v, %v", tc.name, title.Episode, names(rows), err)
 			}
@@ -171,7 +173,7 @@ func TestSeasonThatComesOutAtOnce(t *testing.T) {
 					row.Size = 20000 << 20
 				}
 				s, _ := seasonService(t, row)
-				if rows, err := s.SearchForKeep(t.Context(), title, "1080p"); err != nil || len(rows) != 1 {
+				if rows, err := s.SearchForKeep(t.Context(), title, core.KeepAsker{Profile: "1080p"}); err != nil || len(rows) != 1 {
 					t.Errorf("%s for episode %d: Keep takes %v, %v", name, number, names(rows), err)
 				}
 				if _, reason, err := s.FeedCandidate(t.Context(), title, withParsed(row)); err != nil || reason != "" {
@@ -189,7 +191,7 @@ func TestFilmPostedBeforeItsDate(t *testing.T) {
 	row := torrent(rel("film", "Harbour.Lights.2020.1080p.BluRay.x264-GRP", 8000))
 	row.PubDate = time.Date(2019, 3, 1, 0, 0, 0, 0, time.UTC)
 	s, _ := seasonService(t, row)
-	if rows, err := s.SearchForKeep(t.Context(), film, "1080p"); err != nil || len(rows) != 1 {
+	if rows, err := s.SearchForKeep(t.Context(), film, core.KeepAsker{Profile: "1080p"}); err != nil || len(rows) != 1 {
 		t.Errorf("Keep takes %v, %v", names(rows), err)
 	}
 	if _, reason, err := s.FeedCandidate(t.Context(), film, withParsed(row)); err != nil || reason != "" {

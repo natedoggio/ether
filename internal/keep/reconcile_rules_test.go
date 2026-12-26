@@ -303,13 +303,6 @@ func TestReconcileTitleGateEndedAndEpisodes(t *testing.T) {
 	}
 }
 
-func later(a, b time.Time) time.Time {
-	if a.After(b) {
-		return a
-	}
-	return b
-}
-
 // rawRow is a table row as stored, column by column.
 func rawRow(t *testing.T, db *sql.DB, table, key string, v any) map[string]string {
 	t.Helper()
@@ -504,7 +497,7 @@ func TestFollowStreak(t *testing.T) {
 		asJob(t, s, j, JobParked, d.ReadAt)
 		clock.db = testEpoch.Add(time.Hour)
 		got := must(s.SettleDispatch(t.Context(), leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, item, "T1")}, park))
-		if !got.ReadAt.Equal(clock.db.Add(Backoff(time.Hour, 0))) {
+		if !got.ReadAt.Equal(clock.db.Add(FollowDelay(time.Hour, 0, false))) {
 			t.Fatal(item, got)
 		}
 	}

@@ -168,7 +168,7 @@ func TestWhenToAskAgain(t *testing.T) {
 					if film := filmOf(800+n, fmt.Sprint("Low Tide ", n)); tc.play {
 						_, _ = sources.fleet.Search(t.Context(), core.SearchRequest{Type: film.Type, Title: film.Title, Year: film.Year, IDs: film.IDs})
 					} else {
-						_, _ = search(t.Context(), film, "1080p")
+						_, _ = search(t.Context(), film, core.KeepAsker{Profile: "1080p"})
 					}
 					if sources.count(tc.fails) == before {
 						break
@@ -183,7 +183,7 @@ func TestWhenToAskAgain(t *testing.T) {
 				sources.slow, sources.every = "eight", tc.every
 				sources.mu.Unlock()
 				if !tc.twice {
-					_, _ = search(t.Context(), filmOf(700, "Low Tide"), "1080p") // it says so
+					_, _ = search(t.Context(), filmOf(700, "Low Tide"), core.KeepAsker{Profile: "1080p"}) // it says so
 				}
 			}
 			if tc.fails != "" && !tc.pause {
@@ -193,7 +193,7 @@ func TestWhenToAskAgain(t *testing.T) {
 				sources.fails(tc.asks, http.StatusTooManyRequests)
 			}
 			before := sources.count("eight")
-			rows, err := search(t.Context(), filmOf(603, "The Signal"), "1080p")
+			rows, err := search(t.Context(), filmOf(603, "The Signal"), core.KeepAsker{Profile: "1080p"})
 			var gap *core.KeepGapError
 			errors.As(err, &gap)
 			if len(rows) != 3 || !errors.Is(err, core.ErrSourceUnavailable) || (gap != nil) != (tc.at != 0) || gap != nil && (gap.Near != tc.near || gap.Nobody) {
@@ -227,12 +227,12 @@ func TestASourceThatIsNotAllowed(t *testing.T) {
 			sources := &tenSources{asked: map[string]int{}, down: map[string]int{"paused": http.StatusTooManyRequests, "three": http.StatusInternalServerError}, only: &core.ReleaseSources{Indexers: tc.may}}
 			res := sources.search(t, s)
 			search := res.SearchForKeep
-			s.NoSources = func(string) bool { return res.KeepNobodyServes("1080p") }
+			s.NoSources = func(core.KeepAsker) bool { return res.KeepNobodyServes(core.KeepAsker{Profile: "1080p"}) }
 			film := filmOf(700, "Low Tide")
 			film.Key = j.TitleKey
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return film, nil }
-			s.Search = func(ctx context.Context, title *core.Title, _ string) ([]core.Release, error) {
-				return search(ctx, title, "1080p")
+			s.Search = func(ctx context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
+				return search(ctx, title, core.KeepAsker{Profile: "1080p"})
 			}
 			s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				t.Error("an add")
@@ -271,7 +271,7 @@ func TestASourceThatHangsIsLeftOut(t *testing.T) {
 		search := sources.search(t, s).SearchForKeep
 		for n := int64(1); n <= few+3; n++ {
 			began, asked := time.Now(), sources.count("three")
-			rows, err := search(t.Context(), filmOf(600+n, "The Signal"), "1080p")
+			rows, err := search(t.Context(), filmOf(600+n, "The Signal"), core.KeepAsker{Profile: "1080p"})
 			took, asked := time.Since(began), sources.count("three")-asked
 			if len(rows) != 3 || !errors.Is(err, core.ErrSourceUnavailable) || !core.SourceRetryAt(err).IsZero() { // nobody knows when
 				t.Errorf("title %d: %d rows, %v, again in %v", n, len(rows), err, time.Until(core.SourceRetryAt(err)))
@@ -335,9 +335,9 @@ func thirtyDays(t *testing.T, name string, down map[string]int) (searches int, a
 		film := filmOf(700, "Low Tide")
 		film.Key = j.TitleKey
 		s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return film, nil }
-		s.Search = func(ctx context.Context, title *core.Title, _ string) ([]core.Release, error) {
+		s.Search = func(ctx context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 			searches++
-			return res.SearchForKeep(ctx, title, "1080p")
+			return res.SearchForKeep(ctx, title, core.KeepAsker{Profile: "1080p"})
 		}
 		s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
 			t.Error("an add")
@@ -420,13 +420,13 @@ func TestOneOfTenSourcesIsPaused(t *testing.T) {
 			}
 
 			// The search for another film has the source ask for its hour.
-			_, _ = s.Search(ctx, other, k.Profile)
+			_, _ = s.Search(ctx, other, core.KeepAsker{Profile: k.Profile})
 			if sources.count("paused") != 1 {
 				t.Fatalf("asked %d times", sources.count("paused"))
 			}
 			job := keep.Job{KeepID: k.ID, Kind: keep.JobAdd}
 			if tc.pick != "" {
-				rows, err := s.Search(ctx, title, k.Profile)
+				rows, err := s.Search(ctx, title, core.KeepAsker{Profile: k.Profile})
 				if err == nil || len(rows) != 3 {
 					t.Fatalf("%d rows, %v", len(rows), err)
 				}
@@ -516,7 +516,7 @@ func TestPausedAgainAndAgain(t *testing.T) {
 		}
 
 		// The first pause, during which two people pick.
-		rows, err := s.Search(ctx, film(603), "1080p")
+		rows, err := s.Search(ctx, film(603), core.KeepAsker{Profile: "1080p"})
 		if len(rows) != 4 || !errors.Is(err, core.ErrSourceUnavailable) || sources.count("paused") != 1 {
 			t.Fatalf("%d rows, %v, asked %d times", len(rows), err, sources.count("paused"))
 		}

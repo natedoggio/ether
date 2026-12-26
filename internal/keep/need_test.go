@@ -114,7 +114,7 @@ func TestNeedTransitions(t *testing.T) {
 	wait := func() {
 		j = must(s.Advance(ctx, j, "a", 0, func(_ *Store, j Job, now time.Time, _ bool) (Job, error) {
 			j.Status, j.Outcome, j.WaitUntil = JobParked, JobWaiting, now.Add(48*time.Hour)
-			j.SetAccountWait("p", "acct", now, now)
+			j.SetAccountWait("p", "acct", NeedAdd, now, now)
 			return j, nil
 		}))
 	}
@@ -597,8 +597,8 @@ func TestNeedResetLockOrder(t *testing.T) {
 		j = must(s.UpdateJob(ctx, j))
 		j = must(s.Advance(ctx, j, "a", 0, func(_ *Store, j Job, now time.Time, _ bool) (Job, error) {
 			j.Status, j.Outcome, j.WaitUntil = JobParked, JobWaiting, now.Add(48*time.Hour)
-			j.SetAccountWait(provider, "acct", now, time.Time{})
-			j.SetAccountWait(provider, "acct", j.FlagAt, time.Time{})
+			j.SetAccountWait(provider, "acct", NeedAdd, now, time.Time{})
+			j.SetAccountWait(provider, "acct", NeedAdd, j.FlagAt, time.Time{})
 			return j, nil
 		}))
 		jobs = append(jobs, j)

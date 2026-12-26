@@ -21,6 +21,7 @@ type sourceRequests struct {
 	mu    sync.Mutex
 	again time.Time // the first known time one that was refused can be sent
 	near  bool      // one was refused only to keep the pace, and its turn is near
+	named bool      // the source said that one can be sent at another time
 }
 
 type sourceRequestsKey struct{}
@@ -52,8 +53,23 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		}
 	}
 	ctx, missed := core.WithSearchCoverage(context.WithValue(ctx, sourceRequestsKey{}, asked))
+	list := core.ListSearch(ctx) && asked.limit == 0 && c.hosts != nil
+	if list {
+		started := time.Now()
+		err := c.hosts.pacer(c.fewPace()).waitList(ctx)
+		if noteLocalWait(ctx, time.Since(started)); err != nil {
+			return nil, err
+		}
+	}
 	rows, err := c.search(ctx, req)
 	asked.refused(ctx, err, c.now())
+	if asked.charged.Load() > 0 && c.hosts != nil {
+		if p := c.hosts.pacer(c.fewPace()); asked.limit > 0 {
+			p.noteFew()
+		} else if list {
+			p.noteList()
+		}
+	}
 	how, until, kinds := asked.part(rows, err, missed)
 	near := false
 	if err != nil || missed.Incomplete() {
@@ -62,7 +78,11 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 			core.NoteSourceMissing(ctx, sourceOf(c.Config(), c.indexerID()))
 		}
 	}
-	core.NoteSourceAnswer(ctx, how, until, kinds...)
+	if asked.named && !until.IsZero() {
+		core.NoteSourceNamed(ctx, how, until, kinds...)
+	} else {
+		core.NoteSourceAnswer(ctx, how, until, kinds...)
+	}
 	if near {
 		core.NoteSourceNear(ctx)
 	}
@@ -90,6 +110,8 @@ func (r *sourceRequests) refused(ctx context.Context, err error, now time.Time) 
 	var gap *searchGapError
 	var at time.Time
 	near := false
+	var cooldown *core.SourceCooldownError
+	named := errors.As(err, &cooldown) && cooldown.Named
 	switch retry := core.SourceRetryAt(err); {
 	case err == nil:
 		return
@@ -110,7 +132,7 @@ func (r *sourceRequests) refused(ctx context.Context, err error, now time.Time) 
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.near = r.near || near
+	r.near, r.named = r.near || near, r.named || named
 	if r.again.IsZero() || at.Before(r.again) {
 		r.again = at
 	}
@@ -196,6 +218,20 @@ func countRequest(ctx context.Context, kind string, finish func(bool) error) fun
 // fewKey sets what a search with few requests found apart from what a full
 // one finds. It reads that first, and never leaves its own in its place.
 const fewKey = "|few"
+
+// listKey sets a request for a list of titles, or for one that only lists want
+// (core.WithListSearch), apart from the same one that is under way for somebody else, empty
+// for none: its share is smaller, so another must not get its refusal. What it found is
+// anybody's.
+func listKey(ctx context.Context) string {
+	switch {
+	case core.SlowList(ctx):
+		return "|slow"
+	case core.ListSearch(ctx):
+		return "|list"
+	}
+	return ""
+}
 
 // fewAttempts are the first query by ID and the plain query by the main title,
 // of attempts in their usual order.

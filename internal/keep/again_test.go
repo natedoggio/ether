@@ -4,14 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // deadlocks has every transaction of s end once as PostgreSQL ends one that waits for
@@ -75,7 +73,7 @@ func TestSecondAttemptBeginsAnew(t *testing.T) {
 			}
 			return w.s, nil, func(ctx context.Context) (string, error) {
 				kept, reserved, err := w.s.startSeason(ctx, seasonKey{w.show.TitleKey, 1}, "search",
-					&core.Title{Key: sxe(1, 1), Type: core.TypeEpisode, ShowKey: w.show.TitleKey, Season: 1, Episode: 1}, nil, nil)
+					&core.Title{Key: sxe(1, 1), Type: core.TypeEpisode, ShowKey: w.show.TitleKey, Season: 1, Episode: 1}, nil, nil, nil)
 				return fmt.Sprintf("%d episodes, %t", len(kept), reserved), err
 			}
 		}},
@@ -97,6 +95,22 @@ func TestSecondAttemptBeginsAnew(t *testing.T) {
 			return w.s, func() { w.exec(`DELETE FROM keep_titles WHERE id=?`, k.ID) }, func(ctx context.Context) (string, error) {
 				ended, deleted, err := w.s.removeReason(ctx, k.ID, owner)
 				return fmt.Sprintf("ended %t, deleted %t", ended, deleted), err
+			}
+		}},
+		{"many are searched for", "a list of 2", func(t *testing.T) (*Store, func(), func(context.Context) (string, error)) {
+			w := newReadyWorld(t)
+			return w.s, nil, func(ctx context.Context) (string, error) {
+				l, _, err := Service{Store: w.s}.SearchTitles(ctx, keeper, SearchMany, []WalkTitle{{Key: films[0]}, {Key: films[1]}})
+				return fmt.Sprint("a list of ", l.Total), err
+			}
+		}},
+		{"titles get another profile, and one more has it meanwhile", "New New", func(t *testing.T) (*Store, func(), func(context.Context) (string, error)) {
+			w := newShowWorld(t, Policy{}, 1)
+			must(w.s.Add(t.Context(), Keep{TitleKey: films[0], Profile: "Old"}, owner))
+			must(w.s.Add(t.Context(), Keep{TitleKey: films[1], Profile: "HD"}, owner))
+			return w.s, func() { w.exec(`UPDATE keep_titles SET profile='Old' WHERE title_key=?`, films[1]) }, func(ctx context.Context) (string, error) {
+				err := w.s.MoveProfiles(ctx, []ProfileMove{{From: "Old", To: "New"}})
+				return versionRow(t, w.s, films[0], AutoSlot).Profile + " " + versionRow(t, w.s, films[1], AutoSlot).Profile, err
 			}
 		}},
 	} {
@@ -126,6 +140,10 @@ func TestCallersTransactionRunsOnce(t *testing.T) {
 // A press on an episode in two versions has the season's row before the second version's
 // list. Beside a writer that has that list and goes on to the season both end, and each
 // version has one search.
+//
+// The circle is a real one, and PostgreSQL looks for it once, a second after a wait begins.
+// If this turns red with a deadlock, look at its time first: on a machine that needs longer
+// than that to close the circle, the other writer is ended and not the press.
 func TestPressBesideAnotherWriter(t *testing.T) {
 	shows := newShowWorld(t, Policy{All: true}, 1)
 	keptIn(t, shows.s, shows.show.TitleKey, []Version{{AutoSlot, "HD"}, {"uhd", "4K"}})
@@ -152,32 +170,5 @@ func TestPressBesideAnotherWriter(t *testing.T) {
 	}
 	if j := activeJobs(t, w.s, versionRow(t, w.s, episode, AutoSlot))[0]; j.Batch != batch {
 		t.Errorf("the batch %q, and the press said %q", j.Batch, batch)
-	}
-}
-
-// Titles that get another profile, beside a writer that takes them the other way round:
-// both end, and all have it.
-func TestMovedProfileRunsAgain(t *testing.T) {
-	shows := newShowWorld(t, Policy{}, 1)
-	w := newRaceWorld(t, shows)
-	films := []core.RatingKey{core.MovieKey(1), core.MovieKey(2)}
-	for _, film := range films {
-		must(w.s.Add(w.ctx, Keep{TitleKey: film, Profile: "Old"}, owner))
-	}
-	lock := func(ctx context.Context, tx *sql.Tx, film core.RatingKey) error {
-		_, err := tx.ExecContext(ctx, `SELECT 1 FROM keep_titles WHERE title_key=?`+store.ForUpdate(store.Postgres), film)
-		return err
-	}
-	other := w.begin(func(ctx context.Context, tx *sql.Tx) error { return lock(ctx, tx, films[1]) })
-	moved := w.start(func(ctx context.Context) error { return w.s.MoveProfiles(ctx, []ProfileMove{{From: "Old", To: "New"}}) })
-	check(t, lock(w.ctx, other, films[0]))
-	check(t, other.Commit())
-	check(t, <-moved)
-	var got []string
-	for _, film := range films {
-		got = append(got, versionRow(t, w.s, film, AutoSlot).Profile)
-	}
-	if !slices.Equal(got, []string{"New", "New"}) {
-		t.Errorf("they have %v", got)
 	}
 }

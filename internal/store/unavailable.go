@@ -95,6 +95,16 @@ func unavailableCode(code string) bool {
 	return false
 }
 
+// IsDatabaseError reports whether err names a database as the one that failed.
+// A bare deadline or a closed connection does not say whose it was.
+func IsDatabaseError(err error) bool {
+	var pg interface{ SQLState() string }
+	var lite interface{ Code() int }
+	var ce *pgconn.ConnectError
+	return errors.As(err, &pg) || errors.As(err, &lite) || errors.As(err, &ce) || IsDatabaseWriteContention(err) ||
+		errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone)
+}
+
 // IsPermanent reports whether a PostgreSQL connection error will never
 // succeed on retry: wrong password or user, a database or schema that does
 // not exist, or missing privileges. A node starting against such a URL

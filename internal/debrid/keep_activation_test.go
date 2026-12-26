@@ -12,13 +12,13 @@ import (
 )
 
 // activatedKinds is where Keep adds are on, written out apart from
-// keepActivation: on a standalone server, Real-Debrid and TorBox; on a
-// cluster, nothing.
+// keepActivation: on a standalone server, Real-Debrid, TorBox,
+// AllDebrid and Offcloud; on a cluster, nothing.
 func activatedKinds(clustered bool) []string {
 	if clustered {
 		return nil
 	}
-	return []string{config.DebridRealDebrid, config.DebridTorBox}
+	return []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridAllDebrid, config.DebridOffcloud}
 }
 
 // The activation table decides, for every provider kind and both
@@ -86,8 +86,8 @@ func TestKeepActivationAccountsAndTopology(t *testing.T) {
 		t.Fatal("clustered: an account takes Keep adds")
 	}
 	for kind := range keepActivation {
-		if _, measured := keepPaceFor(kind, false); !measured || !slices.Contains(config.DebridKinds, kind) {
-			t.Fatalf("activated kind %s has no measured Keep pace", kind)
+		if err := keepGap(kind); err != nil || !slices.Contains(config.DebridKinds, kind) {
+			t.Fatalf("activated kind %s: %v", kind, err)
 		}
 	}
 	if s := NewService(config.Debrid{}, Options{}); s.KeepAddsAvailable() {
@@ -95,11 +95,41 @@ func TestKeepActivationAccountsAndTopology(t *testing.T) {
 	}
 }
 
+// A kind is on only with everything an add needs behind it: whichever of it is
+// taken away, its row alone switches nothing on.
+func TestKeepActivationRefusesAGap(t *testing.T) {
+	const kind = config.DebridTorBox
+	whole, row := keepPolicies[kind], keepActivation[config.DebridTorrin]
+	t.Cleanup(func() { keepPolicies[kind], keepActivation[config.DebridTorrin] = whole, row })
+	on := func() []string {
+		s := newLifecycle(t, kind, "ready").service(nil, nil)
+		s.ActivateKeep(false)
+		return s.KeepAddKinds()
+	}
+	for name, take := range map[string]func(*keepPolicy){
+		"nothing":                        func(*keepPolicy) {},
+		"a rule for adds":                func(p *keepPolicy) { p.adds = false },
+		"its word on a gone item":        func(p *keepPolicy) { p.gone = false },
+		"a Play that opens what is kept": func(p *keepPolicy) { p.opens = false },
+	} {
+		policy := whole
+		take(&policy)
+		keepPolicies[kind] = policy
+		if got := slices.Contains(on(), kind); got != (name == "nothing") {
+			t.Errorf("without %s: on %t", name, got)
+		}
+	}
+	keepActivation[config.DebridTorrin] = true // it has no pace
+	if slices.Contains(on(), config.DebridTorrin) {
+		t.Error("on without a pace")
+	}
+}
+
 // An account takes Keep adds only when the service uses it for anything:
 // one operator policy forbids, or one whose provider failed to build, does
 // not count, as a send to it finds no provider.
 func TestKeepAddsAvailableUsesActiveAccounts(t *testing.T) {
-	for _, kind := range []string{config.DebridRealDebrid, config.DebridTorBox} {
+	for _, kind := range []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridAllDebrid} {
 		cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "a", Kind: kind, Enabled: true, APIKey: testKey}}}
 		cases := []struct {
 			name   string

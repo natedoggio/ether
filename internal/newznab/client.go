@@ -150,6 +150,13 @@ type SeasonBackend interface {
 	ReadsSeason(ctx context.Context, req core.SearchRequest) bool
 }
 
+// KeepTurnBackend is a Backend with limits of its own. KeepTurn is how long it is until a
+// search with few requests of Keep's (core.WithFewRequests) can ask it, zero for now; never
+// says that Keep cannot ask it at any time.
+type KeepTurnBackend interface {
+	KeepTurn(ctx context.Context) (after time.Duration, never bool)
+}
+
 type seasonGuardKey struct{}
 
 // GuardSeasonRequest runs a season lookup's one real request (do) behind the
@@ -1975,6 +1982,7 @@ func (c *Client) doSearch(ctx context.Context, params url.Values, id config.Iden
 	if core.FewRequests(ctx) {
 		flight += fewKey // its share is smaller, so another must not get its refusal
 	}
+	flight += listKey(ctx)
 	return c.queryFlights.run(ctx, flight, emit, func(ctx context.Context) ([]core.Release, error) {
 		if !fresh {
 			if cached, ok := c.cacheGet(ctx, key); ok {
@@ -2310,7 +2318,7 @@ func (c *Client) search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 			c.emit(Event{Kind: "search", Purpose: usagePurpose(ctx), BudgetExhausted: true})
 			cause := c.accountCooldown(ctx)
 			if cause == nil {
-				cause = fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted)
+				cause = c.dayRefusal(ctx, fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted))
 			}
 			return nil, &searchGapError{until: until, err: cause}
 		}
@@ -3010,7 +3018,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 			c.emit(Event{Kind: "search", Purpose: usagePurpose(ctx), BudgetExhausted: true})
 			cause := c.accountCooldown(ctx)
 			if cause == nil {
-				cause = fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted)
+				cause = c.dayRefusal(ctx, fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted))
 			}
 			return nil, &searchGapError{until: until, err: cause}
 		}
@@ -3817,6 +3825,7 @@ func (c *Client) sharedBackendSearch(ctx context.Context, req core.SearchRequest
 	if req.Fresh {
 		flight += "|fresh"
 	}
+	flight += listKey(ctx)
 	ctx, coverage := core.WithSearchCoverage(ctx)
 	rels, err := c.backendFlights.run(ctx, flight, nil, func(ctx context.Context) ([]core.Release, error) {
 		rels, _, err := c.backendSearch(ctx, req)
@@ -3987,7 +3996,7 @@ func (c *Client) stampBackend(ctx context.Context, kind string, seasonRow bool, 
 			}
 			if _, exhausted := c.searchExhausted(ctx); exhausted {
 				c.emit(Event{Kind: "search", Purpose: usagePurpose(ctx), BudgetExhausted: true})
-				return fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted)
+				return c.dayRefusal(ctx, fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted))
 			}
 			_, err := guard(ctx, func(ctx context.Context) ([]core.Release, error) {
 				n, err := do(ctx)

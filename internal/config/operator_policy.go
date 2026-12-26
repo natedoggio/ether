@@ -384,6 +384,10 @@ func (s *Store) prepareUpdate(raw Config, edit func(*Config) error) (Config, err
 	if err := edit(&next); err != nil {
 		return Config{}, err
 	}
+	next.Debrid.AccountCleanup = base.Debrid.AccountCleanup
+	if next.accountCleanup != nil {
+		next.Debrid.AccountCleanup, next.accountCleanup = *next.accountCleanup, nil
+	}
 	// Revision is store-managed metadata. Compare operator locks against the
 	// connection settings, then advance the revision for an explicit save or
 	// a settings change through another config entry point.

@@ -26,6 +26,7 @@ type household struct {
 	db      *sql.DB
 	clock   *testClock
 	seasons *Seasons
+	svc     Service // the seasons search with
 	episode map[core.RatingKey]core.ListedEpisode
 
 	// offers is what a search finds, "pack:2* web:1" as in TestNextStep, for an
@@ -41,10 +42,13 @@ type household struct {
 	// has the episode's.
 	ends  func(release string) string
 	files func(release string, e core.ListedEpisode) bool
-	adds  bool
-	known bool
-	lacks bool          // a source is missing from every search
-	feeds func() *Feeds // of every term
+	// refuses is what the binding of a title says of a blocked torrent, nil for none.
+	refuses func(key core.RatingKey, content string) bool
+	adds    bool
+	known   bool
+	lacks   bool          // a source is missing from every search
+	feeds   func() *Feeds // of every term
+	world   []*testSource // the sources, instead of answer (seasonwait_test.go)
 
 	searches []string // the seasons, as "1/2"
 	at       []time.Time
@@ -85,23 +89,32 @@ func (h *household) term() {
 		return &core.Title{Key: key, Type: core.TypeEpisode, IDs: e.IDs, ShowTitle: "Harbour", Season: e.Season, Episode: e.Episode, Released: e.AirDate, EpisodeOrder: h.order}, nil
 	}
 	svc.ReviewSeason = handedOn(func(ctx context.Context, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
-		var profiles []string
+		var askers []core.KeepAsker
 		for _, o := range of {
-			if !slices.Contains(profiles, o.Profile) {
-				profiles = append(profiles, o.Profile)
+			if !slices.Contains(askers, o.KeepAsker) {
+				askers = append(askers, o.KeepAsker)
 			}
 		}
-		own := map[string]*core.SourceAnswers{}
-		for _, name := range profiles {
+		own, alones := map[core.KeepAsker]*core.SourceAnswers{}, []context.Context{}
+		for _, as := range askers {
 			alone, by := core.WithSourceAnswers(context.Background())
-			own[name] = by
-			answer, other := h.answersOf[name]
-			if h.ranked = append(h.ranked, name); !other {
+			own[as], alones = by, append(alones, alone)
+			answer, other := ofAsker(h.answersOf, as)
+			if h.ranked = append(h.ranked, as.Profile); !other {
 				answer = h.answer
 			}
-			if !h.without[name] {
+			if without, _ := ofAsker(h.without, as); !without && h.world == nil {
 				core.NoteSourceAnswer(ctx, answer, time.Time{})
 				core.NoteSourceAnswer(alone, answer, time.Time{})
+			}
+		}
+		lacks := h.lacks
+		for _, s := range h.world {
+			of, part := core.IndexerSource{ID: s.id}, s.ask(h.clock.db)
+			lacks = lacks || !part.Answered()
+			core.NoteSourcePart(ctx, of, part)
+			for _, alone := range alones {
+				core.NoteSourcePart(alone, of, part)
 			}
 		}
 		first := h.episode[of[0].Title.Key]
@@ -109,9 +122,10 @@ func (h *household) term() {
 		h.at = append(h.at, h.clock.db)
 		for _, o := range of {
 			e := h.episode[o.Title.Key]
-			how, other := h.answersOf[o.Profile]
-			r := core.KeepReview{Ranked: true, Silent: h.without[o.Profile] || other && how != core.SourceAnswered, Answers: own[o.Profile]}
-			found, ok := h.lists[o.Profile]
+			how, other := ofAsker(h.answersOf, o.KeepAsker)
+			without, _ := ofAsker(h.without, o.KeepAsker)
+			r := core.KeepReview{Ranked: true, Silent: without || other && how != core.SourceAnswered, Answers: own[o.KeepAsker]}
+			found, ok := ofAsker(h.lists, o.KeepAsker)
 			if !ok {
 				found = h.offers(e)
 			}
@@ -125,30 +139,83 @@ func (h *household) term() {
 				content := fmt.Sprintf("%x", sha1.Sum([]byte(name)))
 				h.names[content] = name
 				rel := core.Release{ID: name, Name: "Harbour.S01E01.1080p.WEB.H264-GRP", InfoHash: content, IndexerID: "ix", Protocol: core.ProtocolTorrent, Size: 9}
+				if strings.HasPrefix(name, "nzb") {
+					rel.Protocol, rel.InfoHash, rel.GUID, rel.NZBURL = core.ProtocolUsenet, "", name, "https://ix.invalid/"+name
+				}
 				if rel.Info.Seasons = []int{e.Season}; strings.Contains(step, "*") {
 					rel.Info.FullSeason, rel.Name = true, fmt.Sprintf("Harbour.S%02d.1080p.WEB.H264-GRP", e.Season)
 				}
 				r.Eligible, r.Steps = append(r.Eligible, rel), append(r.Steps, n)
 			}
 			review := core.KeepSeasonReview{KeepReview: r}
-			if review.IndexerRows = len(r.Eligible); h.lacks {
+			if review.IndexerRows = len(r.Eligible); lacks {
 				review.Err = core.ErrSourceUnavailable
 			}
 			out = append(out, review)
 		}
 		return out, nil
 	})
-	h.s.SetSeasonSources(func(profile string) (bool, bool) { return !h.without[profile], true })
+	h.s.SetSeasonSources(func(as core.KeepAsker) (bool, bool) {
+		without, _ := ofAsker(h.without, as)
+		return !without, true
+	})
+	h.svc = svc
 	h.seasons = &Seasons{Store: h.s, Search: svc.SearchSeasonAuto, Bind: h.bind, AddsOn: func() bool { return h.adds }, Takers: func() []string { return []string{"cred"} }, Feeds: h.feeds,
 		Known:      func(context.Context) (bool, error) { return h.known, nil },
-		Searchable: func(context.Context, core.RatingKey) (bool, error) { return true, nil }}
+		Searchable: func(context.Context, core.RatingKey) (bool, error) { return true, nil },
+		Turns: func(context.Context, core.KeepAsker, bool, bool) (turns []core.SourceTurn, known bool) {
+			for _, s := range h.world {
+				after := max(0, s.open.Sub(h.clock.db))
+				if s.near {
+					after = 30 * time.Second
+				}
+				turns = append(turns, core.SourceTurn{ID: s.id, After: after, Broken: s.failed, Keep: func() { s.kept++ }})
+			}
+			return turns, h.world != nil
+		}}
+}
+
+// ofAsker is what a test says of a version, "profile@version", or else of a profile.
+func ofAsker[T any](of map[string]T, as core.KeepAsker) (T, bool) {
+	if own, ok := of[as.Profile+"@"+as.Version]; ok {
+		return own, true
+	}
+	v, ok := of[as.Profile]
+	return v, ok
+}
+
+// gains tells of a source that all versions of the shows can use since.
+// However often the sources change before a turn takes note, a version is told of once.
+func TestSourceAddedTwice(t *testing.T) {
+	var s Seasons
+	a, b := core.KeepAsker{Profile: "HD"}, core.KeepAsker{Version: "uhd", Profile: "HD"}
+	s.SourceAdded([]core.KeepAsker{a})
+	s.SourceAdded([]core.KeepAsker{b, a})
+	s.SourceAdded([]core.KeepAsker{a, b})
+	if !slices.Equal(s.gained, []core.KeepAsker{a, b}) {
+		t.Errorf("%v", s.gained)
+	}
+}
+
+func (h *household) gains() { h.seasons.SourceAdded(showAskers(h.t, h.s)) }
+
+// showAskers are the versions of all shows.
+func showAskers(t *testing.T, s *Store) (of []core.KeepAsker) {
+	t.Helper()
+	check(t, s.each(t.Context(), `SELECT DISTINCT slot,profile FROM keep_titles WHERE scope='show'`, func(rows *sql.Rows) error {
+		var slot, profile string
+		err := rows.Scan(&slot, &profile)
+		of = append(of, core.KeepAskerFor(slot, profile))
+		return err
+	}))
+	return of
 }
 
 // sources has the household have a source of torrents, for whatever profile, only while on
 // says so. It holds for this term.
 func (h *household) sources(on func() bool) {
 	h.seasons.Sources = on
-	h.s.SetSeasonSources(func(string) (bool, bool) { return on(), true })
+	h.s.SetSeasonSources(func(core.KeepAsker) (bool, bool) { return on(), true })
 }
 
 // keep keeps a show with seasons of so many episodes, out for long.
@@ -257,7 +324,7 @@ func (h *household) bind(ctx context.Context, _ int64, _ SeasonSeen, content str
 		for _, id := range keeps {
 			v, ok := vacant[id]
 			switch {
-			case !ok:
+			case !ok || h.refuses != nil && h.refuses(v.TitleKey, content):
 				out[id] = FilledSkipped
 			case !h.files(h.names[content], h.episode[v.TitleKey]):
 				out[id] = FilledAbsent
@@ -294,6 +361,9 @@ func (h *household) tryJobs() (n int, err error) {
 		}
 		n++
 		p, _ := ParsePick(j.ResumeRelease)
+		if p.Protocol == UsenetProtocol { // what is saved counts as a torrent that is held here
+			p.Content = fmt.Sprintf("%x", sha1.Sum([]byte(p.GUID)))
+		}
 		name := h.names[p.Content]
 		k := must(h.s.Get(ctx, j.KeepID))
 		end := ""
@@ -479,7 +549,7 @@ func TestSeasonsEveryEnd(t *testing.T) {
 				for range 40 {
 					did, _, err := h.seasons.Next(t.Context())
 					check(t, err)
-					if n := h.jobs(); n > 0 && then == "stopped and kept again" && len(h.sent) < 3 {
+					if n := h.jobs(); n > 0 && then == "stopped and kept again" && len(h.sent) < 3 && !slices.Contains(h.sent, "good") {
 						must(wishes(h.s).UnkeepShow(t.Context(), keeper, k.TitleKey))
 						h.pass(k)
 						k = h.keep(1)
@@ -497,7 +567,7 @@ func TestSeasonsEveryEnd(t *testing.T) {
 						t.Errorf("%s was sent again: %v", r, h.sent)
 					}
 				}
-				if len(h.sent) > seasonMisses || h.missing() != 0 || !slices.Contains(h.sent, "good") {
+				if len(h.sent) > FirstTries || h.missing() != 0 || !slices.Contains(h.sent, "good") {
 					t.Errorf("sent %v, %d missing", h.sent, h.missing())
 				}
 			})
@@ -579,7 +649,7 @@ func cutAnywhere(t *testing.T, stopped bool) {
 			if h.missing() == 0 {
 				return h, commits
 			}
-			at := h.clock.db.Add(max(wait, seasonPace))
+			at := h.clock.db.Add(max(wait, time.Minute))
 			h.clock.db, h.clock.t = at, at
 		}
 		return h, commits
@@ -598,7 +668,7 @@ func cutAnywhere(t *testing.T, stopped bool) {
 	}
 }
 
-// A season stops for a week after ten leads in a row that brought nothing,
+// A season stops for a day after ten leads in a row that brought nothing,
 // whatever became of them, and goes on at once when an episode comes out. What
 // was refused is not sent again, however much of it there is.
 func TestSeasonsLeadLimit(t *testing.T) {
@@ -615,19 +685,24 @@ func TestSeasonsLeadLimit(t *testing.T) {
 			var tried []string
 			h.ends = func(release string) string { tried = append(tried, release); return end }
 			k := h.keep(1, 1)
-			h.days(6, k)
-			if len(tried) != seasonMisses || h.waits(1, 1) != SeasonWaitsSends {
+			h.work()
+			h.clock.db = h.clock.db.Add(seasonRests - time.Minute)
+			h.clock.t = h.clock.db
+			h.work()
+			if len(tried) != FirstTries || h.waits(1, 1) != SeasonWaitsSends {
 				t.Fatalf("tried %v, waits for %q", tried, h.waits(1, 1))
 			}
 			h.airs(1, 1, 2, h.clock.db.Add(-time.Hour))
 			h.pass(k)
-			h.days(1, k)
-			if len(tried) != 2*seasonMisses {
+			h.work()
+			if len(tried) != 2*FirstTries {
 				t.Errorf("one more came out: tried %v", tried)
 			}
-			h.days(13, k)
-			if n := len(tried); n <= 2*seasonMisses || n > 4*seasonMisses || h.waits(1, 1) == "" {
-				t.Errorf("two weeks later: %d tried %v, waits for %q", n, tried, h.waits(1, 1))
+			h.clock.db = h.clock.db.Add(seasonRests)
+			h.clock.t = h.clock.db
+			h.work()
+			if len(tried) != 3*FirstTries || h.waits(1, 1) != SeasonWaitsSends {
+				t.Errorf("a day later: %d tried %v, waits for %q", len(tried), tried, h.waits(1, 1))
 			}
 			if end == "refused" {
 				h.days(30, k)
@@ -684,6 +759,40 @@ func TestSeasonsRefusedAndHeld(t *testing.T) {
 	h.want("held", 1, []string{"p"}, 1, 0)
 }
 
+// A pack that is held is not for the one episode that a person blocks in it, whether
+// anything can be added now or not. It is not noted as one that has nothing for it: once
+// the block goes the episode gets it.
+func TestSeasonsHeldAndRefused(t *testing.T) {
+	for _, adds := range []bool{true, false} {
+		h := newHousehold(t)
+		h.offers = func(core.ListedEpisode) string { return "" }
+		h.keep(1, 3)
+		h.adds = adds
+		pack, bad := hashOf(77), h.of(1, 1, 2)
+		h.names[pack] = "p"
+		b := blocks{blockOf(bad.TitleKey, pack): h.clock.db}
+		h.s.SetRepairs(b.env())
+		h.refuses = func(key core.RatingKey, content string) bool {
+			_, ok := b[blockOf(key, content)]
+			return ok
+		}
+		h.tie(h.of(1, 1, 1).ID, pack)
+		h.work()
+		if h.missing() != 1 || must(h.s.Bindings(t.Context(), bad.ID))[0].HoldID != 0 {
+			t.Errorf("adds %v: %d missing", adds, h.missing())
+		}
+		if st := must(h.s.readSeason(t.Context(), seasonKey{core.ShowKey(1), 1})); slices.ContainsFunc(st.reads, func(r seasonRead) bool { return len(r.Unfit) > 0 }) {
+			t.Errorf("adds %v: noted %+v", adds, st.reads)
+		}
+		clear(b)
+		check(t, h.s.AskShow(t.Context(), h.of(1, 1, 1).ID))
+		h.work()
+		if h.missing() != 0 {
+			t.Errorf("adds %v: the block is gone, and %d are missing", adds, h.missing())
+		}
+	}
+}
+
 // A season that cannot be read is put off, also with a lead that is over, and
 // the others go on.
 func TestSeasonsUnreadable(t *testing.T) {
@@ -714,7 +823,7 @@ func TestSeasonsUnreadable(t *testing.T) {
 			if wait <= 0 {
 				t.Fatal("nothing to wait for")
 			}
-			at := h.clock.db.Add(min(wait, seasonPace))
+			at := h.clock.db.Add(min(wait, time.Minute))
 			h.clock.db, h.clock.t = at, at
 		}
 		if h.missing() == 2 {
@@ -735,7 +844,7 @@ func TestSeasonsChangedBetween(t *testing.T) {
 	for len(h.searches) == 0 {
 		turned(h.seasons.Next(ctx))
 	}
-	st, f, show, err := h.s.lookAtSeason(ctx, season, true, nil)
+	st, f, show, err := h.s.lookAtSeason(ctx, season, seasonMeans{adds: true})
 	check(t, err)
 	step := nextStep(f)
 	if step.do != stepLead {
@@ -749,7 +858,7 @@ func TestSeasonsChangedBetween(t *testing.T) {
 	h.clock.db, h.clock.t = at, at
 	var missing []MissingEpisode
 	for _, e := range f.missing {
-		missing = append(missing, MissingEpisode{e.TitleKey, e.wait.Out, e.wait.Kept})
+		missing = append(missing, MissingEpisode{e.KeepID, e.TitleKey, e.wait.Out, e.wait.Kept})
 	}
 	if _, err := h.seasons.Search(ctx, season.show, season.season, st.marks, missing); !errors.Is(err, ErrStale) || len(h.searches) != 1 {
 		t.Errorf("a search: %v, %d", err, len(h.searches))
@@ -778,9 +887,9 @@ func TestSeasonsThreeLeads(t *testing.T) {
 	}
 }
 
-// A hundred shows: at most five leads at once, a search every two minutes, first
-// for what came out lately, then one season of each show in turn, and no turn
-// for nothing.
+// A hundred shows: at most five leads that no account has taken yet, one search after the
+// other without a pause, first for what came out lately, then one season of each show in
+// turn, and no turn for nothing.
 func TestSeasonsManyShows(t *testing.T) {
 	h := newHousehold(t)
 	const shows = 100
@@ -789,7 +898,7 @@ func TestSeasonsManyShows(t *testing.T) {
 	}
 	h.airs(50, 1, 3, h.clock.db.Add(-48*time.Hour))
 	h.pass(must(h.s.Find(t.Context(), core.ShowKey(50), ScopeShow, AutoSlot)))
-	most := 0
+	most, began := 0, h.clock.db
 	for range 20000 {
 		did, wait, err := h.seasons.Next(t.Context())
 		check(t, err)
@@ -814,15 +923,15 @@ func TestSeasonsManyShows(t *testing.T) {
 	if h.missing() != 0 || len(h.searches) != 2*shows || len(h.sent) != 2*shows || most > seasonLeads {
 		t.Fatalf("%d missing after %d searches, %d sent, at most %d at once", h.missing(), len(h.searches), len(h.sent), most)
 	}
+	if last := h.at[len(h.at)-1]; !last.Equal(began) {
+		t.Errorf("the last search began after %s", last.Sub(began))
+	}
 	if h.searches[0] != "50/1" {
 		t.Errorf("first %s", h.searches[0])
 	}
 	seen := map[string]bool{}
 	for i, s := range h.searches {
 		show, _, _ := strings.Cut(s, "/")
-		if i > 0 && h.at[i].Sub(h.at[i-1]) < seasonPace {
-			t.Errorf("search %d after %s", i, h.at[i].Sub(h.at[i-1]))
-		}
 		if i < shows && seen[show] {
 			t.Errorf("show %s has its second turn at %d", show, i)
 		}
@@ -855,14 +964,14 @@ func TestSeasonsNewSource(t *testing.T) {
 			if h.waits(1, 1) != tc.waits || n == 0 || tc.waits == SeasonWaitsNoSource && n != 1 {
 				t.Fatalf("waits for %q after %d searches", h.waits(1, 1), n)
 			}
-			h.clock.db = h.clock.db.Add(seasonPace)
+			h.clock.db = h.clock.db.Add(time.Minute)
 			h.clock.t = h.clock.db
 			h.work()
 			if len(h.searches) != n {
 				t.Fatalf("%d more searches without a new source", len(h.searches)-n)
 			}
 			h.offers, h.answer = found, core.SourceAnswered
-			h.seasons.SourceAdded()
+			h.gains()
 			h.work()
 			if !tc.again {
 				h.days(30, k)
@@ -915,7 +1024,7 @@ func TestNewSourceStartsOnlyFirstSearches(t *testing.T) {
 				if restart {
 					h.term()
 				} else {
-					h.seasons.SourceAdded()
+					h.gains()
 				}
 				h.work()
 				if never {
@@ -999,8 +1108,8 @@ func TestTermWithManySeasonsWithoutASource(t *testing.T) {
 		asked int
 	}{
 		{"a term", h.term, 0},
-		{"a source for the other", func() { h.seasons.SourceAdded() }, 0},
-		{"a source for theirs", func() { h.without = nil; h.seasons.SourceAdded() }, shows * seasons},
+		{"a source for the other", func() { h.gains() }, 0},
+		{"a source for theirs", func() { h.without = nil; h.gains() }, shows * seasons},
 	} {
 		tc.do()
 		before, searches := h.marks(), len(h.searches)
@@ -1029,10 +1138,10 @@ func TestSourceIsForTheVersionsOfTheShow(t *testing.T) {
 	h.versions(one, Version{"other", "tv"})
 	h.work()
 	h.set(2, 0, "Gone")
-	h.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "tv", profile != "Gone" })
-	for name, does := range map[string]func(){"a term": h.term, "a new source": func() { h.seasons.SourceAdded() }} {
+	h.s.SetSeasonSources(func(as core.KeepAsker) (bool, bool) { return as.Profile != "tv", as.Profile != "Gone" })
+	for name, does := range map[string]func(){"a term": h.term, "a new source": func() { h.gains() }} {
 		does()
-		h.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "tv", profile != "Gone" })
+		h.s.SetSeasonSources(func(as core.KeepAsker) (bool, bool) { return as.Profile != "tv", as.Profile != "Gone" })
 		before := h.marks()
 		turned(h.seasons.Next(t.Context()))
 		if after := h.marks(); len(after) != 2 || !maps.Equal(after, before) {
@@ -1105,7 +1214,7 @@ func TestSeasonsOfAnotherProfileGoOn(t *testing.T) {
 				h.clock.t = h.clock.db
 			}
 			i := slices.Index(h.searches, "9/1")
-			if i != int(before) || h.at[i].Sub(began) != time.Duration(before)*seasonPace {
+			if i != int(before) || !h.at[i].Equal(began) {
 				t.Fatalf("searched %v at %v", h.searches, h.at)
 			}
 			if len(h.searches) != int(before)+1 || h.missing() != int(before) {
@@ -1115,8 +1224,8 @@ func TestSeasonsOfAnotherProfileGoOn(t *testing.T) {
 	}
 }
 
-// Where no source of the household can be asked, every season in line has one look, the
-// pace between them, and waits by itself then. None of these looks counts, and once the
+// Where no source of the household can be asked, every season in line has one look
+// at once, and waits by itself then. None of these looks counts, and once the
 // sources are back each season is searched.
 func TestSeasonsWhileAllSourcesAreHeld(t *testing.T) {
 	const shows = 5
@@ -1134,7 +1243,7 @@ func TestSeasonsWhileAllSourcesAreHeld(t *testing.T) {
 		t.Fatalf("searched %v in the first hour, sent %v", h.searches, h.sent)
 	}
 	for i, at := range h.at {
-		if at.Sub(began) != time.Duration(i)*seasonPace {
+		if !at.Equal(began) {
 			t.Errorf("look %d after %v", i, at.Sub(began))
 		}
 		if show := int64(i + 1); h.waits(show, 1) != SeasonWaitsNoSource || h.searched(show, 1).Tries != 0 {
@@ -1197,7 +1306,7 @@ func TestSeasonsWithoutSourcesOfTheirOwn(t *testing.T) {
 			if h.offers, h.without = found, nil; tc.restart {
 				h.term()
 			} else {
-				h.seasons.SourceAdded()
+				h.gains()
 			}
 			h.work()
 			if mine() != tc.searchesTo || h.missing() != tc.missing {
@@ -1239,9 +1348,40 @@ func TestSeasonsNoSource(t *testing.T) {
 		t.Errorf("waits for %q", h.waits(1, 1))
 	}
 	on = true
-	h.seasons.SourceAdded()
+	h.gains()
 	h.work()
 	h.want("one", 1, []string{"p1.1"}, 1, 0)
+}
+
+// An indexer of NZBs is a source of a season as one of torrents is, for the titles whose
+// profile may use it and while the household saves NZBs.
+func TestSeasonsWithNZBSourcesAlone(t *testing.T) {
+	h := newHousehold(t)
+	noTorrents := func() { h.s.SetSeasonSources(func(core.KeepAsker) (bool, bool) { return false, true }) }
+	noTorrents()
+	usenet := map[string]bool{}
+	h.seasons.NZBs = func() string { return "set" }
+	h.s.SetUsenetSources(func(as core.KeepAsker) bool { return usenet[as.Profile] })
+	h.offers = func(core.ListedEpisode) string { return "" }
+	h.keep(1, 3)
+	h.keep(2, 3)
+	h.set(1, 0, "tv")
+	h.set(2, 0, "own")
+	for _, step := range []struct {
+		name     string
+		change   func()
+		searches []string
+	}{
+		{"none", func() {}, nil},
+		{"one profile has some", func() { usenet["tv"] = true; h.gains() }, []string{"1/1"}},
+		{"a new term", func() { usenet["own"] = true; h.term(); noTorrents(); h.seasons.NZBs = func() string { return "set" } }, []string{"1/1", "2/1"}},
+	} {
+		step.change()
+		h.work()
+		if !slices.Equal(h.searches, step.searches) {
+			t.Errorf("%s: searched %v, want %v; the seasons wait for %q and %q", step.name, h.searches, step.searches, h.waits(1, 1), h.waits(2, 1))
+		}
+	}
 }
 
 // A new term asks again whether there is a source for what had none at all.
@@ -1396,7 +1536,7 @@ func TestSeasonsShareLeads(t *testing.T) {
 	}
 	for range 3 { // all are searched, while the first has every lead
 		turns()
-		at := h.clock.db.Add(seasonPace)
+		at := h.clock.db.Add(time.Minute)
 		h.clock.db, h.clock.t = at, at
 	}
 	for h.jobs() > 0 {
@@ -1607,7 +1747,7 @@ func TestSeasonsNothingKept(t *testing.T) {
 // versions has a show be kept in these, as a person says, and its next pass follow.
 func (h *household) versions(k Keep, of ...Version) {
 	h.t.Helper()
-	check(h.t, wishes(h.s).SetVersions(h.t.Context(), keeper, k.TitleKey, of))
+	check(h.t, wishes(h.s).SetVersions(h.t.Context(), keeper, k.TitleKey, of, nil))
 	h.pass(k)
 }
 
@@ -1681,6 +1821,62 @@ func TestSeasonVersionThatComesLater(t *testing.T) {
 	}
 }
 
+// A version that an episode kept by itself gets from its show is looked for as the show's other
+// episodes are: by itself, unless the show gets nothing by itself.
+func TestSeasonOfAnEpisodeThatGetsAVersion(t *testing.T) {
+	for _, auto := range []bool{true, false} {
+		h := newHousehold(t)
+		h.lists = map[string]string{"tv": "w:1*", "4K": "w:1*"}
+		k, ctx := h.keep(1, 6), t.Context()
+		own := core.EpisodeKey(1, 1, 1)
+		must(h.s.Add(ctx, Keep{TitleKey: own, Profile: k.Profile}, keeper.reason()))
+		keptIn(t, h.s, own, []Version{{ID: AutoSlot}})
+		h.versions(k, Version{AutoSlot, k.Profile}, Version{"uhd", "4K"})
+		h.work()
+		if got := h.has(); got != "auto w 6, uhd w 5" {
+			t.Fatalf("before: %s", got)
+		}
+		if !auto {
+			must(h.db.ExecContext(ctx, `UPDATE keep_titles SET monitor=REPLACE(monitor,'"auto":true','"auto":false') WHERE id=?`, k.ID))
+		}
+		check(t, Service{Store: h.s}.AsHousehold(ctx, keeper, own, func(func(string) bool) []Version { return nil }, nil))
+		h.pass(k)
+		h.clock.db = h.clock.db.Add(time.Hour)
+		h.work()
+		if got, want := h.has(), map[bool]string{true: "auto w 6, uhd w 6", false: "auto w 6, uhd nothing 1, uhd w 5"}[auto]; got != want || !slices.Equal(h.sent, []string{"w"}) {
+			t.Errorf("by itself %t: %s, want %s, sent %v", auto, got, want, h.sent)
+		}
+	}
+}
+
+// Ten leads that brought nothing rest the version that they were for. The other gets what
+// is found for it meanwhile.
+func TestSeasonsRestByVersion(t *testing.T) {
+	h := newHousehold(t)
+	h.lists = map[string]string{"HD": "a:1* b:1* c:1* d:1* e:1* f:1* g:1* h:1* i:1* j:1* k:1* l:1*", "4K": ""}
+	h.ends = func(release string) string {
+		if release == "good" {
+			return ""
+		}
+		return "refused"
+	}
+	k := h.keep(1, 6)
+	h.versions(k, Version{AutoSlot, "HD"}, Version{"uhd", "4K"})
+	h.work()
+	if len(h.sent) != FirstTries || h.waits(1, 1) != SeasonWaitsSends {
+		t.Fatalf("sent %v, waits for %q", h.sent, h.waits(1, 1))
+	}
+	counts := must(h.s.readSeason(t.Context(), seasonKey{core.ShowKey(1), 1})).counts
+	if first, uhd := countOf(counts, ""), countOf(counts, "uhd"); first.RestsUntil != ms(h.clock.db.Add(seasonRests)) || uhd.RestsUntil != 0 || uhd.Misses != 0 {
+		t.Errorf("they rest until %+v, %+v", first, uhd)
+	}
+	h.lists["4K"] = "good:1*"
+	h.days(4, k)
+	if got := h.has(); got != "auto good 6, uhd good 6" || len(h.sent) != FirstTries+3 { // after its rest the first took the last two, and what the other holds
+		t.Errorf("%s, sent %v", got, h.sent)
+	}
+}
+
 // Each version goes by the answers of its own sources, whichever of them came first, while
 // both are searched for at once and when only one is due: what came of the one's is nothing
 // to the other.
@@ -1696,14 +1892,15 @@ func TestVersionsWaitForTheirOwnSources(t *testing.T) {
 		{"held", core.SourceHeld, "searched 0, tried 0, waits 1h0m0s", "searched 0, tried 0, waits 1h0m0s"},
 		{"absent", core.SourceUnused, "searched 0, tried 0, no source", "searched 0, tried 0, no source"},
 	} {
-		for _, slot := range []string{AutoSlot, "uhd"} {
-			t.Run(tc.name+", "+slot, func(t *testing.T) {
+		for _, of := range []struct{ slot, profile string }{{AutoSlot, "4K"}, {"uhd", "4K"}, {AutoSlot, "HD"}, {"uhd", "HD"}} {
+			slot := of.slot
+			t.Run(tc.name+", "+slot+" "+of.profile, func(t *testing.T) {
 				h := newHousehold(t)
 				h.offers = func(core.ListedEpisode) string { return "" }
-				h.answersOf = map[string]core.SourceAnswer{"HD": core.SourceAnswered, "4K": tc.how}
-				healthy, versions := "uhd", []Version{{AutoSlot, "4K"}, {"uhd", "HD"}}
+				h.answersOf = map[string]core.SourceAnswer{"HD": core.SourceAnswered, of.profile + "@" + keepVersion(slot): tc.how}
+				healthy, versions := "uhd", []Version{{AutoSlot, of.profile}, {"uhd", "HD"}}
 				if slot == "uhd" {
-					healthy, versions = AutoSlot, []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}
+					healthy, versions = AutoSlot, []Version{{AutoSlot, "HD"}, {"uhd", of.profile}}
 				}
 				wait := func(slot string) SeasonWait {
 					return must(h.s.SeasonWaits(t.Context(), core.ShowKey(1), 1))[versionRow(t, h.s, core.EpisodeKey(1, 1, 1), slot).ID]
@@ -1735,6 +1932,85 @@ func TestVersionsWaitForTheirOwnSources(t *testing.T) {
 	}
 }
 
+// A source that is new has only the seasons looked at that miss something in a version that
+// can use it: with one version those of the shows with such a profile, and with two of one
+// profile those that are kept in the version.
+func TestNewSourceWakesWhoCanUseIt(t *testing.T) {
+	uhd := core.KeepAsker{Version: "uhd", Profile: "tv"}
+	for _, tc := range []struct {
+		name    string
+		without map[string]bool
+		gained  []core.KeepAsker
+		want    []string // searched again
+	}{
+		{"the first version of one profile", map[string]bool{"tv": true, "own": true}, []core.KeepAsker{{Profile: "own"}}, []string{"2/1"}},
+		{"the further version", map[string]bool{"tv@uhd": true}, []core.KeepAsker{uhd}, []string{"3/1"}},
+		{"nobody here", map[string]bool{"tv": true, "own": true}, []core.KeepAsker{{Profile: "HD"}}, nil},
+		{"all", map[string]bool{"tv": true, "own": true}, []core.KeepAsker{{Profile: "tv"}, {Profile: "own"}, uhd}, []string{"1/1", "2/1", "3/1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHousehold(t)
+			h.offers = func(core.ListedEpisode) string { return "" }
+			h.without = tc.without
+			h.keep(1, 2)
+			h.keep(2, 2)
+			h.set(2, 0, "own")
+			h.versions(h.keep(3, 2), Version{AutoSlot, "tv"}, Version{"uhd", "tv"})
+			h.work()
+			h.clock.db = h.clock.db.Add(time.Minute)
+			h.clock.t = h.clock.db
+			h.searches, h.without = nil, nil
+			h.seasons.SourceAdded(tc.gained)
+			h.work()
+			if slices.Sort(h.searches); !slices.Equal(h.searches, tc.want) {
+				t.Errorf("searched %v, want %v", h.searches, tc.want)
+			}
+		})
+	}
+}
+
+// Another choice of a version's sources starts no search for what was searched for: neither for
+// thousands of films that wait for a release in two versions, nor for the seasons of shows.
+func TestAnotherChoiceStartsNoSearch(t *testing.T) {
+	const films, shows = 3000, 20
+	h, ctx := newHousehold(t), t.Context()
+	h.offers = func(core.ListedEpisode) string { return "" }
+	for show := range int64(shows) {
+		h.versions(h.keep(show+1, 2), Version{AutoSlot, "tv"}, Version{"uhd", "tv"})
+	}
+	h.work()
+	const each = `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?) `
+	first, step := int64(core.MovieKey(1)), int64(core.MovieKey(2)-core.MovieKey(1))
+	must(h.db.ExecContext(ctx, each+`INSERT INTO keep_titles(id,title_key,profile,created_at,updated_at) SELECT 100000+i,CAST(? AS BIGINT)+i*CAST(? AS BIGINT),'tv',1,1 FROM n`, films, first, step))
+	must(h.db.ExecContext(ctx, each+`INSERT INTO keep_titles(id,title_key,slot,version_of,profile,created_at,updated_at) SELECT 200000+i,CAST(? AS BIGINT)+i*CAST(? AS BIGINT),'uhd',100000+i,'tv',1,1 FROM n`, films, first, step))
+	must(h.db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) SELECT id,title_key FROM keep_titles WHERE id>100000`))
+	later := ms(h.clock.db.Add(6 * time.Hour))
+	must(h.db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,keep_revision,binding_revision,title_key,kind,status,outcome,wait_until,due_at,created_at,updated_at) SELECT id,revision,1,title_key,'add','waiting','no-release',?,?,1,1 FROM keep_titles WHERE id>100000`, later, later))
+	due := func() (n int) {
+		t.Helper()
+		check(t, h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_jobs WHERE keep_id>100000 AND status='waiting' AND due_at<>?`, later).Scan(&n))
+		return n
+	}
+	uhd := core.KeepAsker{Version: "uhd", Profile: "tv"}
+	for name, choice := range map[string]struct {
+		gained  []core.KeepAsker
+		without map[string]bool // afterwards
+	}{"more": {[]core.KeepAsker{uhd}, nil}, "others": {[]core.KeepAsker{uhd}, nil}, "less": {nil, nil}, "nobody": {nil, map[string]bool{"tv@uhd": true}}} {
+		searches, marks := len(h.searches), h.marks()
+		h.without = choice.without
+		if len(choice.gained) > 0 {
+			h.seasons.SourceAdded(choice.gained)
+		}
+		h.seasons.SearchesEdited()
+		check(t, h.s.SourcesEdited(ctx))
+		must(h.s.SearchesEdited(ctx))
+		h.work()
+		if n := due(); n != 0 || len(h.searches) != searches || !maps.Equal(h.marks(), marks) {
+			t.Errorf("%s: %d films are due, %d more searches", name, n, len(h.searches)-searches)
+		}
+	}
+}
+
 // A source that is new has a season looked at for a version that no search was for yet.
 func TestNewSourceForAFurtherVersion(t *testing.T) {
 	h := newHousehold(t)
@@ -1744,7 +2020,7 @@ func TestNewSourceForAFurtherVersion(t *testing.T) {
 	asks := func() (n int) {
 		t.Helper()
 		must(h.db.ExecContext(t.Context(), `UPDATE keep_seasons SET waits=?,look_at=NULL`, SeasonWaitsDue))
-		check(t, h.s.askSources(t.Context(), h.clock.db, false))
+		check(t, h.s.askSources(t.Context(), h.clock.db, nil, kinds{torrents: true}))
 		check(t, h.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_seasons WHERE look_at IS NOT NULL`).Scan(&n))
 		return n
 	}
@@ -1755,7 +2031,7 @@ func TestNewSourceForAFurtherVersion(t *testing.T) {
 	if n := asks(); n != 1 {
 		t.Error("not looked at for the second version")
 	}
-	h.s.SetSeasonSources(func(profile string) (bool, bool) { return profile == "4K", true })
+	h.s.SetSeasonSources(func(as core.KeepAsker) (bool, bool) { return as.Profile == "4K", true })
 	if n := asks(); n != 1 {
 		t.Error("not looked at if only the second has a source")
 	}

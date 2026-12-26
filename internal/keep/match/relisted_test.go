@@ -43,7 +43,9 @@ func TestPackListedAgain(t *testing.T) {
 				title.Episode, title.Key = n, core.EpisodeKey(2, 1, n)
 				rel.Target = &core.ReleaseTarget{Season: 1, Episode: n}
 				src.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &title, nil }
-				src.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{rel}, nil }
+				src.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+					return []core.Release{rel}, nil
+				}
 				j = leaseJob(t, src, j)
 				if j = finish(t, src, j, src.NewPass().Run(ctx, j)); j.Status != keep.JobDone || j.Adds != 0 {
 					t.Fatalf("episode %d: %+v", n, j)

@@ -20,6 +20,9 @@ func (f stepFunc) Run(ctx context.Context, j keep.Job) runner.Result { return f(
 // until that has something to do, if it has: whether it is over, an add of it is on its
 // way, no account answers, or the title may not have it any more.
 func TestUpgradeNobodyPressedForInTheLoop(t *testing.T) {
+	later := func(why error) error {
+		return &core.SourceCooldownError{Until: time.Now().Add(100 * 365 * 24 * time.Hour), Cause: why}
+	}
 	for _, tc := range []struct {
 		name   string
 		chosen bool // the copy, by a person
@@ -31,6 +34,9 @@ func TestUpgradeNobodyPressedForInTheLoop(t *testing.T) {
 		{"nothing serves", false, runner.Result{Verdict: runner.Exhausted}, keep.JobFailed, 1, false},
 		{"its add goes on", false, runner.Result{Verdict: runner.Downloading}, keep.JobParked, 1, true},
 		{"no account answers", false, runner.Result{Verdict: runner.AccountUnreadable}, keep.JobParked, 1, true},
+		{"its account is paused", false, runner.Result{Verdict: runner.Retry, Err: later(core.ErrDownloadPaused), Found: "x", WaitProviderID: "one", WaitAccountFP: "a"}, keep.JobParked, 1, true},
+		{"its account has a pace", false, runner.Result{Verdict: runner.Retry, Err: later(core.ErrWaitingForSlot), Found: "x", WaitProviderID: "one", WaitAccountFP: "a", WaitNeed: keep.NeedAdd}, keep.JobParked, 1, true},
+		{"a source is down", false, runner.Result{Verdict: runner.Retry, Err: later(core.ErrSourceUnavailable)}, keep.JobParked, 1, true},
 		{"a person chose the copy", true, runner.Result{}, keep.JobCancelled, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -69,6 +75,9 @@ func TestUpgradeNobodyPressedForInTheLoop(t *testing.T) {
 					})
 				}}, func() time.Time { return w.now })
 			got, err := w.store.Job(ctx, j.ID)
+			if got.WaitAccountFP != tc.result.WaitAccountFP || !got.FlagAt.IsZero() || got.Status == keep.JobRunning || got.Status == keep.JobQueued {
+				t.Errorf("the next cannot begin: %+v", got)
+			}
 			if err != nil || got.Status != tc.status || steps != tc.steps || (wait > 0) != tc.sleeps {
 				t.Errorf("%d steps, sleeps %s, %v: %+v", steps, wait, err, got)
 			}

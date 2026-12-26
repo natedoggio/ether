@@ -14,8 +14,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// This reason alone never grants permission. Only the preview can make
-// the private attempt carrying its exact protection check.
+// This reason alone never grants permission. Only the preview, with a permit
+// for the row, can make the private attempt carrying its exact protection check.
 const reasonOwnerConfirmed claimReason = "owner-confirmed"
 
 // errCleanupUndecided is a removal its last steps did not allow, without a
@@ -23,22 +23,36 @@ const reasonOwnerConfirmed claimReason = "owner-confirmed"
 // could not be stored.
 var errCleanupUndecided = fmt.Errorf("debrid: the removal was not sent: %w", core.ErrWaitingForSlot)
 
-// CleanupPreview keeps the observation and its result server-side.
-// The owner endpoint owns expiry, backup and single-use confirmation.
-// It selects rows by preview position, never by a client-supplied id.
+// errCleanupInUse is one not sent since something under way needs this item.
+var errCleanupInUse = fmt.Errorf("debrid: the item is in use at the moment: %w", core.ErrWaitingForSlot)
+
+// CleanupPreview keeps the observation and its result server-side. Rows are
+// chosen by their place in it, never by a client-supplied id. It is good for
+// cleanupPreviewLife and for one confirmation that is used (cleanup_confirm.go).
 type CleanupPreview struct {
+	// These never change. A confirmation reads them beside a removal.
 	service *Service
 	reading Observation
 	sources CleanupSources
 	uses    []CleanupUse
-	stopped bool
+	unnamed CleanupUnnamed
+	expires time.Time
+	turn    uint64 // of the switch (Service.cleanupTurn)
+
+	stopped bool // the removals' own: one runs at a time (Service.cleaning)
 	// removes is the reading of Kept that the removals share. It is not the preview's:
 	// what was learned while a person looked at that counts.
 	removes uint64
 
 	mu      sync.Mutex
 	results []CleanupResult // of the rows already decided
+	asked   *cleanupAsked   // the confirmation the owner was asked for
+	used    bool            // one was used: no other is given
 }
+
+// Unnamed are the titles whose items may be offered here, because only a record that names
+// their hash holds them.
+func (p *CleanupPreview) Unnamed() CleanupUnnamed { return p.unnamed }
 
 // result is what became of row index; its Outcome is "" while undecided.
 func (p *CleanupPreview) result(index int) CleanupResult {
@@ -61,17 +75,17 @@ const (
 	CleanupChanged CleanupOutcome = "changed"
 	// CleanupUnclear: the delete was sent and its answer does not say what
 	// it did. It ends the preview.
-	CleanupUnclear CleanupOutcome = "sent, answer unclear"
+	CleanupUnclear CleanupOutcome = "unclear"
 	// CleanupLater: something passing was in the way (the account's slot or
 	// pace, a Play, a lock) and nothing was sent. The row can be asked again
 	// from After on; the preview goes on.
-	CleanupLater CleanupOutcome = "try later"
+	CleanupLater CleanupOutcome = "later"
 	// CleanupLastCopy: the preview showed more copies of the torrent, none
 	// of them has all files of this one now, and nothing was sent. It can be
 	// asked again with the owner's word that the last copy may go.
-	CleanupLastCopy CleanupOutcome = "the last copy"
+	CleanupLastCopy CleanupOutcome = "last_copy"
 	// CleanupNotSent: an error ended the preview before a delete was sent.
-	CleanupNotSent CleanupOutcome = "not sent"
+	CleanupNotSent CleanupOutcome = "not_sent"
 )
 
 // CleanupResult is a row's outcome. Reasons is set for CleanupSkipped and
@@ -80,111 +94,99 @@ type CleanupResult struct {
 	Outcome CleanupOutcome
 	Reasons []CleanupReason
 	After   time.Time // CleanupLater
+	// Item: only this item has to wait. Any other CleanupLater is about the
+	// account, the service or this server, and the next item would meet it too.
+	Item bool
 }
 
 // PreviewCleanup reads the account whole and says for each row whether it
 // may go. Nothing is removed. Two separate servers on one account do not
 // see each other: another program's use shows only in an item's add time.
 func (s *Service) PreviewCleanup(ctx context.Context, providerID string, src CleanupSources) (*CleanupPreview, Observation, []CleanupUse, error) {
+	turn := s.cleanupTurn.Load()
 	if err := s.cleanupReady(ctx); err != nil {
 		return nil, Observation{}, nil, err
 	}
-	if e := s.entryByID(providerID); e == nil || !cleanupRemoves(e.config().Kind) {
-		return nil, Observation{}, nil, ErrUnsupported
+	e, err := s.cleanupAccount(providerID)
+	if err != nil {
+		return nil, Observation{}, nil, err
 	}
 	if src.DatabaseTime == nil {
 		return nil, Observation{}, nil, ErrCleanupUnavailable
 	}
-	if err := s.NoteStoredPrivate(ctx); err != nil {
+	unread, err := s.noteAllStored(ctx)
+	if err != nil {
 		return nil, Observation{}, nil, err
 	}
-	o := s.ObserveKeepAccount(ctx, providerID, src.DatabaseTime)
+	o := s.observeOneAccount(ctx, e, providerID, src.DatabaseTime)
 	if o.Err != nil {
 		return nil, Observation{}, nil, o.Err
 	}
-	p, uses, err := s.previewCleanup(ctx, o, src)
+	p, uses, err := s.previewCleanup(ctx, o, src, unread, turn)
 	return p, o, uses, err
 }
 
-func (s *Service) previewCleanup(ctx context.Context, o Observation, src CleanupSources) (*CleanupPreview, []CleanupUse, error) {
+// previewCleanup is the preview by this reading. unread are the torrents of which nobody
+// can tell whether they are private.
+func (s *Service) previewCleanup(ctx context.Context, o Observation, src CleanupSources, unread map[string]bool, turn uint64) (*CleanupPreview, []CleanupUse, error) {
 	o.Rows = slices.Clone(o.Rows)
-	uses, err := s.cleanupRows(ctx, o, nil, src, newClaimID(), cleanupReading{})
+	uses, unnamed, err := s.cleanupRows(ctx, o, nil, src, newClaimID(), false, cleanupReading{})
 	if err != nil {
 		return nil, nil, err
 	}
-	return &CleanupPreview{service: s, reading: o, sources: src, uses: uses, results: make([]CleanupResult, len(uses))}, slices.Clone(uses), nil
+	for i, r := range o.Rows {
+		if unread[r.Hash] {
+			uses[i].add(CleanupPrivate) // for all anybody can tell
+		}
+	}
+	return &CleanupPreview{service: s, reading: o, sources: src, uses: uses, unnamed: unnamed, turn: turn, results: make([]CleanupResult, len(uses)), expires: s.now().Add(cleanupPreviewLife)}, slices.Clone(uses), nil
 }
 
-// cleanupFilesMax is how many rows one ReadFiles takes.
-const cleanupFilesMax = 50
-
-// cleanupFiles reads the selected files of a finished item. ErrListIncomplete
-// is a list that hides something: one that cannot be read whole, one that Keep
-// cannot record (errKeepNoFile), one with no file selected, or TorBox's with an
-// archive in it, which keepFiles names and does not select.
+// cleanupFiles reads the selected files of a finished item. ErrListIncomplete is a
+// list that hides something or names a file Ether could not ask for: one that cannot
+// be read whole, is longer than Ether reads (errKeepNoFile), or has a path it cannot
+// record, a file without an id (on AllDebrid that is its link) or two with the same,
+// one with no file selected, and TorBox's with an archive in it. A file that was not
+// selected on Real-Debrid has no link, but an id: it was left out on purpose.
 func cleanupFiles(ctx context.Context, p Provider, item ObservedItem) ([]KeepFile, error) {
-	files, err := keepFiles(ctx, p, item.Hash, item.ID)
+	files, err := keepWholeFiles(ctx, p, item.Hash, item.ID)
 	if err != nil {
 		return nil, err
 	}
-	all := len(files)
-	files = slices.DeleteFunc(files, func(f KeepFile) bool { return !f.Selected })
-	if _, tb := p.(*torBox); len(files) == 0 || tb && len(files) < all {
+	_, torbox := p.(*torBox)
+	ids := make(map[string]bool, len(files))
+	if slices.ContainsFunc(files, func(f File) bool {
+		again := ids[f.ID]
+		ids[f.ID] = true
+		return f.ID == "" || again || torbox && !f.selected
+	}) {
 		return nil, ErrListIncomplete
 	}
-	return files, nil
-}
-
-// ReadFiles reads the files of the chosen finished rows, one or two
-// requests each, and adds CleanupFiles where they cannot be read. A listing
-// does not carry them, so the caller asks for the rows it is about to show
-// or offer; any other row has not been checked for this reason yet, and the
-// page should say so. It returns the reasons of the chosen rows, in their
-// order. The removal reads them again.
-func (p *CleanupPreview) ReadFiles(ctx context.Context, indexes []int) ([]CleanupUse, error) {
-	if p == nil || p.service == nil || len(indexes) > cleanupFilesMax || !p.service.cleaning.CompareAndSwap(false, true) {
-		return nil, ErrCleanupUnavailable
+	out, err := keepRecorded(p, files)
+	if err != nil {
+		return nil, err
 	}
-	s, o := p.service, p.reading
-	defer s.cleaning.Store(false)
-	e := s.entryByID(o.ProviderID)
-	if e == nil || e.accountFP() != o.CredentialFP || e.config().Kind != o.Kind {
-		return nil, errKeepLookupAccount
-	}
-	current := func() bool { return o.Current() && s.entryByID(o.ProviderID) == e && !s.closing() }
-	out := make([]CleanupUse, len(indexes))
-	for i, index := range indexes {
-		if index < 0 || index >= len(o.Rows) {
-			return nil, ErrCleanupUnavailable
-		}
-		item, use := o.Rows[index], &p.uses[index]
-		if item.State == ObservedFinished && !use.Protected() {
-			err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
-				_, err := cleanupFiles(ctx, e.p, item)
-				return err
-			})
-			if errors.Is(err, ErrGone) || errors.Is(err, ErrListIncomplete) && current() && !core.ExplicitPlay(ctx) {
-				use.add(CleanupFiles)
-			} else if err != nil {
-				return nil, err
-			}
-		}
-		out[i] = CleanupUse{Reasons: slices.Clone(use.Reasons)}
+	if out = slices.DeleteFunc(out, func(f KeepFile) bool { return !f.Selected }); len(out) == 0 {
+		return nil, ErrListIncomplete
 	}
 	return out, nil
 }
 
-// RemoveConfirmed removes at most one item selected by the owner and says
-// what became of it. A row is decided once: asked again, it answers the
-// same and sends nothing, except after CleanupLater and CleanupLastCopy. An
-// error ends this preview, including when the provider might have received
-// the request (CleanupUnclear).
+// RemoveConfirmed removes at most one item the owner confirmed and says what
+// became of it. A row is decided once: asked again, it answers the same and
+// sends nothing, except after CleanupLater and CleanupLastCopy. An error ends
+// this preview, including when the provider might have received the request
+// (CleanupUnclear).
 //
-// last is the owner's word that the last copy of the torrent may go. It is
-// needed only where the preview showed more than one, and no other copy has
-// all files of this one.
-func (p *CleanupPreview) RemoveConfirmed(ctx context.Context, index int, last bool) (CleanupResult, error) {
-	return p.remove(ctx, index, func(ctx context.Context, e *entry, files []KeepFile) (CleanupResult, error) {
+// The last copy of a torrent of which the preview showed more goes only where
+// the permit says so (CleanupAskLast). It is that when no other copy has all files
+// of this one.
+func (p *CleanupPreview) RemoveConfirmed(ctx context.Context, permit *CleanupPermit, index int) (CleanupResult, error) {
+	last := permit.asks(p, index, CleanupAskLast)
+	if !last && !permit.asks(p, index, CleanupAskRemove) {
+		return CleanupResult{Outcome: CleanupNotSent}, ErrCleanupUnconfirmed
+	}
+	return p.remove(ctx, permit, index, func(ctx context.Context, e *entry, files []KeepFile) (CleanupResult, error) {
 		if last {
 			return CleanupResult{}, nil
 		}
@@ -196,11 +198,14 @@ func (p *CleanupPreview) RemoveConfirmed(ctx context.Context, index int, last bo
 	})
 }
 
-// RemoveDuplicate is RemoveConfirmed for a spare copy: one goes only while
-// another on the account has every file of it, and is refused otherwise
+// RemoveDuplicate is RemoveConfirmed for a spare copy (CleanupAskSpare): one goes
+// only while another on the account has every file of it, and is refused otherwise
 // (CleanupStays). So copies that each have a file of their own all stay.
-func (p *CleanupPreview) RemoveDuplicate(ctx context.Context, index int) (CleanupResult, error) {
-	return p.remove(ctx, index, func(ctx context.Context, e *entry, files []KeepFile) (CleanupResult, error) {
+func (p *CleanupPreview) RemoveDuplicate(ctx context.Context, permit *CleanupPermit, index int) (CleanupResult, error) {
+	if !permit.asks(p, index, CleanupAskSpare) {
+		return CleanupResult{Outcome: CleanupNotSent}, ErrCleanupUnconfirmed
+	}
+	return p.remove(ctx, permit, index, func(ctx context.Context, e *entry, files []KeepFile) (CleanupResult, error) {
 		spare, err := p.spare(ctx, e, index, files)
 		if err != nil || spare {
 			return CleanupResult{}, err
@@ -209,21 +214,18 @@ func (p *CleanupPreview) RemoveDuplicate(ctx context.Context, index int) (Cleanu
 	})
 }
 
-// remove is one removal. refuse asks about the other copies of the torrent,
-// given the row's own files (none when it is not finished), and says why the
-// row stays; an empty result lets it go.
-func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(context.Context, *entry, []KeepFile) (CleanupResult, error)) (res CleanupResult, err error) {
-	if p == nil || p.service == nil || index < 0 || index >= len(p.uses) {
-		return CleanupResult{Outcome: CleanupNotSent}, ErrCleanupUnavailable
-	}
+// remove is one removal of a row the permit names. refuse asks about the other
+// copies of the torrent, given the row's own files (none when it is not finished),
+// and says why the row stays; an empty result lets it go.
+func (p *CleanupPreview) remove(ctx context.Context, permit *CleanupPermit, index int, refuse func(context.Context, *entry, []KeepFile) (CleanupResult, error)) (res CleanupResult, err error) {
 	if res := p.result(index); res.Outcome != "" {
 		return res, nil
 	}
-	s, o := p.service, p.reading
+	s, o, used := p.service, p.reading, permit.rows[index].Used
 	caller := ctx // read directly too: the work's own cancel follows it a moment later
 	later := func(why error) CleanupResult {
 		at, _ := RestoreGoesOn(why, s.now())
-		return CleanupResult{Outcome: CleanupLater, After: at}
+		return CleanupResult{Outcome: CleanupLater, After: at, Item: errors.Is(why, errCleanupInUse)}
 	}
 	if !s.cleaning.CompareAndSwap(false, true) {
 		return later(errCleanupBusy), nil // another clean-up or a restore runs
@@ -269,28 +271,34 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 	if err := s.cleanupReady(ctx); err != nil {
 		return res, err
 	}
+	if !p.sameTurn() {
+		return res, ErrCleanupOff
+	}
+	if !s.now().Before(permit.until) {
+		return res, ErrCleanupUnconfirmed
+	}
 	if p.stopped || s.opts.InstallID == "" || !o.CanShowPresence() {
 		return res, ErrCleanupUnavailable
 	}
-	e := s.entryByID(o.ProviderID)
-	if e == nil || e.accountFP() != o.CredentialFP || e.config().Kind != o.Kind {
-		return res, errKeepLookupAccount
+	e, err := s.cleanupAccount(o.ProviderID)
+	if errors.Is(err, ErrAccountAmbiguous) {
+		return res, err
 	}
-	if !cleanupRemoves(o.Kind) {
-		return res, ErrUnsupported
+	if err != nil || e.accountFP() != o.CredentialFP || e.config().Kind != o.Kind {
+		return res, ErrRestoreAccount
 	}
 	item := o.Rows[index]
 	skip := func(use CleanupUse) {
-		p.uses[index] = use
 		res = CleanupResult{Outcome: CleanupSkipped, Reasons: use.Reasons}
 	}
 	if res := p.result(index); res.Outcome != "" {
 		return res, nil // decided while this call waited for its turn
 	}
+	use := CleanupUse{Reasons: slices.Clone(p.uses[index].Reasons)}
 	if !cleanupTarget(e, item) {
-		p.uses[index].add(CleanupState)
+		use.add(CleanupState)
 	}
-	if use := p.uses[index]; use.Protected() && !use.passes() {
+	if use.Protected() && !use.passes() && !(used && use.OnlyUsed()) {
 		skip(use)
 		return res, nil
 	}
@@ -304,13 +312,40 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		p.removes = number
 	}
 	current := func() bool {
-		return o.Current() && s.entryByID(o.ProviderID) == e && e.accountFP() == o.CredentialFP && !s.closing()
+		now, err := s.cleanupAccount(o.ProviderID)
+		return err == nil && now == e && o.Current() && e.accountFP() == o.CredentialFP && !s.closing()
 	}
 	err = s.readForKeep(ctx, e, current, func(ctx context.Context) error {
 		if account, err := keepAccountNow(ctx, e); err != nil {
 			return err
 		} else if !current() || account != o.AccountFP {
-			return errKeepLookupAccount
+			return ErrRestoreAccount
+		}
+		// What is asked about its files and its copies comes first, and the item
+		// itself last: no other answer of the service is waited for between that
+		// one and the attempt.
+		var files []KeepFile
+		var why CleanupResult
+		var beside []ObservedItem
+		unreadable := false
+		if item.State == ObservedFinished {
+			var err error
+			files, err = cleanupFiles(ctx, e.p, item)
+			unreadable = errors.Is(err, ErrListIncomplete) || errors.Is(err, ErrGone)
+			if err != nil && !unreadable {
+				return err
+			}
+		}
+		if !unreadable {
+			var err error
+			if why, err = refuse(ctx, e, files); err != nil {
+				return err
+			}
+			if why.Outcome == "" {
+				if beside, err = p.beside(ctx, e, index, files); err != nil {
+					return err
+				}
+			}
 		}
 		k := e.keepKnown()
 		got := keepLookupWhole(ctx, e.p, item.Kind, item.ID)
@@ -326,27 +361,16 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 			res.Outcome = CleanupChanged
 			return nil
 		}
-		var files []KeepFile
-		if item.State == ObservedFinished {
-			// What cannot be read may be anything: the item stays.
-			var err error
-			if files, err = cleanupFiles(ctx, e.p, item); errors.Is(err, ErrListIncomplete) {
-				skip(CleanupUse{Reasons: []CleanupReason{CleanupFiles}})
-				return nil
-			} else if err != nil {
-				return err
-			}
+		if unreadable { // it may be anything: the item stays
+			skip(CleanupUse{Reasons: []CleanupReason{CleanupFiles}})
+			return nil
 		}
-		if why, err := refuse(ctx, e, files); err != nil || why.Outcome != "" {
+		if why.Outcome != "" {
 			res = why
-			return err
-		}
-		beside, err := p.beside(ctx, e, index, files)
-		if err != nil {
-			return err
+			return nil
 		}
 		if !current() {
-			return errKeepLookupAccount
+			return ErrRestoreAccount
 		}
 		ctx, cancel := context.WithTimeout(ctx, removalTimeout)
 		defer cancel()
@@ -358,9 +382,9 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		}
 		var failed error
 		a = s.cleanupAttempt(e, item, newClaimID())
-		a.shown = &shownItem{display: o.Display[item]}
+		a.shown = &shownItem{display: o.Display[item], turn: p.turn}
 		a.confirmed = func(ctx context.Context) bool {
-			uses, err := s.cleanupRows(ctx, check, beside, p.sources, a.id, cleanupReading{p.removes, true, paths})
+			uses, _, err := s.cleanupRows(ctx, check, beside, p.sources, a.id, used, cleanupReading{p.removes, true, paths})
 			if errors.Is(cmp.Or(ctx.Err(), err), context.DeadlineExceeded) && caller.Err() == nil && !errors.Is(context.Cause(ctx), errKeepReadSlow) {
 				failed = ErrCleanupSlow // nothing is asked of the provider there, and it did not take the time before
 				return false
@@ -370,7 +394,7 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 				return false
 			}
 			if uses[0].passes() {
-				failed = errCleanupUndecided
+				failed = errCleanupInUse
 				return false
 			}
 			if uses[0].Protected() {
@@ -399,12 +423,17 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 			return err
 		}
 		if !current() {
-			return errKeepLookupAccount
+			return ErrRestoreAccount
 		}
-		if res.Outcome == "" {
-			if err := a.shown.failed; errors.Is(err, ErrAuth) || passing(err) {
-				return err // a refused login ends the clean-up, and a wait says until when
-			}
+		switch {
+		case res.Outcome != "":
+		case !p.sameTurn():
+			return ErrCleanupOff
+		case errors.Is(a.shown.failed, ErrAuth) || passing(a.shown.failed):
+			return a.shown.failed // a refused login ends the clean-up, and a wait says until when
+		case a.isTaken() || s.acquisitions(o.Kind, item.Hash) > 0:
+			return errCleanupInUse
+		default:
 			return errCleanupUndecided
 		}
 		return nil
@@ -485,20 +514,44 @@ func (s *Service) takeUpOpenLocked(kind, account, id string, held bool) bool {
 // shownItem is what the preview showed of an item the owner removes.
 type shownItem struct {
 	display ObservedDisplay
+	turn    uint64      // CleanupPreview.turn
 	changed atomic.Bool // the provider's last read before the delete showed another item
 	failed  error       // why that read gave no answer; it runs on the removal's own goroutine
+}
+
+// CleanupSettled waits until every removal by the owner that has left has its
+// answer, or is given up (removalTimeout). After the clean-up was switched off
+// nothing leaves any more, so then none is under way.
+func (s *Service) CleanupSettled(ctx context.Context) error {
+	s.playTrialsMu.Lock()
+	var under []chan struct{}
+	for _, p := range s.pendingRemovals {
+		if p.owner && p.sent {
+			under = append(under, p.gone)
+		}
+	}
+	s.playTrialsMu.Unlock()
+	for _, answered := range under {
+		select {
+		case <-answered:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // ownerSends is the last step before the owner's removal leaves: under the
 // lock every open and every acquisition takes, either the item was taken up
 // or its torrent is being acquired, or later opens are told that it is gone
-// and later acquisitions wait.
+// and later acquisitions wait. The very last question is whether the clean-up
+// was switched off since the preview: once it is, nothing leaves.
 func (a *claimAttempt) ownerSends(id string) bool {
 	s := a.scope.svc
 	s.playTrialsMu.Lock()
 	defer s.playTrialsMu.Unlock()
 	p := s.pendingRemovals[removalKey{a.scope.accountFP, id}]
-	if p == nil || p.taken.Load() || s.acquiring[acquireKey{a.scope.kind, torrentKey(a.scope.hash)}] > 0 {
+	if p == nil || p.taken.Load() || s.acquiring[acquireKey{a.scope.kind, torrentKey(a.scope.hash)}] > 0 || s.cleanupTurn.Load() != a.shown.turn {
 		return false
 	}
 	p.sent, p.gone = true, make(chan struct{})

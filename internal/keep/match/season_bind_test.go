@@ -106,20 +106,20 @@ func TestBindEpisodesEach(t *testing.T) {
 		}, want: map[int]keep.Filled{4: keep.FilledSkipped}},
 		{name: "refused for one by its rules", setup: func(w *seasonShow) {
 			rank := w.RankHeld
-			w.RankHeld = func(ctx context.Context, title *core.Title, profile string, held []core.Release) ([]core.Release, error) {
+			w.RankHeld = func(ctx context.Context, title *core.Title, as core.KeepAsker, held []core.Release) ([]core.Release, error) {
 				if title.Episode == 4 {
 					return nil, nil
 				}
-				return rank(ctx, title, profile, held)
+				return rank(ctx, title, as, held)
 			}
 		}, want: map[int]keep.Filled{4: keep.FilledSkipped}},
 		{name: "a fact not stored for one", setup: func(w *seasonShow) {
 			rank := w.RankHeld
-			w.RankHeld = func(ctx context.Context, title *core.Title, profile string, held []core.Release) ([]core.Release, error) {
+			w.RankHeld = func(ctx context.Context, title *core.Title, as core.KeepAsker, held []core.Release) ([]core.Release, error) {
 				if title.Episode == 4 {
 					return nil, core.ErrSourceUnavailable
 				}
-				return rank(ctx, title, profile, held)
+				return rank(ctx, title, as, held)
 			}
 		}, want: map[int]keep.Filled{4: keep.FilledUnclear}},
 		{name: "one has a job", setup: func(w *seasonShow) { w.give(4, rankedHash(3)) }, want: map[int]keep.Filled{4: keep.FilledSkipped}},

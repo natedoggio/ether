@@ -141,7 +141,7 @@ func TestKeepSearchParity(t *testing.T) {
 	for _, tc := range keepParityCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			s := keepParityService(t, tc)
-			rows, err := s.SearchForKeep(t.Context(), tc.title(), tc.profile)
+			rows, err := s.SearchForKeep(t.Context(), tc.title(), core.KeepAsker{Profile: tc.profile})
 			if got := keepParityLine(rows, err); got != tc.want {
 				t.Fatalf("got  %s\nwant %s", got, tc.want)
 			}
@@ -164,7 +164,7 @@ func TestKeepReviewMatchesSearch(t *testing.T) {
 	for _, tc := range keepParityCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			s := keepParityService(t, tc)
-			review, err := s.ReviewForKeep(t.Context(), tc.title(), tc.profile)
+			review, err := s.ReviewForKeep(t.Context(), tc.title(), core.KeepAsker{Profile: tc.profile})
 			if got := keepParityLine(review.Eligible, err); got != tc.want {
 				t.Fatalf("got  %s\nwant %s", got, tc.want)
 			}
@@ -311,7 +311,7 @@ func TestKeepReviewVerdicts(t *testing.T) {
 			}
 			s := New(&fleetIndex{fakeIndexer: &fakeIndexer{}, sources: tc.sources}, nil, store.OpenTest(t), testCfg(), opts)
 			t.Cleanup(func() { _ = s.Close() })
-			review, err := s.ReviewForKeep(t.Context(), movie.title(), movie.profile)
+			review, err := s.ReviewForKeep(t.Context(), movie.title(), core.KeepAsker{Profile: movie.profile})
 			listed := len(review.Eligible)+len(review.RuledOut) > 0
 			if !review.Ranked {
 				t.Error("what the sources gave was not ranked")
@@ -358,7 +358,7 @@ func TestKeepReviewVerdicts(t *testing.T) {
 			if tc.name == "hard error" {
 				profile = "deleted"
 			}
-			review, err := tc.service(t).ReviewForKeep(t.Context(), movie.title(), profile)
+			review, err := tc.service(t).ReviewForKeep(t.Context(), movie.title(), core.KeepAsker{Profile: profile})
 			if review.Ranked != (tc.name == "no indexer") {
 				t.Errorf("ranked %v", review.Ranked)
 			}
@@ -394,7 +394,7 @@ func TestKeepSearchUsenet(t *testing.T) {
 		s := New(idx, nil, store.OpenTest(t), testCfg(), Options{KeepUsenet: func() bool { return on }, KeepMayFetch: func(r core.Release) bool { return r.IndexerID == "news" },
 			KeepPrivate: func(_ context.Context, r core.Release) bool { return r.IndexerID == "news" }})
 		t.Cleanup(func() { _ = s.Close() })
-		review, err := s.ReviewForKeep(t.Context(), matrixTitle(), "1080p")
+		review, err := s.ReviewForKeep(t.Context(), matrixTitle(), core.KeepAsker{Profile: "1080p"})
 		if err != nil {
 			t.Fatal(err)
 		}

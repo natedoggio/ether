@@ -128,6 +128,10 @@ func (f *Finder) Find(ctx context.Context, wants []keep.ImportWant) (keep.Import
 			continue // whether it is out yet does not matter: a copy that is there is there
 		}
 		p.untold = untold{}
+		if p.refusals, err = p.Store.Refusals(ctx, t.Key); err != nil {
+			out.Close()
+			return nil, err
+		}
 		if err := f.findCopy(ctx, out, t, w.Copy, now); err != nil {
 			out.Close()
 			return nil, err
@@ -247,11 +251,11 @@ func (f *Finder) fits(ctx context.Context, out *foundCopies, t *core.Title, hash
 			if row.Name == r.Name {
 				return r, true, nil
 			}
-			return f.Known(ctx, t, row)
+			return f.known(ctx, p, t, row)
 		}
 		r.Name = cmp.Or(foundName(name, f.called[hash], nil), hash)
 	}
-	r, ok, err := f.Known(ctx, t, r)
+	r, ok, err := f.known(ctx, p, t, r)
 	if err != nil {
 		p.untold.torrent = errors.Join(p.untold.torrent, err)
 	}
@@ -270,6 +274,12 @@ func (f *Finder) fits(ctx context.Context, out *foundCopies, t *core.Title, hash
 	}
 	d.binding.ReleaseID = d.hold.ReleaseID
 	return d, why == "matched", nil
+}
+
+// known is Known without what a person refuses the title.
+func (f *Finder) known(ctx context.Context, p *pass, t *core.Title, r core.Release) (core.Release, bool, error) {
+	r, ok, err := f.Known(ctx, t, r)
+	return r, ok && !p.refusals.Covers(0, t.Key, r, time.Time{}), err
 }
 
 // renamer gives a release the name that its files bear out (foundName). It says whether the

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -50,8 +51,8 @@ func TestAllDebridRemovalState(t *testing.T) {
 				return 200, fmt.Sprintf(`{"status":"success","data":{"magnets":[{"id":7,"hash":"%s","statusCode":%d}]}}`, testHash, code)
 			}))
 			a := &claimAttempt{scope: &claimScope{kind: config.DebridAllDebrid, purpose: purpose, hash: testHash}}
-			want, _ := a.lastCheck(t.Context(), reasonOwnerConfirmed, "7").Value(adRemovalKey{}).(adRemoval)
-			err := p.Remove(context.WithValue(t.Context(), adRemovalKey{}, want), "7")
+			want, _ := a.lastCheck(t.Context(), reasonOwnerConfirmed, "7").Value(removalLookKey{}).(removalLook)
+			err := p.Remove(context.WithValue(t.Context(), removalLookKey{}, want), "7")
 			allowed := code >= 0 && code < adStatusReady
 			if purpose == string(reasonOwnerConfirmed) {
 				allowed = code == adStatusReady
@@ -66,8 +67,10 @@ func TestAllDebridRemovalState(t *testing.T) {
 func TestCleanupIntentDoesNotCompete(t *testing.T) {
 	for _, other := range []string{"none", "same item", "same hash", "automatic"} {
 		t.Run(other, func(t *testing.T) {
+			var svc *Service
 			n := runRuleRow(t, config.DebridRealDebrid, func(r *ruleEnv) {
-				r.scope.svc = &Service{db: r.scope.w.db}
+				svc = &Service{db: r.scope.w.db}
+				r.scope.svc = svc
 				r.scope.svc.SetKeepProtected(func(context.Context, KeepRemoval) (bool, error) { return false, nil })
 				r.ctx = core.WithKeptBackground(r.t.Context())
 				r.after = func(e *ruleEnv) {
@@ -93,6 +96,9 @@ func TestCleanupIntentDoesNotCompete(t *testing.T) {
 			}
 			if n != want {
 				t.Fatalf("automatic trial deletes %d, want %d", n, want)
+			}
+			if counted := svc.deletes.Load() > 0; counted != (want > 0) {
+				t.Errorf("a restore's listing from before it still counts: %t", !counted)
 			}
 		})
 	}
@@ -202,6 +208,8 @@ type cleanupRig struct {
 	retry     string // and its Retry-After: it is too many requests
 	slots     int
 	missing   bool           // the item is no longer there
+	afterRead func()         // runs once, after the next answer about the item
+	long      bool           // a delete's answer is longer than what is read of one
 	copies    []*cleanupCopy // more items of the same torrent, listed after it
 	removed   []string       // ids, in order
 	deadline  time.Time      // of the last delete
@@ -222,10 +230,11 @@ type cleanupRig struct {
 	seen      map[string]bool
 	asked     []uint64 // the readings Kept was asked in
 	keptErr   error
-	at        int // the ask of the rule at which arrive runs
-	asks      int
+	at        int // the ask of the rule at which arrive runs once, before anything is read
+	asks      int // that came to their end
 	arrive    func()
 	clockErr  error
+	stands    atomic.Pointer[time.Time] // set: the service's clock stands still there
 }
 
 type cleanupCopy struct {
@@ -398,6 +407,22 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 			return map[bool]int{true: 401, false: 429}[r.retry == ""], r.refused
 		}
 		status, body := answer()
+		if r.missing && path == "/v4/magnet/files" {
+			return 200, gone
+		}
+		if asked := q.Method == http.MethodGet && (strings.HasSuffix(path, "/"+r.id) || q.URL.Query().Get("id") == r.id); asked && r.afterRead != nil {
+			then := r.afterRead
+			r.afterRead = nil
+			then()
+			return status, body
+		}
+		if r.files == "none" && strings.HasPrefix(path, "/torrents/info/") {
+			r.files = ""
+			return 404, `{"error":"file_unavailable","error_code":24}`
+		}
+		if r.long && r.deletes > 0 {
+			return 200, body + strings.Repeat(" ", maxAPIResponse)
+		}
 		if r.missing && (strings.HasSuffix(path, "/"+r.id) || q.URL.Query().Get("id") == r.id) {
 			status, body = map[string]int{config.DebridAllDebrid: 200}[kind], gone
 			if status == 0 {
@@ -425,7 +450,13 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 	for _, id := range []string{"account", "login"} {
 		cfgs = append(cfgs, config.DebridProvider{ID: id, Kind: kind, APIKey: testKey + id + fmt.Sprint(serial), Enabled: true})
 	}
-	r.Service = NewService(config.Debrid{Providers: cfgs}, Options{DB: db, InstallID: claimTestInstall, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	r.Service = NewService(config.Debrid{Providers: cfgs, AccountCleanup: true}, Options{DB: db, InstallID: claimTestInstall, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now: func() time.Time {
+			if at := r.stands.Load(); at != nil {
+				return *at
+			}
+			return time.Now()
+		},
 		KeepProtected: func(context.Context, KeepRemoval) (bool, error) {
 			t.Error("asked about one item beside the batch")
 			return true, nil
@@ -443,7 +474,13 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 
 func (r *cleanupRig) sources() CleanupSources {
 	return CleanupSources{
-		DatabaseTime: func(context.Context) (time.Time, error) { return obsTime, r.clockErr },
+		DatabaseTime: func(context.Context) (time.Time, error) {
+			if arrive := r.arrive; r.asks+1 == r.at && arrive != nil {
+				r.arrive = nil
+				arrive()
+			}
+			return obsTime, r.clockErr
+		},
 		Held: func(_ context.Context, items []KeepRemoval) ([]bool, error) {
 			held := make([]bool, len(items))
 			for i, item := range items {
@@ -464,9 +501,7 @@ func (r *cleanupRig) sources() CleanupSources {
 			if !slices.Contains(hashes, r.hash) {
 				r.t.Errorf("asked about %v", hashes)
 			}
-			if r.asks++; r.asks == r.at && r.arrive != nil {
-				r.arrive()
-			}
+			r.asks++ // the last read of an ask
 			return r.pins, r.choices, nil
 		},
 		Kept: func(_ context.Context, reading uint64, items []KeptItem) (KeptNames, error) {
@@ -493,8 +528,8 @@ func (r *cleanupRig) claim(account, purpose, state, outcome, remove, item, hash 
 		newClaimID(), r.kind, account, hash, purpose, state, item, outcome, remove)
 }
 
-// The one table of reasons: which are final, and which two the owner may
-// later be offered.
+// The one table of reasons: which are final, and which are looked for only
+// where none of those is.
 func TestCleanupReasonKinds(t *testing.T) {
 	liftable := map[CleanupReason]bool{
 		CleanupPlaying: false, CleanupLeased: false, CleanupAcquiring: false, CleanupPending: false, CleanupOpenClaim: false,
@@ -645,6 +680,10 @@ func cleanupCases() []cleanupCase {
 		{"what a kept title has, under another id", CleanupKept, nil, func(r *cleanupRig) {
 			r.keep = func(i KeepRemoval) (bool, error) { return !i.ThisItem, nil }
 		}},
+		{"kept and played once", CleanupUsedBefore, nil, func(r *cleanupRig) {
+			r.left = map[string]bool{r.hash: true}
+			r.exec(`INSERT INTO debrid_torrents(provider_id,info_hash,torrent_id,checked_at) VALUES('gone',?,?,1)`, r.hash, r.id)
+		}},
 		{"Keep unreadable", "", errCleanupTest, func(r *cleanupRig) {
 			r.keep = func(KeepRemoval) (bool, error) { return false, errCleanupTest }
 		}},
@@ -684,6 +723,24 @@ func cleanupCases() []cleanupCase {
 	}
 }
 
+// permitted is a permit for one row, as Use gives it out. The way to it has
+// its own tests (cleanup_confirm_test.go).
+func (p *CleanupPreview) permitted(c CleanupChoice) *CleanupPermit {
+	return &CleanupPermit{preview: p, order: []CleanupChoice{c}, rows: map[int]CleanupChoice{c.Row: c}, until: p.service.now().Add(cleanupPermitLife)}
+}
+
+func (p *CleanupPreview) confirmed(ctx context.Context, row int, last bool) (CleanupResult, error) {
+	ask := CleanupAskRemove
+	if last {
+		ask = CleanupAskLast
+	}
+	return p.RemoveConfirmed(ctx, p.permitted(CleanupChoice{Row: row, Ask: ask}), row)
+}
+
+func (p *CleanupPreview) duplicate(ctx context.Context, row int) (CleanupResult, error) {
+	return p.RemoveDuplicate(ctx, p.permitted(CleanupChoice{Row: row, Ask: CleanupAskSpare}), row)
+}
+
 func cleanupRemoved(r CleanupResult, err error) (bool, error) {
 	return r.Outcome == CleanupRemoved, err
 }
@@ -700,11 +757,11 @@ func TestCleanupOutcomes(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.status = 502
-			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupUnclear || err == nil || r.deletes == 0 {
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupUnclear || err == nil || r.deletes == 0 {
 				t.Fatalf("unclear: %+v %v", res, err)
 			}
 			n := r.deletes
-			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupUnclear || err != nil || !p.stopped || r.deletes != n {
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupUnclear || err != nil || !p.stopped || r.deletes != n {
 				t.Fatalf("the preview went on: %+v %v", res, err)
 			}
 
@@ -713,7 +770,7 @@ func TestCleanupOutcomes(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.missing = true
-			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupGone || err != nil || r.deletes != 0 {
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupGone || err != nil || r.deletes != 0 {
 				t.Fatalf("gone: %+v %v", res, err)
 			}
 
@@ -744,7 +801,7 @@ func TestCleanupReadsAnew(t *testing.T) {
 				t.Fatal(uses, r.asked, err)
 			}
 			for i := range uses {
-				if res, err := p.RemoveConfirmed(t.Context(), i, true); res.Outcome != CleanupRemoved || err != nil {
+				if res, err := p.confirmed(t.Context(), i, true); res.Outcome != CleanupRemoved || err != nil {
 					t.Fatalf("%+v %v", res, err)
 				}
 			}
@@ -765,7 +822,7 @@ func TestCleanupReadsAnew(t *testing.T) {
 				t.Fatal(uses, err)
 			}
 			r.ofFile = ".mkv"
-			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupSkipped || !slices.Contains(res.Reasons, CleanupLooking) || err != nil || r.deletes != 0 {
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupSkipped || !slices.Contains(res.Reasons, CleanupLooking) || err != nil || r.deletes != 0 {
 				t.Errorf("a file of an open title: %+v %v", res, err)
 			}
 
@@ -774,7 +831,7 @@ func TestCleanupReadsAnew(t *testing.T) {
 			if p, _, uses, err = r.PreviewCleanup(t.Context(), "account", r.sources()); err != nil || uses[0].Protected() {
 				t.Fatal("a list asks for each item what only a removal does", uses, err)
 			}
-			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupSkipped || !slices.Contains(res.Reasons, CleanupLooking) || err != nil || r.deletes != 0 {
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupSkipped || !slices.Contains(res.Reasons, CleanupLooking) || err != nil || r.deletes != 0 {
 				t.Errorf("an open title in another spelling: %+v %v", res, err)
 			}
 		})
@@ -825,12 +882,13 @@ func TestCleanupLater(t *testing.T) {
 					tc.set(r, e, true)
 				}
 				r.arrive = func() { tc.set(r, e, true) }
-				res, err := p.RemoveConfirmed(t.Context(), 0, false)
+				res, err := p.confirmed(t.Context(), 0, false)
 				tc.set(r, e, false)
-				if res.Outcome != CleanupLater || !res.After.After(r.Service.now()) || err != nil || r.deletes != 0 || p.uses[0].Protected() {
+				// Only another copy's removal is this item's own matter.
+				if res.Outcome != CleanupLater || res.Item != strings.HasPrefix(tc.name, "another copy") || !res.After.After(r.Service.now()) || err != nil || r.deletes != 0 || p.uses[0].Protected() {
 					t.Fatalf("%+v %v, %d deletes, %+v", res, err, r.deletes, p.uses[0])
 				}
-				if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupRemoved || err != nil || r.deletes != 1 {
+				if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupRemoved || err != nil || r.deletes != 1 {
 					t.Fatalf("next try: %+v %v, %d deletes", res, err, r.deletes)
 				}
 			})
@@ -877,7 +935,7 @@ func TestCleanupQueries(t *testing.T) {
 		}
 		ctx, stats := store.WithQueryStats(t.Context())
 		began := time.Now()
-		uses, err := r.cleanupRows(ctx, many, nil, r.sources(), "claim", cleanupReading{})
+		uses, _, err := r.cleanupRows(ctx, many, nil, r.sources(), "claim", false, cleanupReading{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -946,7 +1004,7 @@ func TestCleanupContradictedRow(t *testing.T) {
 	}
 	for _, twice := range []bool{false, true} {
 		o.contradicted = map[keepRowKey]bool{{ObservedTorrent, r.id}: twice}
-		_, uses, err := r.previewCleanup(t.Context(), o, r.sources())
+		_, uses, err := r.previewCleanup(t.Context(), o, r.sources(), nil, r.cleanupTurn.Load())
 		if err != nil || uses[0].Protected() != twice || twice && !slices.Contains(uses[0].Reasons, CleanupState) {
 			t.Errorf("contradicted %t: %+v %v", twice, uses, err)
 		}
@@ -962,7 +1020,7 @@ func TestCleanupNamesTheImport(t *testing.T) {
 	if !errors.Is(err, ErrCleanupImport) || !errors.As(err, &named) || len(named.Imports) != 3 {
 		t.Fatalf("%v", err)
 	}
-	const want = `: the one from "Films 4K" waits to be confirmed or stopped; the one from "b" was stopped and binds what it has kept, which needs Keep switched on; the one from "C" is under way`
+	const want = `: The one from "Films 4K" waits to be confirmed or stopped. The one from "b" was stopped and binds what it has kept, which needs Keep switched on. The one from "C" is under way.`
 	if err.Error() != ErrCleanupImport.Error()+want {
 		t.Error(err)
 	}
@@ -976,7 +1034,7 @@ func TestCleanupTooSlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.keep = func(KeepRemoval) (bool, error) { return false, fmt.Errorf("read: %w", context.DeadlineExceeded) }
-	if res, err := p.RemoveConfirmed(t.Context(), 0, true); !errors.Is(err, ErrCleanupSlow) || res.Outcome != CleanupNotSent || r.deletes != 0 {
+	if res, err := p.confirmed(t.Context(), 0, true); !errors.Is(err, ErrCleanupSlow) || res.Outcome != CleanupNotSent || r.deletes != 0 {
 		t.Errorf("%+v %v, %d deletes", res, err, r.deletes)
 	}
 }
@@ -1001,10 +1059,10 @@ func TestCleanupTooSlowAtTheLastLook(t *testing.T) {
 		<-ctx.Done()
 		return nil, nil, errors.New("interrupted")
 	}
-	if res, err := p.RemoveConfirmed(t.Context(), 0, true); !errors.Is(err, ErrCleanupSlow) || res.Outcome != CleanupNotSent || r.deletes != 0 || asks != 2 {
+	if res, err := p.confirmed(t.Context(), 0, true); !errors.Is(err, ErrCleanupSlow) || res.Outcome != CleanupNotSent || r.deletes != 0 || asks != 2 {
 		t.Errorf("%+v %v, %d deletes, asked %d times", res, err, r.deletes, asks)
 	}
-	if res, err := p.RemoveConfirmed(t.Context(), 0, true); !errors.Is(err, ErrCleanupUnavailable) || res.Outcome != CleanupNotSent || asks != 2 {
+	if res, err := p.confirmed(t.Context(), 0, true); !errors.Is(err, ErrCleanupUnavailable) || res.Outcome != CleanupNotSent || asks != 2 {
 		t.Errorf("after it: %+v %v, asked %d times", res, err, asks)
 	}
 	r.Close() // writes what is still to be written
@@ -1042,11 +1100,11 @@ func TestCleanupServiceSlow(t *testing.T) {
 			<-ctx.Done()
 			return nil, nil, errors.New("interrupted")
 		}
-		if res, err := p.RemoveConfirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupLater || r.deletes != 0 {
+		if res, err := p.confirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupLater || r.deletes != 0 {
 			t.Fatalf("%+v %v, %d deletes", res, err, r.deletes)
 		}
 		p.sources.Choices, r.before = src, nil
-		if res, err := p.RemoveConfirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupRemoved {
+		if res, err := p.confirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupRemoved {
 			t.Errorf("next try: %+v %v", res, err)
 		}
 	})
@@ -1063,7 +1121,7 @@ func TestCleanupRefusedAtTheLastRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res, err := p.RemoveConfirmed(t.Context(), 0, true); !errors.Is(err, ErrAuth) || res.Outcome != CleanupNotSent || r.deletes != 0 {
+	if res, err := p.confirmed(t.Context(), 0, true); !errors.Is(err, ErrAuth) || res.Outcome != CleanupNotSent || r.deletes != 0 {
 		t.Errorf("%+v %v, %d deletes", res, err, r.deletes)
 	}
 }
@@ -1078,7 +1136,7 @@ func TestCleanupPausedAtTheLastRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res, err := p.RemoveConfirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupLater || !res.After.After(r.now().Add(2*time.Minute)) || r.deletes != 0 {
+	if res, err := p.confirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupLater || !res.After.After(r.now().Add(2*time.Minute)) || r.deletes != 0 {
 		t.Errorf("%+v %v, %d deletes", res, err, r.deletes)
 	}
 }
@@ -1096,7 +1154,7 @@ func TestCleanupCopyOfAKeptItem(t *testing.T) {
 		say := func(name string, want ...CleanupReason) {
 			t.Helper()
 			o := r.ObserveKeepAccount(t.Context(), "account", obsClock)
-			_, uses, err := r.previewCleanup(t.Context(), o, r.sources())
+			_, uses, err := r.previewCleanup(t.Context(), o, r.sources(), nil, r.cleanupTurn.Load())
 			if err != nil || len(uses) != len(want) {
 				t.Fatalf("%s, %s: %+v %v", kind, name, uses, err)
 			}
@@ -1146,7 +1204,7 @@ func TestCleanupCopyOfAKeptItem(t *testing.T) {
 			r.keep = holds
 			tc.set()
 			for row := range 2 {
-				res, err := p.RemoveConfirmed(t.Context(), row, true)
+				res, err := p.confirmed(t.Context(), row, true)
 				if err != nil || res.Outcome != CleanupSkipped || !slices.Equal(res.Reasons, []CleanupReason{tc.want}) || r.deletes != 0 {
 					t.Errorf("%s, %s, row %d: %+v %v, %d deletes", kind, tc.name, row, res, err, r.deletes)
 				}
@@ -1175,7 +1233,7 @@ func TestCleanupLeavesTheMemory(t *testing.T) {
 				t.Fatalf("%s: %q is known, want %q", kind, got, r.id)
 			}
 			r.missing = outcome == CleanupGone
-			if res, err := p.RemoveConfirmed(t.Context(), 0, true); err != nil || res.Outcome != outcome {
+			if res, err := p.confirmed(t.Context(), 0, true); err != nil || res.Outcome != outcome {
 				t.Fatalf("%s: %+v %v, want %s", kind, res, err, outcome)
 			}
 			if got := known(); got != "" {
@@ -1197,16 +1255,16 @@ func TestCleanupRule(t *testing.T) {
 				serial++
 				t.Run(kind+"/"+tc.name+"/"+stage, func(t *testing.T) {
 					if tc.err == ErrCleanupNoKeep && at == 2 {
-						t.Skip("the rule reads the protection before the choices")
+						t.Skip("the rule reads the protection before the clock")
 					}
 					r := newCleanupRig(t, db, kind, serial)
 					r.at, r.arrive = at+1, func() { tc.use(r) }
-					if tc.err == ErrCleanupNoKeep || tc.err == errCleanupTest && tc.name == "database clock" {
-						// Read before the choices: in place for the next ask.
-						r.at = at
-						if at == 0 {
-							tc.use(r)
-						}
+					first := tc.err == ErrCleanupNoKeep // read before the clock
+					if first {
+						r.arrive = nil
+					}
+					if first && at == 0 {
+						tc.use(r)
 					}
 					p, _, uses, err := r.PreviewCleanup(t.Context(), "account", r.sources())
 					if at == 0 {
@@ -1225,7 +1283,10 @@ func TestCleanupRule(t *testing.T) {
 					} else if err != nil || uses[0].Protected() {
 						t.Fatalf("not free at first: %+v %v", uses, err)
 					}
-					res, err := p.RemoveConfirmed(t.Context(), 0, false)
+					if first && at == 1 {
+						tc.use(r)
+					}
+					res, err := p.confirmed(t.Context(), 0, false)
 					removed := res.Outcome == CleanupRemoved
 					if tc.why == CleanupRemoving || tc.why == CleanupAcquiring || tc.why == CleanupPlaying {
 						// Ends by itself: nothing is decided.
@@ -1245,11 +1306,7 @@ func TestCleanupRule(t *testing.T) {
 						t.Fatalf("%+v, want %s %q", res, want0, tc.why)
 					}
 					if tc.why != "" {
-						// The preview shows what was found last, and says it again.
-						if uses, err := p.ReadFiles(t.Context(), []int{0}); err != nil || !slices.Equal(uses[0].Reasons, res.Reasons) {
-							t.Fatalf("preview after it: %+v %v", uses, err)
-						}
-						if again, err := p.RemoveConfirmed(t.Context(), 0, false); err != nil || !slices.Equal(again.Reasons, res.Reasons) {
+						if again, err := p.confirmed(t.Context(), 0, false); err != nil || !slices.Equal(again.Reasons, res.Reasons) {
 							t.Fatalf("again: %+v %v", again, err)
 						}
 					}
@@ -1268,7 +1325,7 @@ func TestCleanupRule(t *testing.T) {
 						t.Fatalf("asked %d times", r.asks)
 					}
 					// A row is taken once.
-					if again, _ := cleanupRemoved(p.RemoveConfirmed(t.Context(), 0, false)); again != removed || r.deletes > 1 {
+					if again, _ := cleanupRemoved(p.confirmed(t.Context(), 0, false)); again != removed || r.deletes > 1 {
 						t.Fatal("taken twice")
 					}
 				})
@@ -1312,7 +1369,11 @@ func TestCleanupItemRead(t *testing.T) {
 			}, false, false},
 			{"cut account answer", func(r *cleanupRig) { r.partial = user[kind] }, true, true},
 			{"cut item answer", func(r *cleanupRig) { r.partial = item[kind] }, true, false},
+			{"cut files answer", func(r *cleanupRig) { r.partial = "/magnet/files" }, false, false}, // AllDebrid's own request
 		} {
+			if tc.name == "cut files answer" && kind != config.DebridAllDebrid {
+				continue
+			}
 			serial += 2
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {
 				r := newCleanupRig(t, db, kind, serial)
@@ -1328,17 +1389,17 @@ func TestCleanupItemRead(t *testing.T) {
 					want.Outcome, deletes = CleanupRemoved, 1
 				case tc.failed:
 					want.Outcome = CleanupNotSent
-				case tc.name == "unreadable files":
+				case tc.name == "unreadable files", tc.name == "cut files answer":
 					want.Reasons = []CleanupReason{CleanupFiles}
 				default:
 					want.Outcome = CleanupChanged
 				}
-				if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != want.Outcome || !slices.Equal(res.Reasons, want.Reasons) || r.deletes != deletes || (err != nil) != tc.failed {
+				if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != want.Outcome || !slices.Equal(res.Reasons, want.Reasons) || r.deletes != deletes || (err != nil) != tc.failed {
 					t.Fatalf("%+v, want %+v, %d deletes: %v", res, want, r.deletes, err)
 				}
 			})
 			t.Run(kind+"/"+tc.name+"/listed", func(t *testing.T) {
-				if strings.Contains(tc.name, "add time") || tc.name == "another account" || tc.name == "another hash" || tc.name == "unreadable files" || tc.name == "cut item answer" {
+				if strings.Contains(tc.name, "add time") || tc.name == "another account" || tc.name == "another hash" || strings.Contains(tc.name, "files") || tc.name == "cut item answer" {
 					t.Skip("only the second read can tell")
 				}
 				r := newCleanupRig(t, db, kind, serial+1)
@@ -1352,47 +1413,122 @@ func TestCleanupItemRead(t *testing.T) {
 	}
 }
 
-// The owner sees why an item with unreadable files stays: asked before, or
-// found by the removal.
-func TestCleanupReadFiles(t *testing.T) {
+// An item whose files Ether could not name one by one stays, and one that went
+// between the read of it and that of its files is gone. Neither ends the run.
+func TestCleanupFilesUnusable(t *testing.T) {
+	db := store.OpenTest(t)
+	list := func(kind string, n int, path string) string {
+		file := map[string]string{config.DebridRealDebrid: `{"id":%d,"path":%q,"bytes":5,"selected":1}`, config.DebridAllDebrid: `{"n":%[2]q,"s":5,"l":"https://p.invalid/%[1]d"}`, config.DebridTorBox: `{"id":%d,"name":%q,"size":5}`}[kind]
+		files, links := make([]string, n), make([]string, n)
+		for i := range files {
+			files[i], links[i] = fmt.Sprintf(file, i+1, fmt.Sprint(path, i)), fmt.Sprintf(`"https://p.invalid/%d"`, i+1)
+		}
+		out := "[" + strings.Join(files, ",") + "]"
+		switch kind {
+		case config.DebridRealDebrid:
+			return `"files":` + out + `,"links":[` + strings.Join(links, ",") + "]"
+		case config.DebridTorBox:
+			return `"files":` + out
+		}
+		return out
+	}
+	serial := 7700
+	for _, kind := range cleanupKinds {
+		for _, tc := range []struct {
+			name  string
+			files string // "" where the kind has none such
+			want  CleanupResult
+		}{
+			{"two files", list(kind, 2, "a.mkv"), CleanupResult{Outcome: CleanupRemoved}},
+			{"more than are read", list(kind, keepListMax+1, "a.mkv"), CleanupResult{Outcome: CleanupSkipped, Reasons: []CleanupReason{CleanupFiles}}},
+			{"a file without a link", map[string]string{config.DebridAllDebrid: `[{"n":"a.mkv","s":5,"l":"https://p.invalid/1"},{"n":"b.mkv","s":5}]`}[kind], CleanupResult{Outcome: CleanupSkipped, Reasons: []CleanupReason{CleanupFiles}}},
+			{"two files with one id", map[string]string{
+				config.DebridRealDebrid: `"files":[{"id":1,"path":"/a.mkv","bytes":5,"selected":1},{"id":1,"path":"/b.mkv","bytes":5,"selected":1}],"links":["https://p.invalid/1","https://p.invalid/2"]`,
+				config.DebridAllDebrid:  `[{"n":"a.mkv","s":5,"l":"https://p.invalid/1"},{"n":"b.mkv","s":5,"l":"https://p.invalid/1"}]`,
+				config.DebridTorBox:     `"files":[{"id":1,"name":"a.mkv","size":5},{"id":1,"name":"b.mkv","size":5}]`}[kind], CleanupResult{Outcome: CleanupSkipped, Reasons: []CleanupReason{CleanupFiles}}},
+			// Its files are not there, but it is: Real-Debrid has a word of its own for that.
+			{"the files are gone and the item is not", map[string]string{config.DebridRealDebrid: "none"}[kind], CleanupResult{Outcome: CleanupSkipped, Reasons: []CleanupReason{CleanupFiles}}},
+			{"a name that is too long", list(kind, 2, strings.Repeat("a", 1100)), CleanupResult{Outcome: CleanupSkipped, Reasons: []CleanupReason{CleanupFiles}}},
+			{"a file without an id", map[string]string{config.DebridTorBox: `"files":[{"id":1,"name":"a.mkv","size":5},{"name":"b.mkv","size":5}]`}[kind], CleanupResult{Outcome: CleanupSkipped, Reasons: []CleanupReason{CleanupFiles}}},
+			{"gone before its files were read", list(kind, 1, "a.mkv"), CleanupResult{Outcome: CleanupGone}},
+		} {
+			serial++
+			if tc.files == "" {
+				continue
+			}
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				r := newCleanupRig(t, db, kind, serial)
+				p := r.previewed()
+				r.files = tc.files
+				if tc.want.Outcome == CleanupGone {
+					r.afterRead = func() { r.missing = true }
+				}
+				res, err := p.confirmed(t.Context(), 0, false)
+				if err != nil || res.Outcome != tc.want.Outcome || !slices.Equal(res.Reasons, tc.want.Reasons) || (r.deletes == 1) != (tc.want.Outcome == CleanupRemoved) {
+					t.Fatalf("%+v %v, %d deletes, want %+v", res, err, r.deletes, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// An item that another one took the place of, under the same id and hash, while
+// it was being read: what was read last counts.
+func TestCleanupReplacedBetweenReads(t *testing.T) {
 	db := store.OpenTest(t)
 	for i, kind := range cleanupKinds {
 		t.Run(kind, func(t *testing.T) {
-			r := newCleanupRig(t, db, kind, 7600+i)
-			p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
-			if err != nil {
-				t.Fatal(err)
+			r := newCleanupRig(t, db, kind, 7770+i)
+			p := r.previewed()
+			r.afterRead = func() { r.added = r.added.Add(time.Hour) }
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupChanged || err != nil || r.deletes != 0 {
+				t.Fatalf("%+v %v, %d deletes", res, err, r.deletes)
 			}
-			if uses, err := p.ReadFiles(t.Context(), []int{0}); err != nil || len(uses) != 1 || uses[0].Protected() {
-				t.Fatalf("readable: %+v %v", uses, err)
+		})
+	}
+}
+
+// A descriptor that cannot be read may be the only thing that says a torrent is
+// private. The torrent it still names stays, and without a name nothing goes.
+func TestCleanupUnreadableDescriptor(t *testing.T) {
+	db := store.OpenTest(t)
+	r := newCleanupRig(t, db, config.DebridTorBox, 7780)
+	broken := func(key, payload string) {
+		r.exec(`INSERT INTO debrid_payloads(release_key,payload,updated_at) VALUES(?,?,1)`, key, payload)
+	}
+	broken("a", `{"infoHash":"`+strings.Repeat("e", 40)+`","private":tr`)
+	if _, _, uses, err := r.PreviewCleanup(t.Context(), "account", r.sources()); err != nil || uses[0].Protected() {
+		t.Fatalf("another torrent's: %+v %v", uses, err)
+	}
+	broken("b", `{"infoHash": "`+strings.ToUpper(r.hash)+`","private":tr`)
+	if _, _, uses, err := r.PreviewCleanup(t.Context(), "account", r.sources()); err != nil || !slices.Contains(uses[0].Reasons, CleanupPrivate) {
+		t.Errorf("this one's: %+v %v", uses, err)
+	}
+	broken("c", `{"infoHash":"`)
+	if _, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources()); err == nil {
+		t.Error("one that names nothing is passed over")
+	}
+}
+
+// A delete counts only when its whole answer says that it was done.
+func TestCleanupPartialAnswer(t *testing.T) {
+	db := store.OpenTest(t)
+	path := map[string]string{config.DebridRealDebrid: "/torrents/delete/", config.DebridAllDebrid: "/magnet/delete", config.DebridTorBox: "/controltorrent"}
+	for i, kind := range cleanupKinds {
+		t.Run(kind+"/too long", func(t *testing.T) {
+			r := newCleanupRig(t, db, kind, 7755+i)
+			p := r.previewed()
+			r.long = true
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupUnclear || err == nil || r.deletes != 1 {
+				t.Fatalf("%+v %v, %d deletes", res, err, r.deletes)
 			}
-			r.files = map[string]string{config.DebridRealDebrid: `"files":[null],"links":["https://p.invalid/1"]`, config.DebridAllDebrid: `[null]`, config.DebridTorBox: `"files":[null]`}[kind]
-			if removed, err := cleanupRemoved(p.RemoveConfirmed(t.Context(), 0, false)); removed || err != nil {
-				t.Fatal(removed, err)
-			}
-			want := []CleanupReason{CleanupFiles}
-			if uses, err := p.ReadFiles(t.Context(), []int{0}); err != nil || !slices.Equal(uses[0].Reasons, want) {
-				t.Fatalf("after the removal: %+v %v", uses, err)
-			}
-			if p, _, _, err = r.PreviewCleanup(t.Context(), "account", r.sources()); err != nil {
-				t.Fatal(err)
-			}
-			if uses, err := p.ReadFiles(t.Context(), []int{0}); err != nil || !slices.Equal(uses[0].Reasons, want) {
-				t.Fatalf("asked before: %+v %v", uses, err)
-			}
-			if removed, err := cleanupRemoved(p.RemoveConfirmed(t.Context(), 0, false)); removed || err != nil || r.deletes != 0 {
-				t.Fatal(removed, err, r.deletes)
-			}
-			r.files = ""
-			if p, _, _, err = r.PreviewCleanup(t.Context(), "account", r.sources()); err != nil {
-				t.Fatal(err)
-			}
-			r.partial = map[string]string{config.DebridRealDebrid: "/torrents/info", config.DebridAllDebrid: "/magnet/files", config.DebridTorBox: "/mylist"}[kind]
-			if uses, err := p.ReadFiles(t.Context(), []int{0}); err != nil || !slices.Equal(uses[0].Reasons, want) {
-				t.Fatalf("cut answer: %+v %v", uses, err)
-			}
-			if _, err := p.ReadFiles(t.Context(), []int{1}); err == nil {
-				t.Error("a row that is not listed")
+		})
+		t.Run(kind, func(t *testing.T) {
+			r := newCleanupRig(t, db, kind, 7750+i)
+			p := r.previewed()
+			r.partial = path[kind]
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupUnclear || err == nil || r.deletes != 1 {
+				t.Fatalf("%+v %v, %d deletes", res, err, r.deletes)
 			}
 		})
 	}
@@ -1413,10 +1549,7 @@ func TestCleanupArchive(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := []CleanupReason{CleanupFiles}
-		if uses, err := p.ReadFiles(t.Context(), []int{0}); err != nil || !slices.Equal(uses[0].Reasons, want) {
-			t.Errorf("%s asked before: %+v %v", files, uses, err)
-		}
-		if res, err := p.RemoveConfirmed(t.Context(), 0, false); err != nil || res.Outcome != CleanupSkipped || !slices.Equal(res.Reasons, want) || r.deletes != 0 {
+		if res, err := p.confirmed(t.Context(), 0, false); err != nil || res.Outcome != CleanupSkipped || !slices.Equal(res.Reasons, want) || r.deletes != 0 {
 			t.Errorf("%s removal: %+v, %d deletes, %v", files, res, r.deletes, err)
 		}
 	}
@@ -1440,7 +1573,7 @@ func TestCleanupAgainstOpen(t *testing.T) {
 						t.Error("an open before the request was refused")
 					}
 				}
-				if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupLater || err != nil || r.deletes != 0 || r.asks < r.at {
+				if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupLater || !res.Item || err != nil || r.deletes != 0 || r.asks < r.at {
 					t.Fatalf("through %s: %+v, %d deletes, %v", through, res, r.deletes, err)
 				}
 			}
@@ -1459,7 +1592,7 @@ func TestCleanupAgainstOpen(t *testing.T) {
 					t.Error("another item was called gone")
 				}
 			}
-			if removed, err := cleanupRemoved(p.RemoveConfirmed(t.Context(), 0, false)); !removed || err != nil {
+			if removed, err := cleanupRemoved(p.confirmed(t.Context(), 0, false)); !removed || err != nil {
 				t.Fatalf("removed %t, %v", removed, err)
 			}
 			if !r.takeUpOpen(kind, "account", r.id, false) {
@@ -1491,11 +1624,11 @@ func TestCleanupAgainstAcquire(t *testing.T) {
 				if at == 0 {
 					r.arrive()
 				}
-				if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupLater || err != nil || r.deletes != 0 || end == nil {
+				if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupLater || !res.Item || err != nil || r.deletes != 0 || end == nil {
 					t.Fatalf("%+v, %d deletes, %v", res, r.deletes, err)
 				}
 				end()
-				if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupRemoved || err != nil || len(r.Service.acquiring) != 0 {
+				if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupRemoved || err != nil || len(r.Service.acquiring) != 0 {
 					t.Fatalf("next try: %+v %v", res, err)
 				}
 			})
@@ -1539,7 +1672,7 @@ func TestCleanupAgainstAcquire(t *testing.T) {
 					started <- err
 				}()
 			}
-			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupRemoved || err != nil {
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupRemoved || err != nil {
 				t.Fatalf("%+v %v", res, err)
 			}
 			select {
@@ -1578,7 +1711,7 @@ func TestCleanupAgainstAcquire(t *testing.T) {
 				t.Fatalf("no add was sent: %v", err)
 			}
 			for range 2 { // it decides nothing
-				if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupLater || err != nil || r.deletes != 0 {
+				if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupLater || err != nil || r.deletes != 0 {
 					t.Fatalf("%+v %v, %d deletes", res, err, r.deletes)
 				}
 			}
@@ -1610,7 +1743,7 @@ func TestCleanupAgainstAcquire(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupLater || err != nil || r.deletes != 0 {
+		if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupLater || err != nil || r.deletes != 0 {
 			t.Fatalf("%+v %v", res, err)
 		}
 		cancel()
@@ -1671,7 +1804,7 @@ func TestCleanupLastStatus(t *testing.T) {
 				r.arrive = nil
 				r.keep = func(KeepRemoval) (bool, error) { r.hash = strings.Repeat("e", 40); return false, nil }
 			}
-			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != tc.want || err != nil || (r.deletes == 1) != (tc.want == CleanupRemoved) {
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != tc.want || err != nil || (r.deletes == 1) != (tc.want == CleanupRemoved) {
 				t.Fatalf("%+v, %d deletes, %v", res, r.deletes, err)
 			}
 		})
@@ -1741,7 +1874,7 @@ func TestCleanupDuplicates(t *testing.T) {
 					want = append(want, ids[i])
 				}
 				for i := range ids { // the one that stays is asked for too
-					res, err := p.RemoveDuplicate(t.Context(), i)
+					res, err := p.duplicate(t.Context(), i)
 					if tc.fails {
 						if i != 1 && (res.Outcome != CleanupLater || err != nil) {
 							t.Errorf("row %d: %+v %v", i, res, err)
@@ -1771,19 +1904,19 @@ func TestCleanupDuplicates(t *testing.T) {
 			if one, both := p.LastCopies([]int{0}), p.LastCopies([]int{1, 0, 0}); len(one) != 0 || !slices.Equal(both, []int{0}) {
 				t.Fatalf("last copies %v, %v", one, both)
 			}
-			if res, err := p.RemoveConfirmed(t.Context(), 1, false); res.Outcome != CleanupRemoved || err != nil {
+			if res, err := p.confirmed(t.Context(), 1, false); res.Outcome != CleanupRemoved || err != nil {
 				t.Fatalf("%+v %v", res, err)
 			}
 			if got := p.LastCopies([]int{0}); !slices.Equal(got, []int{0}) {
 				t.Fatalf("the last copy is not said: %v", got)
 			}
-			if res, err := p.RemoveDuplicate(t.Context(), 0); res.Outcome != CleanupSkipped || !slices.Equal(res.Reasons, []CleanupReason{CleanupStays}) || err != nil {
+			if res, err := p.duplicate(t.Context(), 0); res.Outcome != CleanupSkipped || !slices.Equal(res.Reasons, []CleanupReason{CleanupStays}) || err != nil {
 				t.Fatalf("a single copy counted as spare: %+v %v", res, err)
 			}
 			if p, _, _, err = r.PreviewCleanup(t.Context(), "account", r.sources()); err != nil {
 				t.Fatal(err)
 			}
-			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupRemoved || err != nil {
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupRemoved || err != nil {
 				t.Fatalf("%+v %v", res, err)
 			}
 		})
@@ -1887,7 +2020,7 @@ func TestCleanupCopiesByFiles(t *testing.T) {
 					if held == "?" || held == "-" {
 						why = []CleanupReason{CleanupFiles}
 					}
-					res, err := p.RemoveDuplicate(t.Context(), i)
+					res, err := p.duplicate(t.Context(), i)
 					if err != nil || (res.Outcome == CleanupRemoved) != goes || !goes && (res.Outcome != CleanupSkipped || !slices.Equal(res.Reasons, why)) {
 						t.Errorf("row %d: %+v %v", i, res, err)
 					}
@@ -1905,13 +2038,13 @@ func TestCleanupCopiesByFiles(t *testing.T) {
 					} else if slices.Contains(tc.last, i) {
 						want = CleanupLastCopy
 					}
-					if res, err := p.RemoveConfirmed(t.Context(), i, false); err != nil || res.Outcome != want || (len(r.removed) != 0) != (want == CleanupRemoved) {
+					if res, err := p.confirmed(t.Context(), i, false); err != nil || res.Outcome != want || (len(r.removed) != 0) != (want == CleanupRemoved) {
 						t.Fatalf("%+v %v, removed %v, want %s", res, err, r.removed, want)
 					}
 					if want != CleanupLastCopy {
 						return
 					}
-					if res, err := p.RemoveConfirmed(t.Context(), i, true); err != nil || res.Outcome != CleanupRemoved {
+					if res, err := p.confirmed(t.Context(), i, true); err != nil || res.Outcome != CleanupRemoved {
 						t.Fatalf("with the word: %+v %v", res, err)
 					}
 				})
@@ -1949,7 +2082,7 @@ func TestCleanupLastCopy(t *testing.T) {
 						}
 						for i := range gone {
 							if how != "elsewhere" {
-								if res, err := by.RemoveDuplicate(t.Context(), i+1); res.Outcome != CleanupRemoved || err != nil {
+								if res, err := by.duplicate(t.Context(), i+1); res.Outcome != CleanupRemoved || err != nil {
 									t.Fatalf("%+v %v", res, err)
 								}
 							}
@@ -1959,12 +2092,12 @@ func TestCleanupLastCopy(t *testing.T) {
 						last := shown > 1 && gone == shown-1
 						if last {
 							for range 2 {
-								if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupLastCopy || err != nil || r.deletes != deletes {
+								if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupLastCopy || err != nil || r.deletes != deletes {
 									t.Fatalf("without the word: %+v %v, %d deletes", res, err, r.deletes-deletes)
 								}
 							}
 						}
-						if res, err := p.RemoveConfirmed(t.Context(), 0, last); res.Outcome != CleanupRemoved || err != nil || r.deletes != deletes+1 {
+						if res, err := p.confirmed(t.Context(), 0, last); res.Outcome != CleanupRemoved || err != nil || r.deletes != deletes+1 {
 							t.Fatalf("%+v %v, %d deletes", res, err, r.deletes-deletes)
 						}
 					})
@@ -2001,11 +2134,11 @@ func TestCleanupLastCopy(t *testing.T) {
 						want = CleanupSkipped // no clean-up removes it
 					}
 					if needs {
-						if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupLastCopy || err != nil || r.deletes != 0 {
+						if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupLastCopy || err != nil || r.deletes != 0 {
 							t.Fatalf("without the word: %+v %v, %d deletes", res, err, r.deletes)
 						}
 					}
-					if res, err := p.RemoveConfirmed(t.Context(), 0, needs); res.Outcome != want || err != nil || (r.deletes == 1) != (want == CleanupRemoved) {
+					if res, err := p.confirmed(t.Context(), 0, needs); res.Outcome != want || err != nil || (r.deletes == 1) != (want == CleanupRemoved) {
 						t.Fatalf("%+v %v, %d deletes, want %s", res, err, r.deletes, want)
 					}
 				})
@@ -2020,7 +2153,7 @@ func TestCleanupLastCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.copies[0].unread = true
-			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupLater || err != nil || r.deletes != 0 {
+			if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupLater || err != nil || r.deletes != 0 {
 				t.Fatalf("%+v %v, %d deletes", res, err, r.deletes)
 			}
 		})
@@ -2037,17 +2170,17 @@ func TestCleanupResultStays(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.status = 502
-	first, err := p.RemoveConfirmed(t.Context(), 0, false)
+	first, err := p.confirmed(t.Context(), 0, false)
 	if first.Outcome != CleanupUnclear || err == nil {
 		t.Fatalf("%+v %v", first, err)
 	}
 	r.cleaning.Store(true)
-	if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupUnclear || err != nil || r.deletes != 1 {
+	if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupUnclear || err != nil || r.deletes != 1 {
 		t.Fatalf("while another runs: %+v %v", res, err)
 	}
 	r.cleaning.Store(false)
 	r.Close()
-	if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupUnclear || err != nil || r.deletes != 1 {
+	if res, err := p.confirmed(t.Context(), 0, false); res.Outcome != CleanupUnclear || err != nil || r.deletes != 1 {
 		t.Fatalf("after the end: %+v %v", res, err)
 	}
 }
@@ -2196,7 +2329,7 @@ func TestCleanupRecoveryWaitsForSender(t *testing.T) {
 			t.Errorf("recovery settled a live removal: %+v %v", page, err)
 		}
 	}
-	if removed, err := cleanupRemoved(p.RemoveConfirmed(t.Context(), 0, false)); !removed || err != nil || !recovered {
+	if removed, err := cleanupRemoved(p.confirmed(t.Context(), 0, false)); !removed || err != nil || !recovered {
 		t.Fatalf("removed %t: %v", removed, err)
 	}
 	flushClaims(t, r.claims)
@@ -2242,7 +2375,7 @@ func TestCleanupStops(t *testing.T) {
 						}
 					}
 				}
-				_, err = cleanupRemoved(p.RemoveConfirmed(ctx, 0, false))
+				_, err = cleanupRemoved(p.confirmed(ctx, 0, false))
 				if want := map[bool]int{true: 1}[j == 2]; r.deletes != want || j != 2 && err == nil {
 					t.Fatalf("%d deletes: %v", r.deletes, err)
 				}
@@ -2290,7 +2423,7 @@ func TestCleanupUnavailable(t *testing.T) {
 	if _, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources()); !errors.Is(err, ErrCleanupCluster) || !errors.Is(err, ErrCleanupUnavailable) {
 		t.Fatal(err)
 	}
-	if removed, err := cleanupRemoved(p.RemoveConfirmed(t.Context(), 0, false)); removed || !errors.Is(err, ErrCleanupCluster) || r.deletes != 0 {
+	if removed, err := cleanupRemoved(p.confirmed(t.Context(), 0, false)); removed || !errors.Is(err, ErrCleanupCluster) || r.deletes != 0 {
 		t.Fatal(removed, err)
 	}
 	r.SetCluster(nil)
@@ -2305,8 +2438,9 @@ func TestCleanupUnavailable(t *testing.T) {
 	for _, kind := range []string{config.DebridDebridLink, config.DebridOffcloud, config.DebridTorrin} {
 		s, _ := obsService(t, []string{kind}, nil)
 		s.db, s.claims = db, r.claims
+		s.cleanupTurn.Store(1)
 		s.SetKeepProtected(func(context.Context, KeepRemoval) (bool, error) { return false, nil })
-		if _, _, _, err := s.PreviewCleanup(t.Context(), "id-"+kind, r.sources()); !errors.Is(err, ErrUnsupported) {
+		if _, _, _, err := s.PreviewCleanup(t.Context(), "id-"+kind, r.sources()); !errors.Is(err, ErrCleanupUnsupported) || !errors.Is(err, ErrUnsupported) {
 			t.Fatalf("%s: %v", kind, err)
 		}
 		s.claims = nil

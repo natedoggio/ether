@@ -25,6 +25,7 @@ const (
 	AddsOff
 	LeftList    // it left its list: nothing wants it, and nothing comes in place of a copy that went
 	Unconfirmed // a kept NZB that is still to be found on the present providers
+	Refused     // a person blocked its copy, and nothing gets it another now
 )
 
 // Need is the one reason a title needs the owner.
@@ -52,7 +53,7 @@ type State struct {
 
 var (
 	kindNames   = [...]string{"", "ready", "not-held", "needs-you"}
-	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released", "no-release", "adds-off", "left", "unconfirmed"}
+	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released", "no-release", "adds-off", "left", "unconfirmed", "refused"}
 	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly", "select-files", "failed-on-account", string(needRenumbered)}
 )
 
@@ -152,6 +153,8 @@ type Input struct {
 	// Usenet providers (TitleRow.NZB): they are others now, an article was missing
 	// once, or the stored NZB describes the file otherwise.
 	Unconfirmed bool
+	// Refused: a person blocked the copy (TitleLoss.Cause). It is none, wherever it is.
+	Refused bool
 	// Renumbered: the title waits for the owner since its episode was
 	// renumbered (TitleRow.RenumberedAt).
 	Renumbered bool
@@ -220,11 +223,12 @@ type view struct {
 	moved   bool
 	rests   bool
 	unsure  bool
+	refused bool
 }
 
 // StateOf is a kept title's state. It is pure: no clock, no I/O.
 func StateOf(in Input) State {
-	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses, repair: in.Repair, moved: in.Renumbered, rests: in.Rests, unsure: in.Unconfirmed})
+	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses, repair: in.Repair, moved: in.Renumbered, rests: in.Rests, unsure: in.Unconfirmed, refused: in.Refused})
 }
 
 // decide applies the rules in order; the first that matches wins.
@@ -232,12 +236,12 @@ func decide(v view) State {
 	needs := func(n Need) State { return State{Kind: NeedsYou, Need: n} }
 	notHeld := func(d Detail) State { return State{Kind: NotHeld, Detail: d} }
 	gone, failed := v.bound && v.held == heldGone, v.bound && v.held == heldFailed
-	ready := v.bound && v.held == heldPresent && v.payload && !v.moved
+	ready := v.bound && v.held == heldPresent && v.payload && !v.moved && !v.refused
 	switch {
 	// Nobody has anything to see to where nothing is wanted.
 	case v.rests && ready && v.pin != PinUnavailable:
 		return State{Kind: Ready}
-	case v.rests && v.held == heldPending:
+	case v.rests && v.held == heldPending && !v.refused:
 		return notHeld(Downloading)
 	case v.rests:
 		return notHeld(LeftList)
@@ -260,8 +264,14 @@ func decide(v view) State {
 		return needs(NeedRemovedRepeatedly)
 	case v.bound && v.held == heldNone && v.job == JobNone && v.repair == RepairLost:
 		return needs(NeedGoneFromAccount)
-	case v.bound && v.held != heldPending && v.job == JobNone && v.repair == RepairAnother:
+	case v.bound && (v.held != heldPending || v.refused) && v.job == JobNone && v.repair == RepairAnother:
 		return notHeld(LookingAnother)
+	case v.refused && v.job == JobNone && v.repair == RepairQueued:
+		return notHeld(Waiting)
+	case v.refused && v.job == JobNone && v.repair == RepairAddsOff:
+		return notHeld(AddsOff)
+	case v.refused && v.job == JobNone:
+		return notHeld(Refused)
 	case v.bound && v.job == JobNone && v.unsure:
 		return notHeld(Unconfirmed)
 	case (gone || failed) && v.job == JobNone && v.repair == RepairQueued:
@@ -274,7 +284,7 @@ func decide(v view) State {
 		return needs(NeedFailedOnAccount)
 	case v.job == JobUnreleased && !v.bound:
 		return notHeld(NotReleased)
-	case v.job == JobDownloading, v.held == heldPending:
+	case v.job == JobDownloading, v.held == heldPending && !v.refused:
 		return notHeld(Downloading)
 	case v.job == JobNoRelease:
 		return notHeld(NoRelease)
@@ -282,7 +292,7 @@ func decide(v view) State {
 		return notHeld(AddsOff)
 	case v.job == JobWaiting:
 		return notHeld(Waiting)
-	case v.job == JobLookingAnother, gone, failed:
+	case v.job == JobLookingAnother, gone, failed, v.refused:
 		return notHeld(LookingAnother)
 	}
 	return notHeld(Looking)

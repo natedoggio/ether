@@ -162,9 +162,7 @@ func (s *Service) OpenHeld(ctx context.Context, rel core.Release, item HeldItem)
 	if e == nil || !s.heldCurrent(e, item) {
 		return nil, heldUnavailable("the account is not configured with the recorded credentials", nil)
 	}
-	switch e.p.(type) {
-	case *realDebrid, *allDebrid, *torBox, *debridLink, *torrin:
-	default:
+	if !keepPolicyOf(e.p).opens {
 		return nil, heldUnavailable(e.config().Kind+" cannot open a recorded item", ErrUnsupported)
 	}
 	id := strings.TrimSpace(item.ItemID)
@@ -707,6 +705,32 @@ func openHeldFile(ctx context.Context, p Provider, id, hash, path string, size i
 		// The file's own link: unlock only.
 		dl, err := p.link(ctx, Handle{Link: f.Link, TorrentID: id, FileID: f.ID, Path: f.Path, Size: f.Size, InfoHash: hash})
 		return f, dl, err
+	case *offcloud:
+		status, err := p.keepStatus(ctx, id, &reply)
+		if err != nil {
+			return none(keepGoneBy(p, &reply, err))
+		}
+		// The answer does not name the torrent. Keep's record of the item does
+		// (KeepLookup.Names).
+		if err := heldRow(classifyKeepRow(keepCloudRow{Status: status}), hash, hash); err != nil {
+			return none(err)
+		}
+		files, err := p.keepExplore(ctx, id, nil)
+		if err != nil {
+			return none(keepGoneProved(err)) // its status said that it is there
+		}
+		for i := range files {
+			files[i].ID = cmp.Or(files[i].ID, files[i].Path) // as Play's files
+		}
+		at, err := pick(files)
+		if err != nil {
+			return none(err)
+		}
+		f := files[at]
+		if f.Link == "" {
+			return none(errFileMissing)
+		}
+		return f, DirectLink{URL: f.Link, Size: f.Size, Expires: p.opts.Now().Add(offcloudLinkTTL)}, nil
 	case *torBox:
 		t, err := p.keepTorrent(ctx, id, &reply)
 		if err != nil {

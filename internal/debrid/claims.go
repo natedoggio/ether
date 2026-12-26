@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -243,6 +244,12 @@ type claimAttempt struct {
 	// (recordsHere); owns: this attempt committed the removing record
 	// (markRemoving).
 	inline, owns bool
+	// armed: the start-up cleanup knows of the trial from its answer on (arm).
+	armed bool
+	// itemDate is the date of an armed trial's item when it was first read (dated).
+	itemDate string
+	// due: its delete never left and is for the next start (stillDue).
+	due bool
 	// noRestart: a Play trial whose protection (owner choice, owner pins)
 	// lives in its session; a start could not check it again.
 	noRestart bool
@@ -653,6 +660,7 @@ func (a *claimAttempt) settle(outcome, selection string) {
 		return
 	}
 	a.settled = true
+	disarm := a.armed && a.trial != reasonUncachedTrial // it ended in another way
 	if outcome != "ready" {
 		switch a.trial {
 		case reasonUncachedTrial, reasonQueuedTrial:
@@ -683,6 +691,9 @@ func (a *claimAttempt) settle(outcome, selection string) {
 	// was kept, is never armed again.
 	a.write("settle", `UPDATE debrid_claims SET state=?, outcome=?, selection=?, site=?, cleanup_due=CASE WHEN remove_state='' THEN ? ELSE cleanup_due END, remove_state=CASE WHEN ?='' OR remove_state<>'' THEN remove_state ELSE ? END, revision=revision+1 WHERE claim_id=?`,
 		nil, state, outcome, selection, site, due, mark, mark, a.id)
+	if disarm {
+		a.write("disarm", `UPDATE debrid_claims SET remove_state='', cleanup_due=0, revision=revision+1 WHERE claim_id=? AND remove_state=?`, nil, a.id, removeDue)
+	}
 }
 
 // Why an item a caller wanted gone was kept, and what happened.
@@ -718,6 +729,7 @@ func todayWord(veto string, removed bool) string {
 // to Play may record the decision themselves and wait for claim writes.
 func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReason, id string, enabled bool, mayRemove func(context.Context, string) bool, remove func(context.Context, string) error) (removalSnapshot, error) {
 	snap := snapshotRemoval(ctx, att, reason, id)
+	left := false // the delete may have left
 	switch {
 	case restoresAccount(ctx, att):
 		snap.key.Veto = vetoRule
@@ -746,14 +758,21 @@ func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReas
 				snap.key.Veto = vetoRule
 				break
 			}
-			err := remove(att.lastCheck(ctx, reason, id), id)
+			var err error
+			left, err = att.sendRemoval(ctx, reason, id, mayRemove, func(ctx context.Context) error { return remove(ctx, id) })
 			if s := att.scope.svc; s != nil {
 				s.deletes.Add(1)
 			}
 			if err == nil {
 				att.auditRemoval(ctx, reason)
 			}
+			if errors.Is(err, errRemovalTouched) {
+				att.logStays(err)
+			}
 			if !errors.Is(err, errRemovalKept) {
+				if err != nil && !left && att.ofKeep(ctx) {
+					att.stillDue(err)
+				}
 				return snap, err
 			}
 			snap.key.Veto = vetoRule
@@ -770,6 +789,8 @@ func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReas
 	// interrupted decision writes nothing: its record stays as it is.
 	switch {
 	case snap.key.Veto == "":
+	case att.ofKeep(ctx) && !left && att.isOwned() && !att.isTaken() && (ctx.Err() != nil || att.closing()):
+		att.stillDue(cmp.Or(ctx.Err(), context.Canceled))
 	case att.interrupted(ctx):
 	case att.ownsIntent() || !att.closing() || snap.key.Veto == vetoConfig || att.isTaken():
 		att.settleKept()
@@ -834,6 +855,11 @@ func encodeEvidence(m map[string]string) string {
 		return ""
 	}
 	return string(b)
+}
+
+func decodeEvidence(s string) (m map[string]string) {
+	_ = json.Unmarshal([]byte(s), &m)
+	return m
 }
 
 func boolInt(b bool) int {

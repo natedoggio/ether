@@ -24,12 +24,18 @@ import { localized, t, tn } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { ApiError, api } from "../../lib/api";
 import { relativeTime } from "../../lib/format";
-import { keptUseCount, keptUseLabel, profileInUse, useKeptProfiles } from "../../lib/keptProfiles";
+import {
+  keptUseCount,
+  keptUseLabel,
+  profileInUse,
+  useKeptUses,
+  type KeptUses,
+} from "../../lib/keptProfiles";
 import { sourcesIncomplete } from "../../lib/releaseSources";
 import { itemName } from "../../lib/qualityRanking";
 import { profileUses, tidyLimits, withProfileRenamed, type RuleRef } from "../../lib/qualityRules";
 import { releaseConsole, type QualitySyncReport } from "../../lib/releases";
-import type { CustomFormatDefinition, QualityProfile } from "../../lib/types";
+import type { CustomFormatDefinition, QualityProfile, EtherConfig } from "../../lib/types";
 import { parseDuration } from "../settings/duration";
 import { SourceOrderSection } from "../sources/EqualQuality";
 import { ConfigSection } from "../../components/ConfigSection";
@@ -283,13 +289,13 @@ export function QualityTab() {
   if (!quality) return <LoadingRows rows={4} />;
   return (
     <>
-      <ProfileList
+      <Profiles
         quality={quality}
-        resolver={config.data?.resolver ?? null}
+        config={config.data}
         commit={commit}
         refresh={refresh}
+        owner={!boot.admins}
       />
-      {config.data && !boot.admins ? <KeepCard config={config.data} onSaved={refresh} /> : null}
       <SyncSection quality={quality} onSaved={refresh} />
       <SourceOrderSection />
       <ConfigSection
@@ -302,17 +308,50 @@ export function QualityTab() {
   );
 }
 
+/** The profiles, and the switch for Keep: both show what is kept. */
+function Profiles({
+  quality,
+  config,
+  commit,
+  refresh,
+  owner,
+}: {
+  quality: Quality;
+  config: EtherConfig | undefined;
+  commit: Commit;
+  refresh: () => Promise<void>;
+  owner: boolean;
+}) {
+  const kept = useKeptUses(quality);
+  return (
+    <>
+      <ProfileList
+        quality={quality}
+        resolver={config?.resolver ?? null}
+        kept={kept.profiles}
+        commit={commit}
+        refresh={refresh}
+      />
+      {config && owner ? (
+        <KeepCard config={config} inUse={kept.versions} onSaved={refresh} />
+      ) : null}
+    </>
+  );
+}
+
 type Commit = (next: Quality, message: string) => Promise<void>;
 type ProfileDrawerTab = "tiers" | "limits" | "scoring";
 
 function ProfileList({
   quality,
   resolver,
+  kept,
   commit,
   refresh,
 }: {
   quality: Quality;
   resolver: ResolverPolicy | null;
+  kept: KeptUses["profiles"];
   commit: Commit;
   refresh: () => Promise<void>;
 }) {
@@ -322,7 +361,6 @@ function ProfileList({
   /** Where a profile is used, with device kinds in the owner's language. */
   const usesOf = (name: string) =>
     profileUses({ ...quality, rules: (quality.rules ?? []).map(localizedRule) }, name, names);
-  const kept = useKeptProfiles(quality);
   const [importing, setImporting] = useState(false);
   const [editing, setEditing] = useState<{ index: number; draft: QualityProfile } | null>(null);
   /** Set while removing a profile that is in use: the profile its rules switch to. */

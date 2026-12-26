@@ -21,6 +21,9 @@ type KeepGrab interface {
 	// receipt. It works once; the next attempt needs a new KeepGrab, also when
 	// this one did not leave.
 	Depart(ctx context.Context, tx *sql.Tx, indexerID string, releaseIDs []string) error
+	// Unattended reports whether nobody waits for what it is for: then it leaves the last part of
+	// Keep's day at the indexer to what people wait for (UnattendedShare).
+	Unattended() bool
 	// Return takes the record back, in the transaction that gives the charge
 	// back: the request never left.
 	Return(ctx context.Context, tx *sql.Tx) error

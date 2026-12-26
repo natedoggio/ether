@@ -32,6 +32,7 @@ var unknownLast = []string{"title", "quality", "size", "service"}
 type ListQuery struct {
 	words   []string // each is part of some word of a row's search text
 	status  ListStatus
+	missing bool // those that have no copy to play: statusMissing
 	warning bool
 	order   string // a column of keep_list
 	desc    bool
@@ -46,7 +47,7 @@ func NewListQuery(text, status, sort, dir string, warning bool) (ListQuery, erro
 	if !utf8.ValidString(text) || utf8.RuneCountInString(text) > maxListText || q.order == "" || dir != "" && dir != "asc" && dir != "desc" {
 		return ListQuery{}, ErrListQuery
 	}
-	if status != "" {
+	if q.missing = status == statusMissing; status != "" && !q.missing {
 		i := slices.Index(statusNames[:], status)
 		if i < 0 {
 			return ListQuery{}, ErrListQuery
@@ -62,6 +63,14 @@ func NewListQuery(text, status, sort, dir string, warning bool) (ListQuery, erro
 		q.words = []string{"\x01"} // no letter or digit: in no row
 	}
 	return q, nil
+}
+
+// statusMissing is the filter for the titles that have no copy, whatever is done about it
+// but a download.
+const statusMissing = "missing"
+
+func (s ListStatus) missing() bool {
+	return s == StatusProblem || s == StatusLooking || s == StatusWaiting
 }
 
 // searched is the condition of the search alone.
@@ -80,17 +89,26 @@ func (q ListQuery) countsSQL() (string, []any) {
 	return `SELECT status,warning,COUNT(*) FROM keep_list` + where + ` GROUP BY status,warning`, args
 }
 
-// pageSQL selects the keeps of a page. What is unknown is last in both
-// directions, and equal rows stay in the order they were kept; newest first
-// is that order from its end.
-func (q ListQuery) pageSQL(d store.Dialect, page, limit int) (string, []any) {
+// chosen is the condition of the whole query.
+func (q ListQuery) chosen() (string, []any) {
 	where, args := q.searched()
 	if q.status != 0 {
 		where, args = where+` AND status=?`, append(args, q.status)
 	}
+	if q.missing {
+		where, args = where+` AND status IN (?,?,?)`, append(args, StatusProblem, StatusLooking, StatusWaiting)
+	}
 	if q.warning {
 		where += ` AND warning=1`
 	}
+	return where, args
+}
+
+// pageSQL selects the keeps of a page. What is unknown is last in both
+// directions, and equal rows stay in the order they were kept; newest first
+// is that order from its end.
+func (q ListQuery) pageSQL(d store.Dialect, page, limit int) (string, []any) {
+	where, args := q.chosen()
 	column := cmp.Or(q.order, listSorts["kept"])
 	by := column
 	if d == store.Postgres && (by == "title" || by == "service") {
@@ -166,7 +184,7 @@ func (s *Store) readList(ctx context.Context, out *KeptList, q ListQuery, page, 
 		if warning {
 			out.Warnings += n
 		}
-		if (q.status == 0 || q.status == status) && (warning || !q.warning) {
+		if (q.status == 0 || q.status == status) && (!q.missing || status.missing()) && (warning || !q.warning) {
 			out.Total += n
 		}
 		return err
@@ -268,7 +286,7 @@ func (s *Store) readKeeps(ctx context.Context, p *Page, ids []int64, e Evidence)
 				continue
 			}
 			sum := progress.sum()
-			entry.Sum, entry.Warnings, entry.seasons = &sum, progress.warns, progress.seasons
+			entry.Sum, entry.Warnings, entry.seasons, entry.InVersions = &sum, progress.warns, progress.seasons, progress.versions
 			entry.here = sum.Held == 0 && progress.here
 		}
 		p.Keeps = append(p.Keeps, entry)

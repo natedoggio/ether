@@ -107,6 +107,33 @@ func TestReadStoredList(t *testing.T) {
 	}
 }
 
+// What a person picked and the collection does not show is told apart from what is not
+// picked. A name that only an add-on knows is told as well.
+func TestReadStoredListHidden(t *testing.T) {
+	s, db := storedListService(t)
+	film, later, show, season := core.MovieKey(1), core.MovieKey(2), core.ShowKey(3), core.SeasonKey(3, 1)
+	picked := func(keys ...string) core.CollectionSpec {
+		return core.CollectionSpec{Sources: []core.CollectionSource{{Kind: "titles", Keys: keys}}}
+	}
+	for i, tc := range []struct {
+		sp      core.CollectionSpec
+		hidden  []core.RatingKey
+		unnamed bool
+	}{
+		{picked(film.String()), nil, false},
+		{picked(later.String(), film.String(), show.String(), season.String(), later.String()), []core.RatingKey{later, show}, false},
+		{picked(film.String(), "addon:thing"), nil, true},
+		{core.CollectionSpec{Sources: []core.CollectionSource{outsideList("https://lists.example/a")}}, nil, false},
+		{core.CollectionSpec{Sources: picked(film.String(), later.String(), show.String()).Sources, ExcludeKeys: []string{later.String()}}, []core.RatingKey{show}, false},
+	} {
+		id := int64(i + 1)
+		putStoredList(t, db, id, tc.sp, 100, "h", film)
+		if got, err := s.ReadStoredList(t.Context(), id); err != nil || !slices.Equal(got.Hidden, tc.hidden) || got.Unnamed != tc.unnamed {
+			t.Errorf("%d: %+v, %v", id, got, err)
+		}
+	}
+}
+
 // A build stored while the list is read gives the old titles with the old build
 // or the new ones with the new build. On PostgreSQL that takes the one snapshot: at
 // read committed each statement sees what was stored just before it.

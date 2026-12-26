@@ -66,10 +66,12 @@ func TestLossNext(t *testing.T) {
 		{"a pick failed", never(lossFailedCopy, exact), lossNext{until: day, why: "failed"}},
 		{"failed, its account frozen", never(lossFailedCopy, func(f *lossFacts) { f.cannot = lossFrozen }), lossNext{until: day, why: "frozen"}},
 		{"failed, no account takes adds", never(lossFailedCopy, off), lossNext{until: day, why: "adds-off"}},
-		{"failed, no repair left", never(lossFailedCopy, func(f *lossFacts) { f.free = day }), lossNext{turn: true, why: "its-turn"}},
 		{"failed, a job of its own used up its adds", never(lossFailedCopy, func(f *lossFacts) { f.tried = begun }), lossNext{another: true, until: begun.Add(missesRest), why: "failed"}},
 		{"failed, its season has it", never(lossFailedCopy, func(f *lossFacts) { f.tried, f.season = begun, true }), goes("failed")},
 		{"blocked", never(lossBlocked), goes("blocked")},
+		{"refused", never(lossRefused), goes("refused")},
+		{"refused, its season has it", never(lossRefused, func(f *lossFacts) { f.season = true }), goes("refused")},
+		{"refused, a strict pin of it counts", never(lossRefused, exact), lossNext{until: day, why: "refused"}},
 		{"pinned to another", never(lossBlocked, exact), lossNext{until: day, why: "blocked"}},
 		{"its account takes no adds, another does", cannot(lossAddsOff, others), goes("adds-off")},
 		{"its account takes no adds since an hour, another does", cannot(lossAddsOff, others, func(f *lossFacts) { f.patience = now.Add(23 * time.Hour) }), lossNext{until: now.Add(23 * time.Hour), why: "adds-off"}},
@@ -78,7 +80,6 @@ func TestLossNext(t *testing.T) {
 		{"failed, its account takes no adds since an hour", cannot(lossAddsOff, others, func(f *lossFacts) { f.never, f.patience = lossFailedCopy, day }), goes("failed")},
 		{"gone on, by its season", with(func(f *lossFacts) { f.another, f.season = true, true }), lossNext{until: day, why: "another"}},
 		{"gone on, by itself", with(func(f *lossFacts) { f.another = true }), goes("another")},
-		{"gone on, no repair left", with(func(f *lossFacts) { f.another, f.free = true, day }), lossNext{another: true, until: day, why: "another"}},
 		{"gone on, no account takes adds any more", with(func(f *lossFacts) { f.another, f.takes = true, false }), lossNext{until: day, why: "adds-off"}},
 		{"gone on, tried an hour ago", with(func(f *lossFacts) { f.another, f.tried = true, begun }), lossNext{another: true, until: begun.Add(missesRest), why: "another"}},
 		{"gone on, tried a week ago", with(func(f *lossFacts) { f.another, f.tried = true, now.Add(-missesRest) }), goes("another")},
@@ -88,9 +89,7 @@ func TestLossNext(t *testing.T) {
 		{"frozen since a day, another account can", cannot(lossFrozen, others), goes("frozen")},
 		{"a pick, frozen since a day", cannot(lossFrozen, others, exact), lossNext{until: day, why: "frozen"}},
 		{"due as the account freezes", cannot(lossFrozen), lossNext{until: day, why: "frozen"}},
-		{"frozen, no repair left", with(func(f *lossFacts) { f.cannot, f.free = lossFrozen, day }), lossNext{until: day, why: "frozen"}},
 		{"its account is full", with(func(f *lossFacts) { f.room = now.Add(2 * time.Hour) }), lossNext{until: now.Add(2 * time.Hour), why: "account-wait"}},
-		{"thawed, no repair left", with(func(f *lossFacts) { f.free = now.Add(time.Hour) }), lossNext{turn: true, why: "its-turn"}},
 		{"full, another has room", with(func(f *lossFacts) {
 			f.room, f.others, f.patience = now.Add(48*time.Hour), true, begun.Add(24*time.Hour)
 		}), lossNext{until: begun.Add(24 * time.Hour), why: "account-wait"}},
@@ -156,10 +155,10 @@ func TestLossNext(t *testing.T) {
 			f.times, f.record.started = 3, now
 		}
 		if on(7) {
-			f.free = now.Add(time.Minute)
+			f.dead = now.Add(time.Minute)
 		}
 		n, kinds := f.next(now), 0
-		for _, is := range []bool{n.end, n.wait, n.turn, n.another, !n.another && n.until.After(now), n == (lossNext{})} {
+		for _, is := range []bool{n.end, n.wait, n.another, !n.another && n.until.After(now), n == (lossNext{})} {
 			if is {
 				kinds++
 			}
@@ -170,29 +169,46 @@ func TestLossNext(t *testing.T) {
 	}
 }
 
-// Ten torrents in six hours for an account, by when they were begun.
-func TestRepairPlaces(t *testing.T) {
-	now := testEpoch
-	starts := func(ago ...int) (out []time.Time) {
-		for _, h := range ago {
-			out = append(out, now.Add(-time.Duration(h)*time.Hour))
-		}
-		return out
-	}
+// How many are lost at once decides whether the account is believed. One that is has all
+// of them put back, or go on with another release, without an allowance of its own: what
+// the account takes a minute is what paces their adds.
+func TestLostTogether(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		in   []time.Time
-		want time.Duration // until the next one
+		reading          string
+		putBack, another int
+		losses           string
 	}{
-		{"none", nil, 0},
-		{"nine", starts(1, 1, 1, 1, 1, 1, 1, 1, 1), 0},
-		{"ten", starts(5, 1, 1, 1, 1, 1, 1, 1, 1, 2), time.Hour},
-		{"eleven", starts(5, 4, 1, 1, 1, 1, 1, 1, 1, 1, 2), 2 * time.Hour},
-		{"ten in the future", starts(-9, -9, -9, -9, -9, -9, -9, -9, -9, -9), 6 * time.Hour},
+		{"1- 199+", 1, 0, "gone work"},
+		{"30- 170+", 30, 0, "gone work"},
+		{"49- 151+", 49, 0, "gone work"},
+		{"50- 150+", 0, 0, ""},
+		{"60- 140+", 0, 0, ""},
+		{"200-", 0, 0, ""},
+		{"30! 170+", 0, 30, "failed work"},
 	} {
-		got, full := repairPlaces(map[string][]time.Time{"a": tc.in, "b": starts(1)}, now)["a"]
-		if full != (tc.want > 0) || full && got.Sub(now) != tc.want {
-			t.Errorf("%s: %v, want %v", tc.name, got.Sub(now), tc.want)
+		w, hashes := lossWorld(t, 200)
+		for range 2 {
+			w.outageReading(tc.reading, hashes)
+		}
+		begun := w.repairs(RepairEnv{})
+		if len(begun) != tc.putBack || w.said(EventRepairAnother) != tc.another || strings.Count(losses(t, w.s), "work") != tc.putBack+tc.another || tc.losses != "" && !strings.Contains(losses(t, w.s), tc.losses) {
+			t.Errorf("%s: %d put back, %d go on: %s", tc.reading, len(begun), w.said(EventRepairAnother), losses(t, w.s))
+		}
+		if tc.putBack < 30 {
+			continue
+		}
+		// What a person presses for meanwhile goes before all of them.
+		k := must(w.s.Add(t.Context(), Keep{TitleKey: core.MovieKey(9000)}, owner))
+		j := must(w.s.AddJob(t.Context(), Job{KeepID: k.ID, Kind: JobAdd, Batch: "b"}))
+		var order []int64
+		must(w.s.WalkDueJobs(t.Context(), 9, Between{}, func(j Job) (bool, error) { order = append(order, j.ID); return false, nil }))
+		if len(order) != tc.putBack+1 || order[0] != j.ID {
+			t.Errorf("%s: job %d of a person among %v", tc.reading, j.ID, order)
+		}
+		// None begins twice, over a restart too.
+		w.restart()
+		if again := w.repairs(RepairEnv{}); len(again) != 0 {
+			t.Errorf("%s: %v again", tc.reading, again)
 		}
 	}
 }
@@ -355,7 +371,7 @@ func TestLossRows(t *testing.T) {
 }
 
 // The owner confirms a set: what is missing is gone and what failed has failed,
-// and the allowance spreads the repairs, over a restart too.
+// and all of it is put back, each once, over a restart too.
 func TestLossesConfirmed(t *testing.T) {
 	w, hashes := lossWorld(t, 25)
 	for range 2 {
@@ -366,21 +382,10 @@ func TestLossesConfirmed(t *testing.T) {
 	if n := strings.Count(losses(t, w.s), "gone due"); n != 24 {
 		t.Fatalf("%d of 24 lost: %s", n, losses(t, w.s))
 	}
-	seen := map[int64]bool{}
-	for round, want := range []int{10, 0, 10, 4} {
-		if round != 1 { // the second time nothing has changed but the server
-			w.clock.db = w.clock.db.Add(repairsWithin)
-		}
+	for round, want := range []int{24, 0} {
 		w.restart()
-		begun := w.repairs(RepairEnv{})
-		if len(begun) != want {
+		if begun := w.repairs(RepairEnv{}); len(begun) != want {
 			t.Fatalf("round %d: %d repairs began, want %d", round+1, len(begun), want)
-		}
-		for _, id := range begun {
-			if seen[id] {
-				t.Errorf("film %d twice", id)
-			}
-			seen[id] = true
 		}
 	}
 	if n := w.said(EventRepairStarted); n != 24 {
@@ -388,35 +393,8 @@ func TestLossesConfirmed(t *testing.T) {
 	}
 }
 
-// An unkeep does not give a repair back that has begun.
-func TestAllowanceOutlivesKeep(t *testing.T) {
-	w, hashes := lossWorld(t, 60)
-	for range 2 {
-		w.outageReading("12- 48+", hashes)
-	}
-	for _, id := range w.repairs(RepairEnv{}) {
-		must(w.s.RemoveReason(t.Context(), id, owner))
-	}
-	if got := w.repairs(RepairEnv{}); len(got) != 0 {
-		t.Fatalf("%v began in place of those", got)
-	}
-	free := w.clock.db.Add(repairsWithin)
-	if l := w.shown(12).Loss; l.Waits != lossAllowance || !l.Next.Equal(free) || !must(w.s.NextLoss(t.Context())).Equal(free) {
-		t.Errorf("waits for %q until %v, want its turn at %v", l.Waits, l.Next, free)
-	}
-	// Until then the leader finds nothing to look at, also after a restart.
-	w.restart()
-	if due := must(w.s.DueLosses(t.Context(), 9)); len(due) != 0 {
-		t.Errorf("looks at %v", due)
-	}
-	if got := losses(t, w.s); strings.Count(got, "ended:let-go") != 10 || strings.Count(got, "gone due") != 2 {
-		t.Fatal(got)
-	}
-}
-
-// Torrents that cannot be had do not stand before the others: of 300 that were
-// lost, 100 of them refused, the 200 good ones are back in the time the places of
-// 300 take.
+// Of 300 torrents that were lost and 100 that are refused, the 200 good ones are back
+// after one try each, and the others have gone on.
 func TestDeadTorrents(t *testing.T) {
 	const lost = 300
 	w, hashes := lossWorld(t, lost+1)
@@ -426,7 +404,7 @@ func TestDeadTorrents(t *testing.T) {
 	}
 	check(t, (Service{Store: w.s}).ConfirmAccountLoss(ctx, Principal{ID: 1, Owner: true}, "a", setOf(t, w.s, "a")))
 	back := 0
-	for range lost / repairsAtOnce {
+	for range 2 {
 		for _, id := range w.repairs(RepairEnv{}) {
 			if id%3 == 0 {
 				w.ended(id, JobFailed, "refused")
@@ -437,10 +415,9 @@ func TestDeadTorrents(t *testing.T) {
 			w.ended(id, JobDone, "matched")
 			back++
 		}
-		w.clock.db = w.clock.db.Add(repairsWithin)
 	}
-	if back != 200 {
-		t.Errorf("%d of 200 are back", back)
+	if n := w.said(EventRepairAnother); back != 200 || n != 100 {
+		t.Errorf("%d of 200 are back, %d of 100 go on", back, n)
 	}
 }
 
@@ -1171,7 +1148,6 @@ func TestLossPlans(t *testing.T) {
 		t.Errorf("%d pages", pages)
 	}
 	wantLosses(t, s, "nothing lost", "")
-	due, args := dueLosses(map[string]time.Time{"a": testEpoch}, testEpoch)
 	for _, q := range []struct {
 		query string
 		args  []any
@@ -1179,9 +1155,8 @@ func TestLossPlans(t *testing.T) {
 	}{
 		{lossPageEnd, []any{int64(5000), lossPage - 1}, "keep_bindings"},
 		{lossPageSQL, []any{int64(5000), int64(6000)}, "keep_routes"},
-		{lossSort + due, args, "keep_losses_due"},
+		{lossSort + dueLossesSQL, []any{int64(1)}, "keep_losses_due"},
 		{lossSort + waitedSQL, nil, "keep_losses_due"},
-		{repairsBegunSQL, []any{int64(1)}, "keep_repairs_started"},
 		{anyLostSQL, nil, "keep_losses_"},
 		{lossJobsSQL, nil, "keep_losses_due"},
 		{repairedSQL, []any{"a"}, "keep_repairs_started"},

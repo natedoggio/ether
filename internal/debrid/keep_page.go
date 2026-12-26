@@ -168,7 +168,7 @@ func keepNewest(ctx context.Context, p Provider) ([]ObservedItem, error) {
 	switch p := p.(type) {
 	case *realDebrid:
 		budget := int64(rdListMaxBytes)
-		page, _, err := p.listPage(ctx, 0, keepPageRows, &budget, p.keepListRows)
+		page, _, err := p.listPage(ctx, 0, keepPageRows, rdListPageBytes, &budget, p.keepListRows)
 		if err != nil && !errors.Is(err, errRDListCountMissing) { // the count is not needed here
 			return nil, err
 		}

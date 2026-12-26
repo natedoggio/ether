@@ -57,9 +57,9 @@ type Service struct {
 	// HomeWaits are those of the films, as Titles names them, that are in
 	// cinemas and not searched for before they are out at home; optional.
 	HomeWaits func(context.Context, []core.Title) (map[core.RatingKey]HomeWait, error)
-	// NoSources reports whether the settings leave nobody to ask for a title that
-	// is kept with the profile; optional.
-	NoSources func(profile string) bool
+	// NoSources reports whether the settings leave nobody to ask for a title in the
+	// version; optional.
+	NoSources func(core.KeepAsker) bool
 	// Tracks reads the stored probes of files (Media); optional.
 	Tracks func(context.Context, []vault.TrackTarget) (map[vault.TrackTarget]core.MediaInfo, error)
 	// CatalogTitle, Review and HeldOn serve a candidate review (candidates.go):
@@ -71,10 +71,16 @@ type Service struct {
 	// StoredTitle is the title as the catalogue has it stored, also one it does
 	// not show: which episode a key is. Without it that is not known.
 	StoredTitle func(context.Context, core.RatingKey) (*core.Title, error)
-	Review      func(context.Context, *core.Title, string) (core.KeepReview, error)
-	HeldOn      func(context.Context) (on map[string][]Place, proven bool)
+	Review      func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error)
+	// ReviewVersions is Review for several versions of a title with one search. Without it none
+	// is looked for at one indexer.
+	ReviewVersions func(context.Context, *core.Title, []core.KeepAsker) ([]core.KeepSeasonReview, error)
+	HeldOn         func(context.Context) (on map[string][]Place, proven bool)
 	// SavedNZBs says of each release whether its NZB is stored; nil: unknown.
 	SavedNZBs func(context.Context, []core.Release) ([]bool, error)
+	// Later is an NZB with its GUID and link as they are written down, false for one that
+	// Keep could not save later (newznab.Manager.KeepLater); nil: none.
+	Later func(core.Release) (core.Release, bool)
 	// NZBsKnown reports whether every live server knows kept NZBs as this one does
 	// (NZBCheckStep); nil for yes.
 	NZBsKnown func(context.Context) (bool, error)
@@ -93,6 +99,30 @@ type Service struct {
 	// VersionsKnown reports that for further versions (VersionStep); nil for yes. Until
 	// then no title gets one.
 	VersionsKnown func(context.Context) (bool, error)
+	// VersionSourcesKnown reports that for sources of its own at a further version
+	// (VersionSourcesStep); nil for yes.
+	VersionSourcesKnown func(context.Context) (bool, error)
+	// Further are the versions beside the first one that the household keeps a new title
+	// with this key in; optional.
+	Further func(core.RatingKey) []Version
+	// WalksKnown reports that for lists of titles that are searched for (WalkStep); nil for
+	// yes. Until then none begins.
+	WalksKnown func(context.Context) (bool, error)
+	// AddsOn reports whether anything can be added anywhere; nil for yes. While nothing
+	// can, such a list rests: what was found would only wait.
+	AddsOn func() bool
+	// ListShares is what such a list may ask of each source in a day, of those that have a
+	// limit that is known; optional. For one version it is of those alone that may be asked
+	// for it.
+	ListShares func(context.Context, ...core.KeepAsker) ([]SourceShare, error)
+	// Source is an indexer that titles can be looked for at, by its ID; ErrNotFound for none.
+	// Without it no list for one source begins.
+	Source func(ctx context.Context, id string) (OneSource, error)
+	// Takers are the accounts that take adds, as in Seasons; optional.
+	Takers func() []string
+	// Takes says when an account takes a new title of a list of titles; the leader's alone,
+	// and optional.
+	Takes WhoTakes
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)
@@ -104,7 +134,10 @@ type Service struct {
 	// without it the keys count. PackEpisodes reads a stored file list: rows are one torrent
 	// as it was ranked for each of titles; optional. Without Season or
 	// ReviewSeason a season search fails.
-	Season         func(*core.Title) (int, bool)
+	Season func(*core.Title) (int, bool)
+	// Covers reports whether a search for the versions of asked asks all that may be asked
+	// for as too; nil: nobody knows, and then it does not (resolver.KeepCovers).
+	Covers         func(asked []core.KeepAsker, as core.KeepAsker) bool
 	ReviewSeason   func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error
 	EpisodeNumbers func(ctx context.Context, show core.RatingKey) (map[core.RatingKey]core.EpisodeNumber, error)
 	PackEpisodes   func(ctx context.Context, rows []core.Release, titles []*core.Title) (has []bool, known bool, err error)
@@ -133,6 +166,16 @@ type Service struct {
 	// ListNeeds is what is missing before a list can be switched on. Without it
 	// none can.
 	ListNeeds func(context.Context) ([]ListNeed, error)
+	version   string // OfVersion
+}
+
+// OfVersion is s with its presses on a title for the version id alone (Version.ID): search,
+// retry, the lists to pick from, a pick and the end of one. A title that is not kept in
+// that is ErrNotFound. For "" they are for the title, as they are without it: a search and
+// a retry for each version that wants it, a list and a pick for the first one.
+func (s Service) OfVersion(id string) Service {
+	s.version = id
+	return s
 }
 
 // On reports whether Keep is switched on. The API asks before every change.
@@ -179,7 +222,7 @@ func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Kee
 	if k.Profile, err = s.profile(ctx, p, key); err != nil {
 		return Keep{}, err
 	}
-	k, err = s.Store.add(ctx, k, p.reason(), rand.Text())
+	k, err = s.Store.add(ctx, s.inVersions(ctx, k), p.reason(), rand.Text())
 	return k, s.refused(key, err)
 }
 

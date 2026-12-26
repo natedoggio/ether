@@ -433,7 +433,7 @@ func tbPager(rows []string) func(*http.Request) string {
 func TestKeepInventoryTorBoxBoundWithQueue(t *testing.T) {
 	other := strings.Repeat("cd", 20)
 	var rows []string
-	for i := 1; i <= rdListMaxRows; i++ {
+	for i := 1; i <= keepListMaxRows; i++ {
 		rows = append(rows, fmt.Sprintf(`{"id":%d,"hash":"%040x","download_state":"cached","download_present":true,"download_finished":true}`, i, i))
 	}
 	page := tbPager(rows)
@@ -446,8 +446,8 @@ func TestKeepInventoryTorBoxBoundWithQueue(t *testing.T) {
 	var o Observation
 	o.Err = o.list(keepReadContext(t.Context()), p)
 	inv := o.inventory()
-	if !errors.Is(inv.Err, ErrListIncomplete) || len(inv.Items) != rdListMaxRows || len(inv.Items[other]) != 0 ||
-		!slices.Equal(inv.Items[fmt.Sprintf("%040x", rdListMaxRows)], []KeepItem{{fmt.Sprint(rdListMaxRows), ObservedFinished}}) {
+	if !errors.Is(inv.Err, ErrListIncomplete) || len(inv.Items) != keepListMaxRows || len(inv.Items[other]) != 0 ||
+		!slices.Equal(inv.Items[fmt.Sprintf("%040x", keepListMaxRows)], []KeepItem{{fmt.Sprint(keepListMaxRows), ObservedFinished}}) {
 		t.Errorf("%d hashes, queued %v, err %v", len(inv.Items), inv.Items[other], inv.Err)
 	}
 	// The queue row the bound left out is not queue evidence.
@@ -500,7 +500,7 @@ func TestKeepObservationTorBoxPageCap(t *testing.T) {
 		return 200, tbList(rows...)
 	})
 	o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-	if pages != rdListMaxRows/950+1 || o.Coverage != CoveragePartial || !errors.Is(o.Err, ErrListIncomplete) || len(o.Rows) != rdListMaxRows {
+	if pages != keepListMaxRows/950+1 || o.Coverage != CoveragePartial || !errors.Is(o.Err, ErrListIncomplete) || len(o.Rows) != keepListMaxRows {
 		t.Errorf("%d pages, coverage %d, %d rows, err %v", pages, o.Coverage, len(o.Rows), o.Err)
 	}
 }
@@ -630,23 +630,23 @@ func TestKeepObservationTorBoxOverlapState(t *testing.T) {
 	}
 }
 
-// tbBaseListRequests is how many list requests the earlier reading made on
+// tbListRequests is how many list requests a reading makes on
 // a stable account of n torrents: pages of 1,000 overlapping by 50, ending on
 // a short page or once the rows read passed the bound.
-func tbBaseListRequests(n int) int {
+func tbListRequests(n int) int {
 	requests := 0
 	for offset := 0; ; offset += 950 {
 		requests++
 		read := offset + min(1000, max(0, n-offset))
-		if read > rdListMaxRows || read < offset+1000 {
+		if read > keepListMaxRows || read < offset+1000 {
 			return requests
 		}
 	}
 }
 
-// The list costs no more requests than the earlier reading did: the same
-// count for a stable account of any size, the same when a late page's
-// overlap fails on every pass, and exactly one pass more when it fails once.
+// The list costs the requests that its rows need, up to the bound: three passes
+// when a late page's overlap fails on every pass, and exactly one more when it
+// fails once.
 func TestKeepObservationTorBoxRequestBudget(t *testing.T) {
 	list := func(n int, shiftAt func(offset, pass int) bool) (int, Observation) {
 		lists, pass := 0, 0
@@ -672,15 +672,15 @@ func TestKeepObservationTorBoxRequestBudget(t *testing.T) {
 		return lists, s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
 	}
 	never := func(int, int) bool { return false }
-	for _, n := range []int{rdListMaxRows, 16200, 16500, 17100} {
-		if lists, o := list(n, never); lists != tbBaseListRequests(n) || len(o.Rows) != rdListMaxRows {
-			t.Errorf("%d torrents: %d list requests, earlier %d; %d rows", n, lists, tbBaseListRequests(n), len(o.Rows))
+	for _, n := range []int{keepListMaxRows, keepListMaxRows + 200, keepListMaxRows + 500, keepListMaxRows + 1100} {
+		if lists, o := list(n, never); lists != tbListRequests(n) || len(o.Rows) != keepListMaxRows {
+			t.Errorf("%d torrents: %d list requests, want %d; %d rows", n, lists, tbListRequests(n), len(o.Rows))
 		}
 	}
 	// The overlap of the last page fails on every pass: three passes, each
-	// stopping there, as before.
-	if lists, o := list(17100, func(off, _ int) bool { return off == 15200 }); lists != 3*tbBaseListRequests(17100) || o.Coverage != CoveragePartial {
-		t.Errorf("late shift every pass: %d list requests, earlier %d", lists, 3*tbBaseListRequests(17100))
+	// stopping there.
+	if lists, o := list(17100, func(off, _ int) bool { return off == 950*(tbListRequests(17100)-1) }); lists != 3*tbListRequests(17100) || o.Coverage != CoveragePartial {
+		t.Errorf("late shift every pass: %d list requests, want %d", lists, 3*tbListRequests(17100))
 	}
 	// A late page's overlap fails once: that pass up to it, then a full pass.
 	if lists, o := list(5000, func(off, pass int) bool { return off == 3800 && pass == 1 }); lists != 5+6 || o.Coverage != CoverageComplete || len(o.Rows) != 5000 {

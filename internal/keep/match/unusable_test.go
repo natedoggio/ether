@@ -86,7 +86,9 @@ func TestFollowedAddUnusableContent(t *testing.T) {
 			}
 			promoted.Store(true)
 			if tc.gone {
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(3)[1:], nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+					return rankedRows(3)[1:], nil
+				}
 			}
 			now := open[0].ReadAt
 			for range 4 {
@@ -648,7 +650,7 @@ func TestLeftoverSelection(t *testing.T) {
 				}
 				return &episode, nil
 			}
-			s.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+			s.Search = func(_ context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 				rows := rankedRows(2)
 				for i := range rows {
 					rows[i].Target = &core.ReleaseTarget{Season: 1, Episode: title.Episode, PackID: "parent"}
@@ -675,7 +677,7 @@ func TestLeftoverSelection(t *testing.T) {
 				k := must(s.Store.Add(ctx, keep.Keep{TitleKey: sibling.Key, Profile: "HD"}, keep.Reason{Reason: "owner"}))
 				next = must(s.Store.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}))
 				if tc.picked {
-					row := must(s.Search(ctx, &sibling, ""))[0]
+					row := must(s.Search(ctx, &sibling, core.KeepAsker{Profile: ""}))[0]
 					next.Reason, next.ResumeRelease = keep.ReasonPicked, pickOf(row).encode()
 				}
 			}

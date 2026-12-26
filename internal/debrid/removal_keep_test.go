@@ -1207,7 +1207,12 @@ func TestRemoveStateWriters(t *testing.T) {
 		}
 		files = append(files, f)
 	}
-	want := map[string]int{"settleKept": 1, "markRemoving": 1, "removed": 1, "claimRemoval": 1, "settle": 1, "settleRemoving": 1}
+	// An add of Keep's that is to stay only if it is cached writes in three more places.
+	// arm has the next start remove it if this one ends before the answer is there; it
+	// takes only a claim with no removal. settle takes that back if the add ended in
+	// another way, and only from what arm wrote. stillDue has a removal whose request
+	// never left tried again, and only one that this decision had begun itself.
+	want := map[string]int{"settleKept": 1, "markRemoving": 1, "removed": 1, "claimRemoval": 1, "settle": 2, "settleRemoving": 1, "arm": 1, "stillDue": 1}
 	if got := removeStateWriters(files); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("remove_state written in %v, want %v", got, want)
 	}

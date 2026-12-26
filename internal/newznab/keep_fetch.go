@@ -124,6 +124,52 @@ func (m *Manager) FetchForKeep(ctx context.Context, r core.Release) (vault.Key, 
 	return key, err
 }
 
+// KeepIndexers is the indexers that Keep can download NZBs from, and which of them give it
+// none now. It asks none of them: it is what FetchForKeep would be refused for here, but for
+// what is about one release.
+func (m *Manager) KeepIndexers(ctx context.Context) map[string]core.KeepIndexer {
+	of := map[string]core.KeepIndexer{}
+	for _, cl := range m.Clients() {
+		if cfg := cl.Config(); cfg.Enabled && listsNZBs(cfg) {
+			until, never := cl.keepClosed(ctx)
+			of[cl.indexerID()] = core.KeepIndexer{Until: until, Never: never}
+		}
+	}
+	return of
+}
+
+// keepClosed is until when c gives Keep nothing, zero for now, and whether its limits leave
+// such a download nothing on any day. What cannot be read is left to the download.
+func (c *Client) keepClosed(ctx context.Context) (until time.Time, never bool) {
+	asks := &keepGrabRequest{}
+	ctx = context.WithValue(keepGrabContext(ctx), keepGrabRequestKey{}, asks)
+	now := c.now()
+	until = c.keepPausedUntil()
+	if at, err := c.rateLimitUntil(ctx); err == nil {
+		until = later(until, at)
+	}
+	var policy *core.KeepPolicyError
+	limit, total, background, err := c.budgetLimits(ctx, "grab")
+	if errors.As(err, &policy) {
+		return time.Time{}, true
+	}
+	if err == nil {
+		if snap, err := c.budgetSnapshot(ctx, c.quotaEndpoint(), now); err == nil {
+			cfg := c.Config()
+			if _, _, spent := refusedBy(ctx, cfg, "grab", requestCeilings("grab", limit, total), background, snap); spent {
+				if _, half, limited := keepHalf(cfg, snap, "grab"); limited && asks.share(half) == 0 {
+					return time.Time{}, true
+				}
+				until = later(until, nextBudgetDay(now))
+			}
+		}
+	}
+	if !until.After(now) {
+		return time.Time{}, false
+	}
+	return until, false
+}
+
 // keepAuthPause is how long Keep downloads nothing from an indexer that turned
 // its key away: every other release would be turned away as well, and perhaps
 // be counted.

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -120,6 +122,7 @@ func TestPickStates(t *testing.T) {
 	}{
 		{"parked", JobParked, JobNoRelease, 1, false, nil},
 		{"parked pick", JobParked, JobWaiting, 2, false, nil},
+		{"downloading for another version", JobParked, JobDownloading, 1, false, nil},
 		{"done", JobDone, JobNone, 0, false, nil},
 		{"failed", JobFailed, JobExhausted, 1, false, nil},
 		{"cancelled", JobCancelled, JobNone, 2, false, nil},
@@ -443,8 +446,8 @@ func TestPickSummary(t *testing.T) {
 		{"refused", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "not-held"}, {ReleaseID: "rel", Outcome: "refused"}}}, &PickSummary{PickFailed, "refused", "Film.2029.1080p", 9, false, "", ""}},
 		{"gone", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "gone"}}}, &PickSummary{PickFailed, "gone", "Film.2029.1080p", 9, false, "", ""}},
 		{"the marked file", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "wrong-file"}}}, &PickSummary{PickFailed, "wrong-file", "Film.2029.1080p", 9, false, "", ""}},
-		{"sends spent", Job{Status: JobFailed, Outcome: JobExhausted, Adds: MaxAdds, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "unconfirmed-miss"}}}, &PickSummary{PickFailed, "sends-spent", "Film.2029.1080p", 9, false, "", ""}},
-		{"spent on the last send", Job{Status: JobFailed, Outcome: JobExhausted, Adds: MaxAdds, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "failed"}}}, &PickSummary{PickFailed, "failed", "Film.2029.1080p", 9, false, "", ""}},
+		{"sends spent", Job{Status: JobFailed, Outcome: JobExhausted, Adds: FirstTries, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "unconfirmed-miss"}}}, &PickSummary{PickFailed, "sends-spent", "Film.2029.1080p", 9, false, "", ""}},
+		{"spent on the last send", Job{Status: JobFailed, Outcome: JobExhausted, Adds: FirstTries, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "failed"}}}, &PickSummary{PickFailed, "failed", "Film.2029.1080p", 9, false, "", ""}},
 		{"no account", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "no-account"}}}, &PickSummary{PickFailed, "no-account", "Film.2029.1080p", 9, false, "", ""}},
 		{"not arrived", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "not-arrived"}, {ReleaseID: "other", Outcome: "refused"}}}, &PickSummary{PickFailed, "not-arrived", "Film.2029.1080p", 9, false, "", ""}},
 		{"repeated clean miss", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "unconfirmed-miss"}}}, &PickSummary{PickFailed, "not-arrived", "Film.2029.1080p", 9, false, "", ""}},
@@ -703,5 +706,56 @@ func TestPickKeepsSeason(t *testing.T) {
 		if !ok || got.Season != tc.want || got.Private != tc.seen || !got.Same(pick) {
 			t.Errorf("%s: %+v", tc.name, got)
 		}
+	}
+}
+
+// The NZBs of a season's job stay with it, each with how it is asked for, whoever writes its
+// record: a pass that names one of them or none, and the job's end.
+func TestSeasonJobKeepsItsNZBs(t *testing.T) {
+	nzb := func(id string) Pick {
+		return Pick{Version: 1, Protocol: UsenetProtocol, Source: "news", Release: id, GUID: "guid " + id, Link: "https://news.invalid/" + id, Audio: "ja"}
+	}
+	first := nzb("a")
+	first.More = []Pick{nzb("b"), nzb("c")}
+	plain := nzb("a")
+	plain.GUID, plain.Link = "", "" // one that a pass writes without all that it had
+	torrent := Pick{Version: 1, Source: "idx", Release: "a", Content: hash(1)}
+	want := []Pick{nzb("a"), nzb("b"), nzb("c")}
+	job := func(record string) Job { return Job{Kind: JobSeason, Status: JobRunning, ResumeRelease: record} }
+	ended := job(first.Encode())
+	ended.EndSeason(EndAccount, testEpoch)
+	for name, j := range map[string]Job{
+		"as made":            job(first.Encode()),
+		"a pass says none":   job(NextPick(first.Encode(), "", false)),
+		"a pass names it":    job(NextPick(first.Encode(), nzb("a").Encode(), false)),
+		"a pass names less":  job(NextPick(first.Encode(), `{"v":1,"source":"news","release":"a"}`, true)),
+		"a pass names other": job(NextPick(first.Encode(), nzb("c").Encode(), false)),
+		"ended":              ended,
+	} {
+		got := j.NZBs()
+		for i := range got {
+			got[i].Private = false
+		}
+		if !reflect.DeepEqual(got, want) || !j.carries() {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	if got := job(NextPick(first.Encode(), plain.Encode(), false)).NZBs(); len(got) != 3 || got[0].GUID == "" {
+		t.Errorf("a pass without the GUID: %+v", got)
+	}
+	if j := job(torrent.Encode()); len(j.NZBs()) != 0 || !j.carries() {
+		t.Error("a torrent counts as an NZB")
+	}
+	many, mixed := first, first
+	many.More = slices.Repeat([]Pick{nzb("b")}, SeasonNZBs)
+	mixed.More = []Pick{torrent}
+	torrent.More = []Pick{nzb("b")}
+	for name, p := range map[string]Pick{"too many": many, "a torrent among them": mixed, "NZBs beside a torrent": torrent} {
+		if job(p.Encode()).carries() {
+			t.Errorf("%s: a job is made of it", name)
+		}
+	}
+	if j := (Job{Kind: JobAdd, ResumeRelease: first.Encode()}); len(j.NZBs()) != 0 {
+		t.Error("another job tries them")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -107,6 +108,14 @@ func (s Sources) bindEpisodes(ctx context.Context, show int64, seen keep.SeasonS
 		}
 		return p.Better(w.title, c.Profile, c.Copy, core.KeepCopy{Name: name, File: file, Size: size})
 	}
+	var titles []core.RatingKey
+	for _, v := range vacant {
+		titles = append(titles, v.TitleKey)
+	}
+	refusals, err := p.Store.Refusals(ctx, titles...)
+	if err != nil {
+		return out, err
+	}
 	var open []want
 	for _, id := range keeps {
 		v, ok := vacant[id]
@@ -143,10 +152,10 @@ func (s Sources) bindEpisodes(ctx context.Context, show int64, seen keep.SeasonS
 				continue
 			}
 		}
-		rows, err := p.RankHeld(ctx, t, v.Profile, []core.Release{held})
+		rows, err := p.RankHeld(ctx, t, v.KeepAsker, []core.Release{held})
 		if err != nil {
 			out[id] = keep.FilledUnclear
-		} else if len(rows) > 0 {
+		} else if len(rows) > 0 && !refusals.Covers(id, t.Key, rows[0], time.Time{}) {
 			open = append(open, want{v, t, rows[0]})
 		}
 	}

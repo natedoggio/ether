@@ -47,9 +47,12 @@ func TestPickFromSeason(t *testing.T) {
 			j.Reason, j.ResumeRelease = keep.ReasonPicked, pick.encode()
 			j = must(s.Store.UpdateJob(ctx, j))
 			title, seasons, sends := 0, 0, 0
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { title++; return rows[5:], nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				title++
+				return rows[5:], nil
+			}
 			if tc.knows {
-				s.SearchSeason = func(_ context.Context, _ *core.Title, _, source string) ([]core.Release, error) {
+				s.SearchSeason = func(_ context.Context, _ *core.Title, _ core.KeepAsker, source string) ([]core.Release, error) {
 					if source != picked.IndexerID {
 						t.Errorf("asked %q for a pick of %q", source, picked.IndexerID)
 					}

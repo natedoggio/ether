@@ -128,7 +128,9 @@ func newOwnRunOn(t *testing.T, account *ownAccount, transport http.RoundTripper,
 	o.s.Download = func() bool { return true }
 	o.s.StoredPrivate = func(_ context.Context, hash, _ string) (bool, error) { return o.private && hash == rankedHash(0), nil }
 	o.s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return o.now(), nil })
-	o.s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(releases), nil }
+	o.s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return rankedRows(releases), nil
+	}
 	stored, _ := testDBs.Load(o.s.Store)
 	db := stored.(*sql.DB) // one database, as a server has
 	o.sql = db
@@ -153,6 +155,7 @@ func (o *ownRun) restart(t *testing.T) {
 	o.svc = o.db()
 	t.Cleanup(o.svc.Close)
 	o.s.Inventories, o.s.Add, o.s.Claim, o.s.ResumeSelection = o.svc.KeepInventories, o.svc.AcquireForKeep, o.svc.ReadKeepClaim, o.svc.ResumeKeepSelection
+	o.s.AddIn = o.svc.KeepAddIn
 }
 
 func (o *ownRun) open(t *testing.T) []keep.Dispatch {
@@ -222,10 +225,7 @@ func (o *ownRun) reconcile(t *testing.T, d keep.Dispatch) {
 func (o *ownRun) next(t *testing.T) (due time.Time, read []keep.Dispatch) {
 	t.Helper()
 	rows := o.open(t)
-	due = o.j.WaitUntil
-	if o.j.RetryAt.After(due) {
-		due = o.j.RetryAt
-	}
+	due = goesAt(t, o.s, o.j)
 	if len(rows) > 0 && (!rows[0].ReadAt.After(due) || !rows[0].ReadAt.After(o.now()) || o.j.Park != "") {
 		return rows[0].ReadAt, rows[:1]
 	}
@@ -261,13 +261,13 @@ func (o *ownRun) advance(t *testing.T) {
 func (o *ownRun) drive(t *testing.T, for_ time.Duration) {
 	t.Helper()
 	end := o.now().Add(for_)
-	for range 400 {
+	for range 2000 { // five days, with a look every four to eight minutes
 		if o.open(t); o.j.Status == keep.JobDone || o.j.Status == keep.JobFailed || o.due(t).After(end) {
 			return
 		}
 		o.advance(t)
 	}
-	t.Fatalf("no end after 400 steps: %+v", o.j)
+	t.Fatalf("no end after 2000 steps: %+v", o.j)
 }
 
 // Whose item it is: an item is the add's own only by the id the provider
@@ -386,6 +386,43 @@ func TestOwnItem(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// A title is there soon after its download has ended: a short one within two minutes of
+// its add, and any other never more than ten minutes later. While it lasts the service is
+// asked for that one item, and neither then nor at its end for the whole list.
+func TestDownloadIsSeenSoon(t *testing.T) {
+	const min = time.Minute
+	for _, tc := range []struct{ lasts, late time.Duration }{
+		{time.Second, 2 * min}, {50 * time.Second, min}, {4 * min, 5 * min}, {40 * min, 10 * min}, {5 * time.Hour, 10 * min},
+	} {
+		account := &ownAccount{answer: "normal"}
+		account.after = "downloading"
+		var asked, lists int
+		o := newOwnRunOn(t, account, providerTransport(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet {
+				if asked++; r.URL.Path == "/torrents" {
+					lists++
+				}
+			}
+			return account.RoundTrip(r)
+		}), 1)
+		at := func() time.Duration { return o.now().Sub(executionTime) }
+		o.step(t, false)
+		asked, lists = 0, 0
+		for o.j.Status != keep.JobDone && at() < 24*time.Hour {
+			if due := o.due(t); len(account.statuses) == 1 && !due.Before(executionTime.Add(tc.lasts)) {
+				account.statuses[0] = "downloaded"
+			}
+			o.advance(t)
+		}
+		if late := at() - tc.lasts; o.j.Status != keep.JobDone || late > tc.late {
+			t.Errorf("%s: seen %s later, %+v", tc.lasts, late, o.j)
+		}
+		if most := 8 + int(tc.lasts/(6*min)); lists != 0 || asked > most {
+			t.Errorf("%s: %d requests, %d of them for the list; want %d and none", tc.lasts, asked, lists, most)
 		}
 	}
 }

@@ -241,12 +241,14 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 		box.names[r.hash] = name
 	}
 
+	cleanupOn(a)
 	src := a.cleanupSources()
 	before, o, uses, err := a.debrid.PreviewCleanup(ctx, "box", src)
 	if err != nil {
 		t.Fatal(err)
 	}
 	at := map[string]int{}
+	var chosen []int
 	for i, item := range o.Rows {
 		at[item.Hash] = i
 	}
@@ -254,11 +256,15 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 		if slices.Contains(uses[at[r.hash]].Reasons, debrid.CleanupLooking) {
 			t.Fatalf("%s: looked for before anything was", r.what)
 		}
+		if r.alone {
+			chosen = append(chosen, at[r.hash])
+		}
 	}
+	permit := cleanupPermit(t, before, chosen...)
 	remove := func(p *debrid.CleanupPreview, i int) debrid.CleanupResult {
 		t.Helper()
 		for {
-			res, err := p.RemoveConfirmed(ctx, i, true)
+			res, err := p.RemoveConfirmed(ctx, permit, i)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -307,6 +313,7 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 		t.Fatalf("under a name nobody knows: %q", uses[i].Reasons)
 	}
 	exec(`INSERT INTO catalog_alt_titles(key,title) VALUES(?,'Amber Ledger')`, film)
+	permit = cleanupPermit(t, since, i)
 	if res := remove(since, i); res.Outcome != debrid.CleanupSkipped || !slices.Contains(res.Reasons, debrid.CleanupLooking) {
 		t.Errorf("its name was learned since the list: %+v", res)
 	}
@@ -323,6 +330,7 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 	if uses[i].Protected() {
 		t.Fatalf("the list finds it by itself now: %q", uses[i].Reasons)
 	}
+	permit = cleanupPermit(t, since, i)
 	if res := remove(since, i); res.Outcome != debrid.CleanupSkipped || !slices.Contains(res.Reasons, debrid.CleanupLooking) {
 		t.Errorf("a search would take it: %+v", res)
 	}

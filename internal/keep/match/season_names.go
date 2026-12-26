@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // The proof a season's torrent is bound by, for the episode of its job and for
@@ -32,8 +33,7 @@ func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) b
 	if !p.picked && ofAnotherShow(t, r, files) {
 		return true
 	}
-	_, fed := p.job.Fed()
-	if p.job.Kind != keep.JobSeason && !p.repairs && !fed && !p.imports && !p.job.Automatic() {
+	if !p.asksNames() && !p.repairs && !p.imports {
 		return false
 	}
 	f, _, ok := choose(t, r, files, p.picked)
@@ -43,14 +43,36 @@ func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) b
 	if ok && p.size > 0 && f.Size != p.size && (p.named || slices.ContainsFunc(files, func(f debrid.KeepFile) bool { return f.Size == p.size })) {
 		return true
 	}
-	if ok && t.Type == core.TypeMovie {
-		if p.imports {
-			return false
-		}
-		name := path.Base(f.Path)
+	return ok && !(p.imports && t.Type == core.TypeMovie) && namedAnother(f.Path, t, r, files)
+}
+
+// asksNames reports whether the job takes no file that is named as something else: that of
+// a season, of what the feeds brought, or one that nobody pressed for.
+func (p *pass) asksNames() bool {
+	_, fed := p.job.Fed()
+	return fed || p.job.Kind == keep.JobSeason || p.job.Automatic()
+}
+
+// anotherNZB is another for the file that the choice for t took of an NZB.
+func (p *pass) anotherNZB(t *core.Title, r core.Release, l *vault.Layout, file string) bool {
+	if !p.asksNames() {
+		return false
+	}
+	files := make([]debrid.KeepFile, len(l.Members))
+	for i, m := range l.Members {
+		files[i] = debrid.KeepFile{Path: m.Name, Size: m.Size}
+	}
+	return namedAnother(file, t, r, files)
+}
+
+// namedAnother reports whether file, one of files, says that it is not of title t: of a film
+// one from a cinema, else another episode or show.
+func namedAnother(file string, t *core.Title, r core.Release, files []debrid.KeepFile) bool {
+	if t.Type == core.TypeMovie {
+		name := path.Base(file)
 		return fromCinema(t, core.Release{Name: strings.TrimSuffix(name, path.Ext(name))})
 	}
-	return ok && namedOtherwise(f.Path, t, r, files)
+	return namedOtherwise(file, t, r, files)
 }
 
 var (

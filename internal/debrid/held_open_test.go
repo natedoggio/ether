@@ -323,6 +323,31 @@ func heldFixtures() []heldFixture {
 			return heldStatus(sc, "GET "+torrinJobsPath+"/7", lookupAnswer{200, fmt.Sprintf(`{"id":%q,"info_hash":%q,"status":%q,"stream_urls":[%s]}`,
 				it.id, it.hash, status, strings.Join(streams, ","))})
 		}, merge(notRD, only(heldSkipLink, "link fails", "link size differs", "link size unknown"), only(heldSkipIDs, "duplicate file ids"), notTB, notDL, notRDOnly, notDLOnly, notADOnly, numeric, notTBOnly)},
+		{config.DebridOffcloud, map[string]bool{"POST /cloud/status " + url.Values{`{"requestId":"7"}`: {""}}.Encode(): true, "GET /cloud/explore/7 format=detailed": true}, func(it heldItemSpec, sc string) map[string]lookupAnswer {
+			if sc == "gone" {
+				gone := lookupAnswer{404, `{"error":"Transfer not found"}`}
+				return map[string]lookupAnswer{"POST /cloud/status": gone, "GET /cloud/explore/7": gone}
+			}
+			status := "downloaded"
+			if it.state == "downloading" {
+				status = "downloading"
+			}
+			var files []string
+			for _, f := range it.files {
+				link := "https://cdn.oc.invalid/" + f.id
+				if it.unlinked && f.path == heldPath {
+					link = ""
+				}
+				files = append(files, fmt.Sprintf(`{"id":"f%s","path":%q,"size":%d,"url":%q}`, f.id, f.path, f.size, link))
+				if it.unlinkedTwin && f.path == heldPath {
+					files = append(files, fmt.Sprintf(`{"id":"f9","path":%q,"size":%d}`, f.path, f.size))
+				}
+			}
+			out := heldStatus(sc, "POST /cloud/status", lookupAnswer{200, fmt.Sprintf(`{"status":{"requestId":%q,"status":%q}}`, it.id, status)})
+			out["GET /cloud/explore/7"] = lookupAnswer{200, "[" + strings.Join(files, ",") + "]"}
+			return out
+		}, merge(notRD, only(heldSkipLink, "link fails", "link size differs", "link size unknown"), only("its answers about an item name no torrent", "other hash"),
+			notTB, notDL, notTorrin, notRDOnly, notDLOnly, notADOnly, numeric, notTBOnly)},
 	}
 }
 
@@ -347,7 +372,7 @@ func heldRequest(r *http.Request) string {
 		form, _ = url.ParseQuery(string(body))
 	}
 	for _, v := range []url.Values{q, form} {
-		for _, k := range []string{"token", "agent", "apikey", "api_key"} {
+		for _, k := range []string{"token", "agent", "apikey", "api_key", "key"} {
 			v.Del(k)
 		}
 	}
@@ -484,6 +509,10 @@ func heldSeed(p Provider) func() string {
 	case *torrin:
 		seedList(&p.list)
 		return func() string { return readList(&p.list) }
+	case *offcloud:
+		seedList(&p.list)
+		p.recent.put("7", "f1", "https://cdn.oc.invalid/recent", obsTime)
+		return func() string { return readList(&p.list) + readRecent(&p.recent) }
 	}
 	return func() string { return "" }
 }
@@ -745,10 +774,11 @@ func TestOpenHeldContract(t *testing.T) {
 				}
 				wantID, wantURL := map[string]string{
 					config.DebridRealDebrid: recID, config.DebridAllDebrid: "https://ad.invalid/l/" + recID, config.DebridTorBox: recID,
-					config.DebridDebridLink: "f" + recID, config.DebridTorrin: heldPath,
+					config.DebridDebridLink: "f" + recID, config.DebridTorrin: heldPath, config.DebridOffcloud: "f" + recID,
 				}[fx.kind], map[string]string{
 					config.DebridRealDebrid: "https://cdn.rd.invalid/f", config.DebridAllDebrid: "https://cdn.ad.invalid/f", config.DebridTorBox: "https://cdn.tb.invalid/f",
 					config.DebridDebridLink: "https://cdn.dl.invalid/" + recID, config.DebridTorrin: "https://cdn.torrin.invalid/" + recID + "?",
+					config.DebridOffcloud: "https://cdn.oc.invalid/" + recID,
 				}[fx.kind]
 				if p.FileID != wantID || !strings.HasPrefix(p.URL, wantURL) || fx.kind != config.DebridTorrin && p.URL != wantURL {
 					t.Errorf("payload file %q link %q; want %q and %q", p.FileID, p.URL, wantID, wantURL)
@@ -768,11 +798,11 @@ func TestOpenHeldContract(t *testing.T) {
 func TestHeldItemGone(t *testing.T) {
 	item := map[string]string{
 		config.DebridRealDebrid: "GET /torrents/info/7", config.DebridAllDebrid: "GET /v4.1/magnet/status", config.DebridTorBox: "GET /torrents/mylist",
-		config.DebridDebridLink: "GET /seedbox/list", config.DebridTorrin: "GET " + torrinJobsPath + "/7",
+		config.DebridDebridLink: "GET /seedbox/list", config.DebridTorrin: "GET " + torrinJobsPath + "/7", config.DebridOffcloud: "POST /cloud/status",
 	}
 	empty := map[string]string{
 		config.DebridRealDebrid: `{}`, config.DebridAllDebrid: `{"status":"success","data":{"magnets":[]}}`, config.DebridTorBox: `{"success":true,"data":{}}`,
-		config.DebridDebridLink: `{"success":true,"value":[]}`, config.DebridTorrin: `{}`,
+		config.DebridDebridLink: `{"success":true,"value":[]}`, config.DebridTorrin: `{}`, config.DebridOffcloud: `{}`,
 	}
 	link := map[string][2]string{
 		config.DebridRealDebrid: {"POST /unrestrict/link", `{"download":""}`}, config.DebridAllDebrid: {"POST /v4/link/unlock", `{"status":"success","data":{"link":""}}`},
@@ -784,7 +814,10 @@ func TestHeldItemGone(t *testing.T) {
 			`"download_state":"resting","download_present":false,"download_finished":false`, `"download_state":"cached","download_present":"yes","download_finished":true`},
 		config.DebridDebridLink: {`"status":100,"downloadPercent":100`, `"status":-1,"downloadPercent":100`, `"status":4,"downloadPercent":"most"`},
 		config.DebridTorrin:     {`"complete"`, `"resting"`, `7`},
+		config.DebridOffcloud:   {`"downloaded"`, `"resting"`, `7`},
 	}
+	// Whether an answer about an item names its torrent.
+	names := func(kind string) bool { return kind != config.DebridOffcloud }
 	// Answers after which nothing is known about the item.
 	open := []string{"an answer without the item", "an answer that cannot be read", "not found, in other words", "HTTP 410 and nothing else", "no link", "no files",
 		"a state it does not know", "a state of another type", "no hash", "a file's progress of another type"}
@@ -826,13 +859,13 @@ func TestHeldItemGone(t *testing.T) {
 			{"a state it does not know", "ready", state(0), false},
 			{"a state of another type", "ready", state(1), false},
 			{"no hash", "ready", func(a map[string]lookupAnswer) bool {
-				return swap(a, fmt.Sprintf("%q", strings.ToUpper(testHash)), "null")
+				return names(fx.kind) && swap(a, fmt.Sprintf("%q", strings.ToUpper(testHash)), "null")
 			}, false},
 			{"a file's progress of another type", "ready", func(a map[string]lookupAnswer) bool {
 				return fx.kind == config.DebridDebridLink && swap(a, `/1","downloadPercent":100`, `/1","downloadPercent":"most"`)
 			}, false},
 			{"not finished", "downloading", nil, false},
-			{"other hash", "other hash", nil, false},
+			{"other hash", "other hash", func(map[string]lookupAnswer) bool { return names(fx.kind) }, false},
 			{"auth", "auth", nil, false},
 		} {
 			t.Run(fx.kind+"/"+row.name, func(t *testing.T) {
@@ -1049,10 +1082,9 @@ func TestOpenHeldRefusesWithoutRequests(t *testing.T) {
 			}
 		})
 	}
-	// Kinds that cannot keep the contract: Offcloud's item reads name no
-	// hash (only its whole cloud history does), Premiumize and Debridge hold
-	// no account item (cache and stream served), and a plugin's acquisition
-	// may add. They answer unsupported without a request.
+	// Kinds that cannot keep the contract: Premiumize and Debridge hold no
+	// account item (cache and stream served), and a plugin's acquisition may
+	// add. They answer unsupported without a request.
 	t.Run("unsupported/plugin", func(t *testing.T) {
 		s, _, _ := heldTestService(t, fx.kind, heldOnce(fx.allowed), nil, nil)
 		plugin := &fakeProvider{kind: "plugin:example", calls: map[string]int{}}
@@ -1072,7 +1104,7 @@ func TestOpenHeldRefusesWithoutRequests(t *testing.T) {
 			t.Errorf("plugin called: %v", plugin.calls)
 		}
 	})
-	for _, kind := range []string{config.DebridOffcloud, config.DebridPremiumize, config.DebridDebridge} {
+	for _, kind := range []string{config.DebridPremiumize, config.DebridDebridge} {
 		t.Run("unsupported/"+kind, func(t *testing.T) {
 			s, e, requests := heldTestService(t, kind, nil, nil, nil)
 			rel, item := heldRelease()
@@ -1425,7 +1457,7 @@ func TestOpenHeldRemembersRefusedFile(t *testing.T) {
 			if e.api == nil {
 				t.Skip("no remembered answers on " + fx.kind)
 			}
-			id := map[string]string{config.DebridRealDebrid: "1", config.DebridAllDebrid: "https://ad.invalid/l/1", config.DebridTorBox: "1", config.DebridDebridLink: "f1", config.DebridTorrin: heldPath}[fx.kind]
+			id := map[string]string{config.DebridRealDebrid: "1", config.DebridAllDebrid: "https://ad.invalid/l/1", config.DebridTorBox: "1", config.DebridDebridLink: "f1", config.DebridTorrin: heldPath, config.DebridOffcloud: "f1"}[fx.kind]
 			e.api.writeAnswer(t.Context(), fileAnswerKey(testHash, heldPath, heldSize, id), learnedAnswer{verdict: answerBlockedFile}, e.api.now())
 			rel, item := heldRelease()
 			item.ProviderID, item.CredentialFP = e.config().ID, e.accountFP()
@@ -1664,7 +1696,7 @@ func TestHeldFileFitsReadsEachVerifiedField(t *testing.T) {
 // caller's time or moves the clock there.)
 func TestOpenHeldFinalGate(t *testing.T) {
 	links := map[string]string{config.DebridRealDebrid: "/unrestrict/link", config.DebridAllDebrid: "/v4/link/unlock", config.DebridTorBox: "/torrents/requestdl"}
-	ids := map[string]string{config.DebridRealDebrid: "1", config.DebridAllDebrid: "https://ad.invalid/l/1", config.DebridTorBox: "1", config.DebridDebridLink: "f1", config.DebridTorrin: heldPath}
+	ids := map[string]string{config.DebridRealDebrid: "1", config.DebridAllDebrid: "https://ad.invalid/l/1", config.DebridTorBox: "1", config.DebridDebridLink: "f1", config.DebridTorrin: heldPath, config.DebridOffcloud: "f1"}
 	for _, fx := range heldFixtures() {
 		t.Run(fx.kind+"/file refused during the link request", func(t *testing.T) {
 			path, ok := links[fx.kind]

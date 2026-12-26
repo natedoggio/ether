@@ -26,12 +26,16 @@ func TestExecuteActivatedAccounts(t *testing.T) {
 		clustered bool
 		want      string // the kind that receives the add; "" for none
 	}{
-		{[]string{ad, rd}, false, rd},
+		{[]string{ad, rd}, false, ad},
 		{[]string{rd, ad}, false, rd},
-		{[]string{ad, tb}, false, tb},
-		{[]string{oc, tb, rd}, false, tb},
-		{[]string{ad}, false, ""},
-		{[]string{ad, oc}, false, ""},
+		{[]string{tb, ad}, false, tb},
+		{[]string{oc, tb, rd}, false, oc},
+		{[]string{tb, oc}, false, tb},
+		{[]string{ad}, false, ad},
+		{[]string{ad, oc}, false, ad},
+		{[]string{oc}, false, oc},
+		{[]string{oc}, true, ""},
+		{[]string{ad}, true, ""},
 		{[]string{rd}, true, ""},
 		{[]string{tb, rd}, true, ""},
 	} {

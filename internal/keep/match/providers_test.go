@@ -38,12 +38,9 @@ func TestExecuteProviders(t *testing.T) {
 		}
 		cases := []string{"disabled"}
 		if on {
-			cases = append(cases, "ready", "pending", "refused", "failed")
+			cases = append(cases, "ready", "pending", "refused", "failed", "account-full")
 			if kind == config.DebridRealDebrid {
 				cases = append(cases, "selection-denied", "permission", "link-denied")
-			}
-			if kind != config.DebridOffcloud {
-				cases = append(cases, "account-full")
 			}
 		}
 		for _, state := range cases {
@@ -113,8 +110,14 @@ func TestExecuteProviders(t *testing.T) {
 					if must(s.Store.AllRoutes(ctx, b.HoldID))[0].Origin != want {
 						t.Fatal(r.Settle)
 					}
-				} else if len(rows) != 0 || got.Attempts[len(got.Attempts)-1].Outcome != state {
-					t.Fatal(got, rows)
+				} else {
+					want := state
+					if state == "refused" && kind == config.DebridTorBox {
+						want = "failed" // too large for this account, and no refusal of the release
+					}
+					if last := got.Attempts[len(got.Attempts)-1]; len(rows) != 0 || last.Outcome != want || (last.Account != "") != (want == "failed") {
+						t.Fatal(got, rows)
+					}
 				}
 			})
 		}
@@ -227,7 +230,10 @@ func scriptedProvider(t *testing.T, s Sources, j keep.Job, kind, state string, a
 					body = `{"success":false,"error":"DOWNLOAD_TOO_LARGE","detail":"too large"}`
 				}
 			case config.DebridOffcloud:
-				body = `{"requestId":"77"}`
+				body = fmt.Sprintf(`{"requestId":"77","originalLink":"magnet:?xt=urn:btih:%s"}`, hash)
+				if state == "account-full" {
+					body = `{"error":"Your cloud storage is full"}`
+				}
 				if state == "refused" {
 					body = `{"error":"blocked (dmca)"}`
 				}

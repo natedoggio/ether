@@ -23,7 +23,9 @@ func TestBindingFrame(t *testing.T) {
 			s, j := execution(t)
 			rel := rankedRows(1)[0]
 			rel.Private = mode == "private"
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{rel}, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return []core.Release{rel}, nil
+			}
 			a := s.Inventories(ctx)[0]
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				check(t, authorize(ctx, id, q))
@@ -83,7 +85,7 @@ func TestBindingFrame(t *testing.T) {
 			}
 			stop()
 			<-done
-			if got, ok := m.Lookup(j.TitleKey, keep.AutoSlot); !ok || got.ReleaseID != rel.ID {
+			if got := m.LookupAll(j.TitleKey, nil); len(got) != 1 || got[0].ReleaseID != rel.ID {
 				t.Error("Ready record used another release", got)
 			}
 		})

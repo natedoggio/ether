@@ -447,6 +447,8 @@ func (s *Service) pruneVerdicts(ctx context.Context, retainedChanged bool) error
 			return err
 		}
 	}
+	// A verdict is of a release that a kept or wanted title matched, so this many is far more
+	// than what is stored of those. It is a stop for the table and not the size of another.
 	var overflow bool
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM availability_verdicts LIMIT 1 OFFSET 60000)`).Scan(&overflow); err != nil {
 		return err

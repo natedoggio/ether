@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // The versions of the tests: the first one, and two of a household's.
@@ -28,7 +31,7 @@ var (
 // keptIn has a title be kept in versions, as a person says.
 func keptIn(t *testing.T, s *Store, key core.RatingKey, versions []Version) {
 	t.Helper()
-	check(t, Service{Store: s}.SetVersions(t.Context(), keeper, key, versions))
+	check(t, Service{Store: s}.SetVersions(t.Context(), keeper, key, versions, nil))
 }
 
 // fails ends the search that a version began with, without a copy.
@@ -131,12 +134,12 @@ func TestVersionsAreWrittenInOnePlace(t *testing.T) {
 	first := versionRow(t, w.s, film, AutoSlot)
 	must(w.s.Add(ctx, Keep{TitleKey: film, Profile: "HD", Versions: onlyFirst}, Reason{ReasonRequest, "2"}))
 	is("kept by another as well", film, all)
-	for _, bad := range [][]Version{nil, {{"uhd", ""}}, {{"uhd", "gone"}}, {{"uhd", "4K"}, {"uhd", "HD"}}, {{AutoSlot, "HD"}, {AutoSlot, "HD"}}, {{"a b", "HD"}}} {
-		if err := svc.SetVersions(ctx, keeper, film, bad); err == nil {
+	for _, bad := range [][]Version{nil, {{"new", ""}}, {{"uhd", "gone"}}, {{"uhd", "4K"}, {"uhd", "HD"}}, {{AutoSlot, "HD"}, {AutoSlot, "HD"}}, {{"a b", "HD"}}} {
+		if err := svc.SetVersions(ctx, keeper, film, bad, nil); err == nil {
 			t.Errorf("%v is taken", bad)
 		}
 	}
-	if err := svc.SetVersions(ctx, actor(3, "keep.use"), film, onlyFirst); !errors.Is(err, ErrForbidden) {
+	if err := svc.SetVersions(ctx, actor(3, "keep.use"), film, onlyFirst, nil); !errors.Is(err, ErrForbidden) {
 		t.Error("anyone may:", err)
 	}
 	keptIn(t, w.s, film, onlyFirst)
@@ -164,7 +167,7 @@ func TestVersionsAreWrittenInOnePlace(t *testing.T) {
 	}
 	must(svc.ChooseEpisode(ctx, keeper, w.show.TitleKey, sxe(1, 3), "", true)) // one of a person's own
 	must(w.s.Add(ctx, Keep{TitleKey: sxe(1, 3), Profile: "HD"}, owner))
-	if err := svc.SetVersions(ctx, keeper, sxe(1, 1), notFirst); !errors.Is(err, ErrNotEligible) {
+	if err := svc.SetVersions(ctx, keeper, sxe(1, 1), notFirst, nil); !errors.Is(err, ErrNotEligible) {
 		t.Error("one that only its show keeps:", err)
 	}
 	keptIn(t, w.s, w.show.TitleKey, notFirst)
@@ -228,7 +231,7 @@ func TestVersionProfiles(t *testing.T) {
 			{"it for another one", []Version{{AutoSlot, "4K"}, {"uhd", "4K"}}, ErrNoProfile, "auto SD, uhd 4K"},
 			{"one that is there instead", []Version{{AutoSlot, "SD"}, {"uhd", "HD"}}, nil, "auto SD, uhd HD"},
 		} {
-			if err := svc.SetVersions(ctx, keeper, key, step.set); !errors.Is(err, step.err) {
+			if err := svc.SetVersions(ctx, keeper, key, step.set, nil); !errors.Is(err, step.err) {
 				t.Errorf("%s of %d: %v, want %v", step.name, key, err, step.err)
 			}
 			if got := versionsOf(t, w.s, key); got != step.want {
@@ -248,7 +251,7 @@ func TestVersionProfiles(t *testing.T) {
 			t.Errorf("told %+v", got)
 		}
 		gone = "HD"
-		check(t, svc.SetVersions(ctx, keeper, key, []Version{{AutoSlot, "SD"}}))
+		check(t, svc.SetVersions(ctx, keeper, key, []Version{{AutoSlot, "SD"}}, nil))
 		if got := versionsOf(t, w.s, key); got != "auto SD" {
 			t.Errorf("itself off: %s", got)
 		}
@@ -271,16 +274,21 @@ func TestListBeforeVersions(t *testing.T) {
 func TestVersionsWaitForOlderServers(t *testing.T) {
 	db := must(store.OpenMemory(store.WithMigrationCeiling(t.Context(), map[string]int{"keep": versionIndexStep - 1})))
 	t.Cleanup(func() { db.Close() })
+	check(t, addNeed(t.Context(), db))
 	s := fixedStore(db)
 	ctx, film := t.Context(), core.MovieKey(1)
 	must(s.Add(ctx, Keep{TitleKey: film, Profile: "HD"}, owner))
-	known := false
-	svc := Service{Store: s, VersionsKnown: func(context.Context) (bool, error) { return known, nil }}
-	if err := svc.SetVersions(ctx, keeper, film, threeOf); !errors.Is(err, ErrPending) {
+	svc := Service{Store: s, VersionsKnown: func(context.Context) (bool, error) { return false, nil }}
+	if err := svc.SetVersions(ctx, keeper, film, threeOf, nil); !errors.Is(err, ErrOlderServer) {
 		t.Error("with an older server:", err)
 	}
-	known = true
-	if err := svc.SetVersions(ctx, keeper, film, threeOf); !errors.Is(err, ErrPending) {
+	svc.VersionsKnown = nil
+	one := svc
+	one.VersionsKnown = func(context.Context) (bool, error) { t.Error("asked for one version"); return false, nil }
+	if err := one.SetVersions(ctx, keeper, film, []Version{{AutoSlot, "HD"}}, nil); !errors.Is(err, ErrPending) {
+		t.Error("one version, without the index:", err)
+	}
+	if err := svc.SetVersions(ctx, keeper, film, threeOf, nil); !errors.Is(err, ErrPending) {
 		t.Error("without the index:", err)
 	}
 	if _, err := s.Add(ctx, Keep{TitleKey: core.MovieKey(2), Profile: "HD", Versions: threeOf}, owner); !errors.Is(err, ErrPending) {
@@ -312,7 +320,7 @@ func TestVersionsWaitForOlderServers(t *testing.T) {
 		t.Error("an episode of a show with another profile, before the index:", got)
 	}
 	check(t, migrateKeep(t, db, 0))
-	check(t, svc.SetVersions(ctx, keeper, film, threeOf))
+	check(t, svc.SetVersions(ctx, keeper, film, threeOf, nil))
 	// Before a server listens the columns are written, and nothing that grows.
 	for _, m := range store.MigrationScripts(nil) {
 		if m.Component != "keep" || m.Version < versionStep || m.Version > versionIndexStep {
@@ -436,6 +444,7 @@ func TestVersionsForTheCalendarAndRequests(t *testing.T) {
 	w.account("rd", "cred", "fp")
 	_, h := w.readyFilm(501, "rd", "fp")
 	svc := Service{Store: w.s, Configured: w.configured}
+	// The title is as far as its worst version, and can be played with the first copy.
 	is := func(name string, word CalendarWord, status ListStatus, profile string) {
 		t.Helper()
 		if got := must(svc.CalendarWords(t.Context(), keeper, []CalendarEntry{{Key: film}})); got[film] != word {
@@ -448,9 +457,9 @@ func TestVersionsForTheCalendarAndRequests(t *testing.T) {
 	}
 	is("one", CalendarHere, StatusReady, "4K")
 	keptIn(t, w.s, film, []Version{{AutoSlot, "4K"}, {"small", "SD"}})
-	is("the second is searched for", CalendarComing, StatusLooking, "4K")
+	is("the second is searched for", CalendarHere, StatusLooking, "4K")
 	fails(t, w.s, versionRow(t, w.s, film, "small"))
-	is("the second has no copy", CalendarMissing, StatusWaiting, "4K")
+	is("the second has no copy", CalendarHere, StatusWaiting, "4K")
 	w.bind(versionRow(t, w.s, film, "small"), h, true)
 	is("both have one", CalendarHere, StatusReady, "4K")
 	keptIn(t, w.s, film, []Version{{"small", "SD"}})
@@ -459,6 +468,31 @@ func TestVersionsForTheCalendarAndRequests(t *testing.T) {
 	if got := versionsOf(t, w.s, film); !strings.HasPrefix(got, "auto none") || asks.reasons(film) != "owner,request 11" {
 		t.Errorf("after a yes: %s for %s", got, asks.reasons(film))
 	}
+}
+
+// Whoever asked for a title hears of it once, when it can be played in one version, however
+// long the others take.
+func TestAskersHearOfTheFirstVersion(t *testing.T) {
+	w, _ := newListWorld(t)
+	asks := newAsksWorldOn(t, w.s, w.db, w.clock)
+	asks.ask(film, child)
+	_, h := w.readyFilm(501, "p", "a")
+	keptIn(t, w.s, film, []Version{{AutoSlot, "4K"}, {"small", "SD"}})
+	check(t, asks.answer(film, RequestAnswer{Yes: true}))
+	told := 0
+	hears := func(when string, want int) {
+		t.Helper()
+		check(t, w.s.TellAskers(t.Context(), func(_ context.Context, _ int64, q OwnRequest) error {
+			told++
+			return nil
+		}))
+		if own := must(w.s.OwnRequests(t.Context(), child, 9)); told != want || len(own) != 1 || !own[0].Here {
+			t.Errorf("%s: told %d times, their own %+v", when, told, own)
+		}
+	}
+	hears("the second is searched for", 1)
+	w.bind(versionRow(t, w.s, film, "small"), h, true)
+	hears("both have one", 1)
 }
 
 // Nobody keeps a further version by its slot: the reasons are the title's.
@@ -543,6 +577,238 @@ func TestFirstVersionOnAgain(t *testing.T) {
 	w.exact("switched on")
 }
 
+// Nobody looked meanwhile whether the copy is still there. A removal that is known of takes
+// it before it is given back. For any other its account is read at once, and as for every
+// copy a second reading has to agree that it is gone.
+func TestFirstVersionOnAfterARemoval(t *testing.T) {
+	both := []Version{{AutoSlot, "4K"}, {"uhd", "4K"}}
+	for name, tc := range map[string]struct {
+		begun bool
+		back  bool
+	}{
+		"none":  {back: true},
+		"begun": {begun: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, film, h := firstOff(t)
+			ctx, asked := t.Context(), []string{}
+			w.s.SetRepairs(RepairEnv{RemovalStarted: func(ctx context.Context, credential, item, hash string) (bool, error) {
+				asked = append(asked, fmt.Sprint(credential, " ", item, " ", hash == h.ContentKey))
+				must(w.db.ExecContext(ctx, `UPDATE keep_titles SET updated_at=updated_at`)) // no transaction is open
+				return tc.begun, nil
+			}})
+			w.clock.db = w.clock.db.Add(time.Hour)
+			keptIn(t, w.s, film.TitleKey, both)
+			b, jobs := must(w.s.Bindings(ctx, film.ID))[0], activeJobs(t, w.s, film)
+			if !slices.Equal(asked, []string{"cred item1 true"}) || (b.HoldID == h.ID) != tc.back || (len(jobs) == 0) != tc.back {
+				t.Fatalf("asked for %v, bound %+v, jobs %+v", asked, b, jobs)
+			}
+			keptIn(t, w.s, film.TitleKey, []Version{{AutoSlot, "HD"}, {"uhd", "4K"}})
+			if len(asked) != 1 {
+				t.Errorf("asked again for a version that stands: %v", asked)
+			}
+			if !tc.back {
+				return
+			}
+			if at, provider, fp, _, err := w.s.NextAccountRead(ctx); err != nil || at.After(w.clock.db) || at.IsZero() || provider != "p" || fp != "a" {
+				t.Fatalf("the next reading is of %s %s at %v, now %v: %v", provider, fp, at, w.clock.db, err)
+			}
+			w.clock.db = w.clock.db.Add(time.Second)
+			check(t, w.s.CompleteRead(ctx, must(w.s.StartRead(ctx, "p", "a")), whole(nil)))
+			w.clock.db = w.clock.db.Add(accountInterval)
+			check(t, w.s.CompleteRead(ctx, must(w.s.StartRead(ctx, "p", "a")), whole(nil)))
+			if entry := must(w.s.Page(ctx, 0, 10, w.evidence())).Keeps[0]; entry.Rows[0].Version != "" || entry.Rows[0].State.Kind == Ready {
+				t.Errorf("after two readings the page has %+v", entry.Rows)
+			}
+		})
+	}
+}
+
+// What cannot be read is no answer: nothing changes, and the caller hears of it. Here the copy
+// is on one account that two logins are of. Each stands for its own route: one that is gone,
+// or was changed in the settings, counts for nothing, whatever it says. An item that one of
+// them removes is gone for both.
+func TestFirstVersionOnAskedOfItsLogins(t *testing.T) {
+	both := []Version{{AutoSlot, "4K"}, {"uhd", "4K"}}
+	of := []string{"gone", "changed", "no", "error", "begun"}
+	want := map[string][]string{ // the first login by row, the other one as in of
+		"gone":    {"search", "search", "back", "error", "search"},
+		"changed": {"search", "search", "back", "error", "search"},
+		"no":      {"back", "back", "back", "error", "search"},
+		"error":   {"error", "error", "error", "error", "search"},
+		"begun":   {"search", "search", "search", "search", "search"},
+	}
+	w, _ := newListWorld(t)
+	ctx, bad := t.Context(), errors.New("no answer")
+	var says [2]string
+	w.s.SetRepairs(RepairEnv{RemovalStarted: func(_ context.Context, login, _, _ string) (bool, error) {
+		is := says[0]
+		if login == "cred-q" {
+			is = says[1]
+		}
+		if is == "error" || is == "changed" {
+			return true, bad
+		}
+		return is == "begun", nil
+	}})
+	n := 0
+	for _, one := range of {
+		for i, other := range of {
+			says = [2]string{"no", "no"}
+			w.account("p", "cred", "a")
+			w.account("q", "cred-q", "a")
+			n++
+			film, h := w.readyFilm(n, "p", "a")
+			check(t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "q", AccountFP: "a", ItemID: fmt.Sprint("item", n), Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: testEpoch}))
+			keptIn(t, w.s, film.TitleKey, both)
+			keptIn(t, w.s, film.TitleKey, notFirst)
+			says = [2]string{one, other}
+			for at, provider := range []string{"p", "q"} {
+				switch says[at] {
+				case "gone":
+					must(w.db.ExecContext(ctx, `DELETE FROM keep_identities WHERE provider_id=?`, provider))
+				case "changed":
+					w.creds[provider] = "new"
+				}
+			}
+			err := Service{Store: w.s}.SetVersions(ctx, keeper, film.TitleKey, both, nil)
+			got := "back"
+			if errors.Is(err, bad) && versionsOf(t, w.s, film.TitleKey) == "auto none, uhd 4K" {
+				got, err = "error", nil
+			} else if b := must(w.s.Bindings(ctx, film.ID))[0]; b.HoldID != h.ID && len(activeJobs(t, w.s, film)) == 1 {
+				got = "search"
+			}
+			if got != want[one][i] || err != nil {
+				t.Errorf("one login %s, the other %s: %s, want %s: %v", one, other, got, want[one][i], err)
+			}
+		}
+	}
+}
+
+// Only what was asked about is taken back. A copy that nobody asked about, for its version was
+// switched off, or its login came, between the question and the transaction, is asked about
+// once more, and is left as it is if that is not enough.
+func TestFirstVersionOnAskedInBetween(t *testing.T) {
+	both := []Version{{AutoSlot, "4K"}, {"uhd", "4K"}}
+	for name, tc := range map[string]struct {
+		begun, always bool
+		want          string
+	}{
+		"it stays":        {want: "bound"},
+		"it goes":         {begun: true, want: "a job"},
+		"again and again": {always: true, want: "off"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, film, h := firstOff(t)
+			ctx, questions := t.Context(), 0
+			// The first question is about another item: the copy got this one after it.
+			item := func(id string) {
+				must(w.db.ExecContext(ctx, `UPDATE keep_routes SET item_id=? WHERE hold_id=?`, id, h.ID))
+			}
+			item("before")
+			w.s.SetRepairs(RepairEnv{RemovalStarted: func(_ context.Context, _, was, _ string) (bool, error) {
+				if questions++; questions == 1 || tc.always {
+					item(fmt.Sprint("after", questions))
+				}
+				return tc.begun && was == "after1", nil
+			}})
+			err := Service{Store: w.s}.SetVersions(ctx, keeper, film.TitleKey, both, nil)
+			got := "off"
+			if b, jobs := must(w.s.Bindings(ctx, film.ID))[0], activeJobs(t, w.s, film); b.HoldID == h.ID {
+				got = "bound"
+			} else if len(jobs) == 1 {
+				got = "a job"
+			}
+			if got != tc.want || questions != 2 || errors.Is(err, ErrStale) != tc.always || !tc.always && err != nil {
+				t.Errorf("%s after %d questions, want %s: %v", got, questions, tc.want, err)
+			}
+		})
+	}
+	// Nobody could be asked, and by the time of the transaction somebody can: his login came
+	// with the question about another one. While nobody knows the accounts in use, a copy whose
+	// login is gone for good is none, or its title could never be switched on again.
+	for _, known := range []bool{true, false} {
+		w, film, h := firstOff(t)
+		ctx := t.Context()
+		must(w.db.ExecContext(ctx, `DELETE FROM keep_identities WHERE provider_id='p'`))
+		check(t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "q", AccountFP: "b", ItemID: "other", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{}, SeenAt: testEpoch}))
+		var asked []string
+		w.s.SetRepairs(RepairEnv{RemovalStarted: func(_ context.Context, login, _, _ string) (bool, error) {
+			if asked = append(asked, login); known {
+				w.account("p", "cred", "a")
+			}
+			return login == "cred", nil
+		}})
+		if !known {
+			w.s.changes.accounts = nil
+		}
+		check(t, Service{Store: w.s}.SetVersions(ctx, keeper, film.TitleKey, both, nil))
+		if b := must(w.s.Bindings(ctx, film.ID))[0]; b.HoldID != 0 || slices.Contains(asked, "cred") != known {
+			t.Errorf("accounts known %t: asked %v, bound %+v", known, asked, b)
+		}
+	}
+	// The pass of a show leaves it to its next one, which is due at once.
+	w, film, _ := firstOff(t)
+	w.s.SetRepairs(RepairEnv{RemovalStarted: func(context.Context, string, string, string) (bool, error) { return false, nil }})
+	if err := w.s.tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := w.s.WithTx(tx).setVersions(t.Context(), []int64{film.ID}, both)
+		return err
+	}); !errors.Is(err, ErrStale) {
+		t.Errorf("without a question: %v", err)
+	}
+}
+
+// So with the episodes of a show, whose first versions stand again with its pass. A show
+// that is kept in one version, or whose first one always stood, asks nothing.
+func TestFirstVersionOfAShowOnAfterARemoval(t *testing.T) {
+	sw := newShowWorld(t, Policy{All: true}, 2)
+	ctx, key := t.Context(), sw.show.TitleKey
+	must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: sw.db}))
+	w := &readyWorld{t: t, db: sw.db, s: sw.s, clock: sw.clock, creds: map[string]string{}}
+	w.account("p", "cred", "a")
+	asked := []string{}
+	w.s.SetRepairs(RepairEnv{RemovalStarted: func(_ context.Context, _, item, _ string) (bool, error) {
+		asked = append(asked, item)
+		return item == "item2", nil
+	}})
+	sw.pass(20)
+	for n := 1; n <= 2; n++ {
+		h := must(w.s.PutHold(ctx, Hold{ReleaseID: fmt.Sprint("rel", n), Protocol: core.ProtocolTorrent, ContentKey: hashOf(n), VaultKey: w.descriptor(n, int64(n))}))
+		check(t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: fmt.Sprint("item", n), Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: testEpoch}))
+		w.bind(versionRow(t, w.s, sxe(1, n), AutoSlot), h, true)
+	}
+	keptIn(t, w.s, key, []Version{{AutoSlot, "4K"}})
+	sw.pass(20)
+	keptIn(t, w.s, key, []Version{{AutoSlot, "4K"}, {"uhd", "4K"}})
+	sw.pass(20)
+	keptIn(t, w.s, key, notFirst)
+	sw.pass(20)
+	if len(asked) != 0 {
+		t.Errorf("asked for %v while the first version stood", asked)
+	}
+	keptIn(t, w.s, key, []Version{{AutoSlot, "4K"}, {"uhd", "4K"}})
+	sw.pass(20)
+	slices.Sort(asked)
+	one, two := must(w.s.Bindings(ctx, versionRow(t, w.s, sxe(1, 1), AutoSlot).ID))[0], must(w.s.Bindings(ctx, versionRow(t, w.s, sxe(1, 2), AutoSlot).ID))[0]
+	if !slices.Equal(asked, []string{"item1", "item2"}) || one.HoldID == 0 || two.HoldID != 0 {
+		t.Errorf("asked for %v, bound %+v and %+v", asked, one, two)
+	}
+}
+
+// Not with one that a person blocked meanwhile: that is looked for as if it was gone.
+func TestFirstVersionOnWithARefusedCopy(t *testing.T) {
+	w, film, h := firstOff(t)
+	b := blocks{blockOf(0, h.ContentKey): w.clock.db}
+	compared(t, w.s, b.env())
+	keptIn(t, w.s, film.TitleKey, []Version{{AutoSlot, "4K"}, {"uhd", "4K"}})
+	if b := must(w.s.Bindings(t.Context(), film.ID))[0]; b.HoldID != 0 {
+		t.Errorf("bound %+v", b)
+	}
+	if jobs := activeJobs(t, w.s, film); len(jobs) != 1 {
+		t.Errorf("jobs %+v", jobs)
+	}
+}
+
 // An add that is under way goes on when the version is switched off, tied to nothing, and
 // is the title's again when it is switched on: no second one leaves beside it.
 func TestFirstVersionOnBesideAnOpenAdd(t *testing.T) {
@@ -605,6 +871,11 @@ func TestFirstVersionOnWithoutCopy(t *testing.T) {
 		"gone from the account": `UPDATE keep_routes SET status='gone' WHERE hold_id=?`,
 		"on another account":    `UPDATE keep_routes SET account_fp='elsewhere' WHERE hold_id=?`,
 		"forgotten":             `DELETE FROM keep_routes WHERE hold_id=?`,
+		// Without what plays it a copy that is there is none.
+		"gone from the vault":  `DELETE FROM vault_releases WHERE key=(SELECT vault_key FROM keep_holds WHERE id=?)`,
+		"dead in the vault":    `UPDATE vault_releases SET dead=1 WHERE key=(SELECT vault_key FROM keep_holds WHERE id=?)`,
+		"another in the vault": `UPDATE vault_releases SET crc=crc+1 WHERE key=(SELECT vault_key FROM keep_holds WHERE id=?)`,
+		"dead by its health":   fmt.Sprintf(`UPDATE vault_releases SET health=%d WHERE key=(SELECT vault_key FROM keep_holds WHERE id=?)`, vault.HealthDead),
 	} {
 		w, film, h := firstOff(t)
 		ctx := t.Context()
@@ -620,6 +891,144 @@ func TestFirstVersionOnWithoutCopy(t *testing.T) {
 			t.Errorf("%s: %s", name, got)
 		}
 		w.exact(name)
+	}
+}
+
+// So with an NZB: its record names each file with what proves it.
+func TestFirstVersionOnWithAnNZB(t *testing.T) {
+	for name, tc := range map[string]struct {
+		gone string
+		back bool
+	}{
+		"there":                 {``, true},
+		"dead in the vault":     {`UPDATE vault_releases SET dead=1`, false},
+		"gone from the vault":   {`DELETE FROM vault_releases`, false},
+		"another in its place":  {`UPDATE vault_members SET file_sum=file_sum+1`, false},
+		"its file not proven":   {`UPDATE vault_members SET file_sum=NULL`, false},
+		"its file is not there": {`DELETE FROM vault_members`, false},
+	} {
+		p := newPosts(t)
+		ctx := t.Context()
+		_, films := p.keep("set", "a.mkv")
+		film := films[0]
+		both := []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}
+		keptIn(t, p.s, film.TitleKey, both)
+		keptIn(t, p.s, film.TitleKey, notFirst)
+		if tc.gone != "" {
+			must(p.db.ExecContext(ctx, tc.gone))
+		}
+		keptIn(t, p.s, film.TitleKey, both)
+		b, jobs := must(p.s.Bindings(ctx, film.ID))[0], activeJobs(t, p.s, film)
+		if (b.HoldID != 0) != tc.back || (len(jobs) == 0) != tc.back {
+			t.Errorf("%s: bound %+v, jobs %+v", name, b, jobs)
+		}
+	}
+}
+
+// The episodes of a page have their first versions again with what is asked once for all, and
+// what a torrent needs done once for each: ten more of one torrent cost nothing. So does a
+// page of which each episode has something else: a copy that a person picked after its
+// torrent was blocked for it, one that is blocked, none to take back, and one whose title
+// nobody wants any more.
+func TestStatementsOfFirstVersionsOn(t *testing.T) {
+	costs := func(episodes, torrents int, mixed bool) int {
+		t.Helper()
+		w, _ := newListWorld(t)
+		ctx := t.Context()
+		both := []Version{{AutoSlot, "4K"}, {"uhd", "4K"}}
+		var titles []int64
+		for n := range episodes {
+			of := n%torrents + 1
+			k := must(w.s.Add(ctx, Keep{TitleKey: core.EpisodeKey(9, 1, n+1), Profile: "4K"}, owner))
+			h := must(w.s.PutHold(ctx, Hold{ReleaseID: fmt.Sprint("rel", of), Protocol: core.ProtocolTorrent, ContentKey: hashOf(of), VaultKey: w.descriptor(of, int64(of))}))
+			check(t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: fmt.Sprint("item", of), Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: testEpoch}))
+			w.bind(k, h, true)
+			keptIn(t, w.s, k.TitleKey, both)
+			keptIn(t, w.s, k.TitleKey, notFirst)
+			titles = append(titles, k.ID)
+		}
+		var without []int64
+		blocked := blocks{}
+		for n, id := range titles {
+			if !mixed {
+				break
+			}
+			switch key := core.EpisodeKey(9, 1, n+1); n % 4 {
+			case 0:
+				must(w.db.ExecContext(ctx, `UPDATE keep_bindings SET bound_by=?,chosen_hold=named_hold,chosen_at=? WHERE keep_id=?`, BoundByPick, ms(w.clock.db), id))
+				blocked[blockOf(key, hashOf(1))] = w.clock.db.Add(-time.Hour)
+			case 1:
+				blocked[blockOf(key, hashOf(1))] = w.clock.db.Add(-time.Hour)
+				without = append(without, id)
+			case 2:
+				must(w.db.ExecContext(ctx, forgetSQL+` WHERE keep_id=?`, id))
+				without = append(without, id)
+			case 3:
+				must(w.db.ExecContext(ctx, `UPDATE keep_reasons SET reason=?,source='1' WHERE keep_id=?`, ReasonLeft, id))
+			}
+		}
+		if mixed {
+			w.s.SetRepairs(blocked.env())
+		}
+		counted, stats := store.WithQueryStats(ctx)
+		check(t, w.s.tx(ctx, func(tx *sql.Tx) error {
+			did, err := w.s.WithTx(tx).setVersions(counted, titles, both)
+			if slices.Sort(did.missing); err == nil && !slices.Equal(did.missing, without) {
+				err = fmt.Errorf("without a copy: %v, want %v", did.missing, without)
+			}
+			return err
+		}))
+		return int(stats.Queries())
+	}
+	few, more, others := costs(2, 1, false), costs(12, 1, false), costs(12, 11, false)
+	t.Logf("2 of a torrent %d, 12 of a torrent %d, 12 of 11 torrents %d", few, more, others)
+	if more != few || others > few+10*3 {
+		t.Errorf("2 of a torrent take %d statements, 12 of it %d, 12 of 11 torrents %d", few, more, others)
+	}
+	if few, more := costs(4, 1, true), costs(16, 1, true); more != few {
+		t.Errorf("one of each kind takes %d statements, four of each %d", few, more)
+	}
+}
+
+// Many first versions that are switched on again end losses of others with their torrents:
+// those are locked in one order before the first is written.
+func TestFirstVersionsOnLockLossesInOrder(t *testing.T) {
+	w := newReadyWorld(t)
+	if store.DialectOf(w.db) != store.Postgres {
+		t.Skip("row lock probe")
+	}
+	ctx := t.Context()
+	w.account("p", "cred", "a")
+	var films []int64
+	var of [2]Keep
+	for n := range of {
+		k, h := w.readyFilm(n+1, "p", "a")
+		keptIn(t, w.s, k.TitleKey, []Version{{AutoSlot, "4K"}, {"uhd", "4K"}})
+		keptIn(t, w.s, k.TitleKey, notFirst)
+		films = append(films, k.ID)
+		of[n], _ = w.readyFilm(n+11, "p", "a")
+		w.bind(of[n], h, true)
+	}
+	var losses []int64 // the first film's torrent has the later one
+	for _, k := range []Keep{of[1], of[0]} {
+		var id int64
+		check(t, w.db.QueryRowContext(ctx, `INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,due,why) SELECT keep_id,hold_id,'a','gone',1,1,0,'no-release' FROM keep_bindings WHERE keep_id=? RETURNING id`, k.ID).Scan(&id))
+		losses = append(losses, id)
+	}
+	blocker, on := blockedWriter(t, w.db, `SELECT id FROM keep_losses WHERE id=? FOR UPDATE`, losses[0], func(ctx context.Context, tx *sql.Tx) error {
+		_, err := w.s.WithTx(tx).setVersions(ctx, films, []Version{{AutoSlot, "4K"}, {"uhd", "4K"}})
+		return err
+	})
+	var id int64
+	if err := blocker.QueryRowContext(ctx, `SELECT id FROM keep_losses WHERE id=? FOR UPDATE SKIP LOCKED`, losses[1]).Scan(&id); err != nil {
+		t.Errorf("the later loss is held while the earlier one is waited for: %v", err)
+	}
+	check(t, blocker.Rollback())
+	check(t, <-on)
+	for _, id := range films {
+		if b := must(w.s.Bindings(ctx, id))[0]; b.HoldID == 0 {
+			t.Errorf("film %d has no copy", id)
+		}
 	}
 }
 
@@ -783,6 +1192,22 @@ func TestEndingsAskAllVersions(t *testing.T) {
 			t.Error("a version of a title that rests is worked for")
 		}
 	})
+}
+
+// The further rows of many titles come in one order, whichever part of them is read first.
+func TestAllRowsInOrder(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	ctx := t.Context()
+	var titles []int64
+	for n := range 300 {
+		titles = append(titles, int64(1000+n))
+		must(db.ExecContext(ctx, `INSERT INTO keep_titles(id,title_key,created_at,updated_at) VALUES(?,?,0,0)`, 1000+n, 1000+n))
+		must(db.ExecContext(ctx, `INSERT INTO keep_titles(id,title_key,slot,version_of,created_at,updated_at) VALUES(?,?,'uhd',?,0,0)`, 900-n, 1000+n, 1000+n))
+	}
+	all := must(s.allRows(ctx, titles))
+	if len(all) != 600 || !slices.Equal(all[:300], titles) || !slices.IsSorted(all[300:]) {
+		t.Errorf("%d rows: %v", len(all), all)
+	}
 }
 
 // The end of a title ends all its versions, their jobs and losses. What they held stays
@@ -1102,15 +1527,26 @@ func TestSeasonProgressOfVersions(t *testing.T) {
 			t.Errorf("%s: %d of %d, want %d of 3", name, p.Held, p.Wanted, held)
 		}
 	}
+	each := func(want map[string]SeasonProgress) {
+		t.Helper()
+		if got := must(w.s.showProgress(t.Context(), w.show.ID, map[string]string{"p": "a"})).versions; !maps.Equal(got, want) {
+			t.Errorf("by version %+v, want %+v", got, want)
+		}
+	}
 	is("nothing", 0, false)
 	at(1, AutoSlot)
 	is("one of two versions", 0, true)
 	at(1, "uhd")
 	is("both", 1, true)
 	at(2, "uhd")
+	each(map[string]SeasonProgress{AutoSlot: {Held: 1, Wanted: 3}, "uhd": {Held: 2, Wanted: 3}})
 	keptIn(t, w.s, w.show.TitleKey, notFirst)
 	w.pass(20)
 	is("only the second", 2, true)
+	each(map[string]SeasonProgress{"uhd": {Held: 2, Wanted: 3}})
+	keptIn(t, w.s, w.show.TitleKey, onlyFirst)
+	w.pass(20)
+	each(nil)
 }
 
 // What gained the rows of a title finds them by its keys, also with statistics from a
@@ -1135,12 +1571,27 @@ func TestVersionPlans(t *testing.T) {
 	if d != store.SQLite {
 		return
 	}
-	old, _, _ := newTestStore(t)
-	keptShow(t, old, 1)
-	must(old.pool.ExecContext(ctx, `ANALYZE`))
-	for name, q := range map[string]string{"of a title": rowsSQL(`?`), "of a show": showRowsSQL} {
-		if plan := explain(t, old.pool, q, slices.Repeat([]any{1}, strings.Count(q, "?"))); strings.Count(plan, "SCAN") != strings.Count(plan, "SCAN CONSTANT ROW")+strings.Count(plan, "SCAN va") {
-			t.Errorf("rows %s, with old statistics:\n%s", name, plan)
+	w := newReadyWorld(t)
+	w.account("p", "cred", "a")
+	for n := 1; n <= 10; n++ { // with one known SQLite reads them all, whatever is asked
+		w.readyFilm(n, "p", "a")
+	}
+	keptShow(t, w.s, 1)
+	must(w.db.ExecContext(ctx, `ANALYZE`))
+	seen := &statements{querier: w.db, sent: map[string][]any{}}
+	of := *w.s
+	of.db = seen
+	must(of.formerAllowed(ctx, nil, []int64{1, 2}))
+	if len(seen.sent) == 0 {
+		t.Error("nothing is asked of the copies that first rows had")
+	}
+	plans := map[string]string{"rows of a title": rowsSQL(`?`), "rows of a show": showRowsSQL, "described copies": formerDescribedSQL(2), "items of copies": formerItemsSQL(2), "copies of a show": wishedSQL}
+	for q := range seen.sent {
+		plans["refused copies"] = q
+	}
+	for name, q := range plans {
+		if plan := explain(t, w.db, q, slices.Repeat([]any{1}, strings.Count(q, "?"))); strings.Count(plan, "SCAN") != strings.Count(plan, "SCAN CONSTANT ROW")+strings.Count(plan, "SCAN va")+strings.Count(plan, "SCAN i ") { // i: the accounts
+			t.Errorf("%s, with old statistics:\n%s", name, plan)
 		}
 	}
 }
@@ -1171,7 +1622,7 @@ type statements struct {
 }
 
 func (r *statements) note(query string, args []any) {
-	if strings.Contains(query, "keep_titles vt") || strings.Contains(query, "keep_titles vu") || strings.Contains(query, "keep_titles k CROSS") {
+	if strings.Contains(query, "keep_titles vt") || strings.Contains(query, "keep_titles vu") || strings.Contains(query, "keep_titles k CROSS") || strings.Contains(query, "b.named_hold") {
 		r.sent[query] = args
 	}
 }
@@ -1197,6 +1648,7 @@ func (r *statements) QueryRowContext(ctx context.Context, query string, args ...
 func TestVersionStatements(t *testing.T) {
 	for _, old := range []bool{false, true} {
 		s, db, _ := newTestStore(t)
+		must(vault.Open(t.Context(), vault.Options{Dir: t.TempDir(), DB: db}))
 		if old && store.DialectOf(db) == store.Postgres {
 			return // it keeps its statistics itself
 		}
@@ -1266,9 +1718,21 @@ func checkVersionStatements(t *testing.T, s *Store, db *sql.DB, old bool) {
 			_, err := st.seasonProgress(ctx, show.TitleKey, map[string]string{"p": "a"})
 			return err
 		},
-		"a title":               func(st *Store) error { _, err := st.Get(ctx, film.ID); return err },
-		"a title by its key":    func(st *Store) error { _, err := st.Find(ctx, film.TitleKey, ScopeTitle, AutoSlot); return err },
-		"its first that stands": func(st *Store) error { _, err := st.leadRow(ctx, film.ID); return err },
+		"a title":            func(st *Store) error { _, err := st.Get(ctx, film.ID); return err },
+		"a title by its key": func(st *Store) error { _, err := st.Find(ctx, film.TitleKey, ScopeTitle, AutoSlot); return err },
+		"what first rows had": func(st *Store) error {
+			for q, args := range map[string][]any{formerItemsSQL(len(some)): anys(some), formerDescribedSQL(len(some)): append(anys(some), vault.HealthDead)} {
+				if err := st.each(ctx, q, func(*sql.Rows) error { return nil }, args...); err != nil {
+					return err
+				}
+			}
+			_, err := st.formerAllowed(ctx, nil, some)
+			return err
+		},
+		"copies of what was asked for": func(st *Store) error {
+			return st.each(ctx, wishedSQL, func(*sql.Rows) error { return nil }, show.TitleKey)
+		},
+		"those that stand": func(st *Store) error { _, err := st.pressedRows(ctx, film.TitleKey, ""); return err },
 		"who else searches": func(st *Store) error {
 			_, err := st.Searching(ctx, Job{TitleKey: film.TitleKey, KeepID: film.ID})
 			return err
@@ -1320,7 +1784,7 @@ func checkVersionStatements(t *testing.T, s *Store, db *sql.DB, old bool) {
 // all titles are read for each of those it is about, or all copies there are.
 var (
 	planCost = regexp.MustCompile(`cost=[0-9.]+\.\.([0-9.]+)`)
-	readsAll = regexp.MustCompile(`SCAN (vf|vu|vt|b)\b( USING .*sqlite_autoindex.*)?(\n|$)`)
+	readsAll = regexp.MustCompile(`SCAN (vf|vu|vt|b|h|r|v)\b( USING .*sqlite_autoindex.*)?(\n|$)`)
 )
 
 // A list that brings back a title it left, and one that only a further version is kept
@@ -1348,5 +1812,268 @@ func TestListsLeaveVersions(t *testing.T) {
 		if jobs := activeJobs(t, w.s, versionRow(t, w.s, film, AutoSlot)); len(jobs) != 0 {
 			t.Errorf("%s: jobs %+v", step.name, jobs)
 		}
+	}
+}
+
+// A title in one version costs a copy, a page of copies and a comparison what it cost before
+// there could be others. Whoever needs another statement for something else counts it here.
+// Whether a person refuses it takes a copy and a settlement 3, and a season of nine 17.
+func TestStatementsOfOneVersion(t *testing.T) {
+	w := newTellWorld(t)
+	of := 0
+	if store.DialectOf(w.db) == store.Postgres {
+		of = 1
+	}
+	costs := func(name string, do func(context.Context), most [2]int) {
+		t.Helper()
+		ctx, stats := store.WithQueryStats(t.Context())
+		do(ctx)
+		if got := int(stats.Queries()); got > most[of] {
+			t.Errorf("%s: %d statements, at most %d", name, got, most[of])
+		}
+	}
+	k := must(w.s.Add(t.Context(), Keep{TitleKey: ep(1), Profile: "HD"}, owner))
+	h := must(w.s.PutHold(t.Context(), Hold{ReleaseID: "rel", Protocol: core.ProtocolTorrent, ContentKey: hashA}))
+	b := Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: ep(1), Revision: must(w.s.Bindings(t.Context(), k.ID))[0].Revision, HoldID: h.ID, FilePath: "e", BoundBy: BoundByAdd, Story: tale(10, 2, 1)}
+	costs("a copy", func(ctx context.Context) { check(t, w.s.Bind(ctx, b)) }, [2]int{36, 38})
+	b.Revision++
+	costs("a copy goes", func(ctx context.Context) { check(t, w.s.Unbind(ctx, b)) }, [2]int{30, 32})
+	w.season(1, 2, 0, 10)
+	costs("another number", func(ctx context.Context) { must(w.follower().Look(ctx, []core.RatingKey{ep(1)})) }, [2]int{44, 45})
+	w.exec(`UPDATE keep_bindings SET story='',story_number=''`)
+	costs("a title learns its episode", func(ctx context.Context) { must(w.follower().Look(ctx, []core.RatingKey{ep(2)})) }, [2]int{24, 25})
+
+	show, fills := heldShow(t, 9)
+	costs("copies for a season", func(ctx context.Context) {
+		must(show.s.BindHeld(ctx, show.show.ID, SeasonSeen{}, hashOf(1), fills, fine))
+	}, [2]int{64, 68})
+
+	s, _, clock := newTestStore(t)
+	j, d := openAdd(t, s, clock, 7)
+	costs("a settlement", func(ctx context.Context) {
+		must(s.SettleDispatch(ctx, inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptReady, ItemID: "T1"}, Publication: pubFor(d, "T1")}, park))
+	}, [2]int{33, 38})
+}
+
+// And so do the presses on titles in one version, and what a show does with its episodes:
+// what is locked for all versions of a title is for a title that has some.
+func TestStatementsOfPressesOnOneVersion(t *testing.T) {
+	w := newTellWorld(t)
+	ctx, of := t.Context(), 0
+	if store.DialectOf(w.db) == store.Postgres {
+		of = 1
+	}
+	service, _ := w.service()
+	w.season(1, 2, 10, 11, 12)
+	show := must(w.s.Add(ctx, Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow, Profile: "HD", Monitor: must(json.Marshal(ShowPolicy{Policy: Policy{All: true}}))}, owner))
+	var ids []int64
+	for n := 1; n <= 3; n++ {
+		k, h := w.readyTitle(ep(n), n, "p", "a")
+		ids = append(ids, k.ID)
+		w.exec(`INSERT INTO keep_members(show_id,title_key,external_id,season,episode,out) VALUES(?,?,?,2,?,1)`, show.ID, int64(ep(n)), fmt.Sprint("tmdb:", 9+n), n)
+		w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile) VALUES(?,?,?,2,1,1,'HD') ON CONFLICT DO NOTHING`, k.ID, k.TitleKey, show.TitleKey)
+		w.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,due,why) VALUES(?,?,'a','gone',1,1,1,'no-release')`, k.ID, h.ID)
+	}
+	w.exec(`INSERT INTO keep_seasons(show_key,season) VALUES(?,2) ON CONFLICT DO NOTHING`, show.TitleKey)
+	w.exec(`INSERT INTO keep_reasons(keep_id,reason,source,created_at) SELECT id,'monitor',?,0 FROM keep_titles WHERE scope='title'`, fmt.Sprint(show.ID))
+	w.exec(`UPDATE keep_bindings SET story=(SELECT external_id FROM keep_members m WHERE m.title_key=keep_bindings.title_key)`)
+	const missing = `UPDATE keep_bindings SET hold_id=NULL,ever_held=0`
+	ofShow := `DELETE FROM keep_reasons WHERE reason='owner' AND keep_id<>` + fmt.Sprint(show.ID)
+	switches := func(on bool) func(context.Context, Service) error {
+		return func(ctx context.Context, s Service) error {
+			_, err := s.Store.chooseEpisode(ctx, keeper, show.TitleKey, ep(1), "tmdb:10", on, nil)
+			return err
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		before []string
+		most   [2]int
+		do     func(context.Context, Service) error
+	}{
+		{"another profile for a page", nil, [2]int{11, 15}, func(ctx context.Context, s Service) error {
+			_, err := s.Store.setVersions(ctx, ids, []Version{{AutoSlot, "SD"}})
+			return err
+		}},
+		{"an episode is switched off", nil, [2]int{26, 34}, switches(false)},
+		{"an episode is switched on", nil, [2]int{15, 19}, switches(true)},
+		{"an episode of a list's show", []string{ofShow, `UPDATE keep_reasons SET reason='list' WHERE reason='owner'`, missing}, [2]int{34, 38}, switches(true)},
+		{"a wish", []string{ofShow, missing}, [2]int{26, 28}, func(ctx context.Context, s Service) error {
+			_, err := s.Store.addExisting(ctx, Keep{TitleKey: ep(1), Scope: ScopeTitle, Slot: AutoSlot, Profile: "4K"}, owner)
+			return err
+		}},
+		{"a wish goes", nil, [2]int{10, 10}, func(ctx context.Context, s Service) error {
+			_, err := s.Store.RemoveReason(ctx, ids[0], owner)
+			return err
+		}},
+		{"the last wish goes", []string{`DELETE FROM keep_reasons WHERE reason='monitor'`}, [2]int{16, 21}, func(ctx context.Context, s Service) error {
+			_, err := s.Store.RemoveReason(ctx, ids[0], owner)
+			return err
+		}},
+		{"a show lets go", []string{ofShow}, [2]int{21, 27}, func(ctx context.Context, s Service) error {
+			sh, err := s.Store.readShow(ctx, show.ID)
+			if err == nil {
+				err = s.Store.letGo(ctx, sh, ids, false)
+			}
+			return err
+		}},
+		{"a search for a better copy", []string{`DELETE FROM keep_losses`, `UPDATE keep_jobs SET status='done',due_at=NULL`}, [2]int{41, 41}, func(ctx context.Context, s Service) error {
+			s.StoredTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) { return &core.Title{Key: key}, nil }
+			s.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+				return core.KeepTarget{State: core.KeepTargetBelow}, nil
+			}
+			_, err := s.Act(ctx, keeper, ep(1), ActionSearch)
+			return err
+		}},
+		{"a search", []string{missing}, [2]int{22, 24}, func(ctx context.Context, s Service) error {
+			_, err := s.Act(ctx, keeper, ep(1), ActionSearch)
+			return err
+		}},
+	} {
+		got := 0
+		for range 2 { // the first one also asks which steps of the database are there
+			tx := must(w.db.BeginTx(ctx, nil)) // rolled back: each begins with the same
+			for _, q := range tc.before {
+				must(tx.ExecContext(ctx, q))
+			}
+			counted, stats := store.WithQueryStats(ctx)
+			s := service
+			s.Store = w.s.WithTx(tx)
+			if err := tc.do(counted, s); err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+			got = int(stats.Queries())
+			check(t, tx.Rollback())
+		}
+		if t.Logf("%s: %d", tc.name, got); got > tc.most[of] {
+			t.Errorf("%s: %d statements, at most %d", tc.name, got, tc.most[of])
+		}
+	}
+}
+
+// Nor does a season in one version, or a press on an episode of it, cost more than it did
+// before a version had a count, a list and a press of its own.
+func TestSeasonStatementsOfOneVersion(t *testing.T) {
+	f := newAutoFixture(t)
+	of := 0
+	if store.DialectOf(f.db) == store.Postgres {
+		of = 1
+	}
+	costs := func(name string, do func(context.Context), most [2]int) {
+		t.Helper()
+		ctx, stats := store.WithQueryStats(t.Context())
+		do(ctx)
+		if got := int(stats.Queries()); got > most[of] {
+			t.Errorf("%s: %d statements, at most %d", name, got, most[of])
+		}
+	}
+	rest := func() {
+		f.clock.db = f.clock.db.AddDate(0, 0, 3)
+		must(f.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='waiting',outcome='no-release' WHERE status='queued'`))
+		must(f.db.ExecContext(t.Context(), `UPDATE keep_season_candidates SET searches=0`))
+	}
+	rest()
+	seen, missing := seenNow(t.Context(), f.s, 1), rowsOf(t.Context(), f.s, missingEps(1, 2))
+	costs("a season's search in the background", func(ctx context.Context) {
+		must(f.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, seen, missing))
+	}, [2]int{46, 47})
+	rest()
+	seen = seenNow(t.Context(), f.s, 1)
+	costs("another", func(ctx context.Context) {
+		must(f.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, seen, missing))
+	}, [2]int{44, 45})
+	costs("a person's", func(ctx context.Context) {
+		check(t, f.svc.searchSeason(ctx, seasonKey{core.ShowKey(5), 1}, f.titles[seasonEp(1)]))
+	}, [2]int{39, 40})
+	token := f.read(1).Eligible[0].Token
+	costs("its list", func(ctx context.Context) { must(f.svc.SeasonCandidates(ctx, f.manager, seasonEp(1))) }, [2]int{3, 3})
+	costs("a pick", func(ctx context.Context) { must(f.svc.Pick(ctx, f.manager, seasonEp(1), token)) }, [2]int{23, 23})
+	rest()
+	costs("the end of it", func(ctx context.Context) { check(t, f.svc.ClearPick(ctx, f.manager, seasonEp(1))) }, [2]int{24, 24})
+	rest()
+	costs("a search", func(ctx context.Context) { must(f.svc.Act(ctx, f.manager, seasonEp(1), ActionSearch)) }, [2]int{24, 24})
+
+	h := newHousehold(t)
+	h.offers = func(core.ListedEpisode) string { return "a:3* b:3* good:2*" }
+	h.keep(1, 6)
+	costs("the turns of a season", func(ctx context.Context) {
+		for did := true; did; {
+			var err error
+			did, _, err = h.seasons.Next(ctx)
+			check(t, err)
+		}
+	}, [2]int{271, 275})
+}
+
+// A person can say of a title that it is kept as the household has it again: that brings
+// what is missing and searches for it, takes what the household does not have for such a
+// title, and is no choice of theirs any more. A version that the household gives no new
+// title stays where it is.
+func TestAsTheHousehold(t *testing.T) {
+	film, show, own := core.MovieKey(1), core.ShowKey(showNumber), sxe(1, 1)
+	household := func(has func(string) bool) []Version {
+		out := []Version{{"uhd", "4K"}}
+		if has("none") {
+			out = append(out, Version{"none", "SD"})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name string
+		set  []Version
+		want string
+	}{
+		{"fewer", onlyFirst, "auto HD, uhd 4K"},
+		{"others", []Version{{"small", "SD"}}, "auto HD, uhd 4K"},
+		{"one that no new title gets", []Version{{AutoSlot, "HD"}, {"none", "SD"}, {"small", "SD"}}, "auto HD, none SD, uhd 4K"},
+		{"the same", []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}, "auto HD, uhd 4K"},
+	} {
+		for _, key := range []core.RatingKey{film, show, own} {
+			s := fixedStore(store.OpenTest(t))
+			ctx, svc := t.Context(), Service{Store: s}
+			must(s.Add(ctx, Keep{TitleKey: key, Scope: scopeOf(key), Profile: "HD"}, owner))
+			keptIn(t, s, key, tc.set)
+			if is := must(svc.VersionsOf(ctx, keeper, key)); !is.Chosen || is.ByShow || !sameVersions(is.Now, tc.set) {
+				t.Errorf("%s, %d: chosen %+v", tc.name, key, is)
+			}
+			svc.VersionsKnown = func(context.Context) (bool, error) { return false, nil }
+			if err, want := svc.AsHousehold(ctx, keeper, key, household, nil), hasVersion(tc.set, "uhd"); errors.Is(err, ErrOlderServer) == want || (err == nil) != want {
+				t.Errorf("%s, %d, with an older server: %v", tc.name, key, err)
+			}
+			svc.VersionsKnown = nil
+			check(t, svc.AsHousehold(ctx, keeper, key, household, nil))
+			if got := versionsOf(t, s, key); got != tc.want || chosen(t, s, key) {
+				t.Errorf("%s, %d: %s, chosen %t", tc.name, key, got, chosen(t, s, key))
+			}
+			for _, v := range must(svc.VersionsOf(ctx, keeper, key)).Now {
+				if n := len(activeJobs(t, s, versionRow(t, s, key, v.ID))); key != show && n != 1 && !(v.ID == AutoSlot && hasVersion(tc.set, AutoSlot)) {
+					t.Errorf("%s, %d: %d searches for %s", tc.name, key, n, v.ID)
+				}
+			}
+		}
+	}
+	s := fixedStore(store.OpenTest(t))
+	svc := Service{Store: s}
+	must(s.Add(t.Context(), Keep{TitleKey: film, Profile: "HD"}, owner))
+	if err := svc.AsHousehold(t.Context(), actor(3, "keep.use"), film, household, nil); !errors.Is(err, ErrForbidden) {
+		t.Error("anybody can:", err)
+	}
+	if err := svc.AsHousehold(t.Context(), keeper, core.MovieKey(2), household, nil); !errors.Is(err, ErrNotFound) {
+		t.Error("not kept:", err)
+	}
+	// A version that it has keeps its profile without being asked for it, and only what comes
+	// is asked of older servers and profiles.
+	keptIn(t, s, film, threeOf)
+	svc.VersionsKnown, svc.KnownProfile = func(context.Context) (bool, error) { return false, nil }, func(string) bool { return false }
+	check(t, svc.SetVersions(t.Context(), keeper, film, []Version{{ID: AutoSlot}, {ID: "small"}}, nil))
+	if got := versionsOf(t, s, film); got != "auto HD, small SD" {
+		t.Error("without profiles:", got)
+	}
+	svc.VersionsKnown = nil
+	if err := svc.SetVersions(t.Context(), keeper, film, []Version{{ID: AutoSlot}, {ID: "uhd"}}, nil); !errors.Is(err, ErrNoProfile) {
+		t.Error("a new one without a profile:", err)
+	}
+	if err := svc.SetVersions(t.Context(), keeper, film, nil, nil); !errors.Is(err, ErrNoVersion) {
+		t.Error("in none:", err)
 	}
 }

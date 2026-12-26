@@ -15,6 +15,7 @@ type SourceCooldownError struct {
 	Until   time.Time
 	Cause   error
 	Assumed bool // see DebridThrottleError
+	Named   bool // the source said so itself: a time, or that an allowance is used up
 }
 
 func (e *SourceCooldownError) RetryAt() time.Time { return e.Until }

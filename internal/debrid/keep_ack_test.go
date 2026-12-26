@@ -309,7 +309,7 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send(`{"status":"success","data":{"magnets":[]}}`)
 			return
 		}
-		send(`{"status":"success","data":{"magnets":[{"id":77,"hash":"%s","statusCode":%d}]}}`, h, code)
+		send(`{"status":"success","data":{"magnets":[{"id":77,"hash":"%s","statusCode":%d,"uploadDate":1700000000}]}}`, h, code)
 	case "/v4/magnet/files":
 		if a, ok := f.magnets.Load("files"); ok {
 			w.WriteHeader(a.(lookupAnswer).status)
@@ -381,7 +381,7 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		send(`{"success":true,"value":[{"id":"77","hashString":"%s","downloadPercent":%d,"isZip":%t,"files":[{"id":"1","name":"Film.mkv","size":2000000000,"downloadPercent":%d,"downloadUrl":"https://cdn.example/film"}]}]}`, f.cur(), pct, state == "terminal", pct)
 	case "/cloud":
-		send(`{"requestId":"77"}`)
+		send(`{"requestId":"77","originalLink":"magnet:?xt=urn:btih:%s"}`, f.cur())
 	case "/cloud/status":
 		status := "downloading"
 		if ready {
@@ -402,6 +402,11 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send("[]")
 		}
 	case "/cloud/explore/77":
+		if state == "invisible" {
+			w.WriteHeader(404)
+			send("%s", noSuchItem["offcloud"].body)
+			return
+		}
 		send(`[{"id":"1","path":"Film.mkv","size":2000000000,"url":"https://cdn.example/film"}]`)
 	case "/cache/info":
 		send(`[{"cached":true}]`)

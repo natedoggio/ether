@@ -602,6 +602,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 			_ = mw.WriteField("add_only_if_cached", "true")
 		}
 		_ = mw.Close()
+		if t := keepTicketOf(ctx); t != nil {
+			if err := p.api.holdTrialRoom(t, keepTorBoxAddRequests); err != nil {
+				return nil, err
+			}
+			defer p.api.dropTrialRoom(t)
+		}
 		att = req.claims.begin()
 		var reply apiReply
 		data, err := p.do(att.bind(ctx), apiRequest{method: http.MethodPost, path: "/torrents/createtorrent", body: &body, ctype: mw.FormDataContentType(), reply: &reply})
@@ -832,7 +838,11 @@ func (p *torBox) Remove(ctx context.Context, torrentID string) error {
 		idv = n
 	}
 	body, _ := json.Marshal(map[string]any{"torrent_id": idv, "operation": "delete"})
-	_, err = p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/controltorrent", body: bytes.NewReader(body), ctype: "application/json"})
+	var reply apiReply
+	_, err = p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/controltorrent", body: bytes.NewReader(body), ctype: "application/json", reply: &reply})
+	if err == nil && reply.status != http.StatusOK { // an answer in part says nothing for sure
+		return fmt.Errorf("torbox: removal not confirmed (HTTP %d): %w", reply.status, ErrTransport)
+	}
 	if err == nil || errors.Is(err, ErrGone) {
 		k.forget(ObservedTorrent, torrentID, p.opts.Now())
 	}

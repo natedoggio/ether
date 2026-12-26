@@ -153,7 +153,7 @@ func (pass *resolvePass) decideFreshness() passAnswer {
 	// of "not available", and record nothing about the title.
 	pass.offer = core.PlaybackVersionOffer(pass.ctx, pass.req.Prefer)
 	if pass.prepared == nil && pass.search.AttachedKey == 0 && pass.pin == nil && pass.offer.ID == "" && len(pass.library) == 0 &&
-		!slices.ContainsFunc(pass.discovered, s.sourceRule(pass.profile, false).takes) {
+		!slices.ContainsFunc(pass.discovered, s.playRule(pass.profile).takes) {
 		if err := s.missingSources(); err != nil {
 			pass.trace.Err = err.Error()
 			return answered(nil, err)

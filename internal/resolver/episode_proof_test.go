@@ -68,7 +68,7 @@ func TestEveryProofOutweighsTheDate(t *testing.T) {
 			}
 		}},
 		proofKept: {name: bare, options: func(o *Options) {
-			o.KeptContent = func(core.RatingKey) string { return lanternRow("old", "", 1).InfoHash }
+			o.KeptContents = func(core.RatingKey) []string { return []string{lanternRow("old", "", 1).InfoHash} }
 		}},
 	}
 	rank := func(t *testing.T, tc proven, want episodeProof) (taken bool, reason string) {
@@ -116,7 +116,7 @@ func TestEveryProofOutweighsTheDate(t *testing.T) {
 		return len(cands) == 1, trace.Candidates[0].Reason
 	}
 	kept := table[proofKept]
-	kept.options = func(o *Options) { o.KeptContent = func(core.RatingKey) string { return "nzb:lanterns" } }
+	kept.options = func(o *Options) { o.KeptContents = func(core.RatingKey) []string { return []string{"nzb:lanterns"} } }
 	kept.release = func(r *core.Release) {
 		r.Protocol, r.InfoHash, r.MagnetURL, r.ContentID = core.ProtocolUsenet, "", "", "nzb:lanterns"
 	}
@@ -206,7 +206,7 @@ func TestEpisodePostedBeforeItWasOut(t *testing.T) {
 	old := oldLanterns()[1]
 	take := func(want int, what string) {
 		t.Helper()
-		if rows, err := s.OfferedForKeep(t.Context(), first, "1080p", old); err != nil || len(rows) != want {
+		if rows, err := s.OfferedForKeep(t.Context(), first, core.KeepAsker{Profile: "1080p"}, old); err != nil || len(rows) != want {
 			t.Errorf("%s: Keep has %v, %v", what, names(rows), err)
 		}
 		if got := s.RememberedReleaseAllowed(t.Context(), first, s.normalizeSearchResults(searchRequestFor(first), []core.Release{old})[0]); got != (want == 1) {
@@ -224,11 +224,11 @@ func TestEpisodePostedBeforeItWasOut(t *testing.T) {
 		}
 	}
 	take(0, "no longer pinned")
-	s.keptContent = func(k core.RatingKey) string {
+	s.keptContents = func(k core.RatingKey) []string {
 		if k == first.Key {
-			return old.InfoHash
+			return []string{old.InfoHash}
 		}
-		return ""
+		return nil
 	}
 	take(1, "the kept copy")
 	if s.RememberedReleaseAllowed(t.Context(), first, s.normalizeSearchResults(searchRequestFor(first), []core.Release{oldLanterns()[0]})[0]) {
@@ -243,7 +243,7 @@ func TestEpisodePostedBeforeItWasOut(t *testing.T) {
 	}
 	// It is that episode's copy, and no other's.
 	other := newLanterns(2)
-	if rows, err := s.OfferedForKeep(t.Context(), other, "1080p", oldLanterns()[2]); err != nil || len(rows) != 0 {
+	if rows, err := s.OfferedForKeep(t.Context(), other, core.KeepAsker{Profile: "1080p"}, oldLanterns()[2]); err != nil || len(rows) != 0 {
 		t.Errorf("another episode takes %v, %v", names(rows), err)
 	}
 	// What feeds show about a title does not depend on who keeps it.

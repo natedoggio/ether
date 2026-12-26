@@ -103,6 +103,8 @@ import { createQualityMock } from "./quality";
 import { createSitesMock } from "./sites";
 import { createTrashMock } from "./trash";
 import { createCacheMock } from "./cache";
+import { createKeptSearchesMock } from "./keptSearches";
+import { createKeptVersionsMock, withVersionIDs, withVersionNames } from "./keptVersions";
 import { createKeptCopyMock, type KeptCopyScene } from "./keptCopy";
 import { createKeptRequestsMock } from "./keptRequests";
 import type { KeptProfileUse } from "../lib/keptProfiles";
@@ -1332,7 +1334,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const sites = createSitesMock();
   const preloadPreview = previewParams.get("preloadPreview");
   const keptListsMock = createKeptListsMock(opts.keptLists);
-  const keptCopyMock = createKeptCopyMock(opts.keptCopy);
+  const keptSearchesMock = createKeptSearchesMock();
+  const keptVersionsMock = createKeptVersionsMock(() => state.config);
+  const keptCopyMock = createKeptCopyMock(opts.keptCopy, () => state.config.keep?.versions ?? []);
   const keptRequestsMock = createKeptRequestsMock(opts.keptLists === "requests");
   const cacheMock = createCacheMock(
     opts.cacheRestart,
@@ -6678,11 +6682,27 @@ export function createFakeServer(opts: FakeOptions = {}) {
     if (method === "GET" && seg[0] === "kept" && seg[1] === "profiles")
       return json({ profiles: opts.keptProfiles ?? [] });
     const kept = keptListsMock(method, "/" + seg.join("/"), body, url.searchParams);
-    if (kept) return json(kept.body, kept.status);
-    const copy = keptCopyMock(method, seg, url.searchParams.has("details"));
+    if (kept)
+      return json(
+        kept.status === 200 && seg.join("/") === "kept-lists/preview"
+          ? withVersionNames(kept.body, state.config, "preview")
+          : kept.body,
+        kept.status,
+      );
+    const searches = keptSearchesMock(method, "/" + seg.join("/"), body, url.searchParams);
+    if (searches) return json(searches.body, searches.status);
+    const versions = keptVersionsMock(method, "/" + seg.join("/"), body);
+    if (versions) return json(versions.body, versions.status);
+    const copy = keptCopyMock(method, seg, url.searchParams.has("details"), body);
     if (copy) return json(copy.body, copy.status);
     const asked = keptRequestsMock(method, "/" + seg.join("/"), body, url.searchParams);
-    if (asked) return json(asked.body, asked.status);
+    if (asked)
+      return json(
+        asked.status === 200 && method === "GET" && seg.join("/") === "kept-requests"
+          ? withVersionNames(asked.body, state.config, "requests")
+          : asked.body,
+        asked.status,
+      );
 
     const site = sites.handle(method, seg, body, state.config);
     if (site) return json(site.body, site.status);
@@ -7490,7 +7510,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
         return json({ token: "mock-owner-session" });
       case "GET /bootstrap":
       case "GET /health":
-        return json(state.boot);
+        return json({
+          ...state.boot,
+          ...(state.config.keep?.versions?.some((v) => v.id !== "household")
+            ? { keepVersions: true }
+            : {}),
+        });
       case "GET /season":
         return json({ season: null });
       case "GET /server/proxy-hint": {
@@ -11315,6 +11340,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         !Array.isArray(body)
           ? { ...(prev as Record<string, unknown>), ...(body as Record<string, unknown>) }
           : body;
+      if (key === "keep") value = withVersionIDs(value as NonNullable<EtherConfig["keep"]>);
       if (key === "cache" && (value as EtherConfig["cache"]).nasShare) {
         const cache = value as EtherConfig["cache"];
         const message =

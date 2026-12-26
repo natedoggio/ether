@@ -1233,7 +1233,7 @@ func TestSeasonUnreadableList(t *testing.T) {
 		`keep_season_candidates SET choices='[{"token":"x","row":99}]'`,
 	} {
 		f := newSeasonFixture(t)
-		f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+		f.svc.Review = func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 			return core.KeepReview{Eligible: []core.Release{singleRow(11, 1)}}, nil
 		}
 		f.waits(1)
@@ -1261,7 +1261,7 @@ func TestSeasonPick(t *testing.T) {
 		}
 		return out, nil
 	}
-	f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+	f.svc.Review = func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 		return core.KeepReview{Eligible: []core.Release{singleRow(12, 2)}}, nil
 	}
 	f.waits(2)
@@ -1282,7 +1282,7 @@ func TestSeasonPick(t *testing.T) {
 	f.waits(2)
 	must(f.svc.Act(t.Context(), f.manager, seasonEp(2), ActionRetry))
 	after := must(f.s.Jobs(t.Context(), f.kept[2].ID))
-	if q, _ := ParsePick(after[len(after)-1].ResumeRelease); len(after) != len(jobs)+1 || q != p {
+	if q, _ := ParsePick(after[len(after)-1].ResumeRelease); len(after) != len(jobs)+1 || !reflect.DeepEqual(q, p) {
 		t.Fatalf("retried pick %+v, want %+v", q, p)
 	}
 	f.waits(2)
@@ -1303,7 +1303,7 @@ func TestSeasonPick(t *testing.T) {
 		t.Errorf("another episode's token: %v", err)
 	}
 	// From the title's own list the mark is not set.
-	f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+	f.svc.Review = func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 		return core.KeepReview{Eligible: []core.Release{singleRow(13, 3)}}, nil
 	}
 	must(f.svc.Pick(t.Context(), f.manager, seasonEp(3), must(f.svc.SearchCandidates(t.Context(), f.manager, seasonEp(3))).Eligible[0].Token))
@@ -1427,7 +1427,7 @@ func TestSeasonUpgradeAndRestore(t *testing.T) {
 		f.titles[seasonEp(n)] = &core.Title{Key: seasonEp(n), Type: core.TypeEpisode, Season: 1, Episode: n, Released: testEpoch.AddDate(-1, 0, 0)}
 		f.keep(n)
 	}
-	f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+	f.svc.Review = func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 		return core.KeepReview{Eligible: []core.Release{singleRow(12, 2)}}, nil
 	}
 	if _, err := f.svc.SeasonCandidates(ctx, f.manager, seasonEp(1)); !errors.Is(err, ErrPending) {
@@ -1521,6 +1521,42 @@ func TestSeasonNZBs(t *testing.T) {
 	p, ok := ParsePick(jobs[len(jobs)-1].ResumeRelease)
 	if key, _ := TargetKey(p.Target); !ok || !p.Season || p.Protocol != UsenetProtocol || p.Content != "" || p.Release != want.ID || p.Source != "news" || key != TargetKeyOf(want.Target) {
 		t.Errorf("pick %+v", p)
+	}
+}
+
+// What a season's search finds of NZBs is stored as Keep can ask for it later, without what
+// gives access to the indexer. One that it could not ask for later has nothing of that.
+func TestSeasonNZBsForLater(t *testing.T) {
+	f := newSeasonFixture(t)
+	f.review = func(e []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+		for _, e := range e {
+			rows := []core.Release{packRow(20, e.Title.Episode, "Harbour.S01.1080p.WEB.H264-NZB"), packRow(21, e.Title.Episode, "Harbour.S01.720p.WEB.H264-NZB"), singleRow(10, e.Title.Episode)}
+			for i := range rows[:2] {
+				r := &rows[i]
+				r.Protocol, r.InfoHash, r.IndexerID, r.GUID, r.NZBURL = core.ProtocolUsenet, "", "news", fmt.Sprint("guid", i), "https://news.invalid/get?apikey=secret"
+				r.Info.Languages = []string{"ja"}
+			}
+			out = append(out, core.KeepSeasonReview{KeepReview: core.KeepReview{Eligible: rows}})
+		}
+		return out, nil
+	}
+	f.svc.Later = func(r core.Release) (core.Release, bool) {
+		r.NZBURL = strings.TrimSuffix(r.NZBURL, "?apikey=secret")
+		return r, r.GUID == "guid0"
+	}
+	f.waits(2)
+	f.press(1)
+	var raw string
+	check(t, f.db.QueryRowContext(t.Context(), `SELECT releases FROM keep_season_searches`).Scan(&raw))
+	var found seasonReleases
+	check(t, json.Unmarshal([]byte(raw), &found))
+	if len(found.Releases) != 3 || strings.Contains(raw, "secret") {
+		t.Fatalf("stored %s", raw)
+	}
+	for i, want := range []seasonRelease{{GUID: "guid0", Link: "https://news.invalid/get", Audio: "ja"}, {}, {}} {
+		if r := found.Releases[i]; r.GUID != want.GUID || r.Link != want.Link || r.Audio != want.Audio {
+			t.Errorf("row %d: %+v", i, r)
+		}
 	}
 }
 

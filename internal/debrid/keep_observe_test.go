@@ -86,7 +86,7 @@ func obsServiceH(t *testing.T, kinds []string, listing func(kind string, r *http
 		requests[name] = n
 		opts := ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			n.Add(1)
-			if r.Method != http.MethodGet || lane.Of(r.Context()).Lane != lane.BackgroundKept || core.IndexerPurpose(r.Context()) != core.IndexerPurposeKeep {
+			if r.Method != http.MethodGet && r.URL.Path != "/cloud/status" || lane.Of(r.Context()).Lane != lane.BackgroundKept || core.IndexerPurpose(r.Context()) != core.IndexerPurposeKeep {
 				t.Errorf("%s: request off the kept background lane: %s %s", kind, r.Method, r.URL.Path)
 			}
 			status, body, h := 200, obsAccounts[r.URL.Path], http.Header(nil)
@@ -166,13 +166,17 @@ func TestKeepObservationEveryKind(t *testing.T) {
 		kind := kinds[i]
 		lists, absence := slices.Contains(obsListingKinds, kind), slices.Contains(obsAbsenceKinds, kind)
 		want := keepPolicy{lists: lists, absence: absence, gone: lists && kind != config.DebridDebridLink,
-			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox, saysCached: kind == config.DebridTorBox, unnamed: kind == config.DebridOffcloud,
+			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox, saysCached: kind == config.DebridTorBox,
+			starts: kind == config.DebridRealDebrid || kind == config.DebridAllDebrid, opens: lists,
 			partial: kind == config.DebridOffcloud || kind == config.DebridTorrin, history: kind == config.DebridOffcloud}
+		switch {
+		case kind == config.DebridOffcloud:
+			want.places = placesUntold
+		case want.adds:
+			want.places = placesCounted
+		}
 		if policy := keepPolicies[kind]; policy != want {
 			t.Errorf("%s: policy %+v, want %+v", kind, policy, want)
-		}
-		if got := KeepConfirmsByID(kind); got != (lists && kind != config.DebridOffcloud) {
-			t.Errorf("%s: confirms by ID %v", kind, got)
 		}
 		// (The plugin fixture is a Real-Debrid adapter under a kind with no
 		// policy: the kind, not the adapter, refuses it.)
@@ -955,7 +959,7 @@ func TestKeepObservationReadErrors(t *testing.T) {
 			for i := offset + 1; i <= offset+limit; i++ {
 				rows = append(rows, fmt.Sprintf(`{"id":"%d","hash":"%040x","status":"downloaded"}`, i, i))
 			}
-			return 200, "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
+			return 200, "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(keepListMaxRows + 4000)}}
 		})
 		o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
 		if o.Coverage != CoveragePartial || len(o.Rows) == 0 || o.CanProveAbsence() || !errors.Is(o.Err, errRDListBudget) || !IsListBudgetStop(o.Err) {
@@ -971,7 +975,7 @@ func TestKeepObservationReadErrors(t *testing.T) {
 	})
 	// Zero validated rows at the budget: an incomplete listing, not a budget
 	// stop (the predicate's contract is "after validated pages").
-	pad := strings.Repeat("x", 50<<10)
+	pad := strings.Repeat("x", int(rdKeepBounds.page)/90)
 	row := func(i int) string {
 		return fmt.Sprintf(`{"id":"%d","hash":"%040x","status":"downloaded","pad":"%s"}`, i, i, pad)
 	}
@@ -993,7 +997,7 @@ func TestKeepObservationReadErrors(t *testing.T) {
 			for i := 1; i <= 100; i++ {
 				rows = append(rows, row(i))
 			}
-			return "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
+			return "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(keepListMaxRows + 4000)}}
 		}},
 		{"realdebrid budget: a page too large, then no count", func(limit int) (string, http.Header) {
 			if limit == rdListPage {
@@ -1001,10 +1005,10 @@ func TestKeepObservationReadErrors(t *testing.T) {
 				for i := 1; i <= 100; i++ {
 					rows = append(rows, row(i))
 				}
-				return "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
+				return "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(keepListMaxRows + 4000)}}
 			}
 			// The smaller retry and the check of the first row carry no count.
-			return exact(limit, rdListMaxBytes-rdListPageBytes-1), http.Header{}
+			return exact(limit, int(rdKeepBounds.page-1)), http.Header{}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1035,7 +1039,7 @@ func TestKeepObservationReadErrors(t *testing.T) {
 				}
 				rows = append(rows, fmt.Sprintf(`{"id":"%d","hash":"%s","status":"downloaded"}`, i, hash))
 			}
-			return 200, "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
+			return 200, "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(keepListMaxRows + 4000)}}
 		})
 		o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
 		if o.Coverage != CoveragePartial || len(o.Rows) == 0 || IsListBudgetStop(o.Err) || !errors.Is(o.Err, ErrListIncomplete) {
@@ -1088,7 +1092,7 @@ func obsDupBase(rows []ObservedItem, boundAll bool) ([]KeepItem, bool) {
 	incomplete := false
 	for _, r := range rows {
 		if boundAll && !read[r.ID] {
-			if len(read) >= rdListMaxRows {
+			if len(read) >= keepListMaxRows {
 				incomplete = true
 				continue
 			}
@@ -1104,11 +1108,14 @@ func obsDupBase(rows []ObservedItem, boundAll bool) ([]KeepItem, bool) {
 			} else {
 				items = append(items, KeepItem{r.ID, r.State})
 			}
-		case !boundAll && len(seen) >= rdListMaxRows:
+		case !boundAll && len(seen) >= keepListMaxRows:
 			incomplete = true
 		default:
 			seen[r.ID] = true
-			items = append(slices.DeleteFunc(items, func(it KeepItem) bool { return it.ID == r.ID }), KeepItem{r.ID, r.State})
+			if met[r.ID] {
+				items = slices.DeleteFunc(items, func(it KeepItem) bool { return it.ID == r.ID })
+			}
+			items = append(items, KeepItem{r.ID, r.State})
 			incomplete = incomplete || met[r.ID]
 		}
 		met[r.ID] = true
@@ -1131,14 +1138,17 @@ func TestKeepInventoryDuplicateIDs(t *testing.T) {
 		ObservedTransfer: `"download_state":"downloading"`, ObservedFailed: `"download_state":"error"`, ObservedUnknown: `"download_state":"other"`}
 	for _, a := range states {
 		for _, b := range states {
-			for _, between := range []int{0, 1, rdListMaxRows - 1, rdListMaxRows} {
+			for _, between := range []int{0, 1, keepListMaxRows - 1, keepListMaxRows} {
+				if between > 1 && (a == ObservedTransfer || b == ObservedTransfer || a == ObservedUnknown || b == ObservedUnknown) {
+					continue // the bound counts ids, whatever their state
+				}
 				rows := []ObservedItem{{ObservedTorrent, "1", testHash, a}}
 				for i := range between {
 					rows = append(rows, ObservedItem{ObservedTorrent, fmt.Sprint(i + 2), testHash, ObservedFinished})
 				}
 				rows = append(rows, ObservedItem{ObservedTorrent, "1", testHash, b})
 				wantItems, wantIncomplete := obsDupBase(rows, true)
-				if earlier, _ := obsDupBase(rows, false); between < rdListMaxRows && !slices.Equal(earlier, wantItems) {
+				if earlier, _ := obsDupBase(rows, false); between < keepListMaxRows && !slices.Equal(earlier, wantItems) {
 					t.Fatalf("below the bound the view must equal the earlier one: %d rows between", between)
 				}
 				listed := a == ObservedFailed || b == ObservedFailed
@@ -1235,7 +1245,7 @@ func TestKeepInventoryDuplicateIDs(t *testing.T) {
 						admitted := map[string]bool{}
 						for i, r := range rows {
 							if i == first[r.ID] {
-								admitted[r.ID] = len(admitted) < rdListMaxRows
+								admitted[r.ID] = len(admitted) < keepListMaxRows
 							}
 							fu, ok := firstUsable[r.ID]
 							if admitted[r.ID] && (ok && i == fu || !ok && i == first[r.ID]) {

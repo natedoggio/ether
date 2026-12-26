@@ -297,6 +297,8 @@ func TestSeasonJobEnds(t *testing.T) {
 		{name: "not seen, which proves nothing", last: Attempt{Outcome: "not-arrived"}, stop: endUnproven, want: EndAccount, until: hours},
 		{name: "failed", last: Attempt{Outcome: "failed"}, want: EndRelease},
 		{name: "failed on an account", last: Attempt{Outcome: "failed", Account: "acct"}, want: EndAccount, until: week},
+		{name: "too large for an account", last: Attempt{Outcome: "failed", Account: "acct", No: NoTooLarge}, stop: NoTooLarge, want: EndAccount, until: at},
+		{name: "refused by an account while another was not asked", last: Attempt{Outcome: "failed", Account: "acct", No: NoDeclined}, stop: NoDeclined, want: EndAccount, until: at},
 		{name: "stood still on an account", last: Attempt{Outcome: "stalled", Account: "acct"}, want: EndAccount, until: week},
 		{name: "its files refused", last: Attempt{Outcome: "failed"}, stop: StopBlocked, want: EndRelease},
 		{name: "every selection used", last: Attempt{Outcome: "failed"}, stop: StopSelectionsSpent, want: EndRelease},

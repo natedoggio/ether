@@ -222,7 +222,7 @@ func (s *Service) PinWithFallback(ctx context.Context, key core.RatingKey, title
 	}
 	s.con.pinActions.Lock()
 	defer s.con.pinActions.Unlock()
-	block, err := s.unblock(ctx, rel.ID, s.releaseContentKeys(rel), key)
+	block, err := s.unblock(ctx, rel.ID, appendUniqueKey(s.releaseContentKeys(rel), blockedTorrent(rel)), key)
 	if err != nil && !errors.Is(err, core.ErrNotFound) {
 		return Pin{}, err
 	}
@@ -852,7 +852,7 @@ func (s *Service) pinForResolve(req core.ResolveRequest) (*Pin, string) {
 		return nil, ""
 	}
 	switch {
-	case s.titleReleaseBlocked(req.Title.Key, p.Release.ID):
+	case s.titleReleaseBlocked(req.Title.Key, p.Release):
 		return nil, ""
 	case req.Prefer != "" && req.Prefer != p.Release.ID && !autoVersion(req.Prefer):
 		return nil, "skipped: viewer picked another version"
@@ -899,7 +899,7 @@ func (s *Service) PinnedReleaseID(req core.ResolveRequest) string {
 // viewer access rules independently.
 func (s *Service) HasPlaybackPin(key core.RatingKey) bool {
 	pin, ok := s.PinFor(key)
-	return ok && !s.titleReleaseBlocked(key, pin.Release.ID)
+	return ok && !s.titleReleaseBlocked(key, pin.Release)
 }
 
 // PreferredRelease returns the applicable pin with fallback.

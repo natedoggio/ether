@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -129,6 +131,7 @@ func (s *Service) block(ctx context.Context, req BlockRequest, reason string, no
 	}
 	s.con.pinActions.Lock()
 	defer s.con.pinActions.Unlock()
+	pins := s.blockedPins()
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "blocked by owner"
@@ -144,11 +147,11 @@ func (s *Service) block(ctx context.Context, req BlockRequest, reason string, no
 		s.con.mu.Unlock()
 		req.TitleKey = recent.titleKey
 	}
+	rel, err := s.releaseToBlock(ctx, req)
+	if err != nil {
+		return BlockEntry{}, err
+	}
 	if req.TitleKey != 0 {
-		rel, ok := s.LookupRelease(req.ReleaseID)
-		if !ok {
-			rel = core.Release{ID: req.ReleaseID, Name: req.Name, Indexer: req.Indexer}
-		}
 		if pin, ok := s.PinFor(req.TitleKey); ok && (pin.Release.ID == rel.ID || (pin.Release.EffectiveContentID() != "" && pin.Release.EffectiveContentID() == rel.EffectiveContentID())) {
 			if _, err := s.Unpin(ctx, req.TitleKey); err != nil {
 				return BlockEntry{}, err
@@ -160,9 +163,15 @@ func (s *Service) block(ctx context.Context, req BlockRequest, reason string, no
 	}
 
 	contentKeys := s.idContentKeysDB(ctx, req.ReleaseID)
-	mark := badMark{reason: reason, at: s.now(), manual: true}
+	if content := contentKeyOf(rel); strings.HasPrefix(content, nzb.ContentIDPrefix) { // the articles, never what a post only resembles
+		contentKeys = appendUniqueKey(contentKeys, rel.ScopedContentID(content))
+	}
+	torrent := blockedTorrent(rel)
 	s.mu.Lock()
-	s.bad[req.ReleaseID] = mark
+	mark := badMark{reason: reason, at: s.now(), manual: true, blocked: s.now(), torrent: cmp.Or(torrent, s.bad[req.ReleaseID].torrent)}
+	s.forgetBadLocked(req.ReleaseID)
+	s.setBadLocked(req.ReleaseID, mark)
+	s.markTorrentsLocked(mark.torrent)
 	s.markBadContentLocked(contentKeys, mark)
 	s.mu.Unlock()
 	if err := s.forgetVerifiedWithContent(ctx, req.ReleaseID, contentKeys...); err != nil {
@@ -170,7 +179,7 @@ func (s *Service) block(ctx context.Context, req BlockRequest, reason string, no
 	}
 	e := s.blockEntryFor(req.ReleaseID, reason, true)
 	if e.ContentID == "" {
-		e.ContentID = preferredContentKey(contentKeys)
+		e.ContentID = cmp.Or(preferredContentKey(contentKeys), torrent)
 	}
 	if e.Name == "" {
 		e.Name = req.Name
@@ -189,9 +198,9 @@ func (s *Service) block(ctx context.Context, req BlockRequest, reason string, no
 		s.con.blocks[req.ReleaseID] = e
 		s.con.mu.Unlock()
 		s.emitReleaseBlocklisted(e, BlockOwner)
+		s.noteBlocksAndPins(pins)
 		return e, nil
 	}
-	var err error
 	if len(nodes) > 0 {
 		err = s.persistBlockWithCleanup(ctx, e, nodes)
 	} else {
@@ -200,6 +209,7 @@ func (s *Service) block(ctx context.Context, req BlockRequest, reason string, no
 	if err != nil {
 		return BlockEntry{}, err
 	}
+	s.noteBlocksAndPins(pins)
 	saved, err := s.blockEntry(ctx, req.ReleaseID)
 	if err == nil {
 		s.emitReleaseBlocklisted(saved, BlockOwner)
@@ -254,6 +264,7 @@ func (s *Service) Unblock(ctx context.Context, releaseID string) (BlockEntry, er
 }
 
 func (s *Service) unblock(ctx context.Context, releaseID string, contentKeys []string, titleKey core.RatingKey) (BlockEntry, error) {
+	pins := s.blockedPins()
 	if titleKey == 0 {
 		if err := s.forgetRejection(ctx, releaseID); err != nil {
 			return BlockEntry{}, err
@@ -262,6 +273,16 @@ func (s *Service) unblock(ctx context.Context, releaseID string, contentKeys []s
 	for _, k := range s.idContentKeysDB(ctx, releaseID) {
 		contentKeys = appendUniqueKey(contentKeys, k)
 	}
+	// The torrent can be blocked by another of its IDs alone.
+	rel, err := s.releaseToBlock(ctx, BlockRequest{ReleaseID: releaseID, TitleKey: titleKey})
+	if err != nil {
+		return BlockEntry{}, err
+	}
+	contentKeys = appendUniqueKey(contentKeys, blockedTorrent(rel))
+	// Who lets one episode of a pack in means that torrent, which can be blocked as a whole.
+	for _, k := range contentKeys {
+		contentKeys = appendUniqueKey(contentKeys, packOf(k))
+	}
 	s.con.mu.Lock()
 	memEntry := s.con.blocks[releaseID]
 	s.con.mu.Unlock()
@@ -269,16 +290,22 @@ func (s *Service) unblock(ctx context.Context, releaseID string, contentKeys []s
 	s.mu.Lock()
 	mark, had := s.bad[releaseID]
 	reason := mark.reason
+	var e BlockEntry
+	// Last of all, after what stays in force is read again (reloadBad).
+	defer func() {
+		if mark.manual || e.Source == BlockOwner {
+			s.noteBlocksAndPins(pins)
+		}
+	}()
 	if !keepOtherTitle {
-		delete(s.bad, releaseID)
+		s.forgetBadLocked(releaseID)
 	}
-	for _, k := range contentKeys {
-		delete(s.badContent, k)
-	}
+	s.forgetBadContentLocked(contentKeys)
 	s.mu.Unlock()
 	s.con.mu.Lock()
 	delete(s.con.checks, releaseID)
-	e, inMem := s.con.blocks[releaseID]
+	entry, inMem := s.con.blocks[releaseID]
+	e = entry
 	if keepOtherTitle {
 		e, inMem, had = BlockEntry{}, false, false
 	} else {
@@ -343,10 +370,15 @@ func (s *Service) unblock(ctx context.Context, releaseID string, contentKeys []s
 				if len(otherIDs) > 0 {
 					s.mu.Lock()
 					for _, oid := range otherIDs {
-						delete(s.bad, oid)
+						s.forgetBadLocked(oid)
 					}
 					s.mu.Unlock()
 					for _, oid := range otherIDs {
+						if titleKey == 0 {
+							if err := s.forgetRejection(ctx, oid); err != nil {
+								return BlockEntry{}, err
+							}
+						}
 						unblockedIDs = appendUniqueKey(unblockedIDs, oid)
 						s.notify("bad:" + oid)
 					}
@@ -355,10 +387,10 @@ func (s *Service) unblock(ctx context.Context, releaseID string, contentKeys []s
 		}
 	}
 	s.mu.Lock()
-	for _, k := range contentKeys {
-		delete(s.badContent, k)
-	}
+	s.forgetBadContentLocked(contentKeys)
 	s.mu.Unlock()
+	// Nothing below is known by a torrent, and what is told to other servers has none.
+	contentKeys = slices.DeleteFunc(slices.Clone(contentKeys), func(k string) bool { return storedTorrent(k) != "" })
 	if err := s.forgetVerifiedWithContent(ctx, releaseID, slices.Concat(contentKeys, unblockedIDs)...); err != nil {
 		return e, err
 	}

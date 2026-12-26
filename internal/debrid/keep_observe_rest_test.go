@@ -812,8 +812,8 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 			return dl(held, dlRow("2", other, `"status":"4","downloadPercent":50`))
 		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedUnknown}}}},
 		{"Offcloud failed rows count toward the row bound", config.DebridOffcloud, func(*http.Request) string {
-			rows := make([]string, 0, rdListMaxRows+1)
-			for i := range rdListMaxRows {
+			rows := make([]string, 0, keepListMaxRows+1)
+			for i := range keepListMaxRows {
 				rows = append(rows, ocRow(strconv.Itoa(i+2), mag(testHash), "error"))
 			}
 			return oc(append(rows, ocRow("1", mag(other), "downloaded"))...)

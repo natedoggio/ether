@@ -3,11 +3,15 @@ package keep
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -210,5 +214,220 @@ func TestRekeyRacesStartupRelease(t *testing.T) {
 		if got := must(s.Job(ctx, j.ID)); got.Park != "" || !got.WaitUntil.IsZero() {
 			t.Errorf("job %d still parked: %+v", j.ID, got)
 		}
+	}
+}
+
+// lockedRows are the rows of Keep's tables that writers wait for each other at, in the order
+// of locks.go: the tables, and in each its rows.
+var lockedRows = []struct{ table, order string }{
+	{"keep_titles", rowOrder},
+	{"keep_jobs", ` ORDER BY id`},
+	{"keep_bindings", ` ORDER BY keep_id,title_key`},
+	{"keep_holds", ` ORDER BY id`},
+	{"keep_routes", ` ORDER BY hold_id,provider_id,account_fp,item_id`},
+	{"keep_losses", ` ORDER BY id`},
+	{"keep_dispatches", ` ORDER BY id`},
+	{"keep_season_searches", ` ORDER BY show_key,season`},
+	{"keep_season_candidates", ` ORDER BY keep_id,title_key`},
+	{"keep_seasons", ` ORDER BY show_key,season`},
+}
+
+type lockedRow struct{ table, at string }
+
+// freeRows are those that nobody else has locked, in their order.
+func freeRows(ctx context.Context, t *testing.T, tx *sql.Tx) (out []lockedRow) {
+	t.Helper()
+	for _, of := range lockedRows {
+		rows := must(tx.QueryContext(ctx, `SELECT CAST(ctid AS TEXT) FROM `+of.table+of.order+` FOR UPDATE SKIP LOCKED`))
+		for rows.Next() {
+			r := lockedRow{table: of.table}
+			check(t, rows.Scan(&r.at))
+			out = append(out, r)
+		}
+		check(t, errors.Join(rows.Err(), rows.Close()))
+	}
+	return out
+}
+
+// locksInOrder runs a writer again and again, each time with another of the rows that it takes
+// held by somebody else, and looks at what it has by the time it waits for that one: nothing
+// that comes after it. Whatever it writes is rolled back. It returns the tables it goes to.
+func locksInOrder(t *testing.T, db *sql.DB, run func(context.Context, *sql.Tx) error) map[string]int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	begin := func() *sql.Tx {
+		tx := must(db.BeginTx(ctx, nil))
+		t.Cleanup(func() { tx.Rollback() })
+		return tx
+	}
+	all := begin()
+	order := freeRows(ctx, t, all)
+	check(t, all.Rollback())
+	writer := begin()
+	if err := run(ctx, writer); err != nil {
+		t.Fatal(err)
+	}
+	beside := begin()
+	free := freeRows(ctx, t, beside)
+	check(t, errors.Join(beside.Rollback(), writer.Rollback()))
+	tables := map[string]int{}
+	for i, row := range order {
+		if slices.Contains(free, row) {
+			continue // it does not need that
+		}
+		tables[row.table]++
+		blocker := begin()
+		must(blocker.ExecContext(ctx, `SELECT 1 FROM `+row.table+` WHERE ctid=CAST(? AS TID) FOR UPDATE`, row.at))
+		writer := begin()
+		var pid int
+		check(t, writer.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+		done := make(chan error, 1)
+		go func() { done <- run(ctx, writer) }()
+		for waits := false; !waits; {
+			select {
+			case err := <-done:
+				t.Fatalf("it does not wait for %v: %v", row, err)
+			default:
+			}
+			check(t, blocker.QueryRowContext(ctx, `SELECT pg_backend_pid()=ANY(pg_blocking_pids(CAST(? AS INTEGER)))`, pid).Scan(&waits))
+		}
+		free := freeRows(ctx, t, blocker)
+		for _, later := range order[i+1:] {
+			if !slices.Contains(free, later) {
+				t.Errorf("it has %v, %d of its table, while it waits for %v", later, slices.IndexFunc(order, func(r lockedRow) bool { return r == later })-slices.IndexFunc(order, func(r lockedRow) bool { return r.table == later.table }), row)
+			}
+		}
+		check(t, blocker.Rollback())
+		check(t, <-done)
+		check(t, writer.Rollback())
+	}
+	return tables
+}
+
+// Whoever changes several versions of a title, or several titles, takes all rows that it can
+// come to need in one order, and so waits for nobody who waits for it. Here each of the ways
+// in, for two episodes in two versions whose rows, losses and torrents have their IDs in turn.
+func TestWritersOfVersionsLockInOrder(t *testing.T) {
+	w := newTellWorld(t)
+	if store.DialectOf(w.db) != store.Postgres {
+		t.Skip("row lock probe")
+	}
+	ctx, both, first := t.Context(), []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}, []Version{{AutoSlot, "HD"}}
+	service, _ := w.service()
+	w.season(1, 2, 10, 11)
+	one := must(w.s.Add(ctx, Keep{TitleKey: ep(1), Profile: "HD"}, owner))
+	two := must(w.s.Add(ctx, Keep{TitleKey: ep(2), Profile: "HD"}, owner))
+	show := must(w.s.Add(ctx, Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow, Profile: "HD", Monitor: must(json.Marshal(ShowPolicy{Policy: Policy{All: true}}))}, owner))
+	keptIn(t, w.s, ep(1), both)
+	keptIn(t, w.s, ep(2), both)
+	rows := []Keep{one, two, versionRow(t, w.s, ep(1), "uhd"), versionRow(t, w.s, ep(2), "uhd")}
+	for n, k := range rows {
+		h := must(w.s.PutHold(ctx, Hold{Protocol: core.ProtocolTorrent, ContentKey: hashOf(n + 1), VaultKey: w.descriptor(n+1, 5)}))
+		check(t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: fmt.Sprint("item", n), Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: testEpoch}))
+		w.exec(`UPDATE keep_bindings SET hold_id=?,named_hold=?,bound_by='match',file_path='e',payload_crc=5,ever_held=1 WHERE keep_id=?`, h.ID, h.ID, k.ID)
+		w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile) VALUES(?,?,?,2,1,1,'HD') ON CONFLICT DO NOTHING`, k.ID, k.TitleKey, show.TitleKey)
+	}
+	for n, k := range slices.Backward(rows) {
+		w.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,due,why) VALUES(?,?,'a','gone',1,1,?,'no-release')`, k.ID, n+1, ms(w.clock.db.Add(time.Hour)))
+	}
+	for n := 1; n <= 2; n++ {
+		w.exec(`INSERT INTO keep_members(show_id,title_key,external_id,season,episode,out) VALUES(?,?,?,2,?,1)`, show.ID, int64(ep(n)), fmt.Sprint("tmdb:", 9+n), n)
+		w.exec(`INSERT INTO keep_seasons(show_key,season) VALUES(?,?) ON CONFLICT DO NOTHING`, show.TitleKey, n)
+	}
+	w.exec(`INSERT INTO keep_reasons(keep_id,reason,source,created_at) SELECT id,'monitor',?,0 FROM keep_titles WHERE scope='title' AND version_of IS NULL`, fmt.Sprint(show.ID))
+	w.exec(`UPDATE keep_jobs SET status='waiting',outcome='no-release',park='',wait_until=?,due_at=?`, ms(w.clock.db.Add(time.Hour)), ms(w.clock.db.Add(time.Hour)))
+	w.exec(`UPDATE keep_bindings SET story=(SELECT external_id FROM keep_members m WHERE m.title_key=keep_bindings.title_key)`)
+	missing := `UPDATE keep_bindings SET hold_id=NULL`
+	in := func(tx *sql.Tx) Service {
+		s := service
+		s.Store = w.s.WithTx(tx)
+		return s
+	}
+	const further = `(SELECT id FROM keep_titles WHERE version_of IS NOT NULL)`
+	for _, tc := range []struct {
+		name   string
+		before []string // they stay for what comes after
+		run    func(context.Context, *sql.Tx) error
+		tables []string // some that it goes to, else the test says nothing
+	}{
+		{"the versions of a page", nil, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).setVersions(ctx, []int64{one.ID, two.ID}, first)
+			return err
+		}, []string{"keep_jobs", "keep_routes", "keep_losses", "keep_season_candidates"}},
+		{"an episode is switched off", []string{`UPDATE keep_bindings SET story='tmdb:10'`}, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).chooseEpisode(ctx, keeper, show.TitleKey, ep(1), "tmdb:10", false, nil)
+			return err
+		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},
+		{"a show lets go", nil, func(ctx context.Context, tx *sql.Tx) error {
+			st := w.s.WithTx(tx)
+			return st.letGo(ctx, must(st.readShow(ctx, show.ID)), []int64{one.ID, two.ID}, false)
+		}, []string{"keep_jobs"}},
+		{"one that wished goes", nil, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).RemoveReason(ctx, one.ID, owner)
+			return err
+		}, []string{"keep_jobs"}},
+		{"a search", []string{missing}, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := in(tx).Act(ctx, keeper, ep(1), ActionSearch)
+			return err
+		}, []string{"keep_season_candidates", "keep_seasons"}},
+		{"a pick", []string{`INSERT INTO keep_candidates(keep_id,title_key,keep_revision,binding_revision,profile,checked_at,candidates,choices)
+ SELECT k.id,k.title_key,k.revision,b.revision,k.profile,` + fmt.Sprint(ms(w.clock.db)) + `,'{"episode":"tmdb:10","eligible":[{"name":"Signal"}],"ruledOut":[]}','[{"token":"t","row":0,"choice":{"v":1,"source":"s","release":"r","content":"` + hashA + `"}}]'
+ FROM keep_titles k JOIN keep_bindings b ON b.keep_id=k.id WHERE k.id=` + fmt.Sprint(rows[2].ID)}, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := in(tx).OfVersion("uhd").Pick(ctx, keeper, ep(1), "t")
+			return err
+		}, []string{"keep_season_candidates", "keep_seasons"}},
+		// The second version goes on with its own add, after the first has a new job.
+		{"a retry with a stop", []string{`UPDATE keep_jobs SET selection_stop='permission denied' WHERE keep_id IN ` + further,
+			`INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,authorized_at,read_at,updated_at)
+ SELECT CAST(id AS TEXT),'p','torbox','a','c',CAST(id AS TEXT),'keep-new',id,keep_id,title_key,'','','a','authorized',0,0,0 FROM keep_jobs WHERE keep_id IN ` + further}, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := in(tx).Act(ctx, keeper, ep(1), ActionRetry)
+			return err
+		}, []string{"keep_dispatches", "keep_season_candidates", "keep_seasons"}},
+		{"a wish", []string{`DELETE FROM keep_dispatches`, `DELETE FROM keep_jobs`, `UPDATE keep_bindings SET ever_held=0`, `DELETE FROM keep_reasons WHERE reason='owner' AND keep_id<>` + fmt.Sprint(show.ID)}, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).addExisting(ctx, Keep{TitleKey: ep(1), Scope: ScopeTitle, Slot: AutoSlot, Profile: "HD"}, owner)
+			return err
+		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},
+		{"an episode is switched on", []string{`UPDATE keep_reasons SET reason='list' WHERE reason='owner'`}, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).chooseEpisode(ctx, keeper, show.TitleKey, ep(1), "tmdb:10", true, nil)
+			return err
+		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},
+		// The first stands again, and is searched for, as the other one ends.
+		{"another version for the first", []string{`UPDATE keep_bindings SET bound_by='' WHERE keep_id NOT IN ` + further, `UPDATE keep_titles SET has_version=0 WHERE scope='title' AND version_of IS NULL`,
+			`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(` + fmt.Sprint(one.ID) + `,'owner','',0)`}, func(ctx context.Context, tx *sql.Tx) error {
+			return in(tx).SetVersions(ctx, keeper, ep(1), first, nil)
+		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},
+		// With the copy it had, which another title has too and has lost.
+		{"the first one again", []string{`UPDATE keep_bindings SET bound_by='match' WHERE keep_id NOT IN ` + further,
+			`UPDATE keep_bindings SET hold_id=(SELECT f.named_hold FROM keep_bindings f WHERE f.title_key<>keep_bindings.title_key AND f.keep_id NOT IN ` + further + `) WHERE keep_id IN ` + further}, func(ctx context.Context, tx *sql.Tx) error {
+			did, err := w.s.WithTx(tx).setVersions(ctx, []int64{one.ID}, both)
+			if err == nil && len(did.missing) > 0 {
+				err = errors.New("without its copy")
+			}
+			return err
+		}, []string{"keep_holds", "keep_routes", "keep_losses"}},
+		{"nobody keeps it", []string{`DELETE FROM keep_reasons WHERE keep_id=` + fmt.Sprint(two.ID),
+			`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(` + fmt.Sprint(two.ID) + `,'left','3',0),(` + fmt.Sprint(two.ID) + `,'request','7',0)`}, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := in(tx).Stop(ctx, keeper, ep(2))
+			return err
+		}, []string{"keep_bindings", "keep_losses", "keep_season_candidates"}},
+		{"an episode kept twice is switched on", []string{`DELETE FROM keep_titles WHERE version_of IS NOT NULL`, `UPDATE keep_titles SET has_version=1`, missing, `DELETE FROM keep_reasons WHERE reason NOT IN ('monitor','list') OR keep_id=` + fmt.Sprint(two.ID),
+			`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(` + fmt.Sprint(two.ID) + `,'monitor','` + fmt.Sprint(show.ID) + `',0)`}, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).chooseEpisode(ctx, keeper, show.TitleKey, ep(1), "tmdb:10", true, nil)
+			return err
+		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, q := range tc.before {
+				w.exec(q)
+			}
+			tables := locksInOrder(t, w.db, tc.run)
+			t.Log(tables)
+			for _, table := range tc.tables {
+				if tables[table] == 0 {
+					t.Errorf("it takes none of %s", table)
+				}
+			}
+		})
 	}
 }

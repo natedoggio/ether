@@ -45,7 +45,7 @@ func TestKeepSearchBoundary(t *testing.T) {
 			if tc.keep {
 				svc := resolver.New(debrid.NewIndexer(v, nil), nil, nil, cfg, resolver.Options{})
 				defer svc.Close()
-				_, _ = svc.SearchForKeep(t.Context(), title, "1080p")
+				_, _ = svc.SearchForKeep(t.Context(), title, core.KeepAsker{Profile: "1080p"})
 			} else {
 				_, _ = v.Search(core.WithExplicitPlay(t.Context()), core.SearchRequest{Type: title.Type, Title: title.Title, Year: title.Year, IDs: title.IDs})
 			}

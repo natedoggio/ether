@@ -48,7 +48,7 @@ func TestKeepWithinLimits(t *testing.T) {
 			if tc.pack {
 				rel.Target = &core.ReleaseTarget{PackID: "pack"}
 			}
-			if got, err := s.KeepWithinLimits(matrixTitle(), tc.profile, rel); err != nil || got != tc.want {
+			if got, err := s.KeepWithinLimits(matrixTitle(), core.KeepAsker{Profile: tc.profile}, rel); err != nil || got != tc.want {
 				t.Fatalf("%v, %v", got, err)
 			}
 		})
@@ -58,11 +58,11 @@ func TestKeepWithinLimits(t *testing.T) {
 	ordered := New(&fakeIndexer{}, nil, store.OpenTest(t), cfg, Options{})
 	t.Cleanup(func() { _ = ordered.Close() })
 	for name, want := range map[string]bool{"The.Signal.1999.480p.WEB-DL.DDP5.1.H.264-GRP": true, "The.Signal.1999.2160p.WEB-DL.DDP5.1.H.265-GRP": false} {
-		if got, err := ordered.KeepWithinLimits(matrixTitle(), "1080p", core.Release{Name: name, Size: 1500 * mb}); err != nil || got != want {
+		if got, err := ordered.KeepWithinLimits(matrixTitle(), core.KeepAsker{Profile: "1080p"}, core.Release{Name: name, Size: 1500 * mb}); err != nil || got != want {
 			t.Errorf("an indexer keeps its order, %s: %v, %v", name, got, err)
 		}
 	}
-	if _, err := s.KeepWithinLimits(matrixTitle(), "deleted", core.Release{}); !errors.Is(err, ErrUnknownProfile) {
+	if _, err := s.KeepWithinLimits(matrixTitle(), core.KeepAsker{Profile: "deleted"}, core.Release{}); !errors.Is(err, ErrUnknownProfile) {
 		t.Fatal(err)
 	}
 }

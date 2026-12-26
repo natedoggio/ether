@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -26,14 +27,18 @@ import (
 // was verified with, and the copies that cover the file on the accounts
 // the page counted. It holds no credentials and no links.
 type Held struct {
-	KeepID          int64
-	KeepRevision    int64
+	KeepID          int64 // the row of its version
+	KeepRevision    int64 // the title's, by its first row
 	BindingRevision int64
 	TitleKey        core.RatingKey
-	Slot            string
-	Profile         string
-	HoldID          int64
-	ReleaseID       string // the binding's release
+	Slot            string // its version: AutoSlot, or a further one's
+	Profile         string // of that version
+	// First is the title's first row: KeepID, but for a further version.
+	First int64
+	// Several: the title is kept in several versions, or in a further one alone.
+	Several   bool
+	HoldID    int64
+	ReleaseID string // the binding's release
 	// ReleaseName is the hold's release name, the one Keep last chose a
 	// file of this torrent under. Play judges the bound file under it: the
 	// vault record can carry another name of the same torrent.
@@ -75,7 +80,7 @@ type heldKey struct {
 // after the last change heard that names it. Every change heard takes the
 // next number of one sequence (Mirror.seq) and raises the cell of each key
 // it names, or the mark of everything. A read takes the sequence before
-// it reads the database and stamps what it read with it. Lookup answers an
+// it reads the database and stamps what it read with it. LookupAll answers an
 // entry only when its stamp is at least every cell it uses and the mark of
 // everything. Cells outlive the records that use them, so a change heard
 // at any moment, during a read or after a new record was published, makes
@@ -98,7 +103,15 @@ type mirrorEntry struct {
 	held    Held
 	readSeq uint64       // the sequence when the read that produced it began
 	fresh   bool         // it uses a cell new in its record (see sealed)
-	cells   [5]*markCell // keep, hold, title, vault (nil without a vault key), show (nil without one)
+	cells   [6]*markCell // keep, hold, title, vault (nil without a vault key), show (nil without one), the title's first row (nil for its own)
+	content [1]string    // held.InfoHash, as Contents answers it for a title in one version
+}
+
+// heldVersions are the versions of a title that is kept in several, or in a further one
+// alone, in the order of the page. A title in one version has none: its entry says all.
+type heldVersions struct {
+	ready    []*mirrorEntry
+	contents []string // what they are bound to, Ready or not, each once
 }
 
 // mirrorSnap is an immutable record: entries and the cells of the keys
@@ -109,6 +122,7 @@ type mirrorSnap struct {
 	// answer nothing: a pin or vault change that can make one Ready, or
 	// move it on the kept list, has its keep read again.
 	others     map[heldKey]*mirrorEntry
+	several    map[core.RatingKey]heldVersions
 	keepCells  map[int64]*markCell
 	holdCells  map[int64]*markCell
 	titleCells map[core.RatingKey]*markCell
@@ -145,7 +159,7 @@ type snapBuilder struct {
 }
 
 func newBuilder(old *mirrorSnap, keyed bool) *snapBuilder {
-	b := &snapBuilder{old: old, isNew: map[*markCell]bool{}, next: &mirrorSnap{entries: map[heldKey]*mirrorEntry{}, others: map[heldKey]*mirrorEntry{},
+	b := &snapBuilder{old: old, isNew: map[*markCell]bool{}, next: &mirrorSnap{entries: map[heldKey]*mirrorEntry{}, others: map[heldKey]*mirrorEntry{}, several: map[core.RatingKey]heldVersions{},
 		keepCells: map[int64]*markCell{}, holdCells: map[int64]*markCell{}, titleCells: map[core.RatingKey]*markCell{}, vaultCells: map[string]*markCell{},
 		showCells: map[int64]*markCell{}}}
 	if keyed && old != nil {
@@ -153,6 +167,7 @@ func newBuilder(old *mirrorSnap, keyed bool) *snapBuilder {
 		// (some may go unused until the next full read), carry over.
 		b.next.entries = maps.Clone(old.entries)
 		b.next.others = maps.Clone(old.others)
+		b.next.several = maps.Clone(old.several)
 		b.next.keepCells = maps.Clone(old.keepCells)
 		b.next.holdCells = maps.Clone(old.holdCells)
 		b.next.titleCells = maps.Clone(old.titleCells)
@@ -187,24 +202,26 @@ func (r TitleRow) Plays() bool {
 	return r.State.Kind == Ready || r.NZB != nil && r.NZB.Moved && r.State == (State{Kind: NotHeld, Detail: Unconfirmed})
 }
 
-// add adds the keep's Auto-slot rows, those the page calls Ready to be
-// answered, read at seq;
+// add adds the title's rows, one for each version it stands in, those the page calls
+// Ready to be answered, read at seq;
 // configured is the credential map the page read them with.
 func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 	if k.Slot != AutoSlot {
 		return
 	}
+	several := slices.ContainsFunc(k.Rows, func(r TitleRow) bool { return r.Version != "" })
+	var versions heldVersions
 	for _, row := range k.Rows {
-		if row.Version != "" {
-			continue
-		}
 		to := b.next.entries
 		if !row.Plays() {
 			to = b.next.others
 		}
-		h := Held{KeepID: k.ID, KeepRevision: k.Revision, BindingRevision: row.Revision, TitleKey: row.TitleKey, Slot: k.Slot, Profile: k.Profile,
+		h := Held{KeepID: k.ID, First: k.ID, Several: several, KeepRevision: k.Revision, BindingRevision: row.Revision, TitleKey: row.TitleKey, Slot: k.Slot, Profile: k.Profile,
 			HoldID: row.HoldID, ReleaseID: row.ReleaseID, ReleaseName: row.Hold.Name, VaultKey: row.Hold.VaultKey, Protocol: row.Hold.Protocol, InfoHash: row.Hold.ContentKey,
 			FilePath: row.FilePath, FileSize: row.FileSize, PayloadCRC: row.PayloadCRC, BoundBy: row.BoundBy, OpenFailed: row.OpenFailed, Story: row.Story, Show: ShowOf(k.Reasons)}
+		if row.Version != "" {
+			h.KeepID, h.Slot, h.Profile = row.KeepID, row.Version, row.Profile
+		}
 		for _, r := range row.Routes {
 			if (r.Status == RoutePresent || r.Status == RouteCached) && r.Selection.Covers(row.FilePath) {
 				h.Routes = append(h.Routes, HeldRoute{ProviderID: r.ProviderID, AccountFP: r.AccountFP, CredentialFP: configured[r.ProviderID],
@@ -214,7 +231,7 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 		if row.NZB != nil && row.NZB.Moved { // the row counts no copy on other providers
 			h.Routes = append(h.Routes, HeldRoute{ProviderID: UsenetProvider, CredentialFP: configured[UsenetProvider], ItemID: NZBItem(row.FilePath), Status: RoutePresent})
 		}
-		e := &mirrorEntry{held: h, readSeq: seq}
+		e := &mirrorEntry{held: h, readSeq: seq, content: [1]string{h.InfoHash}}
 		e.cells[0] = cellOf(b, b.next.keepCells, func(s *mirrorSnap) map[int64]*markCell { return s.keepCells }, h.KeepID)
 		e.cells[1] = cellOf(b, b.next.holdCells, func(s *mirrorSnap) map[int64]*markCell { return s.holdCells }, h.HoldID)
 		e.cells[2] = cellOf(b, b.next.titleCells, func(s *mirrorSnap) map[core.RatingKey]*markCell { return s.titleCells }, h.TitleKey)
@@ -224,11 +241,27 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 		if h.Show != 0 {
 			e.cells[4] = cellOf(b, b.next.showCells, func(s *mirrorSnap) map[int64]*markCell { return s.showCells }, h.Show)
 		}
+		if h.First != h.KeepID {
+			e.cells[5] = cellOf(b, b.next.keepCells, func(s *mirrorSnap) map[int64]*markCell { return s.keepCells }, h.First)
+		}
 		for _, c := range e.cells {
 			e.fresh = e.fresh || c != nil && b.isNew[c]
 		}
-		to[heldKey{row.TitleKey, k.Slot}] = e
+		to[heldKey{row.TitleKey, h.Slot}] = e
 		b.next.added = append(b.next.added, e)
+		if !several {
+			continue
+		}
+		if row.Plays() {
+			versions.ready = append(versions.ready, e)
+		}
+		if h.InfoHash != "" && !slices.Contains(versions.contents, h.InfoHash) {
+			versions.contents = append(versions.contents, h.InfoHash)
+		}
+	}
+	if several {
+		slices.Sort(versions.contents)
+		b.next.several[k.TitleKey] = versions
 	}
 }
 
@@ -260,7 +293,7 @@ const (
 //
 // Changes are heard as keys (EvidenceKeep and its kin); what they name
 // misses at once and is read again in the background by the page's own
-// projection, by keep or everything. Lookup and the pin and vault marks,
+// projection, by keep or everything. LookupAll and the pin and vault marks,
 // which Play can reach, take no lock and allocate nothing.
 type Mirror struct {
 	// Configured is the live provider to credential map the page reads
@@ -293,7 +326,7 @@ type Mirror struct {
 	// keeps nothing pays nothing.
 	noKeeps atomic.Bool
 
-	qmu   sync.Mutex // guards queue; never taken by Lookup or the pin and vault marks
+	qmu   sync.Mutex // guards queue; never taken by LookupAll or the pin and vault marks
 	queue []string   // keys to read again
 
 	// busMu serializes every change of disconnected: the listener going
@@ -320,7 +353,7 @@ type mirrorSeams struct {
 	afterRead    func()                       // the database read is done, before publication
 	afterPublish func()                       // the record is published, before it is sealed
 	marking      func()                       // a change found its cell (or none), before it raises it
-	lookup       func()                       // Lookup loaded the record, before it reads the listener's state
+	lookup       func()                       // LookupAll loaded the record, before it reads the listener's state
 	healing      func()                       // the heal found the bus connected, before it acts on that
 	backoff      func(retry <-chan time.Time) // a failed read is about to wait for its backoff
 	backoffEnded func(retry <-chan time.Time) // the backoff wait has ended
@@ -355,12 +388,13 @@ func (m *Mirror) wake() {
 	}
 }
 
-// Lookup returns the Ready kept title in a slot. A title not held, named
+// LookupAll appends to into the copies of a title that is Ready, one for each of its
+// versions that has one, the first version first. A title not held, named
 // by a change heard after it was read, a record not yet built, or a node
-// that cannot hear changes answers false. It takes no lock, allocates
-// nothing and never touches the database. The returned routes must not be
+// that cannot hear changes has none. It takes no lock, allocates nothing while into
+// has room and never touches the database. The returned routes must not be
 // modified.
-func (m *Mirror) Lookup(title core.RatingKey, slot string) (Held, bool) {
+func (m *Mirror) LookupAll(title core.RatingKey, into []Held) []Held {
 	// The record first, the listener's state after it, then the marks: a
 	// record published while the listener was down is never served by a
 	// reader that saw it up before that record existed.
@@ -369,40 +403,55 @@ func (m *Mirror) Lookup(title core.RatingKey, slot string) (Held, bool) {
 		m.seams.lookup()
 	}
 	if s == nil || m.disconnected.Load() {
-		return Held{}, false
+		return into
 	}
-	e := s.entries[heldKey{title, slot}]
-	if e == nil || !s.servable(e, m.all.Load()) {
-		return Held{}, false
+	all := m.all.Load()
+	versions, several := s.several[title]
+	if !several {
+		if e := s.entries[heldKey{title, AutoSlot}]; e != nil && s.servable(e, all) {
+			into = append(into, e.held)
+		}
+		return into
 	}
-	return e.held, true
+	for _, e := range versions.ready {
+		if s.servable(e, all) {
+			into = append(into, e.held)
+		}
+	}
+	return into
 }
 
-// Content is the content key of what a title is bound to in a slot, Ready or not, as
-// the last read saw it: also while a change of it is being read again, where Lookup
-// answers nothing. That is enough for what was judged about the release when it was
-// bound, and for nothing else. It costs what Lookup does.
-func (m *Mirror) Content(title core.RatingKey, slot string) string {
+// Contents are the content keys of what a title is bound to in its versions, Ready or
+// not, as the last read saw it, each once and in one order: also while a change of it is
+// being read again, where LookupAll has nothing. That is enough for what was judged about
+// a release when it was bound, and for nothing else. It costs what LookupAll does. They
+// must not be modified.
+func (m *Mirror) Contents(title core.RatingKey) []string {
 	s := m.snap.Load()
 	if s == nil {
-		return ""
+		return nil
 	}
-	e := s.entries[heldKey{title, slot}]
-	if e == nil {
-		e = s.others[heldKey{title, slot}]
+	if versions, several := s.several[title]; several {
+		return versions.contents
 	}
-	if e == nil {
-		return ""
+	e := cmp.Or(s.entries[heldKey{title, AutoSlot}], s.others[heldKey{title, AutoSlot}])
+	if e == nil || e.held.InfoHash == "" {
+		return nil
 	}
-	return e.held.InfoHash
+	return e.content[:]
 }
 
 // Len is how many titles the record holds.
 func (m *Mirror) Len() int {
-	if s := m.snap.Load(); s != nil {
-		return len(s.entries)
+	s := m.snap.Load()
+	if s == nil {
+		return 0
 	}
-	return 0
+	n := len(s.entries)
+	for _, versions := range s.several {
+		n -= max(0, len(versions.ready)-1)
+	}
+	return n
 }
 
 // markCell records change n against the published record: the cell find
@@ -815,7 +864,7 @@ func (m *Mirror) repairEntries(s *mirrorSnap, entries iter.Seq[*mirrorEntry]) {
 		if s.servable(e, all) {
 			continue
 		}
-		key := EvidenceKeep(e.held.KeepID)
+		key := EvidenceKeep(e.held.First)
 		if c := e.cells[4]; c != nil && c.seq.Load() > e.readSeq {
 			key = EvidenceShow(e.held.Show) // for all of its episodes at once
 		}
@@ -952,7 +1001,8 @@ func anyKeep(ctx context.Context, q querier) (bool, error) {
 // readKeyed reads again, in one snapshot, the keeps the keys name: those
 // of the entries they name now, and those the database binds to them. A show
 // names the episodes the record has of it and those its reasons name now, so
-// one that a person goes on keeping stays. Too many keeps reads everything
+// one that a person goes on keeping stays. A title is read whole, with all of its
+// versions, and counts once, whichever of its rows is named. Too many read everything
 // instead (full), a show's not counted.
 func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys []string, e Evidence, seq uint64) (next *mirrorSnap, read []int64, full bool, err error) {
 	ids, ofShows := map[int64]bool{}, map[int64]bool{}
@@ -965,7 +1015,7 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 		id, _ := strconv.ParseInt(arg, 10, 64)
 		switch kind {
 		case "k":
-			ids[id] = true
+			// Below: it can be a further version's.
 		case "h":
 			holds[id] = true
 		case "t":
@@ -976,21 +1026,22 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 			shows[id] = true
 		}
 	}
-	// The keeps of the entries the keys name now.
-	if len(holds)+len(titles)+len(vaults)+len(shows) > 0 {
-		for en := range old.all() {
-			h := en.held
-			if shows[h.Show] {
-				ofShows[h.KeepID] = true
-			}
-			if holds[h.HoldID] || titles[h.TitleKey] || h.VaultKey != "" && vaults[h.VaultKey] {
-				ids[h.KeepID] = true
-			}
+	// The titles of the entries the keys name now, by their first rows, as all below.
+	firsts := map[int64]int64{} // of the rows that the record has
+	for en := range old.all() {
+		h := en.held
+		firsts[h.KeepID], firsts[h.First] = h.First, h.First
+		if shows[h.Show] {
+			ofShows[h.First] = true
+		}
+		if holds[h.HoldID] || titles[h.TitleKey] || h.VaultKey != "" && vaults[h.VaultKey] {
+			ids[h.First] = true
 		}
 	}
 	var found []Entry
 	var keeps bool
 	err = s.snapshot(ctx, func(st *Store) error {
+		var unknown []int64 // rows that the record does not have
 		for k := range named {
 			kind, arg, _ := strings.Cut(k, ":")
 			var q string
@@ -1004,23 +1055,27 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 				if err != nil {
 					return err
 				}
-				ids[id] = true
+				if first := firsts[id]; first != 0 {
+					ids[first] = true
+				} else {
+					unknown = append(unknown, id)
+				}
 				continue
 			case "t", "h":
 				id, err := strconv.ParseInt(arg, 10, 64)
 				if err != nil {
 					return err
 				}
-				q, a = `SELECT keep_id FROM keep_bindings WHERE title_key=?`, id
+				q, a = `SELECT `+titleSQL("b.keep_id")+` FROM keep_bindings b WHERE b.title_key=?`, id
 				if kind == "h" {
-					q = `SELECT keep_id FROM keep_bindings WHERE hold_id=?`
+					q = `SELECT ` + titleSQL("b.keep_id") + ` FROM keep_bindings b WHERE b.hold_id=?`
 				}
 			case "v":
 				protocol, content := UsenetProtocol, arg
 				if hash, ok := strings.CutPrefix(arg, "bt:"); ok {
 					protocol, content = core.ProtocolTorrent, hash
 				}
-				q, a = `SELECT b.keep_id FROM keep_holds h JOIN keep_bindings b ON b.hold_id=h.id WHERE h.protocol='`+protocol+`' AND h.content_key=?`, content
+				q, a = `SELECT `+titleSQL("b.keep_id")+` FROM keep_holds h JOIN keep_bindings b ON b.hold_id=h.id WHERE h.protocol='`+protocol+`' AND h.content_key=?`, content
 			default:
 				return fmt.Errorf("keep: unknown Ready record key %q", k)
 			}
@@ -1037,22 +1092,34 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 				return nil
 			}
 		}
+		if len(unknown) > 0 {
+			// One of a further version is its title's; one that nobody keeps is read as gone.
+			titles, err := st.firstRows(ctx, unknown)
+			if err != nil {
+				return err
+			}
+			for _, id := range titles {
+				ids[id] = true
+			}
+		}
 		if len(ids) > mirrorKeyedLimit {
 			full = true
 			return nil
 		}
-		read = slices.Collect(maps.Keys(ids))
-		maps.Copy(ids, ofShows)
 		if err := st.pageReady(ctx); err != nil {
 			return err
 		}
-		for part := range slices.Chunk(slices.Sorted(maps.Keys(ids)), mirrorPage) {
+		all := maps.Clone(ids)
+		maps.Copy(all, ofShows)
+		for part := range slices.Chunk(slices.Sorted(maps.Keys(all)), mirrorPage) {
 			var page Page
 			if err := st.readKeeps(ctx, &page, part, e); err != nil {
 				return err
 			}
 			found = append(found, page.Keeps...)
 		}
+		read = slices.Collect(maps.Keys(ids))
+		maps.Copy(ids, ofShows)
 		for _, k := range found {
 			if ofShows[k.ID] && Listed(k.Reasons) {
 				read = append(read, k.ID)
@@ -1062,7 +1129,7 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 		// perhaps the last one went: ask, so the record idles.
 		keeps = len(found) > 0
 		for en := range old.all() {
-			keeps = keeps || !ids[en.held.KeepID]
+			keeps = keeps || !ids[en.held.First]
 		}
 		if !keeps {
 			var err error
@@ -1076,7 +1143,12 @@ func (m *Mirror) readKeyed(ctx context.Context, s *Store, old *mirrorSnap, keys 
 	}
 	b := newBuilder(old, true)
 	for _, held := range []map[heldKey]*mirrorEntry{b.next.entries, b.next.others} {
-		maps.DeleteFunc(held, func(_ heldKey, en *mirrorEntry) bool { return ids[en.held.KeepID] })
+		maps.DeleteFunc(held, func(_ heldKey, en *mirrorEntry) bool {
+			if ids[en.held.First] {
+				delete(b.next.several, en.held.TitleKey)
+			}
+			return ids[en.held.First]
+		})
 	}
 	for _, k := range found {
 		b.add(k, e.Configured, seq)
@@ -1111,11 +1183,12 @@ func (s *mirrorSnap) all() iter.Seq[*mirrorEntry] {
 }
 
 // overgrown reports that keyed reads left more cells than the entries can
-// use (four each, and one for each show) by more than one keyed read's worth:
-// the next read is a full one, which keeps only the cells of what is held.
+// use (four each, one for each show and one for the first row of a title in several
+// versions) by more than one keyed read's worth: the next read is a full one, which
+// keeps only the cells of what is held.
 func (s *mirrorSnap) overgrown() bool {
 	n := len(s.entries) + len(s.others)
-	return s.cellCount()-len(s.showCells) > 4*n+mirrorKeyedLimit || len(s.showCells) > n+mirrorKeyedLimit
+	return s.cellCount()-len(s.showCells) > 4*n+len(s.several)+mirrorKeyedLimit || len(s.showCells) > n+mirrorKeyedLimit
 }
 
 // MirrorTopic carries Ready evidence keys between nodes.

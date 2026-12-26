@@ -365,13 +365,13 @@ func TestKeepSearchBarriers(t *testing.T) {
 							if site == "ranking" {
 								// The first pass schedules the detached instance build.
 								// Hold the warm retry inside the actual ranking hook.
-								rows, err := svc.SearchForKeep(ctx, title, "1080p")
+								rows, err := svc.SearchForKeep(ctx, title, core.KeepAsker{Profile: "1080p"})
 								if !errors.Is(err, core.ErrSourceUnavailable) || len(rows) != 0 {
 									t.Fatalf("cold ranking returned %d rows, err %v", len(rows), err)
 								}
 								synctest.Wait()
 							}
-							go func() { _, _ = svc.SearchForKeep(ctx, title, "1080p") }()
+							go func() { _, _ = svc.SearchForKeep(ctx, title, core.KeepAsker{Profile: "1080p"}) }()
 							synctest.Wait()
 							if slices.Contains([]string{"cour", "year", "namesake", "ids", "ranking"}, site) && !b.real {
 								t.Error("barrier missed the production dependency")

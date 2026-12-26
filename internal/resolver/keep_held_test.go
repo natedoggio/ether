@@ -139,7 +139,19 @@ func TestRankHeldForKeep(t *testing.T) {
 			block(t, s, title, pack.ID, "an old name")
 		}, want: []string{"bb"}},
 		{name: "blocked by name", held: []core.Release{pack, better}, setup: func(t *testing.T, s *Service, title *core.Title) {
+			block(t, s, title, "the source's own", pack.Name) // of which nobody knows more
+		}, want: []string{"bb", "aa"}},
+		{name: "an unread post of the name blocked for all", held: []core.Release{pack, better}, setup: func(t *testing.T, s *Service, title *core.Title) {
+			if _, err := s.Block(t.Context(), BlockRequest{ReleaseID: "a post", Name: pack.Name, TitleKey: title.Key}, "no"); err != nil {
+				t.Fatal(err)
+			}
+		}, want: []string{"bb", "aa"}},
+		{name: "blocked by name before the update", held: []core.Release{pack, better}, setup: func(t *testing.T, s *Service, title *core.Title) {
 			block(t, s, title, "the source's own", pack.Name)
+			if _, err := s.db.ExecContext(t.Context(), `UPDATE resolver_title_blocks SET blocked_at=0`); err != nil {
+				t.Fatal(err)
+			}
+			s.loadTitleBlocks(t.Context())
 		}, want: []string{"bb"}},
 		{name: "blocked for another episode", held: []core.Release{pack}, setup: func(t *testing.T, s *Service, title *core.Title) {
 			block(t, s, heldEpisode(9), pack.ID, pack.Name)
@@ -155,7 +167,7 @@ func TestRankHeldForKeep(t *testing.T) {
 			if profile == "" {
 				profile = "1080p"
 			}
-			rows, err := s.RankHeldForKeep(t.Context(), title, profile, tc.held)
+			rows, err := s.RankHeldForKeep(t.Context(), title, core.KeepAsker{Profile: profile}, tc.held)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -176,7 +188,8 @@ func TestRankHeldForKeep(t *testing.T) {
 
 // Two episodes judge the same row and each gets its own target.
 // What somebody else says is an episode's or a film's is taken at any quality and under any
-// name, with the title's own target. Only a block or a strict pin of the title keeps it out.
+// name, with the title's own target. Only a strict pin of the title keeps it out here: what a
+// person blocks Keep asks itself (match.Finder.known).
 func TestKnownForKeep(t *testing.T) {
 	low := heldPack("low", "Something.Else.S01.480p.DVDRip-GRP", "ab")
 	other := heldPack("other", "Boundary.Bay.S01.1080p.BluRay.x264-GRP", "cd")
@@ -191,7 +204,7 @@ func TestKnownForKeep(t *testing.T) {
 		out   bool
 	}{
 		{name: "below every profile"},
-		{name: "blocked by name", out: true, setup: func(t *testing.T, s *Service, title *core.Title) { block(t, s, title, "another", low.Name) }},
+		{name: "blocked by name", setup: func(t *testing.T, s *Service, title *core.Title) { block(t, s, title, "another", low.Name) }},
 		{name: "blocked for another episode", setup: func(t *testing.T, s *Service, _ *core.Title) { block(t, s, heldEpisode(9), low.ID, low.Name) }},
 		{name: "a strict pin on another torrent", out: true, setup: func(t *testing.T, s *Service, title *core.Title) { pin(t, s, title, other, false) }},
 		{name: "a pin that prefers another torrent", setup: func(t *testing.T, s *Service, title *core.Title) { pin(t, s, title, other, true) }},
@@ -236,7 +249,7 @@ func TestRankHeldForKeepOwnTarget(t *testing.T) {
 	pack := heldPack("pack", "Boundary.Bay.S01.720p.BluRay.x264-GRP", "aa")
 	ids := map[string]bool{}
 	for _, ep := range []int{1, 2} {
-		rows, err := s.RankHeldForKeep(t.Context(), heldEpisode(ep), "1080p", []core.Release{pack})
+		rows, err := s.RankHeldForKeep(t.Context(), heldEpisode(ep), core.KeepAsker{Profile: "1080p"}, []core.Release{pack})
 		if err != nil || len(rows) != 1 || rows[0].Target == nil || rows[0].Target.Episode != ep {
 			t.Fatalf("episode %d: %+v %v", ep, rows, err)
 		}
@@ -262,14 +275,14 @@ func TestRankHeldForKeepUnknownFacts(t *testing.T) {
 			title := heldEpisode(4)
 			tc.title(title)
 			s := heldService(t, nil, tc.namesake)
-			rows, err := s.RankHeldForKeep(t.Context(), title, "1080p", []core.Release{pack})
+			rows, err := s.RankHeldForKeep(t.Context(), title, core.KeepAsker{Profile: "1080p"}, []core.Release{pack})
 			if !errors.Is(err, core.ErrSourceUnavailable) || len(rows) != 0 {
 				t.Fatalf("rows %v, error %v", rows, err)
 			}
 		})
 	}
 	s := heldService(t, nil, nil)
-	if _, err := s.RankHeldForKeep(t.Context(), heldEpisode(4), "deleted", []core.Release{pack}); !errors.Is(err, ErrUnknownProfile) {
+	if _, err := s.RankHeldForKeep(t.Context(), heldEpisode(4), core.KeepAsker{Profile: "deleted"}, []core.Release{pack}); !errors.Is(err, ErrUnknownProfile) {
 		t.Fatalf("unknown profile: %v", err)
 	}
 }
@@ -298,7 +311,7 @@ func TestRankHeldForKeepLeavesTheLibrary(t *testing.T) {
 	}
 	pack := heldPack("pack", "Boundary.Bay.S01.720p.BluRay.x264-GRP", "aa")
 	s := heldService(t, closedLibrary{lib, func(what string) { t.Errorf("asked for %s", what) }}, nil)
-	if rows, err := s.RankHeldForKeep(t.Context(), heldEpisode(4), "1080p", []core.Release{pack}); err != nil || len(rows) != 1 || rows[0].InfoHash != pack.InfoHash {
+	if rows, err := s.RankHeldForKeep(t.Context(), heldEpisode(4), core.KeepAsker{Profile: "1080p"}, []core.Release{pack}); err != nil || len(rows) != 1 || rows[0].InfoHash != pack.InfoHash {
 		t.Fatalf("ranked %+v, %v", rows, err)
 	}
 }
@@ -335,7 +348,7 @@ func TestHeldHintsStayWithTheirEpisode(t *testing.T) {
 			for _, p := range tc.files {
 				files = append(files, debrid.File{Path: p, Size: 1 << 30})
 			}
-			rows, err := s.RankHeldForKeep(t.Context(), heldEpisode(4), "1080p", lead)
+			rows, err := s.RankHeldForKeep(t.Context(), heldEpisode(4), core.KeepAsker{Profile: "1080p"}, lead)
 			if err != nil || len(rows) != 1 {
 				t.Fatalf("ranked %+v, %v", rows, err)
 			}
@@ -346,7 +359,7 @@ func TestHeldHintsStayWithTheirEpisode(t *testing.T) {
 			if r.Target.FileName != "" || r.Target.PackID == "" || r.Target.PackID == "one episode's row" || r.StreamURL != "" {
 				t.Errorf("the lead's own facts reached episode 4: %+v, target %+v", r, r.Target)
 			}
-			if rows, err = s.RankHeldForKeep(t.Context(), heldEpisode(3), "1080p", lead); err != nil || len(rows) != 1 {
+			if rows, err = s.RankHeldForKeep(t.Context(), heldEpisode(3), core.KeepAsker{Profile: "1080p"}, lead); err != nil || len(rows) != 1 {
 				t.Fatalf("ranked %+v, %v", rows, err)
 			}
 			if f, err := debrid.KeepChoose(files, rows[0], heldEpisode(3)); err == nil {

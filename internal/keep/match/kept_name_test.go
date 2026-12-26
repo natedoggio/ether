@@ -29,7 +29,9 @@ func TestHoldNameIsTheChoices(t *testing.T) {
 			record := rel
 			record.ID, record.Name = "earlier", tc.record
 			key := must(s.Vault.Put(ctx, vault.TorrentRecord(record, []vault.TorrentFile{{Path: f.Path, Size: f.Size}}, nil)))
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{rel}, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return []core.Release{rel}, nil
+			}
 			row := func() keep.TitleRow { return readyRow(t, s, j.KeepID) }
 			sharedItem(t, &s, rel.InfoHash, f)
 			j = finish(t, s, j, s.NewPass().Run(ctx, j))
@@ -59,7 +61,7 @@ func TestHoldNameSharedByTwoTitles(t *testing.T) {
 	bind := func(title *core.Title, job keep.Job, name string) {
 		t.Helper()
 		s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return title, nil }
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{{ID: name, IndexerID: "idx", InfoHash: rankedHash(0), Protocol: core.ProtocolTorrent, Name: name,
 				Target: &core.ReleaseTarget{Season: 1, Episode: title.Episode}}}, nil
 		}

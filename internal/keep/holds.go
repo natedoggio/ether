@@ -161,6 +161,11 @@ VALUES(?,'usenet',?,?,?,?,?,?) ON CONFLICT(protocol,content_key) DO UPDATE SET
 		} else if ok { // each keeps the name it was chosen by
 			set, args = set+`,named_hold=CASE WHEN named_hold=hold_id THEN ? ELSE named_hold END`, append(args, out.ID)
 		}
+		if ok, err := st.applied(ctx, "keep", refusedStep); err != nil {
+			return err
+		} else if ok { // and stays chosen when it was
+			set, args = set+`,chosen_hold=CASE WHEN chosen_hold=hold_id THEN ? ELSE chosen_hold END`, append(args, out.ID)
+		}
 		err = st.each(ctx, `UPDATE keep_bindings SET `+set+` WHERE hold_id=? RETURNING keep_id,title_key`, func(rows *sql.Rows) error {
 			var keep, title int64
 			err := rows.Scan(&keep, &title)
@@ -221,7 +226,7 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		job, err := scanJob(tx.QueryRowContext(ctx, `UPDATE keep_jobs SET revision=revision WHERE id=? AND keep_id=? RETURNING `+jobColumns, j.ID, j.KeepID))
+		job, err := s.scanJob(tx.QueryRowContext(ctx, `UPDATE keep_jobs SET revision=revision WHERE id=? AND keep_id=? RETURNING `+jobColumns, j.ID, j.KeepID))
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
@@ -243,11 +248,11 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 		if refused != nil && r.Origin != OriginAdded {
 			return refused
 		}
-		var former int64
+		var former choice
 		if refused == nil {
 			// The publishing job is its title's one active job: no parked
 			// job of the title can exist to cancel.
-			former, err = st.lockChoice(ctx, k.ID, job.TitleKey)
+			former, err = st.lockChoices(ctx, k.ID, job.TitleKey)
 			if err != nil {
 				return err
 			}
@@ -260,8 +265,8 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 				return ErrStale
 			}
 		}
-		h, err = st.publishLocked(ctx, former, h, r, nil, func(h Hold) error {
-			if err := st.lockHoldRoutes(ctx, former, h.ID); err != nil {
+		h, err = st.publishLocked(ctx, former.hold, h, r, nil, func(h Hold) error {
+			if err := st.lockHoldRoutes(ctx, former.hold, h.ID); err != nil {
 				return err
 			}
 			if job.ID != 0 && r.Origin == OriginAdded {
@@ -283,6 +288,8 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 			} else if err != nil {
 				return err
 			}
+		}
+		if refused == nil {
 			tied := HistoryEvent{Title: job.TitleKey, Keep: k.ID, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: r.ProviderID}
 			if r.ProviderID == UsenetProvider {
 				tied.Account, tied.Service = "", UsenetProtocol
@@ -367,7 +374,7 @@ func (s *Store) Bind(ctx context.Context, b Binding) error {
 		if err != nil {
 			return err
 		}
-		former, err := st.lockChoice(ctx, b.KeepID, b.TitleKey)
+		former, err := st.lockChoices(ctx, b.KeepID, b.TitleKey)
 		if err != nil {
 			return err
 		}
@@ -382,10 +389,10 @@ func (s *Store) Bind(ctx context.Context, b Binding) error {
 				return ErrStale
 			}
 		}
-		if err = st.lockHolds(ctx, former, b.HoldID); err != nil {
+		if err = st.lockHolds(ctx, former.hold, b.HoldID); err != nil {
 			return err
 		}
-		if err = st.lockHoldRoutes(ctx, former, b.HoldID); err != nil {
+		if err = st.lockHoldRoutes(ctx, former.hold, b.HoldID); err != nil {
 			return err
 		}
 		if err := st.bindLocked(ctx, k, b, former, parked); err != nil {
@@ -401,7 +408,7 @@ func (s *Store) Bind(ctx context.Context, b Binding) error {
 
 // bindLocked replaces the choice; parked is the title's parked job, locked
 // before the binding, which the change cancels.
-func (s *Store) bindLocked(ctx context.Context, k Keep, b Binding, former int64, parked []int64) error {
+func (s *Store) bindLocked(ctx context.Context, k Keep, b Binding, former choice, parked []int64) error {
 	if b.HoldID == 0 || b.BoundBy != BoundByAdd && b.BoundBy != BoundByMatch && b.BoundBy != BoundByDelivery && b.BoundBy != BoundByPick {
 		return fmt.Errorf("keep: invalid binding")
 	}
@@ -420,8 +427,10 @@ func (s *Store) bindLocked(ctx context.Context, k Keep, b Binding, former int64,
 	return s.replaceChoice(ctx, b, former, parked)
 }
 
-// setChoice writes the choice alone. With ErrStale it wrote nothing.
-func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
+// setChoice writes the choice, and tells the title's other rows whom it is for. With
+// ErrStale it wrote nothing: the title is another episode's, or a person refuses the copy
+// (refusesChoice).
+func (s *Store) setChoice(ctx context.Context, b Binding, former choice) error {
 	var crc any
 	if b.proof != nil {
 		crc = b.proof.stored()
@@ -430,13 +439,21 @@ func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
 	if err != nil {
 		return err
 	}
+	var chosen int64
+	if b.HoldID != 0 {
+		no, err := false, error(nil)
+		if no, chosen, err = s.refusesChoice(ctx, b); err != nil || no {
+			return cmp.Or(err, ErrStale)
+		}
+	}
+	its := told{keep: b.KeepID}
 	set, args := ``, []any{b.HoldID, b.ReleaseID, crc, b.FilePath, b.FileSize, b.BoundBy, ms(b.BoundAt)}
 	if b.HoldID != 0 {
 		about, marked, err := s.About(ctx, b.KeepID, b.TitleKey)
 		if err != nil {
 			return err
 		}
-		if same, _ := about.Same(b.Story); marked && !same && b.HoldID == former {
+		if same, _ := about.Same(b.Story); marked && !same && b.HoldID == former.hold {
 			if m, err := s.Marked(ctx, b.KeepID, b.TitleKey); err != nil {
 				return err
 			} else if !m.Allows(m.Content, b.FilePath) && !(b.BoundBy == BoundByPick && m.Confirms(about, b.Story)) {
@@ -449,12 +466,13 @@ func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
 		}
 		if stories && b.Story != (Story{}) {
 			set, args = `story=?,story_number=?,`, append(args, story.id(), story.number())
+			its.of = story
 		}
 	} else if stories {
 		// Only another copy ends the mark of a renumbered title.
 		set = `renumbered_revision=CASE WHEN renumbered_revision=revision THEN revision+1 END,`
 	}
-	if b.HoldID != 0 || former != 0 {
+	if b.HoldID != 0 || former.hold != 0 {
 		if ok, err := s.applied(ctx, "keep", everHeldStep); err != nil {
 			return err
 		} else if ok {
@@ -468,10 +486,23 @@ func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
 		set += `release_name=COALESCE((SELECT name FROM keep_holds WHERE id=?),''),named_hold=?,`
 		args = append(args, b.HoldID, b.HoldID)
 	}
-	return changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(CAST(? AS BIGINT),0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,`+set+`revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, append(args, b.KeepID, b.TitleKey, b.Revision)...))
+	if ok, err := s.applied(ctx, "keep", refusedStep); err != nil {
+		return err
+	} else if ok && b.HoldID != 0 {
+		hold := b.HoldID
+		if chosen == 0 {
+			hold = 0
+		}
+		set += `chosen_at=?,chosen_hold=?,`
+		args = append(args, chosen, hold)
+	}
+	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(CAST(? AS BIGINT),0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,`+set+`revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, append(args, b.KeepID, b.TitleKey, b.Revision)...)); err != nil || !stories || !former.several {
+		return err
+	}
+	return s.tellStories(ctx, its)
 }
 
-func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, parked []int64) error {
+func (s *Store) replaceChoice(ctx context.Context, b Binding, former choice, parked []int64) error {
 	if b.upgrades { // while its copy, and what is known of its loss, is as it was
 		if err := s.noteReplaced(ctx, b); err != nil {
 			return err
@@ -502,13 +533,13 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 	if err := s.refreshNeeds(ctx, oneBinding, b.KeepID, b.TitleKey); err != nil {
 		return err
 	}
-	switch former {
+	switch former.hold {
 	case 0:
 		return nil
 	case b.HoldID: // of an NZB it can be another file
-		return s.scheduleNZB(ctx, former)
+		return s.scheduleNZB(ctx, former.hold)
 	}
-	return s.removeUnused(ctx, former)
+	return s.removeUnused(ctx, former.hold)
 }
 
 // rebound says of a title that got another binding, or lost its own, what that
@@ -523,6 +554,9 @@ func (s *Store) rebound(ctx context.Context, b Binding) error {
 	}
 	c := lossChange{at: at, where: `keep_id=?`, args: []any{b.KeepID}}
 	if b.HoldID != 0 {
+		if err := s.allowAgain(ctx, b.HoldID, at, b.KeepID); err != nil {
+			return err
+		}
 		c.holds = []int64{b.HoldID}
 	}
 	return s.changeLosses(ctx, c)
@@ -568,14 +602,14 @@ func (s *Store) Unbind(ctx context.Context, b Binding) error {
 		if err != nil {
 			return err
 		}
-		former, err := st.lockChoice(ctx, k.ID, b.TitleKey)
+		former, err := st.lockChoices(ctx, k.ID, b.TitleKey)
 		if err != nil {
 			return err
 		}
-		if err = st.lockHolds(ctx, former); err != nil {
+		if err = st.lockHolds(ctx, former.hold); err != nil {
 			return err
 		}
-		if err = st.lockHoldRoutes(ctx, former); err != nil {
+		if err = st.lockHoldRoutes(ctx, former.hold); err != nil {
 			return err
 		}
 		if err := st.replaceChoice(ctx, Binding{KeepID: k.ID, TitleKey: b.TitleKey, Revision: b.Revision}, former, parked); err != nil {

@@ -73,6 +73,16 @@ const CHANGED = "This list was changed meanwhile.";
 const STOPS = "What has no copy is let go, and nothing more is looked for. Copies stay.";
 
 describe("a collection whose titles can be kept", () => {
+  it("names the other versions that its titles are kept in", async () => {
+    const s = keptListsServer();
+    s.at.versions = [
+      { name: "Phones", for: "movie" },
+      { name: "TV", for: "" },
+    ];
+    open(s);
+    expect(await choose()).toHaveTextContent("Kept in other versions too: Phones (movies), TV");
+  });
+
   it("previews everything and switches on exactly that", async () => {
     const { fake } = open(keptListsServer());
     const panel = await choose();
@@ -81,7 +91,6 @@ describe("a collection whose titles can be kept", () => {
     expect(panel).toHaveTextContent("3 already kept");
     expect(panel).toHaveTextContent("6 stopped by hand stay so");
     expect(panel).toHaveTextContent("412 seasons to look for");
-    expect(panel).toHaveTextContent("At least about 1 day");
     expect(panel).toHaveTextContent("Titles added to the list later are kept too.");
     expect(panel).not.toHaveTextContent("only in cinemas");
     press(panel, "Details");

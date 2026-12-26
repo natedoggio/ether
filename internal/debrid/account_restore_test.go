@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -70,6 +71,7 @@ type restoreRig struct {
 	selections            int
 	agreed, cachedOnly    bool                            // the person's agreement; the server's downloads off
 	onAdd                 func(hash string) (int, string) // answers the add instead
+	onRequest             func(q *http.Request, class string)
 }
 
 var restoreKinds = []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox}
@@ -132,6 +134,9 @@ func (r *restoreRig) serve(q *http.Request) (int, string) {
 	r.requests++
 	path := q.URL.Path
 	class := endpointClass(apiRequest{method: q.Method, path: path, query: q.URL.Query()})
+	if r.onRequest != nil {
+		r.onRequest(q, class)
+	}
 	wrap := func(rows string, one bool) string {
 		switch r.kind {
 		case config.DebridAllDebrid:
@@ -711,6 +716,109 @@ func TestRestoreRequests(t *testing.T) {
 	})
 }
 
+// Of a long backup only what is asked for is sent: each request that can
+// change the account is an add of one of those hashes, or on Real-Debrid
+// the choice of files of an item such an add made.
+func TestRestoreTwoOfMany(t *testing.T) {
+	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
+		r.entryByID("account").api.now = func() time.Time { return r.now }
+		for i := range 20 { // held already, by somebody else
+			r.items = append(r.items, &restoredItem{id: fmt.Sprint(100 + i), hash: fmt.Sprintf("%040x", 9000+i), state: r.word(true)})
+		}
+		before := len(r.items)
+		var sent []string
+		r.onAdd = func(hash string) (int, string) { sent = append(sent, hash); return 0, "" }
+		asked := map[string]int{}
+		r.onRequest = func(q *http.Request, class string) {
+			switch {
+			case class == "add", class == "select":
+				asked[class]++
+			case q.Method == http.MethodGet, q.URL.Path == "/v4.1/magnet/status", q.URL.Path == "/v4/magnet/files", q.URL.Path == "/torrents/checkcached":
+				asked["read "+keepReadName(q)]++
+			default:
+				t.Errorf("%s %s", q.Method, q.URL)
+			}
+		}
+		want := []string{fmt.Sprintf("%040x", 5003), fmt.Sprintf("%040x", 5007)}
+		var listing *RestoreListing
+		for i, passes := 0, 0; i < len(want); passes++ {
+			if passes == 10 {
+				t.Fatalf("still waits after %d passes: %v", passes, asked)
+			}
+			run := r.goOn(listing)
+			got, reason, stop := run.Restore(want[i], "name", true)
+			run.Close()
+			listing = run.Listing()
+			if at, waits := RestoreGoesOn(stop, r.now); waits {
+				r.now = at
+				asked["wait"]++
+				continue
+			}
+			if got != RestoreAdded || stop != nil || run.Sent() != 1 || (run.Selected() == 1) != (r.kind == config.DebridRealDebrid) {
+				t.Fatal(got, reason, stop, run.Sent(), run.Selected())
+			}
+			i++
+		}
+		selections := 0
+		if r.kind == config.DebridRealDebrid {
+			selections = 2
+		}
+		if !slices.Equal(sent, want) || len(r.items) != before+2 || r.selections != selections || r.deletes != 0 || r.links != 0 {
+			t.Errorf("sent %v, %d new items, %d selections, %d deletes, %d links", sent, len(r.items)-before, r.selections, r.deletes, r.links)
+		}
+		for _, it := range r.items[:before] {
+			if it.selected != "" {
+				t.Errorf("chose files of %s", it.id)
+			}
+		}
+		if want := map[string]map[string]int{
+			config.DebridRealDebrid: {"add": 2, "select": 2, "wait": 1, "read /user": 4, "read /torrents": 1, "read /torrents/info/{id}": 6},
+			config.DebridAllDebrid:  {"add": 2, "read /v4/user": 3, "read /v4.1/magnet/status": 3, "read /v4.1/magnet/status?id": 2, "read /v4/magnet/files": 2},
+			config.DebridTorBox:     {"add": 2, "read /user/me": 3, "read /queued/getqueued": 1, "read /torrents/mylist": 1, "read /torrents/mylist?id": 4},
+		}[r.kind]; !maps.Equal(asked, want) {
+			t.Errorf("asked %v, want %v", asked, want)
+		}
+	})
+}
+
+// A panic while a restore begins does not keep the account closed to the
+// next restore or clean-up, nor the service from closing.
+func TestRestoreBeginPanics(t *testing.T) {
+	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
+		r.onUser = func() { panic("broken") }
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("did not panic")
+				}
+			}()
+			_, _ = r.begin(t.Context())
+		}()
+		if r.cleaning.Load() {
+			t.Error("still counts as a restore under way")
+		}
+		closed := make(chan struct{})
+		go func() { r.Service.Close(); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the service does not close")
+		}
+	})
+}
+
+// keepReadName is a reading's path without an item's id.
+func keepReadName(q *http.Request) string {
+	path := q.URL.Path
+	if strings.HasPrefix(path, "/torrents/info/") {
+		return "/torrents/info/{id}"
+	}
+	if q.URL.Query().Get("id") != "" {
+		return path + "?id"
+	}
+	return path
+}
+
 // A pause or a stop between an add and the reading of its item leaves the
 // row open: the next run reads the item and adds nothing.
 func TestRestoreUnread(t *testing.T) {
@@ -778,7 +886,7 @@ func TestRestoreRefusals(t *testing.T) {
 		t.Errorf("a second restore: %v", err)
 	}
 	busy := &CleanupPreview{service: r.Service, uses: make([]CleanupUse, 1), results: make([]CleanupResult, 1)}
-	if res, err := busy.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupLater || !res.After.After(r.now) || err != nil || busy.stopped {
+	if res, err := busy.confirmed(t.Context(), 0, false); res.Outcome != CleanupLater || !res.After.After(r.now) || err != nil || busy.stopped {
 		t.Errorf("a clean-up meanwhile: %+v %v", res, err)
 	}
 	run.Close()
@@ -881,7 +989,7 @@ func TestRestoreSelectsLater(t *testing.T) {
 					}
 					next := r.mustBegin()
 					got, reason, end = next.Restore(restoreHash, "name", true)
-					if got != RestoreAdded || end != nil || r.adds != 1 || next.Sent() != 0 || r.selections != 1 || r.items[0].selected != want || r.deletes != 0 {
+					if got != RestoreAdded || end != nil || r.adds != 1 || next.Sent() != 0 || next.Selected() != 1 || r.selections != 1 || r.items[0].selected != want || r.deletes != 0 {
 						t.Fatalf("%s %v %v, %d adds, %d selections of %q", got, reason, end, r.adds, r.selections, r.items[0].selected)
 					}
 				})
@@ -949,8 +1057,12 @@ func TestRestoreChoiceStaysOpen(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					before := r.selections
 					got, reason, stop := run.Restore(restoreHash, "name", true)
 					run.Close()
+					if (run.Selected() > 0) != (r.selections > before) {
+						t.Fatalf("try %d: %d choices counted, %d left", try, run.Selected(), r.selections-before)
+					}
 					if r.adds != 1 || r.deletes != 0 || (r.selections > 0) != (tc.sent || try == 3) {
 						t.Fatalf("try %d: %d adds, %d deletes, %d selections", try, r.adds, r.deletes, r.selections)
 					}
@@ -1907,11 +2019,15 @@ func TestRestoreUnsent(t *testing.T) {
 		"errBackgroundUndecided":    {errBackgroundUndecided, waits},
 		"errKeepPaced":              {errKeepPaced, waits},
 		"ErrKeepNoPlace":            {ErrKeepNoPlace, waits},
+		"errKeepDownload":           {errKeepDownload, waits},
 		"errKeepPlayWaiting":        {errKeepPlayWaiting, waits},
 		"errKeepRefusalWait":        {errKeepRefusalWait, waits},
 		"errRestoreTaken":           {errRestoreTaken, waits},
 		"errCleanupBusy":            {errCleanupBusy, waits},
 		"entryPausedError":          {&entryPausedError{text: "x"}, waits},
+		"errKeepUnproven":           {errKeepUnproven, waits},
+		// As it comes from entry.keepPaused.
+		"errKeepAccountPaused":      {&core.SourceCooldownError{Until: time.Unix(2000000000, 0), Cause: errKeepAccountPaused}, waits},
 		"core.ErrDownloadLimit":     {core.ErrDownloadLimit, waits},
 		"core.ErrWaitingForSlot":    {core.ErrWaitingForSlot, waits},
 		"core.ErrBudgetExhausted":   {core.ErrBudgetExhausted, waits},
@@ -1954,17 +2070,20 @@ func TestRestoreUnsent(t *testing.T) {
 		"errRDHashChanged":        {errRDHashChanged, stops},
 		"core.ErrNotAvailable":    {core.ErrNotAvailable, stops},
 		"errStoredRows":           {errStoredRows, stops},
+		"ErrKeepRecord":           {ErrKeepRecord, stops},
 		"an error without a name": {errors.New("x"), stops},
 	}
-	ofAccount := strings.Fields(`ErrRateLimited ErrDownloadLimit errRDAddPaused errKeepPaced ErrKeepNoPlace errKeepPlayWaiting errBackgroundUndecided entryPausedError core.ErrDownloadLimit
+	ofAccount := strings.Fields(`ErrRateLimited ErrDownloadLimit errRDAddPaused errKeepPaced ErrKeepNoPlace errKeepDownload errKeepPlayWaiting errBackgroundUndecided entryPausedError errKeepAccountPaused core.ErrDownloadLimit
 		core.ErrDebridAddPaced core.ErrDebridThrottled core.ErrWaitingForSlot core.ErrBudgetExhausted
 		ErrAuth ErrStoredLimit errAddsPaused ErrKeepAddsOff
 		errCleanupBusy errRestoreTaken errKeepClosed errKeepLogin errKeepRefusalWait errKeepTrialStays errKeepDownloadOff errRestoreRecord ErrRestoreAccount ErrRestoreDownloads`)
 	elsewhere := strings.Fields(`
-		ErrAccountsChanged ErrCleanupCluster ErrCleanupImport ErrCleanupNoKeep ErrCleanupNotReady ErrCleanupPins ErrCleanupSlow ErrCleanupUnavailable
-		ErrCleanupUnknownPin ErrHeldUnavailable ErrPlayCacheDeferred ErrProviderMediaRefused ErrRestoreCluster
-		ErrRestoreListing ErrRestorePartial ErrRestoreUnavailable ErrTorrentDescriptorDeferred errBodyStalled errClaimAbandoned
-		errClaimDropped errCleanupUndecided errDeadHostCandidate errDebridgeNoUpstream errDebridgeQuota
+		ErrAccountAmbiguous ErrAccountsChanged ErrCleanupBackup ErrCleanupChoice ErrCleanupCluster ErrCleanupImport
+		ErrCleanupNoKeep ErrCleanupNotReady ErrCleanupOff ErrCleanupPins ErrCleanupPreview ErrCleanupSlow ErrCleanupUnavailable
+		ErrCleanupUnconfirmed ErrCleanupUnknownPin ErrCleanupUnsupported ErrHeldUnavailable ErrPlayCacheDeferred
+		ErrProviderMediaRefused ErrRestoreCluster ErrRestoreListing ErrRestorePartial ErrRestoreUnavailable
+		ErrTorrentDescriptorDeferred errBodyStalled errClaimAbandoned errClaimDropped errCleanupInUse errCleanupUndecided
+		errDeadHostCandidate errDebridgeNoUpstream errDebridgeQuota
 		errDuplicateTorrent errFileMissing errFirstByteStalled errHeldAmbiguous errHeldLinkSize errHeldLinkStale
 		errHeldNotChosen errHeldNotReady errHeldNotSelected errHeldOtherItem errKeepClaimOther errKeepLinkRefused
 		errKeepLookupAccount errKeepLookupID errKeepNoFile errKeepNoSelection errKeepNotChosen errKeepOtherShow errKeepNotQueued errKeepSelectCap
@@ -1972,7 +2091,7 @@ func TestRestoreUnsent(t *testing.T) {
 		errMalformedProviderLink errMissingContentRange errNoUsableNonVideo errNoVideo errOtherItem errRDGoneListed
 		errRDNoLink errRemovalKept errRemovalQuery errRestoreChoice errRestoreConverting errRestoreFailed
 		errRestoreNotOurs errRestoreUnfinished errRunCancelled errSelectionMismatch errSpeedDialBusy
-		errKeepDead errKeepInHistory errKeepLeftover errKeepReadSlow ErrKeepRequestsSpent errServerAsked errServerStillFails
+		errKeepDead errKeepLeftover errKeepCacheUnread errCloudCache errRemovalTouched errTrialUnread errKeepReadSlow ErrKeepRequestsSpent errServerAsked errServerStillFails
 	`)
 	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
 		run := r.mustBegin()

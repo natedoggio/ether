@@ -20,7 +20,7 @@ func backupFixture(t *testing.T) (*AccountBackups, context.Context, *debrid.Obse
 	t.Helper()
 	now := time.Unix(2000000000, 0).UTC()
 	obs := &debrid.Observation{ProviderID: "account", Kind: "realdebrid", At: now, Coverage: debrid.CoverageComplete, AccountFP: "owner", CredentialFP: "private", Current: func() bool { return true }}
-	b := &AccountBackups{actions: new(debrid.Service).RestoreActions, mayDownload: func(string) bool { return false }, can: func(string) error { return nil }, private: func(context.Context, []string) (map[string]bool, error) { return nil, nil }, dir: filepath.Join(t.TempDir(), "backups"), now: func() time.Time { return now }, read: func(context.Context, string) debrid.Observation { return *obs }}
+	b := &AccountBackups{write: writePrivateFile, actions: new(debrid.Service).RestoreActions, mayDownload: func(string) bool { return false }, can: func(string) error { return nil }, private: func(context.Context, []string) (map[string]bool, error) { return nil, nil }, dir: filepath.Join(t.TempDir(), "backups"), now: func() time.Time { return now }, read: func(context.Context, string) debrid.Observation { return *obs }}
 	return b, context.WithValue(t.Context(), accessKey{}, Access{Owner: true, OwnerID: 7}), obs, &now
 }
 
@@ -32,7 +32,7 @@ func TestAccountBackupFormat(t *testing.T) {
 		{"unknown fields", `[{"filename":"pack","hash":"%s","extra":{"data":42}}]`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			id, err := b.Import(ctx, []byte(fmt.Sprintf(tc.input, strings.ToUpper(backupHash))))
+			id, _, err := b.Import(ctx, []byte(fmt.Sprintf(tc.input, strings.ToUpper(backupHash))))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -45,13 +45,13 @@ func TestAccountBackupFormat(t *testing.T) {
 			if json.Unmarshal(data, &minimal) != nil || len(minimal) != 1 || minimal[0].Hash != backupHash || minimal[0].Filename != "pack" {
 				t.Fatal(string(data))
 			}
-			if _, err = b.Import(ctx, data); err != nil {
+			if _, _, err = b.Import(ctx, data); err != nil {
 				t.Fatal(err)
 			}
 		})
 	}
 	for _, raw := range []string{`{}`, `null`, `[{}]`, `[{"filename":"a","hash":"123"}]`, `[{"hash":"` + strings.Repeat("g", 40) + `"}]`, `[{"hash":"` + backupHash + `"},{}]`, `[] true`} {
-		if _, err := b.Import(ctx, []byte(raw)); err == nil {
+		if _, _, err := b.Import(ctx, []byte(raw)); err == nil {
 			t.Errorf("accepted %s", raw)
 		}
 	}
@@ -77,7 +77,7 @@ func TestAccountBackupCapture(t *testing.T) {
 		if reason == "pre-delete" {
 			id, err = b.BeforeDelete(ctx, *o, o.Rows[1:])
 		} else {
-			id, err = b.Take(ctx, "account", reason)
+			id, _, err = b.Take(ctx, "account", reason)
 		}
 		if err != nil {
 			t.Fatal(reason, err)
@@ -110,7 +110,7 @@ func TestAccountBackupCapture(t *testing.T) {
 	}
 	*now = now.Add(6 * 24 * time.Hour)
 	o.Coverage = debrid.CoveragePartial
-	if _, err := b.Take(ctx, "account", "manual"); err != nil {
+	if _, _, err := b.Take(ctx, "account", "manual"); err != nil {
 		t.Fatal(err)
 	}
 	list, err := b.List(ctx)
@@ -118,7 +118,7 @@ func TestAccountBackupCapture(t *testing.T) {
 		t.Fatal(list, err)
 	}
 	*now = now.Add(2 * 24 * time.Hour)
-	if _, err := b.Import(ctx, []byte("[]")); err != nil {
+	if _, _, err := b.Import(ctx, []byte("[]")); err != nil {
 		t.Fatal(err)
 	}
 	list, err = b.List(ctx)
@@ -147,13 +147,13 @@ func TestAccountBackupPreDeleteFailsClosed(t *testing.T) {
 func TestAccountBackupAccess(t *testing.T) {
 	b, owner, o, _ := backupFixture(t)
 	o.Rows = nil
-	id, err := b.Take(owner, "account", "manual")
+	id, _, err := b.Take(owner, "account", "manual")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, a := range []Access{{}, {Admins: true}, {Owner: true, OwnerAPIScope: "read"}} {
 		ctx := context.WithValue(t.Context(), accessKey{}, a)
-		if _, err := b.Import(ctx, []byte("[]")); err == nil {
+		if _, _, err := b.Import(ctx, []byte("[]")); err == nil {
 			t.Error("import")
 		}
 		if _, err := b.List(ctx); err == nil {
@@ -162,7 +162,7 @@ func TestAccountBackupAccess(t *testing.T) {
 		if _, err := b.Download(ctx, id); err == nil {
 			t.Error("download")
 		}
-		if _, err := b.Take(ctx, "account", "manual"); err == nil {
+		if _, _, err := b.Take(ctx, "account", "manual"); err == nil {
 			t.Error("capture")
 		}
 		if _, err := b.Plan(ctx, id, "account"); err == nil {
@@ -204,7 +204,7 @@ func TestAccountBackupKeepsRecentFiles(t *testing.T) {
 
 func TestAccountBackupPrunesOnlyAfterWrite(t *testing.T) {
 	b, ctx, _, now := backupFixture(t)
-	old, err := b.Take(ctx, "account", "manual")
+	old, _, err := b.Take(ctx, "account", "manual")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,13 +213,13 @@ func TestAccountBackupPrunesOnlyAfterWrite(t *testing.T) {
 	stopped, cancel := context.WithCancel(ctx)
 	defer cancel()
 	b.now = func() time.Time { cancel(); return *now }
-	if id, err := b.Take(stopped, "account", "manual"); id != "" || !errors.Is(err, context.Canceled) {
+	if id, _, err := b.Take(stopped, "account", "manual"); id != "" || !errors.Is(err, context.Canceled) {
 		t.Fatal(id, err)
 	}
 	if _, err := b.Download(ctx, old); err != nil {
 		t.Fatalf("canceled save pruned the old backup: %v", err)
 	}
-	if _, err := b.Take(ctx, "account", "manual"); err != nil {
+	if _, _, err := b.Take(ctx, "account", "manual"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.Download(ctx, old); err == nil {
@@ -248,7 +248,7 @@ func TestAccountBackupNeedsAReading(t *testing.T) {
 			if tc.coverage != debrid.CoverageComplete {
 				o.Err = errors.New("no answer")
 			}
-			id, err := b.Take(ctx, "account", "scheduled")
+			id, _, err := b.Take(ctx, "account", "scheduled")
 			list, lerr := b.List(ctx)
 			if (err == nil) != tc.saved || (id != "") != tc.saved || lerr != nil || (len(list) == 1) != tc.saved {
 				t.Fatal(id, err, list, lerr)
@@ -313,11 +313,11 @@ func TestAccountBackupClean(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for by, take := range map[string]func() (string, error){
-			"account": func() (string, error) { return b.Take(ctx, "account", "manual") },
-			"upload":  func() (string, error) { return b.Import(ctx, upload) },
+		for by, take := range map[string]func() (string, int, error){
+			"account": func() (string, int, error) { return b.Take(ctx, "account", "manual") },
+			"upload":  func() (string, int, error) { return b.Import(ctx, upload) },
 		} {
-			id, err := take()
+			id, _, err := take()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -375,7 +375,7 @@ func TestAccountBackupLimits(t *testing.T) {
 					_, err := b.BeforeDelete(ctx, *o, o.Rows)
 					return err
 				}
-				_, err := b.Take(ctx, "account", reason)
+				_, _, err := b.Take(ctx, "account", reason)
 				return err
 			}
 			full := func(what string) {
@@ -392,7 +392,7 @@ func TestAccountBackupLimits(t *testing.T) {
 			}
 			full("full by number")
 			if tc.reason == "manual" {
-				if _, err := b.Import(ctx, []byte("[]")); !errors.Is(err, ErrAccountBackupsFull) {
+				if _, _, err := b.Import(ctx, []byte("[]")); !errors.Is(err, ErrAccountBackupsFull) {
 					t.Fatal("an upload is an ordinary one:", err)
 				}
 			}
@@ -421,10 +421,10 @@ func TestAccountBackupStays(t *testing.T) {
 	const day = 24 * time.Hour
 	b, ctx, o, now := backupFixture(t)
 	o.Rows = []debrid.ObservedItem{{Kind: debrid.ObservedTorrent, ID: "7", Hash: backupHash}}
-	if _, err := b.Take(ctx, "account", "manual"); err != nil {
+	if _, _, err := b.Take(ctx, "account", "manual"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Import(ctx, []byte("[]")); err != nil {
+	if _, _, err := b.Import(ctx, []byte("[]")); err != nil {
 		t.Fatal(err)
 	}
 	id, err := b.BeforeDelete(ctx, *o, o.Rows)
@@ -438,7 +438,7 @@ func TestAccountBackupStays(t *testing.T) {
 		has  bool
 	}{{7 * day, 3, true}, {7*day + time.Second, 1, true}, {90 * day, 1, true}, {90*day + time.Second, 0, false}} {
 		*now = start.Add(tc.age)
-		if _, err := b.Take(ctx, "account", "scheduled"); err != nil {
+		if _, _, err := b.Take(ctx, "account", "scheduled"); err != nil {
 			t.Fatal(err)
 		}
 		list, err := b.List(ctx)
@@ -460,7 +460,7 @@ func TestAccountBackupStays(t *testing.T) {
 // An expired backup that cannot be removed does not fail the next one.
 func TestAccountBackupPruneFails(t *testing.T) {
 	b, ctx, _, now := backupFixture(t)
-	old, err := b.Take(ctx, "account", "manual")
+	old, _, err := b.Take(ctx, "account", "manual")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +473,7 @@ func TestAccountBackupPruneFails(t *testing.T) {
 		}
 		return later
 	}
-	if id, err := b.Take(ctx, "account", "manual"); err != nil || id == "" {
+	if id, _, err := b.Take(ctx, "account", "manual"); err != nil || id == "" {
 		t.Fatal(id, err)
 	}
 }

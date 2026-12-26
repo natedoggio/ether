@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/keep"
@@ -15,6 +16,26 @@ type Repairs struct {
 	// one does not, nothing is begun: it would run the job as a search, and could
 	// bind another release where a person had picked one.
 	Known func(context.Context) (bool, error)
+	// RefusedKnown is that for the copies that a person refuses (keep.RefusedStep). While
+	// one does not know them the blocks are not compared: it would end the losses.
+	RefusedKnown func(context.Context) (bool, error)
+
+	blocks atomic.Bool // BlocksChanged, not yet seen to
+}
+
+// BlocksChanged wakes the leader after what persons block changed, here or on another
+// server, once this one answers by it.
+func (r Runner) BlocksChanged(ctx context.Context) {
+	r.Repairs.compareAgain(ctx, r.Store)
+}
+
+// compareAgain has the next turn, which follows at once, compare all that is kept with the
+// blocks (compareTurn).
+func (r *Repairs) compareAgain(ctx context.Context, s *keep.Store) {
+	if r != nil && s != nil {
+		r.blocks.Store(true)
+		s.Changed(ctx)
+	}
 }
 
 const (
@@ -33,6 +54,51 @@ type repairState struct {
 	again  time.Time // while an older server is there, when to ask again
 	after  int64     // how far the walk for losses without a row has come
 	found  bool      // it has ended
+	// The pass that compares what is kept with the blocks (keep.Store.CompareRefused):
+	// how far it has come, whether it has ended, and while an older server is there when
+	// to ask again.
+	refused      int64
+	compared     bool
+	compareAgain time.Time
+}
+
+// compareTurn goes on with that pass, which begins with the term and after each change of
+// the blocks.
+func (w worker) compareTurn(ctx context.Context, now time.Time, woken <-chan struct{}) (progress int, err error) {
+	if w.repairs == nil {
+		return 0, nil
+	}
+	st := w.repairState
+	if w.repairs.blocks.Swap(false) {
+		st.refused, st.compared = 0, false
+	}
+	if st.compared || now.Before(st.compareAgain) {
+		return 0, nil
+	}
+	if w.repairs.RefusedKnown != nil {
+		if known, err := w.repairs.RefusedKnown(ctx); err != nil || !known {
+			st.compareAgain = now.Add(repairsBlockedCheck)
+			return 0, err
+		}
+	}
+	st.compareAgain = time.Time{}
+	for page := 0; !st.compared && page < lossPages; page++ {
+		if page > 0 {
+			select {
+			case <-woken:
+				return progress, nil
+			default:
+			}
+		}
+		w.seams.note("compare-refused")
+		next, more, err := w.store.CompareRefused(ctx, st.refused)
+		if err != nil {
+			return progress, err
+		}
+		progress++
+		st.refused, st.compared = next, !more
+	}
+	return progress, nil
 }
 
 // repairTurn looks at the losses that are due, a torrent at a time, until it has
@@ -57,12 +123,12 @@ func (w worker) repairTurn(ctx context.Context, now time.Time, woken <-chan stru
 		st.known, st.ground, st.after, st.found = true, ground, 0, false
 	}
 	if now.Before(st.again) {
-		return 0, nil
+		return progress, nil
 	}
 	w.seams.note("losses")
 	due, err := w.store.DueLosses(ctx, repairLooks)
 	if err != nil || len(due) == 0 && st.found && st.again.IsZero() {
-		return 0, err
+		return progress, err
 	}
 	if w.repairs.Known != nil {
 		if known, err := w.repairs.Known(ctx); err != nil || !known {
@@ -71,16 +137,16 @@ func (w worker) repairTurn(ctx context.Context, now time.Time, woken <-chan stru
 				slog.Info("keep: lost copies wait until every server is up to date")
 			}
 			st.again = now.Add(repairsBlockedCheck)
-			return 0, w.store.HoldLosses(ctx)
+			return progress, w.store.HoldLosses(ctx)
 		}
 	}
 	if !st.again.IsZero() {
 		if err := w.store.RepairGroundChanged(ctx); err != nil {
-			return 0, err
+			return progress, err
 		}
 		st.again = time.Time{}
 		if due, err = w.store.DueLosses(ctx, repairLooks); err != nil {
-			return 0, err
+			return progress, err
 		}
 	}
 	interrupted := func() bool {
@@ -128,11 +194,23 @@ func (w worker) nextRepair(ctx context.Context, now time.Time) (time.Time, error
 	switch {
 	case w.repairs == nil:
 		return time.Time{}, nil
+	case !st.compared && !now.Before(st.compareAgain):
+		return now, nil
 	case now.Before(st.again):
-		return st.again, nil
+		return earlier(st.again, st), nil
 	case !st.found:
 		return now, nil
 	}
 	w.seams.note("next-loss")
-	return w.store.NextLoss(ctx)
+	at, err := w.store.NextLoss(ctx)
+	return earlier(at, st), err
+}
+
+// earlier is at, or before it when the pass of st asks again whether it may go on; zero
+// for never.
+func earlier(at time.Time, st *repairState) time.Time {
+	if !st.compared && (at.IsZero() || st.compareAgain.Before(at)) {
+		return st.compareAgain
+	}
+	return at
 }

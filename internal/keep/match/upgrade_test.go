@@ -25,6 +25,8 @@ type upWorld struct {
 	*news
 	title    core.Title
 	keep     int64
+	version  string       // that is pressed, "" for the title
+	profile  string       // of the row keep
 	was      keep.Binding // its copy
 	name     string
 	account  debrid.KeepInventory
@@ -63,7 +65,7 @@ func newUpWorld(t *testing.T, rows ...core.Release) *upWorld {
 // newHeldWorld has the title kept with old, whatever its name.
 func newHeldWorld(t *testing.T, old core.Release, rows ...core.Release) *upWorld {
 	s, j := execution(t)
-	w := &upWorld{T: t, Sources: s, keep: j.KeepID, title: episode, name: "Signal.S01E02.720p.WEB-DL.H264-OLD", size: 1 << 30, clock: executionTime}
+	w := &upWorld{T: t, Sources: s, keep: j.KeepID, profile: "HD", title: episode, name: "Signal.S01E02.720p.WEB-DL.H264-OLD", size: 1 << 30, clock: executionTime}
 	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.clock, nil })
 	w.account = w.Inventories(t.Context())[0]
 	w.account.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
@@ -78,7 +80,9 @@ func newHeldWorld(t *testing.T, old core.Release, rows ...core.Release) *upWorld
 	w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{w.account} }
 	w.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &w.title, nil }
 	old.Name = w.name
-	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{old}, nil }
+	w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return []core.Release{old}, nil
+	}
 	w.news = usenet(t, &w.Sources, map[string]upload{})
 	w.Download = func() bool { return true }
 	if j = follow(t, w.Sources, j); j.Status != keep.JobDone {
@@ -90,15 +94,15 @@ func newHeldWorld(t *testing.T, old core.Release, rows ...core.Release) *upWorld
 	})
 	check(t, w.Store.RememberAccount(t.Context(), "one", "cred", "account", func() bool { return true }))
 
-	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		t.Error("another search")
 		return nil, nil
 	}
-	w.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+	w.Review = func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 		w.searches++
 		return core.KeepReview{Eligible: slices.Clone(rows)}, w.partial
 	}
-	w.Offered = func(_ context.Context, _ *core.Title, _ string, r core.Release) ([]core.Release, error) {
+	w.Offered = func(_ context.Context, _ *core.Title, _ core.KeepAsker, r core.Release) ([]core.Release, error) {
 		i := slices.IndexFunc(rows, func(o core.Release) bool { return o.ID == r.ID })
 		if i < 0 {
 			t.Errorf("offered %+v", r)
@@ -122,7 +126,7 @@ func newHeldWorld(t *testing.T, old core.Release, rows ...core.Release) *upWorld
 		if w.no {
 			return core.KeepComparison{Why: core.KeepWhyOff}, nil
 		}
-		if profile != "HD" || held.Name != w.name || held.File != w.was.FilePath || held.Size != w.was.FileSize && (w.grown == 0 || held.Size != w.grown) {
+		if profile != w.profile || held.Name != w.name || held.File != w.was.FilePath || held.Size != w.was.FileSize && (w.grown == 0 || held.Size != w.grown) {
 			t.Errorf("compared with %+v for %s", held, profile)
 		}
 		if h := releaseparse.Parse(held.Name).Height; releaseparse.Parse(c.Name).Height <= h {
@@ -172,7 +176,7 @@ func (w *upWorld) service() keep.Service {
 
 func (w *upWorld) press() keep.Job {
 	w.Helper()
-	must(w.service().Act(w.Context(), keep.Principal{ID: 1, Owner: true}, w.title.Key, keep.ActionSearch))
+	must(w.service().OfVersion(w.version).Act(w.Context(), keep.Principal{ID: 1, Owner: true}, w.title.Key, keep.ActionSearch))
 	jobs := must(w.Store.Jobs(w.Context(), w.keep))
 	j := slices.MaxFunc(jobs, func(a, b keep.Job) int { return int(a.ID - b.ID) })
 	if j.Kind != keep.JobUpgrade {
@@ -488,6 +492,54 @@ func TestUpgradeOfACopyThatIsLarger(t *testing.T) {
 	}
 }
 
+// A Search for one version compares with the copy that this version has, by its profile, and
+// leaves the other version's copy alone.
+func TestUpgradeOfOneVersion(t *testing.T) {
+	const own = "00000000000000000000000000000000000000ee"
+	for _, tc := range []struct {
+		version string
+		row     core.Release
+		better  bool
+	}{
+		{"uhd", upTorrent(1, 1080), false}, // better than the first version's alone
+		{"uhd", upTorrent(1, 2160), true},
+		{keep.AutoSlot, upTorrent(1, 1080), true},
+	} {
+		t.Run(tc.version+"/"+tc.row.Name, func(t *testing.T) {
+			w := newUpWorld(t, tc.row)
+			ctx, first := t.Context(), w.keep
+			check(t, w.service().SetVersions(ctx, keep.Principal{ID: 1, Owner: true}, w.title.Key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}, nil))
+			second := must(w.Store.Find(ctx, w.title.Key, keep.ScopeTitle, "uhd"))
+			mine := upTorrent(2, 1080)
+			mine.InfoHash, mine.Name = own, "Signal.S01E02.1080p.WEB-DL.H264-OWN"
+			w.account.Items[own] = []debrid.KeepItem{{ID: "own", State: debrid.ObservedFinished}}
+			w.Version = func(_ context.Context, _ *core.Title, q core.KeepRound) (core.KeepAnswer, error) {
+				return core.KeepAnswer{KeepReview: core.KeepReview{Eligible: []core.Release{mine}, Steps: []int{0}}}, nil
+			}
+			if j := follow(t, w.Sources, must(w.Store.Jobs(ctx, second.ID))[0]); j.Status != keep.JobDone {
+				t.Fatalf("no copy: %+v", j)
+			}
+			other := second.ID
+			if w.version = tc.version; tc.version == "uhd" {
+				w.keep, w.profile, w.name, other = second.ID, "4K", mine.Name, first
+				w.was = w.binding()
+			}
+			before := must(w.Store.Bindings(ctx, other))[0]
+			w.Version = func(_ context.Context, _ *core.Title, q core.KeepRound) (core.KeepAnswer, error) {
+				return core.KeepAnswer{KeepReview: core.KeepReview{Eligible: []core.Release{tc.row}, Steps: []int{0}}}, nil
+			}
+			w.account.Items[tc.row.InfoHash] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
+			j := w.run(w.press())
+			if got := w.binding(); (got.HoldID != w.was.HoldID) != tc.better || (j.Status == keep.JobDone) != tc.better {
+				t.Errorf("bound to %+v: %+v", got, j)
+			}
+			if after := must(w.Store.Bindings(ctx, other))[0]; after.HoldID != before.HoldID || after.Revision != before.Revision {
+				t.Errorf("the other version has %+v, before %+v", after, before)
+			}
+		})
+	}
+}
+
 // A loss comes before a better copy, at whatever point it is found, whether the leader
 // has looked at it yet or not. Only an add that is open is seen through: what it brings
 // is bound as for any title without a copy.
@@ -703,9 +755,9 @@ func TestUpgradeOfAnUnansweredSearch(t *testing.T) {
 					w.account.Items[rankedHash(1)] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
 				}
 				review, began := w.Review, w.clock
-				w.Review = func(ctx context.Context, t *core.Title, profile string) (core.KeepReview, error) {
+				w.Review = func(ctx context.Context, t *core.Title, as core.KeepAsker) (core.KeepReview, error) {
 					w.partial = tc.gap(w.clock)
-					out, err := review(ctx, t, profile)
+					out, err := review(ctx, t, as)
 					if out.IndexerRows = 0; rows {
 						out.IndexerRows = len(out.Eligible)
 					}
@@ -808,7 +860,7 @@ func TestUpgradeOfTheFeedsIsCareful(t *testing.T) {
 		j := tc.begin()
 		l, err := p.look(t.Context(), j, &early, false, false, executionTime)
 		check(t, err)
-		rows, err := l.search(t.Context(), &early, "HD")
+		rows, err := l.search(t.Context(), &early, core.KeepAsker{Profile: "HD"})
 		if err != nil || len(rows) != tc.want {
 			t.Errorf("a film that is not out, batch %q: %+v, %v", j.Batch, rows, err)
 		}

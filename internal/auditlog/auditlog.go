@@ -94,6 +94,33 @@ type Query struct {
 	// Before accepts the previous page's numeric Next for older clients.
 	Before int64
 	Limit  int
+	// Owner is set for the signed-in owner. Without it an entry about one torrent
+	// on a debrid account is listed without that torrent, and not found by it
+	// either.
+	Owner bool
+}
+
+// These mark an entry about one torrent that a restore put on a debrid account
+// or a clean-up removed from one. Its target and its hash are for the owner
+// alone.
+const (
+	AccountRestoreAction = "account-restore"
+	AccountCleanupAction = "account-cleanup"
+)
+
+// aboutTorrent names both, for a query.
+const aboutTorrent = `'` + AccountRestoreAction + `','` + AccountCleanupAction + `'`
+
+// withoutTorrent leaves of such an entry what other readers may see.
+func (e Entry) withoutTorrent() Entry {
+	var kept struct {
+		Account string `json:"account,omitempty"`
+		Outcome string `json:"outcome,omitempty"`
+	}
+	_ = json.Unmarshal(e.Details, &kept)
+	e.Target = ""
+	e.Details, _ = json.Marshal(kept) // strings always encode
+	return e
 }
 
 // CategoryCount is how many entries one category holds.
@@ -439,7 +466,11 @@ func (s *Store) List(ctx context.Context, q Query) (Page, error) {
 		}
 		var ors []string
 		for _, col := range []string{"label", "action", "actor", "target", "details"} {
-			ors = append(ors, store.Contains(dialect, fold+"("+col+")", fold+"(?)"))
+			match := store.Contains(dialect, fold+"("+col+")", fold+"(?)")
+			if !q.Owner && (col == "target" || col == "details") {
+				match = "(action NOT IN (" + aboutTorrent + ") AND " + match + ")"
+			}
+			ors = append(ors, match)
 			args = append(args, text)
 		}
 		where = append(where, "("+strings.Join(ors, " OR ")+")")
@@ -463,6 +494,9 @@ func (s *Store) List(ctx context.Context, q Query) (Page, error) {
 		e.At = time.UnixMilli(atMS).UTC()
 		if details != "" {
 			e.Details = json.RawMessage(details)
+		}
+		if !q.Owner && (e.Action == AccountRestoreAction || e.Action == AccountCleanupAction) {
+			e = e.withoutTorrent()
 		}
 		page.Entries = append(page.Entries, e)
 	}

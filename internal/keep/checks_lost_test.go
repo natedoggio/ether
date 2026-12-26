@@ -153,7 +153,7 @@ func TestNZBLostAndPinned(t *testing.T) {
 }
 
 // The third loss in a month is told, and goes on a day later. A pick by hand waits
-// for its owner. Ten releases in six hours are begun.
+// for its owner. However many are lost, all are begun.
 func TestNZBLostOften(t *testing.T) {
 	ctx, p := t.Context(), newPosts(t)
 	set := "s"
@@ -192,11 +192,6 @@ func TestNZBLostOften(t *testing.T) {
 		}
 		p.clock.db = p.clock.db.Add(time.Hour)
 	}
-	repairs(t, p.s, p.db)
-	if got := losses(t, p.s); strings.Count(got, "work") != 10 || strings.Count(got, "due") != 1 {
-		t.Fatal(got)
-	}
-	p.clock.db = p.clock.db.Add(6 * time.Hour)
 	repairs(t, p.s, p.db)
 	if got := losses(t, p.s); strings.Count(got, "work") != 11 {
 		t.Fatal(got)
@@ -327,7 +322,7 @@ func TestLostEpisodeThatMayTakeNZBs(t *testing.T) {
 			nameTables(t, h.db)
 			h.packLost(3, 0)
 			h.s.SetRepairs(tc.env)
-			h.s.SetUsenetSources(func(string) bool { return nzbs })
+			h.s.SetUsenetSources(func(core.KeepAsker) bool { return nzbs })
 			h.s.IndexList(func() ListAccounts {
 				return ListAccounts{Configured: map[string]string{"rd": "cred", UsenetProvider: "set"}}
 			})

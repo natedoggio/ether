@@ -2,6 +2,7 @@ import { localized, t, tc, tn } from "../i18n";
 import type { AdminsSession } from "./admins";
 import { ApiError, apiFetch, errorMessage } from "./api";
 import { relativeTime } from "./format";
+import type { NamedVersion } from "./keptVersions";
 
 /** What becomes of a list's titles (docs/admin-api.md, "Kept lists"). */
 export type KeptListTitleState =
@@ -79,7 +80,8 @@ export interface KeptListPreview {
     upcoming: number;
     episodesUnknown: number;
   };
-  days: number;
+  /** The further versions that its titles are kept in. */
+  versions?: NamedVersion[];
 }
 
 export interface KeptListTitle {

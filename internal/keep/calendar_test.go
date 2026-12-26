@@ -20,7 +20,7 @@ func TestCalendarWordOfEveryState(t *testing.T) {
 	want := map[string]CalendarWord{
 		"ready": "here", "not-held/looking": "coming", "not-held/looking-another": "coming", "not-held/downloading": "coming",
 		"not-held/waiting": "coming", "not-held/unconfirmed": "coming", "not-held/not-released": "unreleased",
-		"not-held/no-release": "missing", "not-held/adds-off": "missing", "not-held/left": "",
+		"not-held/no-release": "missing", "not-held/adds-off": "missing", "not-held/refused": "missing", "not-held/left": "",
 	}
 	for _, n := range needNames[1:] {
 		want["needs-you/"+n] = "missing"
@@ -132,7 +132,7 @@ func TestCalendarWordsOfAShow(t *testing.T) {
 func TestCalendarWordOfEverySeason(t *testing.T) {
 	want := map[string]CalendarWord{
 		"": "coming", "lead": "coming", "search": "coming", "add": "coming", "due": "coming", "person": "coming", "held": "coming",
-		"account": "coming", "source": "coming", "sends": "coming", "retry": "coming",
+		"account": "coming", "indexer": "coming", "source": "coming", "sends": "coming", "retry": "coming",
 		"release": "missing", "no-search": "missing", "adds-off": "missing", "pin": "missing",
 	}
 	source := must(os.ReadFile("seasonnext.go"))
@@ -273,6 +273,25 @@ func TestCalendarWordsOfFilms(t *testing.T) {
 	for key, word := range want {
 		if got[key] != word {
 			t.Errorf("film %d is %q, want %q", key, got[key], word)
+		}
+	}
+}
+
+// A copy on Usenet is here also while the other providers that are set up now were not asked
+// for it yet: Play goes on with it.
+func TestCalendarWordAfterOtherProviders(t *testing.T) {
+	p := newPosts(t)
+	nameTables(t, p.db)
+	_, films := p.keep("s", "a.mkv")
+	for set, want := range map[string]CalendarWord{"s": CalendarHere, "o": CalendarHere, "": CalendarMissing} {
+		s := Service{Store: p.s, Configured: func() map[string]string {
+			if set == "" {
+				return map[string]string{}
+			}
+			return map[string]string{UsenetProvider: set}
+		}}
+		if got := must(s.CalendarWords(t.Context(), Principal{Owner: true}, []CalendarEntry{{Key: films[0].TitleKey}})); got[films[0].TitleKey] != want {
+			t.Errorf("on %q it is %q, want %q", set, got[films[0].TitleKey], want)
 		}
 	}
 }

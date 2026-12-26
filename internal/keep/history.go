@@ -99,6 +99,8 @@ const (
 	EventRenumbered      = "renumbered"     // its episode has another number now
 	EventRepairStarted   = "repair-started" // the torrent of a lost copy is put back
 	EventRepairEnded     = "repair-ended"   // it cannot be had for now; result says why
+	EventRefused         = "refused"        // a person blocked its copy, which stays where it is
+	EventRefusalLifted   = "refusal-lifted" // and does not any more: it is the title's copy again
 	EventRepairAnother   = "repair-another" // it is given up, and another release is looked for; result says why
 	EventAccountFrozen   = "account-frozen"
 	EventAccountReleased = "account-released"
@@ -184,7 +186,6 @@ var (
 	historyAttempt = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	historyField   = regexp.MustCompile(`^[a-z][A-Za-z0-9]{0,30}$`)
 	historyEpisode = regexp.MustCompile(`^[a-z]{1,16}:[0-9]{1,19}$`)
-	historyVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	historyAccount = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
 )
 
@@ -222,7 +223,7 @@ func (e HistoryEvent) clean() HistoryEvent {
 	if !historyAccount.MatchString(e.Account) || SafeName(e.Account) != e.Account {
 		e.Account = ""
 	}
-	if !historyVersion.MatchString(e.Version) {
+	if !VersionID(e.Version) {
 		e.Version = ""
 	}
 	if e.Detail.Coverage != "" {
@@ -544,7 +545,7 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 	var events []HistoryEvent
 	pick, picked := ParsePick(j.ResumeRelease)
 	_, repairs := j.Repairs()
-	named := picked && (j.Reason == ReasonPicked || j.Kind == JobSeason || repairs) // the job has one release
+	named := picked && (j.Reason == ReasonPicked || j.Kind == JobSeason && len(j.NZBs()) == 0 || repairs) // the job has one release
 	picked = picked && j.Reason == ReasonPicked
 	if search != nil {
 		result := string(next.Outcome)
@@ -575,7 +576,7 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 		case search != nil:
 			e.Name, e.Size = search.Name, search.Size
 		default:
-			from, _ := j.Fed()
+			from, _ := j.Tries()
 			if len(from) == 0 {
 				from, _ = j.Answer()
 			}

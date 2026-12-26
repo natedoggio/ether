@@ -37,6 +37,8 @@ type indexerOrderPlugin struct {
 	Limits    json.RawMessage      `json:"limits,omitempty"`
 	RolesOff  []plugins.Capability `json:"rolesOff"`
 	Version   string               `json:"version,omitempty"`
+	// OwnLibrary is set for a source that is asked only for its own library.
+	OwnLibrary bool `json:"ownLibrary,omitempty"`
 }
 
 type indexerOrderResponse struct {
@@ -109,7 +111,7 @@ func indexerOrder(cfg config.Config, recs []plugins.Record) indexerOrderResponse
 		row := indexerOrderPlugin{
 			ID: ix.ID, Plugin: ix.Plugin, Name: ix.Name, Enabled: ix.Enabled, PluginEnabled: rec.Enabled,
 			Placed: placed, Priority: ix.Priority, RolesOff: append([]plugins.Capability{}, rec.RolesOff...),
-			Version: rec.Manifest.Version,
+			Version: rec.Manifest.Version, OwnLibrary: ix.OwnLibrary,
 		}
 		if src := rec.Manifest.AddonSource(); src != nil {
 			row.Class, row.Abilities, row.Limits = src.Class, src.Abilities, src.Limits

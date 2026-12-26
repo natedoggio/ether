@@ -32,7 +32,7 @@ type detailVariantSnapshot struct {
 
 type detailVariantTitleKey struct {
 	MoviePublication releasepolicy.MoviePublication
-	Bound            string // boundContent
+	Bound            []string // boundContents
 	Key              core.RatingKey
 	ShowKey          core.RatingKey
 	Runtime          time.Duration
@@ -72,7 +72,7 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 		ClientDeliveryBudgetKbps: req.ClientDeliveryBudgetKbps,
 		Title: detailVariantTitleKey{
 			MoviePublication: releasepolicy.MoviePublicationFor(req.Title, s.now()),
-			Bound:            s.boundContent(req.Title),
+			Bound:            s.boundContents(req.Title),
 			Key:              req.Title.Key,
 			ShowKey:          req.Title.ShowKey,
 			Runtime:          req.Title.Runtime,

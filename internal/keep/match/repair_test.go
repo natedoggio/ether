@@ -3,6 +3,7 @@ package match
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -69,6 +70,38 @@ func (w *seasonShow) goesOn() (keep.Job, bool) {
 	return keep.Job{}, false
 }
 
+// Of a torrent that is put back only the kind counts, wherever it was listed once.
+func TestSourcesOfARepair(t *testing.T) {
+	for _, may := range []bool{true, false} {
+		w, _, _ := lost(t, nil)
+		w.MayCome = func(_ core.RatingKey, _ core.KeepAsker, rel core.Release) bool {
+			if rel.IndexerID != "" || rel.Protocol != core.ProtocolTorrent {
+				t.Errorf("asked about %+v", rel)
+			}
+			return may
+		}
+		var asked, refused int
+		w.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			asked++
+			err := q.Authorize(ctx, debrid.KeepDispatch{ProviderID: id, CredentialFP: id + " cred", InfoHash: q.Release.InfoHash, Purpose: q.Purpose, ClaimID: "claim", CachedOnly: !q.Download})
+			if errors.Is(err, keep.ErrStale) {
+				refused++
+				return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, err
+			}
+			check(t, err)
+			return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected, ClaimID: "claim"}, nil
+		}
+		start, ok := w.repair()
+		if !ok {
+			t.Fatal("no repair")
+		}
+		w.NewPass().Run(w.Context(), leaseJob(t, w.Sources, start))
+		if asked != 1 || (refused == 0) != may {
+			t.Errorf("may come %v: %d adds, %d of them refused", may, asked, refused)
+		}
+	}
+}
+
 // The lost torrent is added once, as what it was: no search, the same hold, the
 // same file, and a person's pick stays one. What cannot be had ends the job.
 func TestRepairJob(t *testing.T) {
@@ -102,7 +135,7 @@ func TestRepairJob(t *testing.T) {
 		{name: "outside the profile now, picked by a person too", before: func(w *seasonShow, two keep.Binding) {
 			must(dbOf(w.Store).ExecContext(w.Context(), `UPDATE keep_bindings SET bound_by='pick'`))
 		}, setup: func(w *seasonShow) {
-			w.WithinLimits = func(title *core.Title, _ string, rel core.Release) (bool, error) {
+			w.WithinLimits = func(title *core.Title, _ core.KeepAsker, rel core.Release) (bool, error) {
 				if f := file(epFile(title.Episode)); rel.Size != f.Size {
 					t.Errorf("asked about %d bytes", rel.Size)
 				}
@@ -197,14 +230,14 @@ func TestRepairWithoutRoom(t *testing.T) {
 					t.Errorf("%s: %d sends, begun at %d, waits for %q until %v", what, sends, started, why, must(w.Store.NextLoss(ctx)))
 				}
 			}
-			rests("full", now.Add(fullFor))
+			rests("full", now.Add(map[bool]time.Duration{true: fullFor, false: activeFullFor}[known]))
 			must(w.Store.AccountsEdited(ctx))
 			if start, ok = w.repair(); !ok {
 				t.Fatal("no repair once there may be room")
 			}
 			w.run(w.NewPass(), start)
-			rests("full again", now.Add(fullFor))
-			now = now.Add(fullFor)
+			rests("full again", now.Add(activeFullFor))
+			now = now.Add(activeFullFor)
 			sent = w.answers(debrid.KeepReady, nil)
 			if start, ok = w.repair(); !ok {
 				t.Fatal("no repair after the time")
@@ -326,6 +359,29 @@ func TestSendsBesideAnother(t *testing.T) {
 	}
 }
 
+// What was lost goes back to its own account, so it waits for that one however long it is
+// paused, though another account that comes first is free.
+func TestRepairWaitsForItsAccount(t *testing.T) {
+	for _, wait := range []time.Duration{10 * time.Minute, time.Hour} {
+		w, _, _ := lost(t, nil)
+		start, ok := w.repair()
+		if !ok {
+			t.Fatal("no repair")
+		}
+		other := w.has("two", nil)
+		w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{other, w.account} }
+		var asked []string
+		w.Add = func(_ context.Context, id string, _ debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			asked = append(asked, id)
+			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, until(executionTime.Add(wait), core.ErrWaitingForSlot)
+		}
+		j := w.run(w.NewPass(), start)
+		if at := executionTime.Add(wait); !slices.Equal(asked, []string{"one"}) || j.Status != keep.JobParked || !j.WaitUntil.Equal(at) && !j.RetryAt.Equal(at) {
+			t.Errorf("%s: asked %v: %+v", wait, asked, j)
+		}
+	}
+}
+
 // A title that goes on with another release: what is held is taken first, without a
 // search. Else its lost torrent is the first of what its search finds, and is not
 // sent again where it was refused. A person's Search beside a loss goes the same way.
@@ -347,7 +403,7 @@ func TestAnotherRelease(t *testing.T) {
 		{name: "the profile does not take the lost one", setup: func(w *seasonShow) {
 			second := w.has("two", nil)
 			w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{w.account, second} }
-			w.WithinLimits = func(_ *core.Title, _ string, rel core.Release) (bool, error) {
+			w.WithinLimits = func(_ *core.Title, _ core.KeepAsker, rel core.Release) (bool, error) {
 				return rel.InfoHash != fixtureHash, nil
 			}
 		}, searches: 1, sent: []string{"one " + rankedHash(other)}},
@@ -401,7 +457,7 @@ func TestAnotherRelease(t *testing.T) {
 				tc.setup(w)
 			}
 			searches := 0
-			w.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+			w.Search = func(_ context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 				searches++
 				return []core.Release{packFor(title.Episode, rankedHash(other))}, nil
 			}
@@ -471,7 +527,7 @@ func TestLostCopyWithASourceMissing(t *testing.T) {
 					w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{w.account, second} }
 				}
 				searches := 0
-				w.Search = func(_ context.Context, title *core.Title, _ string) (rows []core.Release, err error) {
+				w.Search = func(_ context.Context, title *core.Title, _ core.KeepAsker) (rows []core.Release, err error) {
 					if searches++; searches <= missing {
 						err = g.err(now)
 					}

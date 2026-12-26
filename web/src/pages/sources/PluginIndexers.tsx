@@ -196,6 +196,7 @@ export function PluginIndexerDrawer({
   onEnabledChange,
   plugin,
   usage,
+  search,
   testState,
   onTest,
   saving,
@@ -208,6 +209,8 @@ export function PluginIndexerDrawer({
   onEnabledChange: (enabled: boolean) => void;
   plugin?: PluginRecord;
   usage?: React.ReactNode;
+  /** The search for kept titles at this source. */
+  search?: React.ReactNode;
   testState: TestState;
   onTest: () => void;
   saving: boolean;
@@ -282,6 +285,7 @@ export function PluginIndexerDrawer({
               />
             ) : null}
           </SettingsSection>
+          {search}
           <SettingsSection title={t("Plugin")}>
             <SettingsRow
               setting="plugin-indexer-added-by"

@@ -32,6 +32,7 @@ import { errorMessage } from "../../../lib/api";
 import type { TitleDetail } from "../../../lib/contract";
 import { formatBytes } from "../../../lib/format";
 import { useAsync } from "../../../lib/hooks";
+import { refusedCopyLine } from "../../../lib/keptTitle";
 import { explainPlexServerStepAside } from "../../../lib/plex-servers";
 import {
   MEDIA_MOVIE,
@@ -59,6 +60,7 @@ import { RecordDrawer } from "../../sources/form";
 import { evidenceLine, useReleaseEvidence } from "./TitleInspector";
 import { airLabel, episodeState } from "./TitleEpisodes";
 import { shortCode, type ScheduleEpisode, type ShowSchedule } from "./titleSchedule";
+import { useRefusedCopy } from "./useRefusedCopy";
 
 /**
  * What Ether would play right now: the release it picks first, the
@@ -294,6 +296,7 @@ function Sources({
   const [pinSaving, setPinSaving] = useState(false);
 
   const key = searchKey;
+  const refused = useRefusedCopy(key);
   const normalizedHash = normalizeInfoHash(hashValue);
 
   const act = async (fn: () => Promise<unknown>, done: string) => {
@@ -301,6 +304,7 @@ function Sources({
     try {
       await fn();
       toast.success(done);
+      refused.again();
       await result.reload();
     } catch (e) {
       toast.error(t("That didn't work"), { description: errorMessage(e) });
@@ -315,6 +319,7 @@ function Sources({
       await releaseConsole.forget(key);
       const search = await releaseConsole.search(key, { profile, fresh: true });
       result.setData(search);
+      refused.again();
       void onSearched?.();
       if (!search.indexerStatus) toast.success(t("Searched the indexers again"));
     } catch (e) {
@@ -383,6 +388,7 @@ function Sources({
         description: pin.blocklistRemoved ? t("Removed from the blocklist") : undefined,
       });
       setPinning(null);
+      refused.again();
       await result.reload();
     } catch (e) {
       setPinError(e);
@@ -405,6 +411,7 @@ function Sources({
         description: pin.blocklistRemoved ? t("Removed from the blocklist") : undefined,
       });
       setPinningByHash(false);
+      refused.again();
       await result.reload();
     } catch (e) {
       setPinError(e);
@@ -511,6 +518,9 @@ function Sources({
           </Button>
         </div>
       </header>
+      {refused.row ? (
+        <Notice icon={<Ban size={16} aria-hidden />}>{refusedCopyLine(refused.row)}</Notice>
+      ) : null}
       {result.data.indexerStatus ? (
         <Notice icon={<ShieldAlert size={16} />} tone="warn">
           {result.data.indexerStatus === "failed"

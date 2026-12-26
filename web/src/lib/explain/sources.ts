@@ -1241,6 +1241,11 @@ export const entries: Record<string, Explain> = {
         "Caps how many NZB downloads Ether makes from this indexer per UTC day. 0 uses automatic service limits.",
       );
     },
+    get impact() {
+      return t(
+        "Keep uses half of the known limit at most. If that is one download, it is left for what people ask Keep for.",
+      );
+    },
     get default() {
       return t("0 (automatic).");
     },

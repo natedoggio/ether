@@ -128,6 +128,9 @@ func (h *Handler) keptShow(r *http.Request, p keep.Principal, show core.RatingKe
 		return nil, err
 	}
 	out := h.keptPage(r, p, keep.Page{Keeps: []keep.Entry{k.Entry}}, details, true)
+	if err := h.keptIn(r, p, []keep.Entry{k.Entry}, out); err != nil {
+		return nil, err
+	}
 	entry := out["keeps"].([]any)[0].(map[string]any)
 	entry["revision"] = k.Revision
 	of := entry["show"].(map[string]any)

@@ -3,6 +3,7 @@ package debrid
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -194,5 +195,56 @@ func TestKeepAddToldToSlowDownLeavesPlayAlone(t *testing.T) {
 	}
 	if until := e.api.retryAt(); until.After(f.clock.now()) {
 		t.Errorf("a Play waits for %s: %v", until.Sub(f.clock.now()), err)
+	}
+}
+
+// An add on TorBox or Offcloud leaves only while Keep's window has room for all the requests
+// that it takes, and they stay its own: another reading of the account gets none of them.
+func TestKeepAddNeedsRoom(t *testing.T) {
+	for kind, needs := range map[string]int{config.DebridTorBox: keepTorBoxAddRequests, config.DebridOffcloud: keepOffcloudAddRequests} {
+		for _, free := range []int{needs + 3, needs, needs - 1, 0} {
+			t.Run(fmt.Sprintf("%s, %d free", kind, free), func(t *testing.T) {
+				now := time.Unix(1700000000, 0)
+				p := &accountPacer{kind: kind, now: func() time.Time { return now }}
+				read := func(ctx context.Context) error {
+					done, err := p.enterRead(ctx, "/x"+fmt.Sprint(len(p.reads.requests)%2))
+					if err == nil {
+						done()
+					}
+					return err
+				}
+				keep := keepReadContext(t.Context())
+				for i := range keepRequestsPerMinute - free {
+					if err := read(keep); err != nil {
+						t.Fatal(i, err)
+					}
+				}
+				now = now.Add(20 * time.Second)
+				add := new(keepTicket)
+				err := p.holdTrialRoom(add, needs)
+				if (err == nil) != (free >= needs) {
+					t.Fatalf("held: %v", err)
+				}
+				if err != nil {
+					if at := core.SourceRetryAt(err); !at.Equal(now.Add(40 * time.Second)) {
+						t.Errorf("again at %s", at)
+					}
+					return
+				}
+				others := 0
+				for read(keep) == nil {
+					others++
+				}
+				own := 0
+				for ctx := context.WithValue(keep, keepTicketKey{}, add); own < needs && read(ctx) == nil; own++ {
+				}
+				if others != free-needs || own != needs {
+					t.Errorf("others got %d, the add %d", others, own)
+				}
+				if p.dropTrialRoom(add); len(p.trialRoom) != 0 {
+					t.Errorf("held still: %v", p.trialRoom)
+				}
+			})
+		}
 	}
 }

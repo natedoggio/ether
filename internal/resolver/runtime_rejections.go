@@ -265,7 +265,7 @@ func (h *consoleAPI) allowRuntimeRelease(w http.ResponseWriter, r *http.Request)
 func (s *Service) consoleRuntimeRejection(key core.RatingKey, rel core.Release) core.Release {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if _, blocked := s.titleBlocks[key][rel.ID]; blocked {
+	if s.titleReleaseBlockedLocked(key, rel) {
 		return core.Release{}
 	}
 	return releaseRejection(s.rejections[key], rel)

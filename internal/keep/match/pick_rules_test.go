@@ -59,7 +59,9 @@ func TestPickPartialSearch(t *testing.T) {
 				rows, picked := pickRows()
 				j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(picked).encode()
 				j = must(s.Store.UpdateJob(t.Context(), j))
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows[:3], g.err(now) }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+					return rows[:3], g.err(now)
+				}
 				s.Add = nil
 				if adds {
 					s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
@@ -103,7 +105,9 @@ func TestPickStoredTarget(t *testing.T) {
 	}
 	j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(reviewed).encode()
 	j = must(s.Store.UpdateJob(ctx, j))
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{later}, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return []core.Release{later}, nil
+	}
 	const german, english = "Film.2029.GERMAN.1080p.mkv", "Film.2029.ENGLISH.1080p.mkv"
 	heldItems(&s, reviewed.InfoHash)
 	a := s.Inventories(ctx)[0]
@@ -134,7 +138,7 @@ func TestPickPrivateBuilders(t *testing.T) {
 				j.ResumeRelease = pickOf(picked).encode()
 			}
 			j = must(s.Store.UpdateJob(ctx, j))
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 			var sent []debrid.KeepAdd
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				check(t, authorize(ctx, id, q))
@@ -168,7 +172,7 @@ func TestPickPrivateBuilders(t *testing.T) {
 				j = finish(t, s, j, s.NewPass().Run(ctx, j))
 				// The row as an older add left it: no private flag.
 				must(dbOf(s.Store).ExecContext(ctx, `UPDATE keep_dispatches SET private=0`))
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows[:3], nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows[:3], nil }
 				heldItems(&s, picked.TorrentInfoHash())
 				j = leaseJob(t, s, j)
 				j = finish(t, s, j, s.NewPass().Run(ctx, j))
@@ -191,7 +195,7 @@ func TestPickPrivateBuilders(t *testing.T) {
 			case "later sighting":
 				seen := rows
 				seen[4].Private = true
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return seen, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return seen, nil }
 				s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
 					return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
 				}
@@ -200,7 +204,7 @@ func TestPickPrivateBuilders(t *testing.T) {
 					t.Fatalf("after the sighting %s", j.ResumeRelease)
 				}
 				public, _ := pickRows()
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return public, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return public, nil }
 				s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 					check(t, authorize(ctx, id, q))
 					sent = append(sent, q)
@@ -254,7 +258,7 @@ func TestPickSelectionIdentity(t *testing.T) {
 			rows, picked := pickRows()
 			j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(picked).encode()
 			j = must(s.Store.UpdateJob(ctx, j))
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				check(t, authorize(ctx, id, q))
 				check(t, q.AuthorizeSelect(ctx, debrid.KeepSelection{ItemID: "item", FileIDs: []string{"old"}}))
@@ -306,7 +310,9 @@ func TestPickSameContentAsBound(t *testing.T) {
 			bound := rows[3]
 			heldItems(&s, bound.TorrentInfoHash())
 			a := s.Inventories(ctx)[0]
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{bound}, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return []core.Release{bound}, nil
+			}
 			j = finish(t, s, j, s.NewPass().Run(ctx, j))
 			old := must(s.Store.Bindings(ctx, j.KeepID))[0]
 			check(t, s.Store.RememberAccount(ctx, a.ProviderID, a.CredentialFP, a.Fingerprint, func() bool { return true }))
@@ -326,7 +332,9 @@ func TestPickSameContentAsBound(t *testing.T) {
 				}
 				s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			}
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{picked}, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return []core.Release{picked}, nil
+			}
 			next := must(s.Store.AddJob(ctx, keep.Job{KeepID: j.KeepID, TitleKey: j.TitleKey, Kind: keep.JobRetry, Reason: keep.ReasonPicked, ResumeRelease: privatePick(picked)}))
 			if tc.adoptionFails {
 				s.RemovalStarted = func(context.Context, string, string, string) (bool, error) {
@@ -373,7 +381,7 @@ func TestPickPrivateEveryExit(t *testing.T) {
 			if exit == "search error" {
 				searchErr = errors.New("one indexer failed")
 			}
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return seen, searchErr }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return seen, searchErr }
 			s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
 			}
@@ -407,7 +415,7 @@ func TestPickPrivateEveryExit(t *testing.T) {
 			// The next pass: a public row, nothing on the account.
 			s.Vault, s.RemovalStarted = vaultStore, removal
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{empty} }
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 			var sent []debrid.KeepAdd
 			s.Add = func(_ context.Context, _ string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				sent = append(sent, q)
@@ -432,7 +440,9 @@ func TestPickBoundCopyOnReadyAdd(t *testing.T) {
 	bound := rows[3]
 	heldItems(&s, bound.TorrentInfoHash())
 	a := s.Inventories(ctx)[0]
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{bound}, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return []core.Release{bound}, nil
+	}
 	j = finish(t, s, j, s.NewPass().Run(ctx, j))
 	old := must(s.Store.Bindings(ctx, j.KeepID))[0]
 	check(t, s.Store.RememberAccount(ctx, a.ProviderID, a.CredentialFP, a.Fingerprint, func() bool { return true }))
@@ -444,7 +454,9 @@ func TestPickBoundCopyOnReadyAdd(t *testing.T) {
 	}
 	picked := bound
 	picked.ID, picked.IndexerID, picked.Name, picked.Private = "tracker-1", "tracker", "Signal.S01.1080p.WEB", true
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{picked}, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return []core.Release{picked}, nil
+	}
 	missed := a
 	missed.Items, missed.State = map[string][]debrid.KeepItem{}, goneState
 	s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{missed} }
@@ -493,7 +505,9 @@ func TestPickPrivateAddOfBoundCopy(t *testing.T) {
 			bound := rows[3]
 			heldItems(&s, bound.TorrentInfoHash())
 			a := s.Inventories(ctx)[0]
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{bound}, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return []core.Release{bound}, nil
+			}
 			j = finish(t, s, j, s.NewPass().Run(ctx, j))
 			old := must(s.Store.Bindings(ctx, j.KeepID))[0]
 			check(t, s.Store.RememberAccount(ctx, a.ProviderID, a.CredentialFP, a.Fingerprint, func() bool { return true }))
@@ -508,7 +522,9 @@ func TestPickPrivateAddOfBoundCopy(t *testing.T) {
 			}
 			picked := bound
 			picked.ID, picked.IndexerID, picked.Name, picked.Private = "tracker-1", "tracker", "Signal.S01.1080p.WEB", true
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{picked}, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return []core.Release{picked}, nil
+			}
 			missed := a
 			missed.Items, missed.State = map[string][]debrid.KeepItem{}, goneState
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{missed} }

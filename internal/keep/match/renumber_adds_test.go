@@ -34,7 +34,7 @@ func addedFor(t *testing.T, pick bool) (Sources, keep.Job, *sql.DB) {
 	now := episode
 	now.IDs.TMDB = 50
 	s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { t := now; return &t, nil }
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows[4:5], nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows[4:5], nil }
 	s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 		check(t, authorize(ctx, id, q))
 		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepPending, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil

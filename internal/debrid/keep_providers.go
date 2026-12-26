@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -143,9 +144,17 @@ type keepRDInfo struct {
 // keepInfo reads torrent id for Keep: Play's readInfo asks the same.
 func (p *realDebrid) keepInfo(ctx context.Context, id string, reply *apiReply) (*keepListed[keepRDInfo], error) {
 	var body json.RawMessage
-	if err := p.send(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id), reply: reply, strict: true}, &body); err != nil {
+	if err := p.send(ctx, rdInfoRequest(id, reply), &body); err != nil {
 		return nil, err
 	}
+	return rdInfoRow(body, id)
+}
+
+func rdInfoRequest(id string, reply *apiReply) apiRequest {
+	return apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id), reply: reply, strict: true}
+}
+
+func rdInfoRow(body json.RawMessage, id string) (*keepListed[keepRDInfo], error) {
 	return keepOne(body, func(r *keepRDInfo) bool { return r.ID != "" && r.ID == id && r.Hash != "" })
 }
 
@@ -232,7 +241,32 @@ func (p *allDebrid) keepMagnetFiles(ctx context.Context, id, expectedHash string
 }
 
 // keepStatus accepts flat and nested status responses for the requested Offcloud item.
+//
+// Offcloud's word that there is none is second-hand (keepNoSuchItem). So the
+// item's files are asked for too before it counts: while they are listed, or
+// that is not answered, it says nothing.
 func (p *offcloud) keepStatus(ctx context.Context, id string, reply *apiReply) (string, error) {
+	if reply == nil {
+		reply = &apiReply{}
+	}
+	status, err := p.keepStatusOnce(ctx, id, reply)
+	if err == nil || !keepNoSuchItem(p, reply, err) {
+		return status, err
+	}
+	var said apiReply
+	raw, ferr := p.keepExploreRows(ctx, id, &said)
+	var files []json.RawMessage
+	refused := said.status >= 400 && said.status < 500 && !errors.Is(ferr, ErrAuth) && !errors.Is(ferr, ErrRateLimited)
+	switch {
+	case ferr == nil && json.Unmarshal(raw, &files) == nil && len(files) > 0:
+		return "", fmt.Errorf("%w (%v, but its files are listed)", errKeepLookupAnswer, err)
+	case ferr == nil || errors.Is(ferr, ErrGone) || errors.Is(ferr, ErrListIncomplete) || refused:
+		return "", err
+	}
+	return "", ferr
+}
+
+func (p *offcloud) keepStatusOnce(ctx context.Context, id string, reply *apiReply) (string, error) {
 	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/status", reply: reply, strict: true}, map[string]string{"requestId": id})
 	if err != nil {
 		var named struct {

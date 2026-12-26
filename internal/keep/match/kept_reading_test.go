@@ -43,7 +43,7 @@ func TestMatchAsksForListedItems(t *testing.T) {
 					j = must(s.Store.UpdateJob(ctx, j))
 				}
 				hash := rows[0].TorrentInfoHash()
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 				a := s.Inventories(ctx)[0]
 				files := a.Files
 				a.Items = map[string][]debrid.KeepItem{hash: {{ID: "item", State: tc.listed}}}

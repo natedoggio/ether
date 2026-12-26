@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -25,6 +27,12 @@ var (
 	ErrChoiceStale = errors.New("keep: the choice is no longer current")
 	// ErrOlderServer refuses what an older server beside this one would undo.
 	ErrOlderServer = errors.New("keep: an older server of the household does not know this")
+	// ErrSourceGone, ErrSourceOff and ErrSourceDay say why nothing is looked for at an
+	// indexer: it is not there any more, it is switched off, or its daily limit leaves
+	// nothing for that on any day.
+	ErrSourceGone = errors.New("keep: there is no such indexer")
+	ErrSourceOff  = errors.New("keep: the indexer is switched off")
+	ErrSourceDay  = errors.New("keep: the daily limit of the indexer leaves nothing for this")
 	// ErrNoPick refuses a clear when the title has no pick to clear.
 	ErrNoPick = errors.New("keep: the title has no pick")
 	// ErrPicked refuses Search while a pick, active or failed, is the
@@ -76,11 +84,31 @@ type Pick struct {
 	Account  string  `json:"account,omitempty"`
 	// Sent: a season's job has begun its one add (Job.Sent).
 	Sent bool `json:"sent,omitempty"`
+	// No is which accounts said no to the torrent in earlier jobs of the season, and
+	// until when they are not asked again.
+	No []AccountNo `json:"no,omitempty"`
+	// More are the other NZBs that a season's job has for its episode, best first
+	// (Job.NZBs). They have no More of their own.
+	More []Pick `json:"more,omitempty"`
+	// Unproven: the season knows that no check can prove this NZB whole for the episode,
+	// and has nothing else for it.
+	Unproven bool `json:"unproven,omitempty"`
 	// End and EndUntil (milliseconds) are how a season's job ended
 	// (Job.SeasonEnd).
 	End      SeasonEnd `json:"end,omitempty"`
 	EndUntil int64     `json:"end_until,omitempty"`
 }
+
+// AccountNo is that an account said no to an add, and what (Settlement.No). Until (in
+// milliseconds) is when it may be asked again.
+type AccountNo struct {
+	Account string `json:"by"`
+	No      string `json:"no"`
+	Until   int64  `json:"until,omitempty"`
+}
+
+// Ends is Until.
+func (n AccountNo) Ends() time.Time { return fromMS(n.Until) }
 
 // ParsePick decodes a resume record as a pick and reports whether its
 // identity is complete and well formed.
@@ -104,6 +132,38 @@ func (p Pick) key() (string, bool) {
 	return k, ok && p.Version == 1 && p.Source != "" && p.Release != "" && content
 }
 
+// release is what a season's list or a feed names, as its blocks may name it.
+func (p Pick) release() core.Release {
+	r := core.Release{ID: p.Release, Name: p.Name, InfoHash: p.Content, Protocol: core.ProtocolTorrent, Size: p.Size}
+	if p.Protocol == UsenetProtocol {
+		r.Protocol, r.IndexerID, r.GUID, r.NZBURL = core.ProtocolUsenet, p.Source, p.GUID, p.Link
+	}
+	if p.Target != "" && json.Unmarshal([]byte(p.Target), &r.Target) != nil {
+		r.Target = nil
+	}
+	return r
+}
+
+// offerKey names what a season's lead gets, for every episode that it can be for: a torrent
+// by its hash, an NZB by what its indexer calls it.
+func (p Pick) offerKey() string {
+	if p.Protocol != UsenetProtocol {
+		return p.Content
+	}
+	id := p.GUID
+	if id == "" {
+		var t core.ReleaseTarget
+		_ = json.Unmarshal([]byte(p.Target), &t)
+		id = cmp.Or(t.PackID, p.Release)
+	}
+	return nzbKey + p.Source + ":" + id
+}
+
+const nzbKey = "nzb:"
+
+// isNZB reports whether an offerKey is that of an NZB.
+func isNZB(key string) bool { return strings.HasPrefix(key, nzbKey) }
+
 // Same reports whether two picks name the same release: both usable, the
 // same protocol, source, release ID and content, and the same file target key.
 func (p Pick) Same(o Pick) bool {
@@ -121,7 +181,8 @@ func SamePick(old, next string) bool {
 // NextPick is the one rule for the record a picked job keeps after a pass:
 // next when it names the same pick (SamePick), else old; private when old
 // was, next is, or the pass saw the release private (seen), from a season's
-// list when either is, and sent when old was. These flags are sticky.
+// list when either is, and sent when old was. These flags are sticky, and so are No,
+// More, and how an NZB is asked for.
 func NextPick(old, next string, seen bool) string {
 	rec := old
 	if next != "" && SamePick(old, next) {
@@ -133,7 +194,8 @@ func NextPick(old, next string, seen bool) string {
 	}
 	_ = json.Unmarshal([]byte(old), &o)
 	private, season, sent := !n.Private && (seen || o.Private), !n.Season && o.Season, !n.Sent && o.Sent
-	if !private && !season && !sent {
+	no, more, how := len(n.No) == 0 && len(o.No) > 0, len(n.More) == 0 && len(o.More) > 0, n.GUID+n.Link == "" && o.GUID+o.Link != ""
+	if !private && !season && !sent && !no && !more && !how {
 		return rec
 	}
 	var m map[string]json.RawMessage
@@ -148,6 +210,16 @@ func NextPick(old, next string, seen bool) string {
 	}
 	if season {
 		m["season"] = json.RawMessage("true")
+	}
+	if no {
+		m["no"], _ = json.Marshal(o.No)
+	}
+	if more {
+		m["more"], _ = json.Marshal(o.More)
+	}
+	if how {
+		m["guid"], _ = json.Marshal(o.GUID)
+		m["link"], _ = json.Marshal(o.Link)
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -296,7 +368,7 @@ var pickFailures = map[string]string{
 // the very last one.
 func pickFailure(j *Job, p Pick) string {
 	spent := Spent(j.Attempts, p.Release, p.Content)
-	if j.Adds >= MaxAdds && !spent {
+	if !j.TriesLeft(0) && !spent {
 		return "sends-spent"
 	}
 	last := true
@@ -363,8 +435,10 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 	}
 	var next Job
 	err = s.pickTx(ctx, key, false, func(st *Store, tx *sql.Tx, k Keep, versions []Keep, cur *Job) error {
+		givenUp := false
 		if len(versions) > 0 {
-			if _, err := st.givenUp(ctx, tx, k, versions, now); err != nil {
+			var err error
+			if givenUp, err = st.givenUp(ctx, tx, versions, now); err != nil {
 				return err
 			}
 		}
@@ -394,6 +468,11 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		if err := st.revokeChoices(ctx, k.ID, key); err != nil {
 			return err
 		}
+		if givenUp {
+			if err := s.searchBeside(ctx, tx, st, versions, k.ID, now, next.Batch); err != nil {
+				return err
+			}
+		}
 		if err := st.searchAnew(ctx, k.ID, key, now, p.ID); err != nil {
 			return err
 		}
@@ -404,6 +483,33 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 	}
 	s.Store.Changed(ctx)
 	return next.Batch, nil
+}
+
+// searchBeside begins a Search for the versions beside row picked that have no copy, when a
+// pick gives the title up in all of them: the mark ended their work, and it goes (searchAnew).
+// As in searchFound, what only a show keeps is its season's to look for. One that cannot be
+// searched for keeps nobody from the pick.
+func (s Service) searchBeside(ctx context.Context, tx *sql.Tx, st *Store, versions []Keep, picked int64, now Story, batch string) error {
+	for _, r := range versions {
+		if r.ID == picked {
+			continue
+		}
+		is, err := st.standing(ctx, r.ID)
+		if err != nil {
+			return err
+		}
+		none, err := st.HasNoCopy(ctx, r.ID, r.TitleKey)
+		if err != nil {
+			return err
+		}
+		if !none || !is.own || s.profileGone(r) != nil {
+			continue
+		}
+		if _, err := st.act(ctx, tx, r, ActionSearch, searchAsk{now: now}, false, batch); err != nil && !refusesOne(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 // ClearPick drops the title's pick, active or failed: a waiting picked job
@@ -482,8 +588,9 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 // pickTx runs fn under the keep's lock after Act's checks: the title is
 // kept, has no open add and no queued or running job but a season's, which a
 // pick replaces; unless clearing, no strict pin chooses its release. fn gets the
-// keep as locked, the rows of its versions if it has several, and cur, the job to replace, if any. Before keep/22 there is no
-// candidate list: ErrPending.
+// first row that is pressed (pressedRows) as locked or, to clear, the first of these with a
+// pick; the rows of all versions if there are several; and cur, the job to replace, if any.
+// Before keep/22 there is no candidate list: ErrPending.
 func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, fn func(*Store, *sql.Tx, Keep, []Keep, *Job) error) error {
 	return s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
@@ -495,9 +602,24 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 			return err
 		}
 		var versions []Keep
+		stand := []Keep{k}
 		if k.Several {
 			if versions, err = st.lockVersionRows(ctx, k.ID); err != nil {
 				return err
+			}
+			stand = versions
+		}
+		pressed, err := ofVersion(stand, s.version)
+		if err != nil {
+			return err
+		}
+		k = pressed[0] // whose list it is (pressedRows)
+		for i := 0; clearing && len(pressed) > 1 && i < len(pressed); i++ {
+			if _, picked, err := st.latestPick(ctx, pressed[i].ID, key); err != nil {
+				return err
+			} else if picked {
+				k = pressed[i]
+				break
 			}
 		}
 		if !clearing {
@@ -514,7 +636,7 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 			return cmp.Or(err, ErrBusy)
 		}
 		var cur *Job
-		switch j, err := activeJob(ctx, tx, k.ID, key); {
+		switch j, err := st.activeJob(ctx, tx, k.ID, key); {
 		case err == nil && j.Status != JobParked && (clearing || !j.yields()):
 			return ErrBusy
 		case err == nil:

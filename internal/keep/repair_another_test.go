@@ -14,13 +14,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// started is how many repairs an account has begun within the six hours.
-func started(t *testing.T, s *Store, account string) int {
-	t.Helper()
-	now := must(s.DatabaseTime(t.Context()))
-	return len(must(s.readIDs(t.Context(), `SELECT started FROM keep_repairs WHERE account_fp=? AND started>?`, account, ms(now.Add(-repairsWithin)))))
-}
-
 // Why a film goes on with another release, whether its torrent is left out on the
 // account from then on, and what its own job then is.
 func TestGoesOn(t *testing.T) {
@@ -71,9 +64,6 @@ func TestGoesOn(t *testing.T) {
 			}
 			if n := w.said(EventRepairAnother); n != 1 || row.State.String() != state || row.Loss.Waits != lossAnother || row.Warning != "" {
 				t.Errorf("told %d times, shows %s, warns of %q, %+v", n, row.State, row.Warning, row.Loss)
-			}
-			if n := started(t, w.s, "a"); n != 1 {
-				t.Errorf("%d places", n)
 			}
 		})
 	}
@@ -218,8 +208,7 @@ func TestGoesOnElsewhere(t *testing.T) {
 }
 
 // A job of its own that used up its adds in vain is followed by the next a week later.
-// That takes a place as every beginning does, and goes on where the last one stopped,
-// also when a freeze came in between. Until then the title says that nothing could be
+// That goes on where the last one stopped, also when a freeze came in between. Until then the title says that nothing could be
 // added.
 func TestOwnJobGoesOnWhereItStopped(t *testing.T) {
 	for _, frozen := range []bool{false, true} {
@@ -233,14 +222,14 @@ func TestOwnJobGoesOnWhereItStopped(t *testing.T) {
 			for week := 1; week <= 3; week++ {
 				w.repairs(RepairEnv{})
 				j := atWork(t, w.s, 1)
-				if n := started(t, w.s, "a"); n != 1 || len(j.Attempts) != refused {
-					t.Fatalf("week %d: %d places, begins with %+v", week, n, j.Attempts)
+				if len(j.Attempts) != refused {
+					t.Fatalf("week %d: begins with %+v", week, j.Attempts)
 				}
-				for range MaxAdds {
+				for range FirstTries {
 					refused++
 					j.Attempts = append(j.Attempts, Attempt{ReleaseID: fmt.Sprint("x", refused), Content: hashOf(1000 + refused), Outcome: "refused"})
 				}
-				j.Status, j.Outcome, j.Adds = JobFailed, JobExhausted, MaxAdds
+				j.Status, j.Outcome, j.Adds = JobFailed, JobExhausted, FirstTries
 				must(w.s.UpdateJob(ctx, j))
 				w.repairs(RepairEnv{})
 				w.exact("used up")
@@ -273,7 +262,7 @@ func TestLossWithoutDateBeginsAnew(t *testing.T) {
 		must(w.db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,kind,status,outcome,adds,attempts,binding_revision,updated_at,keep_revision,created_at) VALUES(1,?,'add',?,?,?,?,?,?,1,0)`,
 			b.TitleKey, j.Status, j.Outcome, j.Adds, `[{"release_id":"old","outcome":"refused"}]`, b.Revision+j.BindingRevision, ms(w.clock.db)))
 	}
-	job(Job{Status: JobFailed, Outcome: JobExhausted, Adds: MaxAdds, BindingRevision: -1})
+	job(Job{Status: JobFailed, Outcome: JobExhausted, Adds: FirstTries, BindingRevision: -1})
 	job(Job{Status: JobDone, BindingRevision: 0})
 	for range 2 {
 		w.outageReading("1! 4+", hashes)
@@ -286,7 +275,7 @@ func TestLossWithoutDateBeginsAnew(t *testing.T) {
 			t.Fatalf("begins with %+v", j.Attempts)
 		}
 		j.Attempts = append(j.Attempts, Attempt{ReleaseID: fmt.Sprint("x", refused), Outcome: "refused"})
-		j.Status, j.Outcome, j.Adds = JobFailed, JobExhausted, MaxAdds
+		j.Status, j.Outcome, j.Adds = JobFailed, JobExhausted, FirstTries
 		must(w.s.UpdateJob(ctx, j))
 		w.repairs(RepairEnv{})
 		if at := must(w.s.NextLoss(ctx)); at.Sub(w.clock.db) != missesRest {
@@ -330,7 +319,7 @@ func TestGoesOnWithUsenet(t *testing.T) {
 			if name != "not set up" {
 				w.creds[UsenetProvider] = "set"
 			}
-			w.s.SetUsenetSources(func(string) bool { return usenet })
+			w.s.SetUsenetSources(func(core.KeepAsker) bool { return usenet })
 			w.creds["q"] = "other" // takes no adds
 			w.repairs(noAdds)
 			want, state := "1 gone adds-off", "not-held/adds-off"
@@ -342,38 +331,6 @@ func TestGoesOnWithUsenet(t *testing.T) {
 				t.Errorf("shows %s, want %s", got, state)
 			}
 		})
-	}
-}
-
-// Going on takes a place of the account that lost the copy, whatever comes of it.
-func TestGoingTakesPlaces(t *testing.T) {
-	w, hashes := lossWorld(t, 60)
-	ctx := t.Context()
-	for range 2 {
-		w.outageReading("12! 48+", hashes)
-	}
-	at := func() (ids []int64) {
-		return must(w.s.readIDs(ctx, `SELECT keep_id FROM keep_jobs WHERE status='queued' ORDER BY keep_id`))
-	}
-	w.repairs(RepairEnv{})
-	first := at()
-	if len(first) != repairsAtOnce || strings.Count(losses(t, w.s), "failed due") != 2 {
-		t.Fatalf("%v went on: %s", first, losses(t, w.s))
-	}
-	w.restart()
-	if due := must(w.s.DueLosses(ctx, 9)); len(due) != 0 {
-		t.Fatalf("looks at %v", due)
-	}
-	w.elsewhere(must(w.s.Get(ctx, first[0]))) // it was there, without an add
-	w.ended(first[0], JobDone, "")
-	w.repairs(RepairEnv{})
-	if n := started(t, w.s, "a"); n != 10 || len(at()) != 9 {
-		t.Fatalf("%d places after a copy that was there, %v at work", n, at())
-	}
-	w.clock.db = w.clock.db.Add(repairsWithin)
-	w.repairs(RepairEnv{})
-	if got := at(); len(got) != 11 {
-		t.Fatalf("six hours later %v", got)
 	}
 }
 
@@ -490,14 +447,10 @@ func (h *household) send(j Job) error {
 }
 
 // A season gets the episodes that went on another release as it gets those that
-// never had a copy: what is held first, then one search and one add for all, and one
-// place of the account. While the lost torrent is put back the season leaves them
+// never had a copy: what is held first, then one search and one add for all.
+// While the lost torrent is put back the season leaves them
 // alone, also for the pick of a person that is in it.
 func TestSeasonGetsAnother(t *testing.T) {
-	places := func(h *household) (n int) {
-		check(t, h.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_repairs`).Scan(&n))
-		return n
-	}
 	t.Run("the pack has four of 24 left", func(t *testing.T) {
 		h := newHousehold(t)
 		h.packLost(24, 4)
@@ -517,9 +470,6 @@ func TestSeasonGetsAnother(t *testing.T) {
 		repairs(t, h.s, h.db)
 		if got := losses(t, h.s); strings.Count(got, "ended:") != 20 {
 			t.Error(got)
-		}
-		if n := places(h); n != 1 {
-			t.Errorf("%d places", n)
 		}
 	})
 	t.Run("the account freezes before the add", func(t *testing.T) {
@@ -670,9 +620,6 @@ func TestSeasonGetsAnother(t *testing.T) {
 		if got := losses(t, h.s); len(h.searches) != searches+1 || strings.Count(got, "ended:") != 24 {
 			t.Fatalf("%d searches: %s", len(h.searches)-searches, got)
 		}
-		if n := places(h); n != 1 {
-			t.Errorf("%d places", n)
-		}
 	})
 	t.Run("automatic goes off", func(t *testing.T) {
 		h := newHousehold(t)
@@ -766,9 +713,9 @@ func TestBindHeldEndsLosses(t *testing.T) {
 
 // A household loses 300 films, of whose torrents 100 cannot be had any more, and 20
 // of the 24 episodes of a pack. In the middle the account freezes for a day, and the
-// server restarts every nine hours. Everything is back in the time the places allow:
-// 200 films with their own torrent, the others with another one, and the episodes
-// with one search and one add. No account begins more than ten in six hours.
+// server restarts every nine hours. Everything is back in the time that the account's adds
+// allow, ten in three hours here: 200 films with their own torrent, the others with
+// another one, and the episodes with one search and one add.
 func TestHouseholdRepairs(t *testing.T) {
 	const films = 300
 	h := newHousehold(t)
@@ -795,7 +742,8 @@ func TestHouseholdRepairs(t *testing.T) {
 	must(h.db.ExecContext(ctx, `UPDATE keep_routes SET status='gone',gone_at=? WHERE hold_id IN (SELECT id FROM keep_holds WHERE name LIKE 'Film %')`, ms(h.clock.db)))
 	h.lost()
 
-	again, other, adds := 0, 0, 0
+	const step, atOnce = 3 * time.Hour, 10
+	again, other, adds, now := 0, 0, 0, 0
 	// films works off the jobs of the films, as far as they may be claimed.
 	work := func() {
 		for _, j := range must(h.s.jobs(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE kind='put-back' AND status='queued' ORDER BY id`)) {
@@ -804,6 +752,10 @@ func TestHouseholdRepairs(t *testing.T) {
 				must(h.s.UpdateJob(ctx, j))
 				continue
 			}
+			if now == atOnce { // the account takes no more for now
+				continue
+			}
+			now++
 			n := of[j.KeepID]
 			p, repairs := j.Repairs()
 			j.Status, j.Outcome, j.Adds = JobDone, JobNone, 1
@@ -825,7 +777,6 @@ func TestHouseholdRepairs(t *testing.T) {
 			}
 		}
 	}
-	const step = 3 * time.Hour
 	steps := 0
 	for ; steps < 100; steps++ {
 		if steps%3 == 2 {
@@ -839,6 +790,7 @@ func TestHouseholdRepairs(t *testing.T) {
 			freezeAccount(t, h.s, h.db, h.clock.db, false)
 		}
 		before := again + other
+		now = 0
 		for range 3 { // what is refused goes on in the same hour
 			repairs(t, h.s, h.db)
 			work()
@@ -846,9 +798,6 @@ func TestHouseholdRepairs(t *testing.T) {
 		}
 		if steps >= 20 && steps < 28 && again+other != before {
 			t.Fatalf("step %d: %d copies while the account is frozen", steps, again+other-before)
-		}
-		if n := started(t, h.s, "a"); n > repairsAtOnce {
-			t.Fatalf("step %d: %d within six hours", steps, n)
 		}
 		if must(h.s.AnyLost(ctx)) {
 			h.clock.db = h.clock.db.Add(step)
@@ -860,8 +809,8 @@ func TestHouseholdRepairs(t *testing.T) {
 	if again != 200 || other != 100 || adds != films+100 || len(h.searches) != searches+1 || !slices.Equal(h.sent[sent:], []string{"q"}) {
 		t.Errorf("%d and %d films with %d adds, %d searches, sent %v; %s", again, other, adds, len(h.searches)-searches, h.sent[sent:], h.waits(1, 1))
 	}
-	// 301 places are 30 full rounds of six hours, and eight steps were lost.
-	if steps > 2*31+8+1 {
+	// 400 adds are 40 full steps, eight were lost, and what goes on begins a step later.
+	if steps > 40+8+2 {
 		t.Errorf("took %d steps", steps)
 	}
 	if n := h.s; must(n.AnyLost(ctx)) {

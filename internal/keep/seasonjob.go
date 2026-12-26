@@ -17,7 +17,10 @@ import (
 // exact release in its resume_release, as a picked job does (Pick), but has no
 // privilege of a pick: the matcher ranks the release by every rule of the show's
 // profile and searches for nothing. It sends its release once, and every end of
-// that is an end of the job. Without an open add it waits a day at the most
+// that is an end of the job. In place of a torrent it can have NZBs, for its own episode
+// alone (Job.NZBs). It tries them one after the other as a film's job does, and is over
+// with a copy, with none that is any good for the episode, or once an indexer says when to
+// ask again. Without an open add it waits a day at the most
 // (SeasonJobWait), with one until that is settled. How it ended says what the season
 // may do next (Job.SeasonEnd).
 //
@@ -33,12 +36,12 @@ type SeasonEnd string
 const (
 	EndNothing SeasonEnd = ""        // of no release and no account: cancelled, taken over, its title not out or gone
 	EndRelease SeasonEnd = "release" // it is refused, dead or did not arrive: not again for the season
-	EndAccount SeasonEnd = "account" // no account took it, or one did not get it done: not again before a time
+	EndAccount SeasonEnd = "account" // no account took it, one did not get it done, or an NZB is to be had later: not again before a time
 	// EndNoRoom: a full account was not asked for it, and no other took it, or it was
 	// not sent for want of a free place for as long as it may wait. That says nothing
 	// of the release before there is room, and is no try of the season's.
 	EndNoRoom SeasonEnd = "no-room"
-	// EndEpisode: it is nothing for this episode, whose rules do not take it, or
+	// EndEpisode: it, or each of its NZBs, is nothing for this episode, whose rules do not take it, or
 	// which has no file in it. Another one may have it. If the torrent is on an
 	// account by now, a job for that one finds it there and sends nothing.
 	EndEpisode SeasonEnd = "episode"
@@ -48,7 +51,27 @@ const (
 // it knows the kind; one that does not closes such a job, which is EndNothing.
 const seasonJobStep = 39
 
-func init() { store.Register("keep", seasonJobStep, "") }
+// SeasonNZBStep is that of a season's job with NZBs.
+const SeasonNZBStep = searchesStep
+
+func init() {
+	store.Register("keep", seasonJobStep, "")
+}
+
+// SeasonNZBs is how many NZBs a season's job gets at most, as many as are written down of a
+// film's search: each one tried can cost a download from the indexer's daily share.
+const SeasonNZBs = 10
+
+// NZBs are the NZBs that a season's job tries, best first; none if it has a torrent.
+func (j Job) NZBs() []Pick {
+	p, ok := ParsePick(j.ResumeRelease)
+	if !ok || j.Kind != JobSeason || p.Protocol != UsenetProtocol {
+		return nil
+	}
+	more := p.More
+	p.More, p.End, p.EndUntil = nil, "", 0
+	return append([]Pick{p}, more...)
+}
 
 // carries reports whether the job has what its kind needs.
 func (j Job) carries() bool {
@@ -60,7 +83,7 @@ func (j Job) carries() bool {
 		return true
 	}
 	p, ok := ParsePick(j.ResumeRelease)
-	return ok && p.Content != ""
+	return ok && len(p.More) < SeasonNZBs && !slices.ContainsFunc(p.More, func(o Pick) bool { return p.Protocol != UsenetProtocol || o.Protocol != UsenetProtocol || !o.usable() })
 }
 
 // permitted is wanted for job j. A season's job asks more, for a show gets what
@@ -248,14 +271,27 @@ func (s *Store) takeOver(ctx context.Context, tx *sql.Tx, j Job, batch string) e
 // LastAttempt is what the job's history says last of the release it carries.
 func (j Job) LastAttempt() (Attempt, bool) {
 	p, _ := ParsePick(j.ResumeRelease)
-	return lastAttempt(j.Attempts, p.Release, p.Content)
+	return j.LastOf(p)
 }
+
+// LastOf is what the job's history says last of the release p.
+func (j Job) LastOf(p Pick) (Attempt, bool) { return lastAttempt(j.Attempts, p.Release, p.Content) }
 
 // Sent reports whether an add of the season's job j was ever begun, whatever
 // became of it: also one of which nothing was charged.
 func (j Job) Sent() bool {
 	p, _ := ParsePick(j.ResumeRelease)
 	return j.Adds > 0 || p.Sent
+}
+
+// waitedOut reports whether the season's job j is over because no account took its
+// release for as long as it may wait, and it was never sent. That says nothing of the
+// release, and is no try of the season's. An end by an answer is one, also without a
+// send: a season that an account refuses release after release would else go on through
+// all there are.
+func (j Job) waitedOut() bool {
+	what, _ := j.SeasonEnd()
+	return what == EndAccount && !j.Sent() && j.UpdatedAt.Sub(j.CreatedAt) >= SeasonJobWait
 }
 
 // takeBack undoes noteSent, in the transaction that settles an add that an
@@ -293,6 +329,8 @@ func EndOf(a Attempt, by string, now time.Time) (SeasonEnd, time.Time) {
 		}
 	case attemptFailed:
 		switch rule, known := stopRules[by]; {
+		case a.No != "":
+			return EndAccount, now // the next account may take it: the exclusion keeps it off this one
 		case a.Account != "":
 			return EndAccount, now.Add(ExcludedFor)
 		case known && rule != StopRepeats && rule != StopEnds:
@@ -309,6 +347,12 @@ func EndOf(a Attempt, by string, now time.Time) (SeasonEnd, time.Time) {
 	// A full account on a server without keep/46, none at all, a login that was
 	// refused, a request that perhaps never left, or nothing that says more.
 	return EndAccount, now.Add(HeldFor)
+}
+
+// needless reports that the season's job j was ended because its episode has its copy
+// again, whose block was lifted (judge). That says nothing of the release, nor of the season.
+func (j Job) needless() bool {
+	return j.Kind == JobSeason && j.Status == JobCancelled && j.Reason == lossAllowed
 }
 
 // EndSeason ends the season's job j with an outcome that warns nobody, on an

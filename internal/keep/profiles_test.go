@@ -229,7 +229,8 @@ func TestMoveProfilesAtScale(t *testing.T) {
 	}
 	d := store.DialectOf(db)
 	for _, q := range []planRow{
-		{"titles", "", moveTitlesSQL(d), []any{"B", "A"}},
+		{"titles", "", moveTitlesSQL(d, false), []any{"B", "A"}},
+		{"what looks at once", "keep_jobs_active", movedWaitsSQL + ` ORDER BY id` + store.ForUpdate(d), []any{"A"}},
 		{"imports", "", moveImportsSQL, []any{"B", "A", "a"}},
 		{"the names in use", "", profilesUsedSQL(2, true), []any{"A", "B", "A", "B"}},
 		{"the numbers", "", profileUsesSQL(true), nil},
@@ -238,6 +239,9 @@ func TestMoveProfilesAtScale(t *testing.T) {
 		t.Logf("%s:\n%s", q.name, plan)
 		if strings.Contains(plan, "CORRELATED") || strings.Contains(plan, "Nested Loop") && strings.Count(plan, "Seq Scan") > 1 {
 			t.Errorf("%s reads the table more than once a name:\n%s", q.name, plan)
+		}
+		if d != store.Postgres && !strings.Contains(plan, q.index) {
+			t.Errorf("%s goes without %s:\n%s", q.name, q.index, plan)
 		}
 	}
 }
@@ -328,7 +332,7 @@ func TestSeasonTurnWithoutProfile(t *testing.T) {
 // other one nothing is searched for them, and no try counts.
 func TestSeasonTurnBeforeAProfileMoves(t *testing.T) {
 	h := newHousehold(t)
-	h.s.SetSeasonSources(func(name string) (bool, bool) { return true, name != "Old" })
+	h.s.SetSeasonSources(func(as core.KeepAsker) (bool, bool) { return true, as.Profile != "Old" })
 	h.answersOf = map[string]core.SourceAnswer{"Old": core.SourceFailed} // it is refused
 	h.keep(5, 2)
 	h.set(5, 0, "Old")
@@ -527,7 +531,7 @@ func TestRowsOfTitlesHaveOneOrder(t *testing.T) {
 	if got := must(s.readIDs(ctx, `SELECT id FROM keep_titles WHERE profile=?`+rowOrder, "HD")); !slices.Equal(got, want) {
 		t.Errorf("%v, want %v", got, want)
 	}
-	if !strings.Contains(moveTitlesSQL(store.Postgres), rowOrder+` FOR UPDATE`) {
+	if !strings.Contains(moveTitlesSQL(store.Postgres, false), rowOrder+` FOR UPDATE`) {
 		t.Error("a rename has another order")
 	}
 }

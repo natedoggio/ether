@@ -218,6 +218,23 @@ type keepDLFile struct {
 
 // keepExplore is files for Keep: a file without a link too, not selected.
 func (p *offcloud) keepExplore(ctx context.Context, id string, reply *apiReply) ([]File, error) {
+	raw, err := p.keepExploreRows(ctx, id, reply)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := keepFileRows(raw, func(f *ocFile) string { return f.Path + f.Name })
+	if err != nil {
+		return nil, err
+	}
+	files := make([]File, 0, len(rows))
+	for _, f := range rows {
+		files = append(files, File{ID: f.ID, Path: cmp.Or(f.Path, f.Name), Size: f.Size, Link: f.URL, selected: f.URL != ""})
+	}
+	return files, nil
+}
+
+// keepExploreRows is the list of keepExplore as it came.
+func (p *offcloud) keepExploreRows(ctx context.Context, id string, reply *apiReply) (json.RawMessage, error) {
 	if reply == nil {
 		reply = &apiReply{}
 	}
@@ -238,15 +255,7 @@ func (p *offcloud) keepExplore(ctx context.Context, id string, reply *apiReply) 
 		}
 		raw = wrap.Files
 	}
-	rows, err := keepFileRows(raw, func(f *ocFile) string { return f.Path + f.Name })
-	if err != nil {
-		return nil, err
-	}
-	files := make([]File, 0, len(rows))
-	for _, f := range rows {
-		files = append(files, File{ID: f.ID, Path: cmp.Or(f.Path, f.Name), Size: f.Size, Link: f.URL, selected: f.URL != ""})
-	}
-	return files, nil
+	return raw, nil
 }
 
 // keepTorrinFiles reads the streams of a finished Torrin job.

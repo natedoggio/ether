@@ -6,6 +6,15 @@
 # mount: delegates to the extension or an explicit method dispatcher.
 # protocol: a separately authenticated machine-client protocol or diagnostic listener.
 # shell: console SPA, canonical path or fallback response.
+admin/account_api.go debridAccountRoutes GET /api/debrid/accounts | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/backups | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/backups/{id} | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/restore | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/restore/rows | read
+admin/account_cleanup.go debridCleanupRoutes GET /api/debrid/cleanup | read
+admin/account_cleanup.go debridCleanupRoutes GET /api/debrid/cleanup/preview/{id}/items | read
+admin/account_cleanup.go debridCleanupRoutes GET /api/debrid/cleanup/rows | read
+admin/account_cleanup.go debridCleanupRoutes GET /api/debrid/cleanup/setting | read
 admin/admin.go routes * / | shell
 admin/admin.go routes * /api/ | shell
 admin/admin.go routes GET /api/admins | read
@@ -30,6 +39,8 @@ admin/admin.go routes GET /api/kept-lists | read
 admin/admin.go routes GET /api/kept-lists/{id}/titles | read
 admin/admin.go routes GET /api/kept-requests | read
 admin/admin.go routes GET /api/kept/profiles | read
+admin/admin.go routes GET /api/kept/searches | read
+admin/admin.go routes GET /api/kept/versions | read
 admin/admin.go routes GET /api/kept/{key} | read
 admin/admin.go routes GET /api/kept/{key}/candidates | read
 admin/admin.go routes GET /api/kept/{key}/preview | read

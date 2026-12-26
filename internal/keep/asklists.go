@@ -184,8 +184,14 @@ func (s *Store) approveListed(ctx context.Context, viewer int64, l List, title c
 	if err != nil {
 		return err
 	}
-	ids, err := requestIDs(ctx, s.db, `UPDATE keep_request_people SET state=?,answered_at=?,answered_by=? WHERE viewer_id=? AND state=? AND request_id IN (SELECT id FROM keep_requests WHERE title_key=?) RETURNING request_id`,
-		RequestApproved, ms(now), l.By, viewer, RequestOpen, title)
+	var wish []byte
+	if title.Kind() == core.KindShow { // they wait for what the list keeps of it
+		if wish, err = storedWish(l.Shows.since(Policy{}, now)); err != nil {
+			return err
+		}
+	}
+	ids, err := requestIDs(ctx, s.db, `UPDATE keep_request_people SET state=?,answered_at=?,answered_by=?,wish=? WHERE viewer_id=? AND state=? AND request_id IN (SELECT id FROM keep_requests WHERE title_key=?) RETURNING request_id`,
+		RequestApproved, ms(now), l.By, string(wish), viewer, RequestOpen, title)
 	if err != nil || len(ids) == 0 {
 		return err
 	}
@@ -411,7 +417,7 @@ func (s *Store) takeInAsks(ctx context.Context, l AskList, in ListReading, lookA
 		if !on {
 			news := in.absent(news, 0, false)
 			next.missing = t.missing.after(news, at)
-			f.gone = news == listAnew && next.long(at)
+			f.gone = in.gone(key, t.missing, next.missing, news, at)
 		}
 		if next.state, _ = nextListed(f); next.state == ListWaiting {
 			next.place = place

@@ -34,11 +34,12 @@ import (
 // Endpoints used:
 //
 //	POST /cache/info           {"urls":[magnet...]}      -> [{cached}] in request order
-//	POST /cloud                {"url":magnet}            -> {requestId, fileName, status}
+//	POST /cloud                {"url":magnet}            -> {requestId, fileName, status, originalLink}
 //	POST /cloud/status         {"requestId":id}          -> {status:{status}} (a bare string is accepted too)
 //	GET  /cloud/explore/{id}?format=detailed             -> {files:[{id,name,size,path,url}]}
 //	GET  /cloud/history                                  -> [{requestId, status, originalLink}] (reuse by hash)
 //	POST /cloud/remove         {"requestIds":[id]}
+//	GET  /cloud/remove/{id}                              (Keep; see keepRemoved)
 //	GET  /account/info                                   -> {user_id, is_premium, expiration_date "2026-12-31"}
 //
 // Unverified against the live service: the batch limit of /cache/info (Ether
@@ -114,7 +115,7 @@ func (p *offcloud) do(ctx context.Context, r apiRequest, body any) (_ json.RawMe
 	}
 	if status >= 200 && status < 300 && e.Error == "" && e.NotAvailable == "" {
 		if len(t) == 0 {
-			if r.path == "/cloud/remove" {
+			if endpointClass(r) == "delete" {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("offcloud: empty response: %w", ErrTransport)
@@ -130,6 +131,9 @@ func (p *offcloud) do(ctx context.Context, r apiRequest, body any) (_ json.RawMe
 	}
 	logProviderResponse(ctx, p.key, status, "", msg)
 	err = ocClassify(status, e)
+	if r.path == "/cloud" && keepSent(ctx) {
+		err = keepCloudRefusal(status, e, err)
+	}
 	if errors.Is(err, ErrRateLimited) {
 		err = p.api.limited(ctx, r, retryDelay, err)
 	}
@@ -167,6 +171,8 @@ func ocClassify(status int, e ocError) error {
 
 func magnetFor(hash string) string { return "magnet:?xt=urn:btih:" + strings.ToLower(hash) }
 
+var errCloudCache = errors.New("offcloud: unexpected cache response")
+
 func (p *offcloud) CheckCached(ctx context.Context, hashes []string) (map[string]bool, error) {
 	out := make(map[string]bool, len(hashes))
 	for start := 0; start < len(hashes); start += offcloudBatch {
@@ -183,7 +189,7 @@ func (p *offcloud) CheckCached(ctx context.Context, hashes []string) (map[string
 			Cached *bool `json:"cached"`
 		}
 		if err := json.Unmarshal(data, &items); err != nil {
-			return nil, errors.New("offcloud: unexpected cache response")
+			return nil, errCloudCache
 		}
 		recordPositionalCache(out, batch[:min(len(batch), len(items))], func(i int) *bool { return items[i].Cached })
 	}
@@ -302,16 +308,26 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 		// Offcloud has no add-only-if-cached flag: ask the cache first.
 		if req.CachedOnly {
 			cached, err := p.CheckCached(ctx, []string{req.InfoHash})
+			hit, known := cached[strings.ToLower(req.InfoHash)]
+			if keepSent(ctx) && (err == nil && !known || errors.Is(err, errCloudCache) || errors.Is(err, ErrGone)) {
+				// How it answers is second-hand: another account may take the release.
+				return nil, errKeepCacheUnread
+			}
 			if err != nil {
 				return nil, err
 			}
-			hit, known := cached[strings.ToLower(req.InfoHash)]
 			if !known {
 				return nil, ErrTransient
 			}
 			if !hit {
 				return nil, fmt.Errorf("offcloud: %w", core.ErrNotCached)
 			}
+		}
+		if t := keepTicketOf(ctx); t != nil {
+			if err := p.api.holdTrialRoom(t, keepOffcloudAddRequests); err != nil {
+				return nil, err
+			}
+			defer p.api.dropTrialRoom(t)
 		}
 		att := req.claims.begin()
 		data, err := p.do(att.bind(ctx), apiRequest{method: http.MethodPost, path: "/cloud"}, map[string]string{"url": req.Magnet})
@@ -321,10 +337,20 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 			return nil, err
 		}
 		var out struct {
-			RequestID string `json:"requestId"`
-			Status    string `json:"status"`
+			RequestID    string `json:"requestId"`
+			Status       string `json:"status"`
+			OriginalLink string `json:"originalLink"`
 		}
-		if err := json.Unmarshal(data, &out); err != nil || out.RequestID == "" {
+		err = json.Unmarshal(data, &out)
+		if err == nil && providerCredentialEcho(p.key, out.RequestID) {
+			att.ack(claimAnswer{}) // no id to ask for
+			return nil, errProviderCredentialEcho
+		}
+		if err != nil || out.RequestID == "" || !keepCloudNames(ctx, out.OriginalLink) {
+			att.ack(claimAnswer{}) // it does not say what the add made
+			if err := keepUnnamed(ctx, nil); err != nil {
+				return nil, err
+			}
 			return nil, errors.New("offcloud: cloud add returned no request id")
 		}
 		id, added, state = out.RequestID, true, out.Status
@@ -415,14 +441,24 @@ func (p *offcloud) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	return DirectLink{URL: f.Link, Size: size, Expires: now.Add(offcloudLinkTTL)}, nil
 }
 
-func (p *offcloud) Remove(ctx context.Context, torrentID string) error {
-	k := p.api.keepKnown() // before the request: this account's
+// Remove deletes a cloud download. Whoever removes for Keep needs its context
+// (core.KeepWork), a clean-up of the account too: the old form's answer is taken
+// at its word.
+func (p *offcloud) Remove(ctx context.Context, torrentID string) (err error) {
+	defer scrubProviderError(ctx, &err, p.key) // keepRemoved names the state as it came
+	k := p.api.keepKnown()                     // before the request: this account's
 	if torrentID == "" {
 		return nil
 	}
 	p.list.forget(torrentID)
 	p.recent.forget(torrentID)
-	_, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/remove"}, map[string][]string{"requestIds": {torrentID}})
+	if core.KeepWork(ctx) {
+		// The form other clients of this API use. It has not been tried from here.
+		_, err = p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/remove/" + url.PathEscape(torrentID)}, nil)
+		err = p.keepRemoved(ctx, torrentID, err)
+	} else {
+		_, err = p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/remove"}, map[string][]string{"requestIds": {torrentID}})
+	}
 	if err == nil || errors.Is(err, ErrGone) {
 		k.forget(ObservedTorrent, torrentID, p.opts.Now())
 	}

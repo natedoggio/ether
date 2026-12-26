@@ -178,10 +178,10 @@ func TestShowUpdatesRound(t *testing.T) {
 	}
 	w.next[core.ShowKey(3)] = 180 * day
 	w.expect("first", "refresh 4", updatePause)
-	w.sleep(updatePause - time.Second)
+	w.sleep(updatePause - time.Millisecond)
 	check(t, w.Store.LookAt(t.Context(), core.ShowKey(4))) // a wake
-	w.expect("a wake in the pause", "", time.Second)
-	w.sleep(time.Second)
+	w.expect("a wake in the pause", "", time.Millisecond)
+	w.sleep(time.Millisecond)
 	w.expect("second", "refresh 3", updatePause)
 	w.sleep(updatePause)
 	all := allSeasons

@@ -16,7 +16,8 @@ type Checks struct {
 	// Set is the present set of Usenet providers, "" while Keep has nothing to do
 	// with any: then nothing is read or asked.
 	Set func() string
-	// Playing reports that somebody watches something here. Nothing is asked then.
+	// Playing reports that somebody watches something here that needs the Usenet
+	// providers. Nothing is asked then.
 	Playing func() bool
 	// Known reports whether every live server knows these checks; nil for yes. An older
 	// one could bind or rewrite an NZB without them.
@@ -26,8 +27,9 @@ type Checks struct {
 }
 
 const (
-	// checkRest is how many times as long as a look took nothing is looked at.
-	checkRest = 3
+	// checkRest is the time between two looks. One file is looked at a time, on a few
+	// connections, and a play stops that.
+	checkRest = time.Second
 	// checkGaveWay is when the loop asks again whether somebody still plays.
 	checkGaveWay = time.Minute
 )
@@ -97,7 +99,6 @@ func (r Runner) checkOne(ctx context.Context, store *keep.Store, broken *nzbFile
 	if r.Checks.Playing() {
 		return checkGaveWay, false, nil
 	}
-	began := r.seams.clock()
 	found, counts, err := r.Checks.Look(ctx, store, c, set)
 	if err != nil {
 		file := nzbFile{c.Hold, c.Item}
@@ -114,7 +115,7 @@ func (r Runner) checkOne(ctx context.Context, store *keep.Store, broken *nzbFile
 	if err = store.WriteNZBCheck(ctx, c, set, found, 0.9+0.2*rand.Float64()); errors.Is(err, keep.ErrStale) {
 		err = nil // it is another copy now, or described otherwise: read anew
 	}
-	return max(checkRest*r.seams.clock().Sub(began), time.Second), false, err
+	return checkRest, false, err
 }
 
 func (r Runner) armChecks(wait time.Duration) (<-chan time.Time, func() bool) {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -51,6 +52,15 @@ func (a *App) announceKept(ctx context.Context, alert keep.Alert) (func(context.
 			return nil, nil, err
 		}
 	}
+	if slices.ContainsFunc(alert.First, func(t keep.AlertTitle) bool { return t.Version != "" }) {
+		alert.First = nameVersions(alert.First, a.cfg.Read().Keep.VersionNames(), func(t keep.AlertTitle) string {
+			k, err := a.keepRunner.Store.Find(ctx, t.Key, keep.ScopeTitle, t.Version)
+			if err != nil {
+				return "" // the title says enough without it
+			}
+			return k.Profile
+		})
+	}
 	e := keptEvent(alert, service, names)
 	queue, sent, err := a.notifications.EmitTx(ctx, e)
 	if err != nil {
@@ -62,6 +72,20 @@ func (a *App) announceKept(ctx context.Context, alert keep.Alert) (func(context.
 			Title: e.Title, Message: e.Message, Count: alert.Count, Service: service,
 		}, events.WithSource("keep"))
 	}, nil
+}
+
+// nameVersions has the titles with the names of their versions in place of the ids. One that
+// the settings do not have any more is called by its profile, as in the API.
+func nameVersions(titles []keep.AlertTitle, names map[string]string, profile func(keep.AlertTitle) string) []keep.AlertTitle {
+	titles = slices.Clone(titles)
+	for i, t := range titles {
+		name, known := names[t.Version]
+		if !known && t.Version != "" {
+			name = profile(t)
+		}
+		titles[i].Version = name
+	}
+	return titles
 }
 
 // keptEvent is the notification of alert, with the names the catalogue has and the

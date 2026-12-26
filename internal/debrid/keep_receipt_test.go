@@ -524,6 +524,16 @@ func TestKeepReceiptOffcloud(t *testing.T) {
 	if f.adds.Load() != 1 || f.removes.Load() != 0 || !r.Sent || r.Outcome != KeepPending || r.ItemID != "77" {
 		t.Fatalf("pending: %d adds, %d removes, receipt %+v, %v", f.adds.Load(), f.removes.Load(), r, err)
 	}
+	// The cache was asked and the torrent left it before the add: a cached-only
+	// add can start a download. It is told as one, and nothing is removed.
+	f = newLifecycle(t, "offcloud", "pending")
+	f.cached.Store(true)
+	s = keepAll(f.service(nil, nil))
+	setRemoval(s, true)
+	r, err = s.AcquireForKeep(t.Context(), id, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()}))
+	if f.adds.Load() != 1 || f.removes.Load() != 0 || !r.Sent || r.Outcome != KeepPending || r.ItemID != "77" {
+		t.Fatalf("began in between: %d adds, %d removes, receipt %+v, %v", f.adds.Load(), f.removes.Load(), r, err)
+	}
 }
 
 // Classes Keep cannot switch on stay refused, with nothing sent.
@@ -973,7 +983,7 @@ func TestKeepReusedItem(t *testing.T) {
 func TestKeepReceiptIDsAreClean(t *testing.T) {
 	for _, c := range []struct{ kind, path, body string }{
 		{"realdebrid", "/torrents/addMagnet", `{"id":"https://evil.example/77"}`},
-		{"offcloud", "/cloud", `{"requestId":"//evil.example/77"}`},
+		{"offcloud", "/cloud", `{"requestId":"//evil.example/77","originalLink":"magnet:?xt=urn:btih:` + testHash + `"}`},
 	} {
 		t.Run(c.kind, func(t *testing.T) {
 			f := newLifecycle(t, c.kind, "ready")

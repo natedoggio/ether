@@ -21,7 +21,7 @@ import (
 
 func asked(profile string, titles ...*core.Title) (out []core.KeepSeasonEpisode) {
 	for _, t := range titles {
-		out = append(out, core.KeepSeasonEpisode{Title: t, Profile: profile})
+		out = append(out, core.KeepSeasonEpisode{Title: t, KeepAsker: core.KeepAsker{Profile: profile}})
 	}
 	return out
 }
@@ -39,8 +39,8 @@ func (l askedLibrary) Search(context.Context, core.SearchRequest) ([]vault.Entry
 
 func never() bool { return false }
 
-// Torrents that a feed brought are ranked for each episode as a search ranks
-// them, and nobody is asked for anything, nor is the library.
+// Releases that a feed brought are ranked for each episode as a search ranks
+// them, NZBs too where they are saved, and nobody is asked for anything, nor is the library.
 func TestRankFedForKeep(t *testing.T) {
 	pack := lanternRow("pack", "Paper.Lanterns.S02.1080p.WEB-DL.H264-GRP", 20000)
 	one := lanternRow("single1", "Paper.Lanterns.S02E01.1080p.BluRay.x264-GRP", 4000)
@@ -59,7 +59,7 @@ func TestRankFedForKeep(t *testing.T) {
 	s, idx := seasonService(t, all...)
 	first, second := lanternEpisode(2, 1), lanternEpisode(2, 2)
 
-	want, err := s.SearchForKeep(t.Context(), first, "1080p")
+	want, err := s.SearchForKeep(t.Context(), first, core.KeepAsker{Profile: "1080p"})
 	if err != nil || len(want) != 3 {
 		t.Fatalf("a search takes %v %v", names(want), err)
 	}
@@ -69,8 +69,6 @@ func TestRankFedForKeep(t *testing.T) {
 	}
 	s.vault = askedLibrary{Store: library, t: t}
 	idx.asked = nil
-	// A search finds NZBs as well then; what the feeds bring is torrents alone.
-	s.keepUsenet, s.keepMayFetch = func() bool { return true }, func(core.Release) bool { return true }
 	got := s.RankFedForKeep(t.Context(), asked("1080p", first, second, lanternEpisode(2, 3)), all, never)
 	if len(got) != 3 || got[0].Err != nil || got[1].Err != nil || got[2].Err != nil || !slices.Equal(names(got[0].Eligible), names(want)) {
 		t.Fatalf("a feed's are %+v, want %v", got, names(want))
@@ -82,6 +80,12 @@ func TestRankFedForKeep(t *testing.T) {
 		if r.Name == one.Name && (r.TitleIDs != one.TitleIDs || !r.PubDate.Equal(one.PubDate)) {
 			t.Errorf("what its source says is lost: %+v, %v", r.TitleIDs, r.PubDate)
 		}
+	}
+	s.keepUsenet, s.keepMayFetch = func() bool { return true }, func(core.Release) bool { return true }
+	both := s.RankFedForKeep(t.Context(), asked("1080p", first, second), all, never)
+	s.keepUsenet = nil
+	if len(both) != 2 || !slices.Contains(names(both[0].Eligible), usenet.Name) || len(both[0].Eligible) != len(want)+1 || len(both[0].Steps) != len(want)+1 || slices.Contains(names(both[1].Eligible), usenet.Name) {
+		t.Errorf("with NZBs saved: %v and %v, steps %v", names(both[0].Eligible), names(both[1].Eligible), both[0].Steps)
 	}
 	if !slices.Equal(names(got[1].Eligible), []string{pack.Name, two.Name}) && !slices.Equal(names(got[1].Eligible), []string{two.Name, pack.Name}) {
 		t.Errorf("the second episode's are %v", names(got[1].Eligible))
@@ -129,6 +133,28 @@ func TestRankFedForKeep(t *testing.T) {
 	}
 	if len(idx.asked) != 0 {
 		t.Errorf("asked %+v", idx.asked)
+	}
+}
+
+// A strict pin that a person blocks chooses nothing: what the feeds have besides is taken.
+func TestRankFedPastABlockedPin(t *testing.T) {
+	first := lanternEpisode(2, 1)
+	pinned, other := lanternRow("pinned", "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-PIN", 2000), lanternRow("other", "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", 2000)
+	s := New(&fakeIndexer{}, nil, store.OpenTest(t), testCfg(), Options{})
+	defer s.Close()
+	if _, err := s.Pin(t.Context(), first.Key, "", pinned, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, blocked := range []bool{false, true} {
+		if blocked {
+			if err := s.setTitleBlock(t.Context(), first, pinned.ID, pinned.Name, true, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := s.RankFedForKeep(t.Context(), asked("1080p", first), []core.Release{other}, never)
+		if len(got) != 1 || got[0].Err != nil || got[0].Strict == blocked || (len(got[0].Eligible) == 1) != blocked {
+			t.Errorf("the pin is blocked %v: %+v", blocked, got)
+		}
 	}
 }
 
@@ -289,6 +315,7 @@ func TestFedRowsAreJudgedAsSearched(t *testing.T) {
 			if err != nil || len(want) != 1 || want[0].Err != nil {
 				t.Fatalf("%+v, %v", want, err)
 			}
+			want[0].Answers = nil // only a search says that
 			s, idx := with()
 			got := s.RankFedForKeep(t.Context(), asked("1080p", title), c.rows, never)
 			if !reflect.DeepEqual(got, want) {
@@ -389,7 +416,7 @@ func TestRankFedBeforeHomeRelease(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 	offered := func(ctx context.Context) int {
-		rows, err := s.OfferedForKeep(ctx, &title, "1080p", got[0].Eligible[0])
+		rows, err := s.OfferedForKeep(ctx, &title, core.KeepAsker{Profile: "1080p"}, got[0].Eligible[0])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -473,7 +500,7 @@ func TestOfferIsJudgedByWhatTheFeedSaid(t *testing.T) {
 				read := s.RankFedForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: title, Profile: "1080p", HomeSince: home}}, []core.Release{row}, never)[0]
 				offer := row
 				offer.TitleIDs, offer.Target = core.IDs{}, &core.ReleaseTarget{ReportedIDs: row.TitleIDs} // as the job carries them
-				given, err := s.OfferedForKeep(core.WithHomeSince(t.Context(), home), title, "1080p", offer)
+				given, err := s.OfferedForKeep(core.WithHomeSince(t.Context(), home), title, core.KeepAsker{Profile: "1080p"}, offer)
 				if read.Err != nil || err != nil || len(read.Eligible) > 0 != take || len(given) > 0 != take || len(idx.asked) != 0 {
 					t.Errorf("%s, %s, %q: the feed's %v %v, the job's %v %v", c.name, kind, also, names(read.Eligible), read.Err, names(given), err)
 				}

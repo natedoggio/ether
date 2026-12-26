@@ -465,7 +465,7 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 			selected = true
 			w.WriteHeader(http.StatusNoContent)
 		case r.URL.Path == "/v4.1/magnet/status" && q.Get("id") == "77":
-			fmt.Fprintf(w, `{"status":"success","data":{"magnets":[{"id":77,"hash":"%s","statusCode":%s}]}}`, f.cur(), next())
+			fmt.Fprintf(w, `{"status":"success","data":{"magnets":[{"id":77,"hash":"%s","statusCode":%s,"uploadDate":1700000000}]}}`, f.cur(), next())
 		case r.URL.Path == "/v4/magnet/files":
 			fmt.Fprintf(w, `{"status":"success","data":{"magnets":[{"id":"77","files":[{"n":"%s","s":2000000000,"l":"https://alldebrid.com/f/film"}]}]}}`, files[0])
 		case r.URL.Path == "/torrents/createtorrent" && row.states[0] == "queued":
@@ -741,11 +741,48 @@ func parityOneSearch(t *testing.T, row parityRow, got parityTrace) {
 	}
 }
 
-// parityCleanupTrace applies the two audited cleanup changes to the old
+// parityLooks is base with the read of a Real-Debrid item that stands before its
+// delete now. It takes the next scripted state, so a script of two is over with
+// it: an item that has finished by then stays, as with downloads on.
+func parityLooks(row parityRow, base parityTrace, goldens map[string]parityTrace) parityTrace {
+	var out parityTrace
+	for i, st := range base.Steps {
+		id, remove := strings.CutPrefix(st.Request, "DELETE /torrents/delete/")
+		if !remove {
+			out.Steps = append(out.Steps, st)
+			continue
+		}
+		read := st
+		read.Request = "GET /torrents/info/" + id
+		out.Steps = append(out.Steps, read)
+		if len(row.states) != 2 || row.states[0] != "downloading" {
+			out.Steps = append(out.Steps, st)
+			continue
+		}
+		if row.states[1] != "downloaded" {
+			out.Steps = append(out.Steps, st, base.Steps[i+1])
+			break
+		}
+		row.download = true
+		for _, kept := range goldens[row.name()].Steps {
+			if kept.Request == "add returned" {
+				out.Steps = append(out.Steps, kept)
+				break
+			}
+		}
+		break
+	}
+	return out
+}
+
+// parityCleanupTrace applies the audited cleanup changes to the old
 // traces while continuing to compare every request, state snapshot and
 // return. These were single-state cached-only trials in the base.
 func parityCleanupTrace(t *testing.T, row parityRow, base parityTrace, goldens map[string]parityTrace) parityTrace {
 	t.Helper()
+	if row.kind == "realdebrid" && !row.download {
+		return parityLooks(row, base, goldens)
+	}
 	if row.download || len(row.states) != 1 || len(base.Steps) < 2 {
 		return base
 	}

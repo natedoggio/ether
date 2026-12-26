@@ -2,6 +2,7 @@ package core
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -80,7 +81,11 @@ func NewSourcePolicy(refuses func(IndexerSource) bool, rules string, limits ...*
 		slices.Sort(c.Indexers)
 		c.Indexers = slices.Compact(c.Indexers)
 		p.limits = append(p.limits, c)
-		key = append(key, c.From+"("+strings.Join(c.Indexers, ",")+")")
+		ids := make([]string, len(c.Indexers))
+		for i, id := range c.Indexers {
+			ids[i] = keyPart(id)
+		}
+		key = append(key, c.From+"("+strings.Join(ids, ",")+")")
 	}
 	if refuses != nil {
 		key = append(key, rules)
@@ -89,6 +94,15 @@ func NewSourcePolicy(refuses func(IndexerSource) bool, rules string, limits ...*
 	}
 	p.key = strings.Join(key, "&")
 	return p
+}
+
+// keyPart is s as a part of a key: quoted if it has a sign that parts keys, so that no name
+// reads as several.
+func keyPart(s string) string {
+	if strings.ContainsAny(s, "\",()&|[]") {
+		return strconv.Quote(s)
+	}
+	return s
 }
 
 // OneOfSourcePolicies is the policy of one search made for several: a source
@@ -133,7 +147,7 @@ func (p *SourcePolicy) each() (out []*SourcePolicy) {
 		return nil
 	}
 	for _, id := range p.limits[i].Indexers {
-		one := &SourcePolicy{refuses: p.refuses, key: p.key + "&" + id}
+		one := &SourcePolicy{refuses: p.refuses, key: p.key + "&" + keyPart(id)}
 		for _, l := range p.limits {
 			if len(l.Indexers) > 0 {
 				l.Indexers = []string{id}

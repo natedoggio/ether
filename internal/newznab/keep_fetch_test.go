@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -121,6 +122,64 @@ func TestKeepFetchEnd(t *testing.T) {
 				if entry, err := lib.Entry(t.Context(), key); err != nil || !entry.Private {
 					t.Fatal("not private:", err)
 				}
+			}
+		})
+	}
+}
+
+// What an indexer is closed for is what a download that nobody waits for would be refused for,
+// until the same time, and nobody is asked for either.
+func TestKeepIndexers(t *testing.T) {
+	limited := func(until string) func(*testing.T, *grabHouse, *Client) {
+		return func(t *testing.T, _ *grabHouse, c *Client) {
+			c.recordRateLimit(keptContext(t.Context()), until, apiError(429, "limited"))
+		}
+	}
+	spent := func(all, keeps int) func(*testing.T, *grabHouse, *Client) {
+		return func(_ *testing.T, h *grabHouse, c *Client) { h.seed(c, all, keeps) }
+	}
+	for _, tc := range []struct {
+		name   string
+		cfg    func(*config.Indexer)
+		before func(*testing.T, *grabHouse, *Client)
+		want   core.KeepFetchEnd
+		none   bool // it is not among those asked about
+	}{
+		{name: "open", want: core.KeepFetchSaved},
+		{name: "no limit is known", before: spent(400, 49), want: core.KeepFetchSaved},
+		{name: "four fifths of half of a day that nobody states", before: spent(config.AssumedDailyLimit*2/5, config.AssumedDailyLimit*2/5), want: core.KeepFetchDay},
+		{name: "its part of Keep's half", cfg: func(c *config.Indexer) { c.DailyGrabs = 20 }, before: spent(8, 8), want: core.KeepFetchDay},
+		{name: "all but one of it", cfg: func(c *config.Indexer) { c.DailyGrabs = 20 }, before: spent(7, 7), want: core.KeepFetchSaved},
+		{name: "people spent the day", cfg: func(c *config.Indexer) { c.DailyGrabs = 20 }, before: spent(20, 0), want: core.KeepFetchDay},
+		{name: "a limit for all requests", cfg: func(c *config.Indexer) { c.DailyLimit = 20 }, before: spent(8, 8), want: core.KeepFetchDay},
+		{name: "without a limit", cfg: func(c *config.Indexer) { c.UnlimitedDailyLimit = true }, before: spent(900, 900), want: core.KeepFetchSaved},
+		{name: "without one, but the owner's for Keep", cfg: func(c *config.Indexer) { c.UnlimitedDailyLimit, c.KeepDailyGrabs = true, 5 }, before: spent(4, 4), want: core.KeepFetchDay},
+		{name: "one for Keep, which is for people", cfg: func(c *config.Indexer) { c.DailyGrabs = 3 }, want: core.KeepFetchNever},
+		{name: "two for Keep", cfg: func(c *config.Indexer) { c.DailyGrabs = 4 }, want: core.KeepFetchSaved},
+		{name: "one download a day", cfg: func(c *config.Indexer) { c.DailyGrabs = 1 }, want: core.KeepFetchNever},
+		{name: "it asked to wait", before: limited("7200"), want: core.KeepFetchLater},
+		{name: "it turned the key away", before: func(_ *testing.T, _ *grabHouse, c *Client) { c.pauseKeep() }, want: core.KeepFetchDay},
+		{name: "switched off", cfg: func(c *config.Indexer) { c.Enabled = false }, want: core.KeepFetchNever, none: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newGrabHouse(t, "sqlite")
+			if tc.cfg != nil {
+				tc.cfg(&h.cfg)
+			}
+			h.serve(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, playableNZB) })
+			m := NewManager(h.db, []config.Indexer{h.cfg}, Options{Vault: h.vault(), Now: h.now})
+			t.Cleanup(m.Close)
+			if tc.before != nil {
+				tc.before(t, h, m.clients[0])
+			}
+			of, there := m.KeepIndexers(t.Context())["idx1"]
+			_, err := m.FetchForKeep(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrabFor(keep.Job{}, true)), h.release("a"))
+			end, at := m.KeepFetchEnd(err, h.receipted(m.clients[0], h.release("a")))
+			if end != tc.want || there == tc.none || of.Never != (end == core.KeepFetchNever && there) || !of.Until.Equal(at) {
+				t.Errorf("there %t, %+v; a download ended with %v until %s: %v", there, of, end, at, err)
+			}
+			if saved := end == core.KeepFetchSaved; (h.requests.Load() == 1) != saved {
+				t.Errorf("%d requests", h.requests.Load())
 			}
 		})
 	}

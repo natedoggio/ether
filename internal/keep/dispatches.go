@@ -108,7 +108,7 @@ var (
 	// account and content.
 	ErrDispatchOpen = errors.New("keep: an add of this content to this account is open")
 	// ErrSendsSpent refuses an add once the job's sends, counted and
-	// reserved, reach MaxAdds.
+	// reserved, reach its tries.
 	ErrSendsSpent = errors.New("keep: the job has no add left")
 	// ErrSelectionsSpent refuses a selection past MaxSelections.
 	ErrSelectionsSpent = errors.New("keep: the dispatch has no file selection left")
@@ -190,8 +190,8 @@ func scanPaged(row interface{ Scan(...any) error }) (Dispatch, error) {
 // BeginDispatch records d before its add may leave, in one short
 // transaction with no provider call, and returns it with its ID. The job
 // must be running on d.Node with a live lease, with the settings and choice
-// revisions it started with, and must have a send left: MaxAdds counts its
-// charged adds and its open uncharged dispatches. A second open add of the
+// revisions it started with, and must have a try left beside its open
+// uncharged dispatches (Job.TriesLeft). A second open add of the
 // same content to the same account is refused (ErrDispatchOpen). The lease
 // and the leadership are checked again after the insert, which may wait on
 // another add of the content, and the row carries that later database
@@ -228,7 +228,7 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		if err := tx.QueryRowContext(ctx, `SELECT revision FROM keep_titles WHERE id=?`+lock, d.KeepID).Scan(&settings); err != nil {
 			return err
 		}
-		j, err := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, d.JobID))
+		j, err := s.scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, d.JobID))
 		if err != nil {
 			return err
 		}
@@ -249,7 +249,7 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		if err := tx.QueryRowContext(ctx, reservedSQL, j.ID).Scan(&reserved); err != nil {
 			return err
 		}
-		if j.addsSpent(reserved) || j.Kind == JobSeason && j.Sent() {
+		if !j.TriesLeft(reserved) || j.Kind == JobSeason && j.Sent() {
 			return ErrSendsSpent
 		}
 		open, err := st.TitleDispatches(ctx, j.KeepID, j.TitleKey)
@@ -589,6 +589,31 @@ func itemProtectedSQL(ref ItemRef) (string, []any) {
 	return strings.Join(tests, "\n OR "), args
 }
 
+// HeldFor is, for each of the given torrents (lower-case v1 info hashes), the
+// kept titles that a copy of it is held for or that an open add of it is made
+// for. It is for showing: what protects an item is ItemsProtected's question.
+func (s *Store) HeldFor(ctx context.Context, hashes []string) (map[string][]core.RatingKey, error) {
+	out := map[string][]core.RatingKey{}
+	for chunk := range store.Chunks(hashes, 200) {
+		var args []any
+		for _, hash := range chunk {
+			args = append(args, hash)
+		}
+		in := `(` + store.Placeholders(len(chunk)) + `)`
+		if err := s.each(ctx, `SELECT h.content_key,b.title_key FROM keep_holds h JOIN keep_bindings b ON b.hold_id=h.id WHERE h.protocol='torrent' AND h.content_key IN `+in+`
+ UNION SELECT d.content_key,d.title_key FROM keep_dispatches d WHERE d.content_key IN `+in+` ORDER BY 1,2`, func(rows *sql.Rows) error {
+			var hash string
+			var key core.RatingKey
+			err := rows.Scan(&hash, &key)
+			out[hash] = append(out[hash], key)
+			return err
+		}, slices.Concat(args, args)...); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // DueCursor continues DueDispatches after the last row it returned.
 type DueCursor struct {
 	At time.Time
@@ -766,13 +791,16 @@ func (s *Store) StoppedAdds(ctx context.Context) (map[OpenContent]bool, error) {
 	return out, rows.Err()
 }
 
+// openAddSQL are the open adds d that OpenAdds goes by.
+const openAddSQL = `FROM keep_dispatches d LEFT JOIN keep_jobs j ON j.id=d.job_id WHERE (COALESCE(j.selection_stop,'')='' OR d.state='` + DispatchAuthorized + `')`
+
 // OpenAdds are the accounts on which each of the torrents has an open add, but for
 // one that is stopped at its file selection. That one was answered: a title that
 // is stopped can have sent another add since, and what became of that is not known.
 func (s *Store) OpenAdds(ctx context.Context, contents []string) (map[string][]string, error) {
 	out := map[string][]string{}
 	for part := range slices.Chunk(contents, 100) {
-		if err := s.each(ctx, `SELECT d.content_key,d.account_fp FROM keep_dispatches d LEFT JOIN keep_jobs j ON j.id=d.job_id WHERE (COALESCE(j.selection_stop,'')='' OR d.state='`+DispatchAuthorized+`') AND d.content_key IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+		if err := s.each(ctx, `SELECT d.content_key,d.account_fp `+openAddSQL+` AND d.content_key IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
 			var o OpenContent
 			err := rows.Scan(&o.ContentKey, &o.AccountFP)
 			out[o.ContentKey] = append(out[o.ContentKey], o.AccountFP)

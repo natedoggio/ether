@@ -34,7 +34,7 @@ func TestGoesPastUnnotedReleases(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(6), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(6), nil }
 			for i := range 256 {
 				j.Attempts = append(j.Attempts, keep.Attempt{ReleaseID: fmt.Sprint("old", i), Outcome: tc.full, Content: fmt.Sprintf("%040x", 1000+i)})
 			}
@@ -73,7 +73,7 @@ func siblings(t *testing.T, s *Sources, first keep.Job, n int) []keep.Job {
 		jobs = append(jobs, must(s.Store.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd})))
 	}
 	s.Title = func(_ context.Context, key core.RatingKey) (*core.Title, error) { return titles[key], nil }
-	s.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+	s.Search = func(_ context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 		rows := rankedRows(2)
 		for i := range rows {
 			rows[i].Target = &core.ReleaseTarget{Season: 1, Episode: title.Episode, PackID: "parent"}
@@ -108,8 +108,8 @@ func TestReleaseOpenForAnotherTitle(t *testing.T) {
 			s, first := execution(t)
 			jobs := siblings(t, &s, first, 10)
 			search := s.Search
-			s.Search = func(ctx context.Context, title *core.Title, q string) ([]core.Release, error) {
-				rows, err := search(ctx, title, q)
+			s.Search = func(ctx context.Context, title *core.Title, as core.KeepAsker) ([]core.Release, error) {
+				rows, err := search(ctx, title, as)
 				return rows[:tc.releases], err
 			}
 			one := s.Inventories(ctx)[0]

@@ -2,6 +2,7 @@ package admin_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,6 +92,14 @@ func TestOpenAPITokenScopes(t *testing.T) {
 			_, patchesConfig := spec.Paths["/ether/api/config/{section}"]["patch"]
 			if want := scope != identity.ScopeRead; patchesConfig != want {
 				t.Errorf("config PATCH listed = %v, want %v", patchesConfig, want)
+			}
+
+			// A token is refused there, so only the owner's document has them.
+			if _, listed := spec.Paths["/ether/api/debrid/restore"]["post"]; listed != (scope == "") {
+				t.Errorf("account restore listed = %v", listed)
+			}
+			if scope == "" && !strings.Contains(rec.Body.String(), "Back up what a debrid account holds") {
+				t.Error("the account routes have no summary")
 			}
 
 			operations := []struct {

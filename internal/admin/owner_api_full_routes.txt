@@ -331,6 +331,8 @@ PUT /api/kept/{key}/episodes/{episode}
 POST /api/kept/{key}/retry
 POST /api/kept/{key}/search
 GET /api/kept/{key}/preview
+PUT /api/kept/{key}/versions
+DELETE /api/kept/{key}/versions
 GET /api/kept/{key}/candidates
 POST /api/kept/{key}/candidates
 GET /api/kept/{key}/season-candidates
@@ -339,6 +341,13 @@ POST /api/kept/{key}/pick
 DELETE /api/kept/{key}/pick
 POST /api/kept/confirm-loss
 GET /api/kept/profiles
+GET /api/kept/searches
+POST /api/kept/searches
+DELETE /api/kept/searches
+POST /api/kept/searches/preview
+GET /api/kept/versions
+POST /api/kept/versions/{version}/preview
+POST /api/kept/versions/{version}/apply
 GET /api/kept-lists
 PUT /api/kept-lists
 PUT /api/kept-lists/asks

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"iter"
 	"maps"
 	"slices"
 	"time"
@@ -21,20 +22,22 @@ import (
 // and is a release that Keep would take for it, becomes the written answer of an
 // upgrade (Job.Automatic). The rest is that of every upgrade.
 //
-// This is slow by intent. One such job is at work in the household, and
-// upgradesADay are begun in a day, whatever becomes of them; each tries upgradeTries
-// releases at most. Without room on the accounts there is none, and as long as anything
-// else is due none runs (WalkDueJobs). What was tried or offered is read from the
-// title's own jobs (mayOffer), and how many there were from all jobs, once in a
-// term. So a new leader goes on where the last one stopped.
+// The next one is begun once an account has taken the release of the one before, or that
+// is over: the jobs run one after the other anyway, and more would only fill their table. One
+// that downloads, itself or for another version, that waits for its account or holds out for
+// something better holds up nobody (Job.AtWork), and a release that is on its way is offered to
+// no second title: once it is there betterByPacks sees to the others that it has. Each tries
+// upgradeTries releases at most. Without room on the accounts there is none, and as long as
+// anything else is due none runs (WalkDueJobs). What was tried or offered is read from the
+// title's own jobs (mayOffer), so a new leader goes on where the last one stopped.
 
 const (
 	// aCopy is the season of a hint for the titles of a film or show that have their
 	// copies.
 	aCopy = -2
-	// upgradesADay is how many upgrades nobody pressed for are begun in a day.
-	upgradesADay = 20
-	upgradeDay   = 24 * time.Hour
+	// upgradeDay is how long a title is not offered again what its last upgrade was
+	// offered in vain, as long as such a job may take (SeasonJobWait).
+	upgradeDay = 24 * time.Hour
 	// offeredMost is how many releases one of them is offered.
 	offeredMost = 10
 	// refusedAgain is when a title is looked at again whose copy could not be replaced,
@@ -44,25 +47,27 @@ const (
 	jobsBack = 32
 )
 
-// HeldCopy is a kept film or episode with a copy that a better one may take the place
-// of, as it was read.
+// HeldCopy is a kept film or episode, in one of its versions, with a copy that a better one
+// may take the place of, as it was read.
 type HeldCopy struct {
-	Vacancy // the title and its revisions; it misses nothing
+	Vacancy       // the title and its revisions; it misses nothing
+	first   int64 // the title's first row, which has its reasons
 	Content string
 	Copy    core.KeepCopy
-	own     bool // somebody keeps it by itself
+	own     bool // somebody keeps the title by itself
 	busy    bool // a job or an add of it is open, or its copy is known to be lost
 }
 
 // heldSQL is the one rule for that, on keep_bindings b, beside vacantSQL: the title has
 // a copy that nobody chose by hand. Whether that can be replaced now is asked of the
-// few that there is something better for (Refused).
+// few that there is something better for (Refused). In several versions each has its own copy,
+// which is compared and replaced by itself.
 const heldSQL = `b.hold_id IS NOT NULL AND b.bound_by<>'` + string(BoundByPick) + `'` + steadySQL
 
-const heldCopySQL = `SELECT k.id,k.title_key,k.profile,b.story,k.revision,b.revision,h.content_key,COALESCE(NULLIF(` + namedSQL + `,''),h.name),b.file_path,b.file_size,
- EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=k.id AND r.reason NOT IN ('` + ReasonMonitor + `','` + ReasonLeft + `')),
+const heldCopySQL = `SELECT k.id,COALESCE(k.version_of,k.id),k.title_key,k.slot,k.profile,b.story,k.revision,b.revision,h.content_key,COALESCE(NULLIF(` + namedSQL + `,''),h.name),b.file_path,b.file_size,
+ EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=COALESCE(k.version_of,k.id) AND r.reason NOT IN ('` + ReasonMonitor + `','` + ReasonLeft + `')),
  (` + openWorkSQL + ` OR EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'back'))
- FROM keep_titles k JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key JOIN keep_holds h ON h.id=b.hold_id WHERE k.scope='title' AND k.slot='` + AutoSlot + `' AND ` + heldSQL + ` AND k.id IN `
+ FROM keep_titles k JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key JOIN keep_holds h ON h.id=b.hold_id WHERE k.scope='title' AND k.has_version=1 AND ` + heldSQL + ` AND k.id IN `
 
 // HeldCopies are those of the keeps.
 func (s *Store) HeldCopies(ctx context.Context, keeps []int64) (out []HeldCopy, err error) {
@@ -72,9 +77,9 @@ func (s *Store) HeldCopies(ctx context.Context, keeps []int64) (out []HeldCopy, 
 	for part := range slices.Chunk(keeps, 256) {
 		if err := s.each(ctx, heldCopySQL+`(`+marks(len(part))+`)`, func(rows *sql.Rows) error {
 			var c HeldCopy
-			var story string
-			err := rows.Scan(&c.KeepID, &c.TitleKey, &c.Profile, &story, &c.KeepRevision, &c.revision, &c.Content, &c.Copy.Name, &c.Copy.File, &c.Copy.Size, &c.own, &c.busy)
-			c.About = parseStory(story, "")
+			var slot, profile, story string
+			err := rows.Scan(&c.KeepID, &c.first, &c.TitleKey, &slot, &profile, &story, &c.KeepRevision, &c.revision, &c.Content, &c.Copy.Name, &c.Copy.File, &c.Copy.Size, &c.own, &c.busy)
+			c.KeepAsker, c.About = core.KeepAskerFor(slot, profile), parseStory(story, "")
 			out = append(out, c)
 			return err
 		}, anys(part)...); err != nil {
@@ -124,18 +129,25 @@ func (s *Store) refused(ctx context.Context, c HeldCopy) (Refusal, error) {
 	return refusal(err)
 }
 
+// inTitles is the order of copies: those of one title, by their rows, are beside each other.
+func inTitles(a, b HeldCopy) int {
+	return cmp.Or(cmp.Compare(a.TitleKey, b.TitleKey), cmp.Compare(a.KeepID, b.KeepID))
+}
+
 // The keeps of a film, and those of a show's episodes: that the show keeps, and that
-// are kept by themselves, by their keys.
-const (
+// are kept by themselves, by their keys. All have the further versions too.
+var (
 	ofFilmSQL = `SELECT id FROM keep_titles WHERE title_key=? AND scope='title'`
-	ofShowIn  = showEpisodesSQL + ` UNION SELECT id FROM keep_titles WHERE title_key>=? AND title_key<? AND scope='title'`
+	ofShowIn  = showRowsSQL + ` UNION SELECT id FROM keep_titles WHERE title_key>=? AND title_key<? AND scope='title'`
 )
 
 // fedCopies are the titles with a copy of a film, or of a show, that take what the
-// feeds bring (takesFed), those of the last episodes first.
+// feeds bring (takesFed), those of the last episodes first, and of one title its versions
+// in their order.
 func (s *Store) fedCopies(ctx context.Context, root core.RatingKey) ([]HeldCopy, error) {
 	if root.Kind() != core.KindShow {
 		out, err := s.heldCopies(ctx, ofFilmSQL, int64(root))
+		slices.SortFunc(out, inTitles)
 		return slices.DeleteFunc(out, func(c HeldCopy) bool { return !c.own }), err
 	}
 	var sh showRow
@@ -161,7 +173,7 @@ func (s *Store) fedCopies(ctx context.Context, root core.RatingKey) ([]HeldCopy,
 		}
 	}
 	all = slices.DeleteFunc(all, func(c HeldCopy) bool { return !c.own && !its[c.KeepID] })
-	slices.SortFunc(all, func(a, b HeldCopy) int { return cmp.Compare(b.TitleKey, a.TitleKey) })
+	slices.SortFunc(all, func(a, b HeldCopy) int { return cmp.Or(cmp.Compare(b.TitleKey, a.TitleKey), inTitles(a, b)) })
 	return all, nil
 }
 
@@ -189,8 +201,11 @@ func (s *Store) filledCopies(ctx context.Context, sh showRow, of []HeldCopy) (ma
 // shows: once for a batch of new rows, however many titles these name. The shows are
 // found by the range of their keys.
 const (
-	ownCopiesSQL = `SELECT k.title_key FROM keep_reasons r JOIN keep_titles k ON k.id=r.keep_id JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key
- WHERE r.reason<>'monitor' AND r.reason<>'` + ReasonLeft + `' AND k.scope='title' AND k.slot='` + AutoSlot + `' AND b.hold_id IS NOT NULL AND b.bound_by<>'` + string(BoundByPick) + `'`
+	// The further versions are found from the first row, which alone has reasons. The reasons
+	// come first, for a household has many more episodes that only their show keeps.
+	ownCopiesSQL = ownCopySQL + `k.id=r.keep_id UNION ALL ` + ownCopySQL + `k.version_of=r.keep_id`
+	ownCopySQL   = `SELECT k.title_key FROM keep_reasons r CROSS JOIN keep_titles k CROSS JOIN keep_bindings b
+ WHERE b.keep_id=k.id AND b.title_key=k.title_key AND r.reason<>'monitor' AND r.reason<>'` + ReasonLeft + `' AND k.scope='title' AND k.has_version=1 AND b.hold_id IS NOT NULL AND b.bound_by<>'` + string(BoundByPick) + `' AND `
 	copyShowsSQL = `SELECT title_key,monitor FROM keep_titles WHERE title_key>=? AND title_key<? AND scope='show' AND slot=?`
 )
 
@@ -291,16 +306,15 @@ func (s *Store) jobsOf(ctx context.Context, keep int64, title core.RatingKey, no
 
 // upgradeTo begins the upgrade of the title c to one of these releases, best first, if
 // it is as it was read and may have one; else no says why not. The caller has seen that
-// it is the turn of one.
+// it is the turn of one. Of a further version the title's first row is locked before its own.
 func (s *Store) upgradeTo(ctx context.Context, c HeldCopy, picks []Pick) (j Job, no Refusal, err error) {
-	answer, err := json.Marshal(picks)
-	if err != nil {
-		return Job{}, "", err
-	}
 	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		in := s.WithTx(tx)
 		no = RefusedEver
-		k, err := lockKeep(ctx, tx, c.KeepID)
+		k, err := lockKeep(ctx, tx, c.first)
+		if err == nil && c.first != c.KeepID {
+			k, err = lockKeep(ctx, tx, c.KeepID)
+		}
 		if errors.Is(err, ErrNotFound) {
 			return nil
 		} else if err != nil {
@@ -314,12 +328,12 @@ func (s *Store) upgradeTo(ctx context.Context, c HeldCopy, picks []Pick) (j Job,
 		if err != nil {
 			return err
 		}
-		next := Job{KeepID: c.KeepID, TitleKey: c.TitleKey, Kind: JobUpgrade, ResumeRelease: withAnswer("", answer), RetryAt: at}
+		next := Job{KeepID: c.KeepID, TitleKey: c.TitleKey, Kind: JobUpgrade, ResumeRelease: WithAnswer("", picks, false), RetryAt: at}
 		if ok, err := in.permitted(ctx, next); err != nil || !ok {
 			return err
 		}
 		var made bool
-		if j, made, err = in.startUpgrade(ctx, k, c.TitleKey, c.About, nil, upgradeAsk{revision: c.revision, profile: c.Profile}, next); err == nil && made {
+		if j, made, err = in.startUpgrade(ctx, k, c.TitleKey, searchAsk{now: c.About, better: map[int64]upgradeAsk{c.KeepID: {revision: c.revision, profile: c.Profile}}}, nil, next); err == nil && made {
 			no = ""
 		}
 		return err
@@ -339,19 +353,24 @@ func (s *Store) upgradeTo(ctx context.Context, c HeldCopy, picks []Pick) (j Job,
 // upgradeTurn is what a term knows of the upgrades nobody pressed for. Only the leader
 // begins them, so what it has read once it keeps.
 type upgradeTurn struct {
-	read  bool
-	last  int64       // the one that was begun last, or is at work; 0 for none
-	begun []time.Time // within a day
+	read bool
+	last int64 // the one that was begun last, or that is still at work (atWorkSQL); 0 for none
 }
 
-// atWorkSQL reads the jobs that are not over, by the index keep_jobs_active, and
-// jobsBackSQL walks back in the jobs of all titles.
-const (
-	atWorkSQL   = `SELECT id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id>0 AND kind='upgrade' AND batch=''`
-	jobsBackSQL = `SELECT id,created_at,CASE WHEN kind='upgrade' AND batch='' THEN 1 ELSE 0 END FROM keep_jobs WHERE id<? ORDER BY id DESC LIMIT 500`
-)
+// atWorkSQL reads the upgrades that nobody pressed for that are at work, so that the next waits
+// for them, by the index keep_jobs_active: one runs or is about to, or has an add of its own
+// open that does not download yet. One that waits, for whatever, is not at work.
+const atWorkSQL = `SELECT id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id>0 AND kind='upgrade' AND batch=''
+ AND (status<>'waiting' OR outcome<>'downloading' AND EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.job_id=keep_jobs.id))`
 
-func (u *upgradeTurn) readBack(ctx context.Context, s *Store, now time.Time) error {
+// AtWork reports whether the job j, which tries what the feeds brought, is at work: it is not
+// over, and neither downloads, itself or for another version (OthersUntil), nor waits for its
+// account.
+func (j Job) AtWork() bool {
+	return j.active() && j.Outcome != JobDownloading && !(j.Outcome == JobWaiting && j.WaitAccountFP != "")
+}
+
+func (u *upgradeTurn) readBack(ctx context.Context, s *Store) error {
 	if u.read {
 		return nil
 	}
@@ -359,25 +378,7 @@ func (u *upgradeTurn) readBack(ctx context.Context, s *Store, now time.Time) err
 	if err != nil {
 		return err
 	}
-	var begun []time.Time
-	for before, more := int64(1<<62), true; more; {
-		n := 0
-		if err := s.each(ctx, jobsBackSQL, func(rows *sql.Rows) error {
-			var made int64
-			var ours bool
-			err := rows.Scan(&before, &made, &ours)
-			n++
-			if more = now.Sub(fromMS(made)) < upgradeDay; ours && more {
-				begun = append(begun, fromMS(made))
-			}
-			return err
-		}, before); err != nil {
-			return err
-		}
-		more = more && n == 500 && len(begun) < upgradesADay
-	}
-	slices.SortFunc(begun, time.Time.Compare)
-	*u = upgradeTurn{read: true, begun: begun}
+	*u = upgradeTurn{read: true}
 	if len(ids) > 0 {
 		u.last = slices.Max(ids)
 	}
@@ -396,21 +397,14 @@ func (t *Seasons) upgradeRests(ctx context.Context, room, now time.Time) (until 
 		}
 	}
 	u := &t.upgrades
-	if err := u.readBack(ctx, t.Store, now); err != nil {
+	if err := u.readBack(ctx, t.Store); err != nil {
 		return now.Add(seasonRetry), err
 	}
 	if u.last != 0 {
-		switch j, err := t.Store.Job(ctx, u.last); {
-		case err != nil && !errors.Is(err, ErrNotFound):
-			return now.Add(seasonRetry), err
-		case err == nil && j.active():
-			return now.Add(seasonRetry), nil // its end wakes sooner
+		if ids, err := t.Store.readIDs(ctx, atWorkSQL+` AND id=?`, u.last); err != nil || len(ids) > 0 {
+			return now.Add(seasonRetry), err // its next step wakes sooner
 		}
 		u.last = 0
-	}
-	u.begun = slices.DeleteFunc(u.begun, func(at time.Time) bool { return now.Sub(at) >= upgradeDay })
-	if len(u.begun) >= upgradesADay {
-		return u.begun[0].Add(upgradeDay), nil
 	}
 	return time.Time{}, nil
 }
@@ -471,8 +465,12 @@ func (t *Seasons) lookAtCopies(ctx context.Context, root core.RatingKey, now tim
 	if t.hints.looks(hint, now); loading {
 		t.hints.loads(hint, now)
 	}
-	if !again.IsZero() {
+	switch {
+	case again.IsZero():
+	case again.After(now):
 		t.hints.hint(hint, again)
+	default:
+		t.hints.due[hint] = now // one was begun, and the others of the show have their turn next
 	}
 	return err
 }
@@ -496,6 +494,49 @@ func Unjudged(said *error, err error) Filled {
 	return FilledSkipped
 }
 
+// fedTitle is a title as the feeds are asked about it, once for all of its versions: nil if
+// its key has none now, and without takes for one that may be offered nothing now (Feeds.When).
+type fedTitle struct {
+	key   core.RatingKey
+	title *core.Title
+	since time.Time
+	takes func(core.Release) bool
+}
+
+func (f *Feeds) fedTitle(ctx context.Context, key core.RatingKey) (of fedTitle, err error) {
+	of = fedTitle{key: key, takes: func(core.Release) bool { return true }}
+	title, err := f.Title(ctx, key)
+	if errors.Is(err, core.ErrNotFound) || err == nil && (title == nil || title.Key != key) {
+		return of, nil
+	} else if err != nil {
+		return of, err
+	}
+	if of.title = title; f.When != nil {
+		of.since, of.takes, err = f.When(ctx, title)
+	}
+	return of, err
+}
+
+// titleParts are the copies in parts of fedPart titles, each with all of its versions.
+func titleParts(held []HeldCopy) iter.Seq[[]HeldCopy] {
+	return func(yield func([]HeldCopy) bool) {
+		for len(held) > 0 {
+			n, titles := 1, 1
+			for ; n < len(held); n++ {
+				if held[n].TitleKey == held[n-1].TitleKey {
+					continue
+				} else if titles++; titles > fedPart {
+					break
+				}
+			}
+			if !yield(held[:n:n]) {
+				return
+			}
+			held = held[n:]
+		}
+	}
+}
+
 // offerCopies does so for the copies held of root. again is when to look once more:
 // for the other titles after one was begun, or for what may be offered later.
 func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.RatingKey, held []HeldCopy, now time.Time) (again time.Time, loading bool, err error) {
@@ -504,24 +545,21 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 	if err != nil || rows == nil {
 		return again, false, err
 	}
-	type of struct {
-		HeldCopy
-		rows []core.Release
-	}
-	var titles []of
-	for i, c := range held {
-		its := slices.DeleteFunc(slices.Clone(rows.offered), func(r core.Release) bool { return !mayHave(r, c.TitleKey, rows.anime, i < fedPart) })
-		if len(its) > 0 {
-			titles = append(titles, of{c, its})
-		}
-	}
+	// Where the numbers in a name say nothing sure the last fedPart episodes are asked about
+	// whatever these are, for a feed brings mostly those. One before them, of which a long show
+	// has a thousand, is asked about only if the name has its number or none (hasNumber).
 	named := map[string][]core.Release{} // by their torrents
 	for _, r := range rows.offered {
 		named[r.TorrentInfoHash()] = append(named[r.TorrentInfoHash()], r)
 	}
+	coming, err := t.Store.onTheWay(ctx, slices.Collect(maps.Keys(named)), held)
+	if err != nil {
+		return again, false, err
+	}
 	var said error
 	defer func() { err = cmp.Or(err, said) }()
-	for part := range slices.Chunk(titles, fedPart) {
+	last := true
+	for part := range titleParts(held) {
 		if giveWay() {
 			return again, loading, ctx.Err()
 		}
@@ -529,22 +567,40 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 		var copies []HeldCopy
 		var better []map[feedName]bool // for each of asks
 		all, any := []core.Release(nil), map[feedName]bool{}
+		var of fedTitle
 		for _, c := range part {
-			title, err := feeds.Title(ctx, c.TitleKey)
-			if errors.Is(err, core.ErrNotFound) || err == nil && (title == nil || title.Key != c.TitleKey || feedRoot(title) != root || c.About.Other(StoryOf(title))) {
-				continue // its number is another's now, or nobody's
-			} else if err != nil {
-				return again, loading, err
-			}
-			since, takes := time.Time{}, func(core.Release) bool { return true }
-			if feeds.When != nil {
-				if since, takes, err = feeds.When(ctx, title); err != nil {
-					return again, loading, err
-				} else if takes == nil {
-					continue
+			some, open := false, false // something can be of it, and is not on its way
+			for i := 0; i < len(rows.offered) && !open; i++ {
+				if r := rows.offered[i]; mayHave(r, c.TitleKey, rows.anime, true) {
+					some, open = true, !coming.comes(r.TorrentInfoHash(), c.TitleKey)
 				}
 			}
-			good, err := t.betterRows(title, c.HeldCopy, slices.DeleteFunc(c.rows, func(r core.Release) bool { return !takes(r) }), named)
+			if !some {
+				continue
+			}
+			if c.busy || !open {
+				again = earliest(again, now.Add(refusedAgain))
+				continue
+			}
+			if of.key != c.TitleKey {
+				if of, err = feeds.fedTitle(ctx, c.TitleKey); err != nil {
+					return again, loading, err
+				}
+			}
+			title := of.title
+			if title == nil || feedRoot(title) != root || c.About.Other(StoryOf(title)) || of.takes == nil {
+				continue // its number is another's now, or nobody's, or it may be offered nothing now
+			}
+			var its []core.Release
+			for _, r := range rows.offered {
+				if mayHave(r, c.TitleKey, rows.anime, true) && (last || mayHave(r, c.TitleKey, rows.anime, false) || hasNumber(r.Info, title)) && of.takes(r) {
+					its = append(its, r)
+				}
+			}
+			if len(its) == 0 {
+				continue
+			}
+			good, err := t.betterRows(title, c, its, named)
 			if err != nil && Unjudged(&said, err) == FilledWaits {
 				again = earliest(again, now.Add(refusedAgain))
 			}
@@ -559,10 +615,14 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 			if err != nil {
 				return again, loading, err
 			}
+			refusals, err := t.Store.Refusals(ctx, c.TitleKey)
+			if err != nil {
+				return again, loading, err
+			}
 			mine := map[feedName]bool{}
-			var open []core.Release
+			var offers []core.Release
 			for _, r := range good {
-				if hash := r.TorrentInfoHash(); hash == c.Content || left[hash] {
+				if hash := r.TorrentInfoHash(); hash == c.Content || left[hash] || refusals.Covers(c.KeepID, c.TitleKey, r, time.Time{}) {
 					continue
 				}
 				from, ok := mayOffer(jobs, Pick{Release: r.ID, Content: r.TorrentInfoHash()}, now)
@@ -573,12 +633,12 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 					again = earliest(again, from)
 					continue
 				}
-				mine[nameOf(r)], open = true, append(open, r)
+				mine[nameOf(r)], offers = true, append(offers, r)
 			}
 			if len(mine) == 0 {
 				continue
 			}
-			no, err := t.Store.Refused(ctx, c.HeldCopy)
+			no, err := t.Store.Refused(ctx, c)
 			if err != nil {
 				return again, loading, err
 			}
@@ -586,15 +646,16 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 			case RefusedNow:
 				again = earliest(again, now.Add(refusedAgain))
 			case "":
-				for _, r := range open {
+				for _, r := range offers {
 					if !any[nameOf(r)] {
 						any[nameOf(r)], all = true, append(all, r)
 					}
 				}
-				asks, copies = append(asks, core.KeepSeasonEpisode{Title: title, Profile: c.Profile, HomeSince: since}), append(copies, c.HeldCopy)
+				asks, copies = append(asks, core.KeepSeasonEpisode{Title: title, KeepAsker: c.KeepAsker, HomeSince: of.since}), append(copies, c)
 				better = append(better, mine)
 			}
 		}
+		last = false
 		if len(asks) == 0 {
 			continue
 		}
@@ -612,6 +673,13 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 				if !better[i][nameOf(rel)] || !p.usable() || slices.Contains(gaps[i], p.Content) || slices.ContainsFunc(picks, func(o Pick) bool { return o.Content == p.Content }) {
 					continue
 				}
+				if coming.comes(p.Content, copies[i].TitleKey) {
+					if len(picks) == 0 { // the best it could have
+						again = earliest(again, now.Add(refusedAgain))
+						break
+					}
+					continue
+				}
 				if picks = append(picks, p); len(picks) == offeredMost {
 					break
 				}
@@ -625,18 +693,83 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 			case no == RefusedNow:
 				again = earliest(again, now.Add(refusedAgain))
 			case no == "":
-				t.upgrades.last, t.upgrades.begun = j.ID, append(t.upgrades.begun, j.CreatedAt)
-				return earliest(again, now.Add(seasonRetry)), loading, nil
+				t.upgrades.last = j.ID
+				return now, loading, nil
 			}
 		}
 	}
 	return again, loading, nil
 }
 
-// feedName is a torrent by one of the names that feeds call it.
-type feedName struct{ content, name string }
+// onTheWay are the torrents that have an open add, by the titles it is for, and those that
+// are offered to an upgrade that is not over.
+type onTheWay struct {
+	adds, offered map[string]map[core.RatingKey]bool
+}
 
-func nameOf(r core.Release) feedName { return feedName{r.TorrentInfoHash(), r.Name} }
+func (w onTheWay) note(of map[string]map[core.RatingKey]bool, content string, title core.RatingKey) {
+	if of[content] == nil {
+		of[content] = map[core.RatingKey]bool{}
+	}
+	of[content][title] = true
+}
+
+// comes reports whether the torrent is on its way for another title: then it is offered to no
+// second one. What another version of the title gets is offered, and its job waits for that
+// (OthersUntil). What an upgrade of that is only offered is nobody's yet: that has at most one of
+// these releases, and the others are next choices that nobody may ever add.
+func (w onTheWay) comes(content string, title core.RatingKey) bool {
+	if w.adds[content][title] {
+		return false
+	}
+	for of := range w.offered[content] {
+		if of != title {
+			return true
+		}
+	}
+	return len(w.adds[content]) > 0
+}
+
+// onTheWay are those of the torrents that are on their way already: with an open add
+// (openAddSQL), or offered to an upgrade of one of the titles held that is not over.
+func (s *Store) onTheWay(ctx context.Context, contents []string, held []HeldCopy) (onTheWay, error) {
+	coming := onTheWay{adds: map[string]map[core.RatingKey]bool{}, offered: map[string]map[core.RatingKey]bool{}}
+	var err error
+	for part := range slices.Chunk(contents, 100) {
+		err = errors.Join(err, s.each(ctx, `SELECT d.content_key,d.title_key `+openAddSQL+` AND d.content_key IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+			var content string
+			var title core.RatingKey
+			err := rows.Scan(&content, &title)
+			coming.note(coming.adds, content, title)
+			return err
+		}, anys(part)...))
+	}
+	var busy []int64
+	for _, c := range held {
+		if c.busy {
+			busy = append(busy, c.KeepID)
+		}
+	}
+	return coming, errors.Join(err, inChunks(busy, func(in string, args []any) error {
+		return s.each(ctx, `SELECT title_key,resume_release FROM keep_jobs WHERE status IN ('queued','running','waiting') AND kind='upgrade' AND keep_id`+in, func(rows *sql.Rows) error {
+			var j Job
+			err := rows.Scan(&j.TitleKey, &j.ResumeRelease)
+			picks, _ := j.Answer()
+			for _, p := range picks {
+				coming.note(coming.offered, p.Content, j.TitleKey)
+			}
+			return err
+		}, args...)
+	}))
+}
+
+// feedName is a torrent by one of the names that feeds call it, at one source. The same
+// listing at another source is one more: a version may take nothing from the first.
+type feedName struct{ content, name, source string }
+
+func nameOf(r core.Release) feedName {
+	return feedName{r.TorrentInfoHash(), r.Name, r.IndexerID}
+}
 
 // betterRows are those of rows that are better by their names than the copy c. A
 // torrent under several names has to be better by one of them, and none that says what
@@ -679,16 +812,22 @@ func (t *Seasons) betterRows(title *core.Title, c HeldCopy, rows []core.Release,
 }
 
 // mayHave reports whether a release can be of the title at key by the numbers in its
-// name; the ranking says whether it is. Where these say nothing, as without a season or
-// where others are used than the title's (others), it is asked about only for the last
-// episodes, of a feed's rows.
-func mayHave(r core.Release, key core.RatingKey, others, last bool) bool {
+// name; the ranking says whether it is. Where these say nothing sure, as without a season or
+// where others are used than the title's (others), it is unsure what is said.
+func mayHave(r core.Release, key core.RatingKey, others, unsure bool) bool {
 	in := r.Info
 	switch {
 	case key.Kind() == core.KindMovie:
 		return true
 	case key.Kind() != core.KindEpisode || key.Allocated() || others || len(in.Seasons) == 0 || in.CourRelative:
-		return last
+		return unsure
 	}
 	return slices.Contains(in.Seasons, key.Season()) && (len(in.Episodes) == 0 || slices.Contains(in.Episodes, key.Episode()))
+}
+
+// hasNumber reports whether a name of which mayHave is unsure has the number of t, in its
+// season or in the whole show, or no number at all. A date is none that is known here.
+func hasNumber(in core.ReleaseInfo, t *core.Title) bool {
+	numbers := slices.Concat(in.Episodes, in.AbsoluteEpisodes)
+	return in.AirDate == "" && (len(numbers) == 0 || t.Episode > 0 && slices.Contains(numbers, t.Episode) || t.AbsoluteEpisode > 0 && slices.Contains(numbers, t.AbsoluteEpisode))
 }

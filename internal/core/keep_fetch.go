@@ -1,5 +1,14 @@
 package core
 
+import "time"
+
+// KeepIndexer is what an indexer that is there and switched on has for Keep: no NZB until
+// then, zero for one now, and never by its limits.
+type KeepIndexer struct {
+	Until time.Time
+	Never bool
+}
+
 // KeepFetchEnd is what the end of an NZB download for Keep says of the
 // release.
 type KeepFetchEnd int

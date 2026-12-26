@@ -33,6 +33,7 @@ type Vela struct {
 
 type Config struct {
 	sourceFileLocks *SourceFileLocks
+	accountCleanup  *bool // SetAccountCleanup, in an edit
 	operatorPolicy  operatorpolicy.Policy
 	Vela            Vela `json:"vela,omitempty"`
 	// Frontends selects protocol listeners by their registered ID.
@@ -117,30 +118,53 @@ type MediUX struct {
 // kept stays, and stays protected.
 type Keep struct {
 	Enabled bool `json:"enabled"`
-	// Versions are the versions the household keeps of a title. Today there is
-	// one, KeepVersionHousehold, and without an entry it has the defaults.
+	// Versions are the versions the household keeps of a title. The first one,
+	// KeepVersionHousehold, is always there, and without an entry it has the defaults.
 	Versions []KeepVersion `json:"versions,omitempty"`
+	// Tries is how many releases Keep tries for a title before it stops, 1 to
+	// MaxKeepTries. 0 is KeepTries.
+	Tries int `json:"tries,omitempty"`
 }
 
-// KeepVersionHousehold is the id of the version every kept title has.
+// The number of Keep.Tries while nobody has set one, and the most.
+const (
+	KeepTries    = 10
+	MaxKeepTries = 50
+)
+
+// KeepVersionHousehold is the id of the first version. Each title has the profile there
+// that it would be played with at home, and it is for all titles.
 const KeepVersionHousehold = "household"
 
 // KeepVersion is one version the household keeps.
 type KeepVersion struct {
-	ID string `json:"id"`
+	ID string `json:"id"` // given by the server (AssignKeepVersionIDs)
+	// Name is what people call it.
+	Name string `json:"name,omitempty"`
+	// Profile is the quality profile of a further version, and For are the titles that
+	// get it when they are kept (KeepForAll). The first version has neither.
+	Profile string `json:"profile,omitempty"`
+	For     string `json:"for,omitempty"`
 	// Sources is where its copies may come from, within what the title's quality
-	// profile allows; nil is as the profile.
+	// profile allows. One that leaves nothing out is as the profile. Without it a further
+	// version has what the first one has (SourcesFor), and the first one is as the profile.
 	Sources *core.ReleaseSources `json:"sources,omitempty"`
 }
 
-// Sources is where the copies of the household's version may come from.
-func (k Keep) Sources() *core.ReleaseSources {
+// SourcesFor is where the copies of a version may come from (core.KeepAsker.Version): what it
+// has of its own, or else what the first one has. So has a version that is gone, which some
+// titles are still kept in.
+func (k Keep) SourcesFor(version string) *core.ReleaseSources {
+	var first *core.ReleaseSources
 	for _, v := range k.Versions {
-		if v.ID == KeepVersionHousehold {
+		switch {
+		case v.ID == KeepVersionHousehold:
+			first = v.Sources
+		case v.ID != "" && v.ID == version && v.Sources != nil: // a new one has no ID yet
 			return v.Sources
 		}
 	}
-	return nil
+	return first
 }
 
 // DiscMenus contains the global disc-menu preference and optional runtimes.
@@ -525,7 +549,7 @@ type Indexer struct {
 	DailyGrabs          int  `json:"dailyGrabs"` // optional personal NZB cap per UTC day; 0 = automatic service limits
 	// KeepDailyGrabs is how many NZBs per UTC day Keep may download here when
 	// UnlimitedDailyLimit is set and no download limit is known, neither
-	// DailyGrabs nor the service's; 0 = DefaultKeepDailyGrabs. Everywhere else
+	// DailyGrabs nor the service's; 0 = no limit. Everywhere else
 	// Keep has half of the limit.
 	KeepDailyGrabs int  `json:"keepDailyGrabs,omitempty"`
 	Priority       int  `json:"priority"`
@@ -633,9 +657,6 @@ func IndexerTimeoutProblem(sec int) string {
 	}
 	return ""
 }
-
-// DefaultKeepDailyGrabs is the default of Indexer.KeepDailyGrabs.
-const DefaultKeepDailyGrabs = 100
 
 // IndexerImport is one Prowlarr sync's values for an imported indexer.
 type IndexerImport struct {
@@ -1628,6 +1649,10 @@ func openStore(dataDir string, restored bool) (*Store, error) {
 		if notes := normalizeQuality(&cfg.Quality); len(notes) > 0 {
 			upgraded = true
 			slog.Info("config: settled quality profiles", "changes", notes)
+		}
+		if notes := settleKeepVersions(&cfg.Keep); len(notes) > 0 {
+			upgraded = true
+			slog.Warn("config: settled the versions that titles are kept in", "changes", notes)
 		}
 		if restored {
 			if !cfg.LLM.OwnerConfigured && !cfg.LLM.DefaultApplied && !cfg.LLM.HasOwnerChatSettings() {

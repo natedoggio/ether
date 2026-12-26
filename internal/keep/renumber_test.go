@@ -235,6 +235,80 @@ func TestArrange(t *testing.T) {
 	}
 }
 
+// What a row takes when its title is said to be for an episode.
+func TestStoryTold(t *testing.T) {
+	number := func(season, episode, absolute int) Story {
+		return Story{Season: season, Episode: episode, Absolute: absolute}
+	}
+	with := func(s Story, absolute int) Story { s.Absolute = absolute; return s }
+	ten, two := tale(10, 2, 1), tale(99, 2, 1)
+	bare := func(s Story) Story { return Story{By: s.By, ID: s.ID} }
+	for _, tc := range []struct {
+		name          string
+		row           Story
+		held          bool
+		of, was, want Story
+	}{
+		{"no copy, and nothing said", Story{}, false, ten, Story{}, bare(ten)},
+		{"no copy, and another one said", bare(two), false, ten, Story{}, bare(ten)},
+		{"no copy, and nobody knows", bare(two), false, Story{}, Story{}, bare(two)},
+		{"no copy, given up", bare(ten), false, two, ten, bare(two)},
+		{"a copy of it", ten, true, ten, Story{}, ten},
+		{"a copy of another", ten, true, two, Story{}, ten},
+		{"a copy of another, given up", ten, true, two, ten, ten},
+		{"a copy that says nothing", Story{}, true, ten, Story{}, ten},
+		{"chosen by its number", number(2, 1, 0), true, ten, Story{}, ten},
+		{"by its number, of which one has the absolute one", number(2, 1, 0), true, with(ten, 5), Story{}, with(ten, 5)},
+		{"by its number, of which the row has the absolute one", number(2, 1, 5), true, ten, Story{}, ten},
+		{"by another absolute one", number(2, 1, 6), true, with(ten, 5), Story{}, number(2, 1, 6)},
+		{"by another number", number(1, 5, 0), true, ten, Story{}, number(1, 5, 0)},
+		{"by a number, and the title has none", number(2, 1, 0), true, bare(ten), Story{}, number(2, 1, 0)},
+		{"a copy that says nothing, given up", Story{}, true, two, ten, bare(ten)},
+		{"by the number that the new one has, given up", number(2, 1, 0), true, two, ten, ten},
+		{"by the number that the one before has no more, given up", number(1, 5, 0), true, two, ten, tale(10, 1, 5)},
+	} {
+		got := tc.row.told(tc.held, tc.of, tc.was)
+		if got != tc.want {
+			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
+		}
+		// A row that had the copy and remembers it goes by the same rule.
+		if same, _ := tc.row.told(true, tc.of, tc.was).Same(tc.of); tc.row.loses(tc.of, tc.was) != (tc.of.Known() && !same) {
+			t.Errorf("%s: loses its copy %t", tc.name, same)
+		}
+		if again := got.told(tc.held, tc.of, tc.was); again != got {
+			t.Errorf("%s: told twice %+v, once %+v", tc.name, again, got)
+		}
+	}
+}
+
+// Whose a title is by its rows.
+func TestTitleStory(t *testing.T) {
+	row := func(keep int64, id int64, marked bool) storyRow {
+		r := storyRow{keep: keep, title: 5, seen: int64(store.BoolInt(marked))}
+		if id != 0 {
+			r.story = tale(id, 2, 1)
+		}
+		return r
+	}
+	for name, tc := range map[string]struct {
+		rows []storyRow
+		want int64
+	}{
+		"nobody knows":                        {[]storyRow{row(5, 0, false), row(6, 0, false)}, 0},
+		"the first one":                       {[]storyRow{row(6, 9, false), row(5, 7, false)}, 7},
+		"the first one, with a higher id":     {[]storyRow{row(4, 9, false), row(5, 7, false)}, 7},
+		"the first one does not know":         {[]storyRow{row(5, 0, false), row(6, 9, false)}, 9},
+		"the first one is marked":             {[]storyRow{row(5, 7, true), row(6, 9, false)}, 9},
+		"it is marked, and the other unknown": {[]storyRow{row(5, 7, true), row(6, 0, false)}, 7},
+		"all are marked":                      {[]storyRow{row(6, 9, true), row(5, 7, true)}, 7},
+		"the first of the further ones":       {[]storyRow{row(5, 7, true), row(8, 3, false), row(6, 9, false)}, 9},
+	} {
+		if got := titleStory(tc.rows).ID; got != tc.want {
+			t.Errorf("%s: %d, want %d", name, got, tc.want)
+		}
+	}
+}
+
 // tellWorld is a list world with a catalogue the tests write.
 type tellWorld struct {
 	*readyWorld
@@ -1458,6 +1532,10 @@ SELECT 'd'||CAST(id AS TEXT),'p','torbox','a','c','h'||CAST(id AS TEXT),'add',id
 		{"set history aside", "keep_history_title", asideHistorySQL + ` IN (?,?)`, []any{a, b}},
 		bulk("titles move", "INTEGER PRIMARY KEY|keep_titles_pkey", movedSQL),
 		bulk("bindings move", "keep_bindings_pkey|sqlite_autoindex_keep_bindings_1", boundSQL),
+		bulk("rows are told whom they are for", "keep_bindings_pkey|sqlite_autoindex_keep_bindings_1", func([]step) (string, []any) {
+			return storySQL([]storyRow{{keep: 11, story: tale(7, 2, 1)}, {keep: 12, story: tale(8, 2, 56)}})
+		}),
+		{"bindings of titles", "keep_bindings_pkey|sqlite_autoindex_keep_bindings_1", rowsOfSQL(2) + lock, []any{11, 12}},
 		bulk("open adds move", "keep_dispatches_keep", addsSQL),
 		bulk("history moves", "keep_history_title", historySQL),
 		{"jobs that waited", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest|keep_jobs_parked", waitingSQL + ` IN (?,?)`, []any{11, 12}},

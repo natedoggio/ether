@@ -29,7 +29,7 @@ func TestCopyBindsWhileAddOpen(t *testing.T) {
 					ctx := t.Context()
 					s, j := execution(t)
 					rows := rankedRows(2)
-					s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+					s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 					if picked {
 						j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
 						j = must(s.Store.UpdateJob(ctx, j))
@@ -148,7 +148,7 @@ func TestPickKeepsItsReleaseWhileAddOpen(t *testing.T) {
 	rows := rankedRows(2)
 	j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
 	j = must(s.Store.UpdateJob(ctx, j))
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 	s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 		check(t, authorize(ctx, id, q))
 		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepPending, ItemID: "mine"}, nil
@@ -181,7 +181,9 @@ func TestDiscReleaseBinding(t *testing.T) {
 			film := core.Title{Key: j.TitleKey, Type: core.TypeMovie, Title: "The Signal", Year: 1999}
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &film, nil }
 			rel := core.Release{ID: "disc", IndexerID: "idx", InfoHash: rankedHash(0), Protocol: core.ProtocolTorrent, Name: "The.Signal.1999.COMPLETE.BLURAY.1080p"}
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{rel}, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return []core.Release{rel}, nil
+			}
 			a := s.Inventories(ctx)[0]
 			a.Items = map[string][]debrid.KeepItem{rel.InfoHash: {{ID: "item", State: debrid.ObservedFinished}}}
 			a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
@@ -222,7 +224,7 @@ func TestCopyBeforeResumedSelection(t *testing.T) {
 				ctx := t.Context()
 				s, j := execution(t)
 				rows := rankedRows(2)
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 				if picked {
 					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
 					j = must(s.Store.UpdateJob(ctx, j))
@@ -254,7 +256,7 @@ func TestCopyBeforeResumedSelection(t *testing.T) {
 				}
 				s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{one, two} }
 				if tc.err != nil {
-					s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, tc.err }
+					s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return nil, tc.err }
 				}
 				resumed := 0
 				s.ResumeSelection = func(context.Context, string, debrid.KeepResume) error { resumed++; return nil }

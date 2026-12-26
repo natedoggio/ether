@@ -78,6 +78,11 @@ type Debrid struct {
 	// RemoveUncached deletes torrents Ether added that turned out not to be
 	// cached, keeping the owner's account clean (CachedOnly only).
 	RemoveUncached bool `json:"removeUncached"`
+	// AccountCleanup lets the owner look for items on a debrid account that
+	// nothing uses and remove the ones they confirm. Off by default. Every
+	// update of the settings leaves it as it is, but for SetAccountCleanup.
+	// It has nothing to do with RemoveUncached.
+	AccountCleanup bool `json:"accountCleanup,omitempty"`
 	// ChunkBytes explicitly caps an HTTP range request. At zero, ordinary
 	// demand uses up to 8 MiB, sequential read-ahead and slow-host seeks can
 	// reach 64 MiB, and bulk ranges can reach 128 MiB.
@@ -100,6 +105,11 @@ type Debrid struct {
 	// nothing.
 	RealDebridSkipAddNames []string `json:"realDebridSkipAddNames,omitempty"`
 }
+
+// SetAccountCleanup turns Debrid.AccountCleanup on or off in an update. It is
+// for the signed-in owner's own request only. An update that writes the field
+// itself, such as a whole document or a section, changes nothing.
+func (c *Config) SetAccountCleanup(on bool) { c.accountCleanup = &on }
 
 // Bounds of Debrid.RealDebridSkipAddNames.
 const (

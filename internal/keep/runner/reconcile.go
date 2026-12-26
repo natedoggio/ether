@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"math/rand/v2"
 	"sync/atomic"
 	"time"
 
@@ -27,7 +26,9 @@ type Reconcile struct {
 	// it finds under a new id.
 	RemovalStarted func(ctx context.Context, credential, item, hash string) (bool, error)
 	changed        atomic.Bool
-	edited         atomic.Bool // AccountsChanged, not yet seen to (keep.Store.AccountsEdited)
+	edited         atomic.Int64 // when AccountsChanged was, if not yet seen to (keep.Store.AccountsEdited)
+	asks           atomic.Pointer[string]
+	anew           atomic.Int64 // when SearchesChanged saw one that was not yet seen to (keep.Store.SearchesEdited)
 	// Removals works one page of removing records after a cursor with the
 	// database clock: debrid.Service.RecoverKeepRemovals. Nil: none.
 	Removals func(ctx context.Context, clock func(context.Context) (time.Time, error), after string, limit int, fence debrid.KeepRemovalFence) (debrid.KeepRemovalPage, error)
@@ -203,7 +204,7 @@ func (w worker) reconcileRow(ctx context.Context, by keep.Settler, evidence func
 		if why != nil {
 			notes.waiting = append(notes.waiting, d.ID)
 		}
-		in.DispatchID, in.Jitter = d.ID, rand.Float64()
+		in.DispatchID, in.Jitter = d.ID, jitter()
 		w.seams.note("settle")
 		s, err := w.store.SettleDispatch(ctx, by, in, Continuation(Result{}))
 		switch {
@@ -223,7 +224,7 @@ func (w worker) reconcileRow(ctx context.Context, by keep.Settler, evidence func
 		notes.refused = append(notes.refused, d.ID)
 	}
 	w.seams.note("defer")
-	_, err = w.store.DeferDispatch(ctx, by, d.ID, rand.Float64())
+	_, err = w.store.DeferDispatch(ctx, by, d.ID, jitter())
 	switch {
 	case err == nil:
 		return true, true, nil

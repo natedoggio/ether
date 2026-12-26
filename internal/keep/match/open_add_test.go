@@ -107,7 +107,7 @@ func (a *openAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 		b, _ := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(strings.NewReader(string(b)))
 	}
-	if p := r.URL.Path; r.Method == http.MethodDelete || p == "/v4/magnet/delete" || p == "/cloud/remove" || strings.HasPrefix(p, "/torrents/control") || strings.HasPrefix(p, "/queued/control") {
+	if p := r.URL.Path; r.Method == http.MethodDelete || p == "/v4/magnet/delete" || strings.HasPrefix(p, "/cloud/remove") || strings.HasPrefix(p, "/torrents/control") || strings.HasPrefix(p, "/queued/control") {
 		a.removed = append(a.removed, r.Method+" "+p)
 	}
 	code, h := 200, http.Header{}
@@ -286,7 +286,10 @@ func (a *openAccount) answer(r *http.Request, code *int, h http.Header) (string,
 			return `[{"cached":true}]`, nil
 		case path == "/cloud":
 			id, _, err := add()
-			return fmt.Sprintf(`{"requestId":"%d"}`, id), err
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf(`{"requestId":"%d","originalLink":"magnet:?xt=urn:btih:%s"}`, id, a.asked[len(a.asked)-1]), nil
 		case path == "/cloud/history":
 			body, _ := a.list(false)
 			a.cut(code)
@@ -448,7 +451,7 @@ func TestEveryOpenAddEnds(t *testing.T) {
 					if o.runFirst(t, tc.over) {
 						t.Fatalf("still open after %v, busy: %v; %d whole readings: %+v", o.now().Sub(executionTime), errors.Is(o.retry(t), keep.ErrBusy), a.readings, o.open(t))
 					}
-					if a.readings > 16 {
+					if a.readings > 20 { // a list serves for an hour and a half
 						t.Errorf("%d whole readings of the account", a.readings)
 					}
 					if keep.Spent(o.j.Attempts, "r000", rankedHash(0)) == tc.binds {
@@ -586,7 +589,7 @@ func TestDuplicateBindsTheItem(t *testing.T) {
 					}
 					if state == "never shown" {
 						o.drive(t, 10*24*time.Hour)
-						if len(a.asked) > keep.MaxAdds || len(o.j.Attempts) > 2*keep.MaxAdds { // each add, and that it is passed over
+						if len(a.asked) > keep.FirstTries || len(o.j.Attempts) > 2*keep.FirstTries { // each add, and that it is passed over
 							t.Fatalf("sent %d times, %d attempts", len(a.asked), len(o.j.Attempts))
 						}
 						return

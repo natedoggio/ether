@@ -140,6 +140,34 @@ func (m Marked) Confirms(was, at Story) bool {
 	return !m.elsewhere && was.Known() && at.By != "" && at.By != was.By
 }
 
+// told is the story of row s once its title is said to be for of. A row without a copy says
+// what its title is, and has no number. What a copy is of it says itself; only where that
+// is not known it is taken for the title's, unless the file was chosen by another number.
+// was is known for a title that is given up to another episode: a copy that is there is
+// from before that, whatever its number.
+func (s Story) told(held bool, of, was Story) Story {
+	switch {
+	case !of.Known(), held && s.Known():
+		return s
+	case !held:
+		return Story{By: of.By, ID: of.ID}
+	case was.Known():
+		s.By, s.ID = was.By, was.ID
+		return s
+	case s.Episode != 0 && !s.SameNumber(of):
+		return s
+	}
+	return of
+}
+
+// loses reports whether the copy that row s had, and remembers since its version was
+// switched off, is not known to be of what its title is said to be for: by the rule for a
+// row that has it.
+func (s Story) loses(of, was Story) bool {
+	same, _ := s.told(true, of, was).Same(of)
+	return of.Known() && !same
+}
+
 // bound is the story of row s once a file chosen for the episode at is bound
 // to it, and whether it may be. anew says that the row is given up to what
 // its key is now.

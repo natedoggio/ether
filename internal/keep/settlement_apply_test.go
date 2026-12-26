@@ -420,6 +420,22 @@ func TestSettleByReconciliation(t *testing.T) {
 			t.Fatal("published for a superseded job", b)
 		}
 	})
+	t.Run("another profile", func(t *testing.T) {
+		clock.db = testEpoch
+		j, d := openAdd(t, s, clock, 305)
+		must(s.SettleDispatch(ctx, inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptPending, ItemID: "T1"}}, park))
+		must(db.ExecContext(ctx, `UPDATE keep_titles SET profile='4K',revision=revision+1 WHERE id=?`, j.KeepID))
+		clock.db = testEpoch.Add(6 * time.Minute)
+		in := usable(d)
+		in.Reading.At = clock.db
+		if out := must(s.SettleDispatch(ctx, leader, in, park)); out.Bound || must(s.Job(ctx, j.ID)).Status != JobCancelled {
+			t.Errorf("%+v", out)
+		}
+		now := must(s.Get(ctx, j.KeepID))
+		if open := activeJobs(t, s, now); len(open) != 1 || open[0].Status != JobQueued || open[0].KeepRevision != now.Revision {
+			t.Errorf("nobody looks for it by what is wanted now: %+v", open)
+		}
+	})
 	t.Run("waiting job", func(t *testing.T) {
 		clock.db = testEpoch
 		j, d := openAdd(t, s, clock, 303)
@@ -762,6 +778,14 @@ func TestSettleAttempts(t *testing.T) {
 			c.State = ClaimRefused
 			return Settlement{Reading: proven(late), Claim: c}
 		}, "not-arrived"},
+		// The account had it already, and only its claim says so, as this server
+		// stopped before it wrote that down.
+		{"there, read from its claim", func(d Dispatch) Settlement {
+			return Settlement{Reading: proven(late), Claim: Claim{ClaimID: d.ClaimID, State: ClaimRefused, Held: true}}
+		}, "held"},
+		{"there, and another account may take it", func(d Dispatch) Settlement {
+			return Settlement{Reading: proven(late), Claim: Claim{ClaimID: d.ClaimID, State: ClaimRefused, Held: true}, No: NoThere}
+		}, "failed"},
 	} {
 		clock.db = testEpoch
 		j, d := openAdd(t, s, clock, int64(700+i))
@@ -773,9 +797,15 @@ func TestSettleAttempts(t *testing.T) {
 		got := must(s.Job(ctx, j.ID)).Attempts
 		want := Attempt{ReleaseID: d.ReleaseID, Outcome: tc.want, Content: d.ContentKey}
 		if tc.name == "failed on the account" {
-			want.Account = d.AccountFP // the release stays open on every other one
+			want.Account, want.Until = d.AccountFP, ms(late.Add(HeldFor)) // the release stays open on every other one
+		} else if tc.want == unconfirmedMiss {
+			want.Account, want.Until = d.AccountFP, ms(late.Add(HeldFor)) // so it does here, and it may be sent there again
+		} else if tc.want == attemptHeld {
+			want.Until = ms(late.Add(HeldFor)) // the whole release, as there is no other account
+		} else if tc.name == "there, and another account may take it" {
+			want.Account, want.Until, want.No = d.AccountFP, ms(late.Add(HeldFor)), NoThere
 		}
-		want.Spends = want.Account == "" && tc.want != "sent" && tc.want != "arrived"
+		want.Counted = must(s.Job(ctx, j.ID)).Adds == 1
 		switch {
 		case tc.want == "" && len(got) != 0, tc.want != "" && (len(got) != 1 || got[0] != want):
 			t.Errorf("%s: %+v", tc.name, got)
@@ -900,7 +930,8 @@ func TestSettleDescriptorBeforeContent(t *testing.T) {
 	check(t, <-done)
 }
 
-// Every statement of a settlement reads one row through a unique or
+// Every statement of a settlement of its own (that of the bindings is in
+// TestFollowerPlans) reads one row through a unique or
 // primary key, on tables of about 16,000 open dispatches, holds and routes,
 // on SQLite and PostgreSQL, under custom and generic plans: no table scan,
 // no sort.
@@ -929,7 +960,6 @@ func TestSettlePlans(t *testing.T) {
 	byID := "autoindex_keep_dispatches|keep_dispatches_dispatch_id_key"
 	plans := []planRow{
 		{"row", byID, settleRowSQL, []any{d.ID}},
-		{"binding", "autoindex_keep_bindings|keep_bindings_pkey|keep_bindings_title", settleBindingSQL, []any{j.KeepID, j.TitleKey}},
 		{"charge", byID, settleChargeSQL, []any{d.ID}},
 		{"delete", byID, settleDeleteSQL, []any{d.ID}},
 		{"release", byID, settleReleaseSQL, []any{d.ID, DispatchAuthorized}},

@@ -151,11 +151,15 @@ type IndexerTestReport struct {
 type Deps struct {
 	// Kept serves /api/kept; nil answers 503.
 	Kept *keep.Service
+	// KeptUnsaved is what Keep could have of an indexer that is not saved yet.
+	KeptUnsaved func(context.Context, config.Indexer) keep.OneSource
 	// OwnRequests are the titles that a viewer asked for; nil for none.
-	OwnRequests   func(ctx context.Context, viewer int64) ([]OwnRequest, error)
-	ConsoleStream *StreamHub
-	SignInPlugins func(context.Context) ([]SignInChoice, error)
-	SQLiteHealth  func() *store.SQLiteHealth
+	OwnRequests func(ctx context.Context, viewer int64) ([]OwnRequest, error)
+	// DebridAccounts serves /api/debrid; nil answers 503.
+	DebridAccounts *DebridAccounts
+	ConsoleStream  *StreamHub
+	SignInPlugins  func(context.Context) ([]SignInChoice, error)
+	SQLiteHealth   func() *store.SQLiteHealth
 	// ReadyCheck reports whether this node is ready to accept new traffic.
 	// Optional; nil reports ready.
 	ReadyCheck         func(context.Context) (bool, string)
@@ -680,6 +684,8 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/kept/{key}/retry", h.handleKept)
 	api("POST /api/kept/{key}/search", h.handleKept)
 	api("GET /api/kept/{key}/preview", h.handleKept)
+	api("PUT /api/kept/{key}/versions", h.handleKept)
+	api("DELETE /api/kept/{key}/versions", h.handleKept)
 	api("GET /api/kept/{key}/candidates", h.handleKept)
 	api("POST /api/kept/{key}/candidates", h.handleKept)
 	api("GET /api/kept/{key}/season-candidates", h.handleKept)
@@ -688,6 +694,13 @@ func (h *Handler) routes() *route.Mux {
 	api("DELETE /api/kept/{key}/pick", h.handleKept)
 	api("POST /api/kept/confirm-loss", h.handleKept)
 	api("GET /api/kept/profiles", h.handleKept)
+	api("GET /api/kept/searches", h.handleKept)
+	api("POST /api/kept/searches", h.handleKept)
+	api("DELETE /api/kept/searches", h.handleKept)
+	api("POST /api/kept/searches/preview", h.handleKept)
+	api("GET /api/kept/versions", h.handleKept)
+	api("POST /api/kept/versions/{version}/preview", h.handleKept)
+	api("POST /api/kept/versions/{version}/apply", h.handleKept)
 	api("GET /api/kept-lists", h.handleKept)
 	api("PUT /api/kept-lists", h.handleKept)
 	api("PUT /api/kept-lists/asks", h.handleKept)
@@ -701,6 +714,7 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/kept-requests/seen", h.handleKept)
 	api("POST /api/kept-requests/{id}/answer", h.handleKept)
 	api("POST /api/kept-requests/{id}/allow", h.handleKept)
+	h.debridAccountRoutes(api)
 	// Public bootstrap: minimal, non-sensitive; the SPA needs it before auth.
 	mux.HandleFunc("GET /api/bootstrap", h.handleBootstrap)
 	mux.HandleFunc("GET /api/health", h.handleHealth)

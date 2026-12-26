@@ -350,6 +350,9 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if owner && ownerID > 0 && cfg.SetupComplete && h.deps.IdentityGrants != nil {
 		payload["ownerApiTokens"] = true
 	}
+	if authed && len(cfg.Keep.Further()) > 0 { // titles are asked for their versions only then
+		payload["keepVersions"] = true
+	}
 	if (authed || !authRequired) && h.deps.HasSeasons != nil && h.deps.HasSeasons(r.Context()) {
 		payload["hasSeasons"] = true
 	}

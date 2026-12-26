@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,6 +26,16 @@ type readyWorld struct {
 	s     *Store
 	clock *testClock
 	creds map[string]string
+}
+
+// Lookup is the copy of a title in one of its versions.
+func (m *Mirror) Lookup(title core.RatingKey, slot string) (Held, bool) {
+	for _, h := range m.LookupAll(title, nil) {
+		if h.Slot == slot {
+			return h, true
+		}
+	}
+	return Held{}, false
 }
 
 func newReadyWorld(t *testing.T) *readyWorld {
@@ -676,22 +687,23 @@ func TestMirrorContent(t *testing.T) {
 	k, h := w.readyFilm(1, "one", "fp")
 	m := w.mirror()
 	key := k.TitleKey
-	if got := m.Content(key, AutoSlot); got != "" {
+	content := func() string { return strings.Join(m.Contents(key), " ") }
+	if got := content(); got != "" {
 		t.Errorf("before the first read: %q", got)
 	}
 	w.rebuild(m)
-	if _, ok := m.Lookup(key, AutoSlot); !ok || m.Content(key, AutoSlot) != h.ContentKey {
-		t.Fatalf("read: %t, %q", ok, m.Content(key, AutoSlot))
+	if _, ok := m.Lookup(key, AutoSlot); !ok || content() != h.ContentKey {
+		t.Fatalf("read: %t, %q", ok, content())
 	}
 	m.MarkTitle(key)
-	if _, ok := m.Lookup(key, AutoSlot); ok || m.Content(key, AutoSlot) != h.ContentKey {
-		t.Errorf("while a change is read again: %t, %q", ok, m.Content(key, AutoSlot))
+	if _, ok := m.Lookup(key, AutoSlot); ok || content() != h.ContentKey {
+		t.Errorf("while a change is read again: %t, %q", ok, content())
 	}
-	if got := m.Content(core.MovieKey(9), AutoSlot); got != "" {
+	if got := m.Contents(core.MovieKey(9)); got != nil {
 		t.Errorf("a title that nobody keeps: %q", got)
 	}
 	must(w.s.RemoveReason(t.Context(), k.ID, Reason{Reason: "owner"}))
-	if w.rebuild(m); m.Content(key, AutoSlot) != "" {
+	if w.rebuild(m); content() != "" {
 		t.Error("still, once nobody keeps it")
 	}
 }

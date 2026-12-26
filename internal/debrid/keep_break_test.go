@@ -196,7 +196,7 @@ func TestKeepLimitKeepsWhatLiesBeyond(t *testing.T) {
 			return false
 		}
 		return relist(a, w, r, func(body string) string {
-			return strings.ReplaceAll(body, `"status"`, `"filename":"`+strings.Repeat("x", 6000)+`","status"`)
+			return strings.ReplaceAll(body, `"status"`, `"filename":"`+strings.Repeat("x", 18000)+`","status"`)
 		})
 	}
 	hash := func(i int) string { return fmt.Sprintf("%040x", i) }
@@ -247,7 +247,7 @@ func TestKeepBeyondTheLimitIsBounded(t *testing.T) {
 	k, now := newKeepKnown(), time.UnixMilli(1_900_000_000_000)
 	const page = 1000
 	n := 0 // rows added so far; the newest is listed first
-	for range 3 * rdListMaxRows / (page - 1) {
+	for range 3 * keepListMaxRows / (page - 1) {
 		n += page - 1
 		o := Observation{At: now, AccountFP: "account"}
 		for i := range page {
@@ -259,8 +259,8 @@ func TestKeepBeyondTheLimitIsBounded(t *testing.T) {
 		now = now.Add(keepReadingLife)
 	}
 	known := k.last.known
-	if len(known) != page+rdListMaxRows {
-		t.Fatalf("%d rows are known, want %d", len(known), page+rdListMaxRows)
+	if len(known) != page+keepListMaxRows {
+		t.Fatalf("%d rows are known, want %d", len(known), page+keepListMaxRows)
 	}
 	for i, r := range known {
 		if want := strconv.Itoa(n - i + 1); r.ID != want {
@@ -673,9 +673,10 @@ func TestKeepAnotherUserHasNoSecondAllowance(t *testing.T) {
 		return err
 	}
 	e.belongs(e.keepKnown(), "one")
+	f.state.Store("downloading") // what is cached takes no place in the hour
 	for range keepTorBoxUncachedShare {
-		if err := add(); err != nil {
-			t.Fatal(err)
+		if err := add(); errors.Is(err, errKeepPaced) || int(f.adds.Load()) != n {
+			t.Fatalf("add %d: %v", n, err)
 		}
 		f.clock.add(10 * time.Second)
 	}
@@ -920,7 +921,7 @@ func relist(a *listedAccount, w http.ResponseWriter, r *http.Request, change fun
 
 // bigRows makes the rows too large for half a page.
 func bigRows(body string) string {
-	return strings.ReplaceAll(body, `"status"`, `"filename":"`+strings.Repeat("x", 1800)+`","status"`)
+	return strings.ReplaceAll(body, `"status"`, `"filename":"`+strings.Repeat("x", 7000)+`","status"`)
 }
 
 // Until the list of an account was read whole once, a part of it is no reason
@@ -1194,7 +1195,7 @@ func TestKeepAnswerOfAnotherEntry(t *testing.T) {
 				return nil
 			},
 			"a look at one": func(ctx context.Context, s *Service, e *entry) error {
-				if got := s.lookupKeepItem(ctx, e, ObservedTorrent, "88"); got.Answer != KeepPresent && e.config().Kind != config.DebridOffcloud { // which names it by its history
+				if got := s.lookupKeepItem(ctx, e, ObservedTorrent, "88"); got.Answer != KeepPresent {
 					return fmt.Errorf("%+v", got)
 				}
 				return nil

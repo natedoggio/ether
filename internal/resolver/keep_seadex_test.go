@@ -56,7 +56,7 @@ func TestKeepSeaDex(t *testing.T) {
 				defer s.Close()
 				keep := core.WithIndexerPurpose(core.WithKeptBackground(t.Context()), core.IndexerPurposeKeep)
 				play := core.WithExplicitPlay(t.Context())
-				search := func() ([]core.Release, error) { return s.SearchForKeep(keep, title, "1080p") }
+				search := func() ([]core.Release, error) { return s.SearchForKeep(keep, title, core.KeepAsker{Profile: "1080p"}) }
 				resolve := func() string {
 					got, err := s.Resolve(play, core.ResolveRequest{Title: title, Client: core.ClientCaps{VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}})
 					if err != nil {

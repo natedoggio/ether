@@ -751,12 +751,12 @@ func TestKeepRefusedSelectionReturnsWindow(t *testing.T) {
 			}
 			r, err := s.AcquireForKeep(ctx, e.config().ID, req)
 			e.api.mu.Lock()
-			other := len(e.api.other)
+			own := len(e.api.keepReads)
 			e.api.mu.Unlock()
 			left := int(a.f.requests.Load()) - int(a.f.adds.Load())
 			sent := mode == "allowed"
-			if other != left || (len(a.selects()) == 1) != sent || (err == nil) != sent || sent != (r.Outcome == KeepReady) || !sent && r.Outcome != KeepInterrupted {
-				t.Fatalf("window holds %d, requests that left (not adds) %d, selects %v, receipt %+v, %v", other, left, a.selects(), r, err)
+			if own != left || (len(a.selects()) == 1) != sent || (err == nil) != sent || sent != (r.Outcome == KeepReady) || !sent && r.Outcome != KeepInterrupted {
+				t.Fatalf("window holds %d, requests that left (not adds) %d, selects %v, receipt %+v, %v", own, left, a.selects(), r, err)
 			}
 		})
 	}

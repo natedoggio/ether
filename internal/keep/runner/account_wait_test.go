@@ -59,7 +59,7 @@ func TestAccountWaitLeader(t *testing.T) {
 
 func TestAccountWaitChanges(t *testing.T) {
 	start := time.Unix(1900000000, 0)
-	first := resolve(keep.Job{}, event{now: start, result: Result{WaitAccountFP: "a", ReleaseDate: start.Add(-14 * 24 * time.Hour)}})
+	first := resolve(keep.Job{}, event{now: start, result: Result{WaitAccountFP: "a", ReleaseDate: start.Add(-14 * 24 * time.Hour), Err: &core.SourceCooldownError{Until: start.Add(time.Hour), Cause: core.ErrDownloadPaused}}})
 	now := start.Add(6 * time.Hour)
 	for _, tc := range []struct {
 		name string
@@ -69,7 +69,7 @@ func TestAccountWaitChanges(t *testing.T) {
 	}{
 		{"same account", Result{WaitAccountFP: "a"}, keep.JobWaitedTooLong, now},
 		{"same account via another entry", Result{WaitProviderID: "second", WaitAccountFP: "a"}, keep.JobWaitedTooLong, now},
-		{"new account", Result{WaitAccountFP: "b"}, keep.JobWaiting, now.Add(24 * time.Hour)},
+		{"another account", Result{WaitAccountFP: "b"}, keep.JobWaitedTooLong, now}, // it is one wait
 		{"slot", Result{Err: core.ErrWaitingForSlot}, keep.JobWaiting, time.Time{}},
 		{"release", Result{Verdict: NoRelease}, keep.JobNoRelease, time.Time{}},
 		{"matched", Result{Verdict: Matched}, keep.JobNone, time.Time{}},
@@ -185,6 +185,7 @@ func TestAccountsEditedOnce(t *testing.T) {
 	j := h.job(1, keep.Job{Status: keep.JobParked, Outcome: keep.JobWaiting, WaitProviderID: "p", WaitAccountFP: "a", FlagAt: start.Add(24 * time.Hour), WaitUntil: wait.Until})
 	r := Runner{Store: h.s, Reconcile: h.rec}
 	r.AccountsChanged(ctx)
+	h.rec.edited.Store(time.Now().Add(-editedFor - time.Minute).UnixNano())
 	h.start()
 	if h.settle(); full() != 1 || h.visited(j.ID) != 0 {
 		t.Fatalf("an old edit: %d full, looked at %d times", full(), h.visited(j.ID))
@@ -193,7 +194,127 @@ func TestAccountsEditedOnce(t *testing.T) {
 	if h.settle(); full() != 0 || h.visited(j.ID) != 1 {
 		t.Fatalf("an edit: %d full, looked at %d times", full(), h.visited(j.ID))
 	}
+	for i, edit := range []func(){func() { r.AccountsChanged(ctx) }, func() { r.AccountsChanged(ctx) }, func() { r.SearchesChanged(ctx, "one"); r.SearchesChanged(ctx, "two") }} {
+		edit() // each has it searched for, however often it was in vain within the hour (Vain)
+		h.settle()
+		if n := h.visited(j.ID); n != i+2 {
+			t.Errorf("edit %d: looked at %d times", i+2, n)
+		}
+	}
 	if got := must(h.view.Job(ctx, j.ID)); !got.FlagAt.Equal(start.Add(24*time.Hour)) || !got.WaitUntil.Equal(wait.Until) {
 		t.Errorf("%+v", got)
+	}
+}
+
+// Another set of sources, providers or profiles has the titles search anew that wait for an
+// account, once. The accounts that are full stay so, and what is said first is no edit.
+func TestSearchesChangedOnce(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	start := h.now()
+	h.rec = &Reconcile{Credentials: func() map[string]string { return map[string]string{"p": "cred"} }, Observe: func(context.Context, string, func(context.Context) (time.Time, error)) debrid.Observation {
+		panic("unexpected account read")
+	}}
+	wait := core.SourceCooldownError{Until: start.Add(6 * time.Hour), Cause: core.ErrDownloadLimit}
+	h.step = func(context.Context, keep.Job) Result {
+		return Result{WaitProviderID: "p", WaitAccountFP: "a", Err: &wait}
+	}
+	must(h.db.ExecContext(ctx, `INSERT INTO keep_account_full(credential_fp,until) VALUES('cred',?)`, wait.Until.UnixMilli()))
+	j := h.job(1, keep.Job{Status: keep.JobParked, Outcome: keep.JobWaiting, WaitProviderID: "p", WaitAccountFP: "a", FlagAt: start.Add(24 * time.Hour), WaitUntil: wait.Until})
+	r := Runner{Store: h.s, Reconcile: h.rec, Seasons: &Seasons{}}
+	h.start()
+	h.settle()
+	for i, tc := range []struct {
+		asks    string
+		visited int
+	}{{"one", 0}, {"one", 0}, {"two", 1}, {"two", 1}, {"one", 2}} {
+		before := h.visited(j.ID)
+		if r.SearchesChanged(ctx, tc.asks); tc.visited != before {
+			h.settle() // the same again wakes nobody
+		}
+		if told := r.Seasons.edited.Swap(false); told != (tc.visited != before) {
+			t.Errorf("%d: the seasons are told: %t", i, told)
+		}
+		if h.visited(j.ID) != tc.visited {
+			t.Errorf("%d: looked at %d times, want %d", i, h.visited(j.ID), tc.visited)
+		}
+	}
+	var full int
+	if check(t, h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_account_full`).Scan(&full)); full != 1 {
+		t.Errorf("%d full", full)
+	}
+}
+
+// A server that begins to lead sees to an edit, of the searches or the accounts, that it saw a
+// short time before, for the one that led may not have. An older one was seen to.
+func TestEditedBeforeATerm(t *testing.T) {
+	for _, accounts := range []bool{false, true} {
+		editedBeforeATerm(t, accounts, editedFor-time.Minute, 1)
+		editedBeforeATerm(t, accounts, editedFor+time.Minute, 0)
+	}
+}
+
+func editedBeforeATerm(t *testing.T, accounts bool, ago time.Duration, want int) {
+	t.Helper()
+	{
+		h := newHarness(t)
+		ctx := t.Context()
+		h.rec = &Reconcile{Credentials: func() map[string]string { return map[string]string{"p": "cred"} }, Observe: func(context.Context, string, func(context.Context) (time.Time, error)) debrid.Observation {
+			panic("unexpected account read")
+		}}
+		wait := core.SourceCooldownError{Until: h.now().Add(6 * time.Hour), Cause: core.ErrDownloadLimit}
+		h.step = func(context.Context, keep.Job) Result {
+			return Result{WaitProviderID: "p", WaitAccountFP: "a", Err: &wait}
+		}
+		j := h.job(1, keep.Job{Status: keep.JobParked, Outcome: keep.JobWaiting, WaitProviderID: "p", WaitAccountFP: "a", WaitUntil: wait.Until})
+		must(h.db.ExecContext(ctx, `INSERT INTO keep_account_full(credential_fp,until) VALUES('cred',?)`, wait.Until.UnixMilli()))
+		r := Runner{Store: h.s, Reconcile: h.rec}
+		r.SearchesChanged(ctx, "one")
+		if r.SearchesChanged(ctx, "two"); h.rec.anew.Load() == 0 {
+			t.Fatal("the edit was not seen")
+		}
+		h.rec.anew.Store(time.Now().Add(-ago).UnixNano())
+		if accounts {
+			h.rec.anew.Store(0)
+			if r.AccountsChanged(ctx); h.rec.edited.Load() == 0 {
+				t.Fatal("the edit was not seen")
+			}
+			h.rec.edited.Store(time.Now().Add(-ago).UnixNano())
+		}
+		h.start()
+		if h.settle(); h.visited(j.ID) != want {
+			t.Errorf("an edit (of the accounts %t) %s before: looked at %d times, want %d", accounts, ago, h.visited(j.ID), want)
+		}
+	}
+}
+
+// A title waits for an account from when it first does: not from when it began to wait for a
+// source, and through all that keeps the account from taking the add. That is the same for a pick.
+func TestAccountWaitBegins(t *testing.T) {
+	start := time.Unix(1900000000, 0)
+	paused := func(d time.Duration) Result {
+		return Result{WaitAccountFP: "a", WaitNeed: keep.NeedAdd, Err: &core.SourceCooldownError{Until: start.Add(d), Cause: core.ErrDownloadPaused}}
+	}
+	for _, reason := range []string{"", keep.ReasonPicked} {
+		j := keep.Job{ID: 1, Kind: keep.JobAdd, Reason: reason}
+		for _, step := range []struct {
+			at    time.Duration
+			r     Result
+			since time.Duration
+		}{
+			{0, Result{Verdict: Retry, Err: &core.SourceCooldownError{Until: start.Add(20 * time.Minute), Cause: core.ErrSourceUnavailable}}, 0},
+			{20 * time.Minute, paused(21 * time.Minute), 20 * time.Minute},
+			{21 * time.Minute, Result{WaitAccountFP: "a", Err: core.ErrWaitingForSlot}, 20 * time.Minute},
+			{22 * time.Minute, Result{WaitAccountFP: "b", Err: &core.SourceCooldownError{Until: start.Add(23 * time.Minute)}, Rests: true}, 20 * time.Minute},
+			{23 * time.Minute, paused(time.Hour), 20 * time.Minute},
+		} {
+			j = resolve(j, event{now: start.Add(step.at), result: step.r})
+			if got := j.WaitingSince.Sub(start); got != step.since || j.WaitsForAccount() != (step.at > 0) || j.Reason != reason {
+				t.Fatalf("%q after %s: waits since %s, %+v", reason, step.at, got, j)
+			}
+		}
+		if want := start.Add(20*time.Minute + 24*time.Hour); !j.FlagAt.Equal(want) {
+			t.Errorf("%q warns at %s, want %s", reason, j.FlagAt, want)
+		}
 	}
 }

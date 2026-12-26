@@ -19,6 +19,7 @@ import (
 type seasonShow struct {
 	*packShow
 	show keep.Keep
+	list core.EpisodeList
 }
 
 func newSeasonShow(t *testing.T, episodes, files int) *seasonShow {
@@ -29,16 +30,15 @@ func newSeasonShow(t *testing.T, episodes, files int) *seasonShow {
 	for i, key := range w.episodes {
 		list.Episodes = append(list.Episodes, core.ListedEpisode{Key: key, Season: 1, Episode: i + 1, AirDate: executionTime.AddDate(-1, 0, i%300)})
 	}
-	if _, done, err := w.Store.ReconcileShow(ctx, w.show.ID, func(context.Context, core.RatingKey) (core.EpisodeList, error) { return list, nil }, 50); err != nil || !done {
-		t.Fatal(done, err)
-	}
+	w.list = list
+	w.pass()
 	// The fixture keeps the second episode, with a job, for a person.
 	two := w.of(2)
 	for _, j := range must(w.Store.Jobs(ctx, two.ID)) {
 		must(dbOf(w.Store).ExecContext(ctx, `UPDATE keep_jobs SET status='cancelled',due_at=NULL WHERE id=?`, j.ID))
 	}
 	must(dbOf(w.Store).ExecContext(ctx, `DELETE FROM keep_reasons WHERE keep_id=? AND reason='owner'`, two.ID))
-	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		t.Error("a search")
 		return nil, nil
 	}
@@ -47,14 +47,22 @@ func newSeasonShow(t *testing.T, episodes, files int) *seasonShow {
 		return debrid.KeepClaim{}, false, nil
 	}
 	w.Download = func() bool { return true }
-	w.Offered = func(_ context.Context, title *core.Title, profile string, rel core.Release) ([]core.Release, error) {
-		if profile != "HD" || rel.Name != pack.Name || rel.IndexerID != "idx" {
-			t.Errorf("offered %+v for %s", rel, profile)
+	w.Offered = func(_ context.Context, title *core.Title, as core.KeepAsker, rel core.Release) ([]core.Release, error) {
+		if as.Profile != "HD" || rel.Name != pack.Name || rel.IndexerID != "idx" {
+			t.Errorf("offered %+v for %s", rel, as)
 		}
 		rel.Target = &core.ReleaseTarget{Season: 1, Episode: title.Episode, PackID: "parent"}
 		return []core.Release{rel}, nil
 	}
 	return w
+}
+
+// pass is the look at the show that it gets once a day.
+func (w *seasonShow) pass() {
+	w.Helper()
+	if _, done, err := w.Store.ReconcileShow(w.Context(), w.show.ID, func(context.Context, core.RatingKey) (core.EpisodeList, error) { return w.list, nil }, 50); err != nil || !done {
+		w.Fatal(done, err)
+	}
 }
 
 func (w *seasonShow) of(ep int) keep.Keep {
@@ -126,14 +134,18 @@ func TestSeasonJob(t *testing.T) {
 		{name: "refused", outcome: debrid.KeepRejected, want: "failed no-release", sent: 1, note: "refused", end: keep.EndRelease},
 		{name: "the login refused", outcome: debrid.KeepRejected, err: core.ErrDebridAuth, want: "failed no-release", sent: 1, end: keep.EndAccount, until: executionTime.Add(keep.HeldFor)},
 		{name: "no file for it, as the provider's add found", outcome: debrid.KeepFailed, err: core.ErrWrongContent, want: "failed no-release", sent: 1, note: keep.AttemptNoFile, end: keep.EndEpisode},
+		{name: "too large for the account", outcome: debrid.KeepRejected, err: debrid.ErrTooLarge, want: "failed no-release", sent: 1, note: "refused", end: keep.EndRelease},
+		{name: "too large for the account, as its item says", outcome: debrid.KeepFailed, err: debrid.ErrTooLarge, want: "failed no-release", sent: 1, note: "failed", end: keep.EndRelease},
 		{name: "failed", outcome: debrid.KeepFailed, want: "failed no-release", sent: 1, note: "failed", end: keep.EndRelease},
 		{name: "refused before it was sent", err: core.ErrReleaseRejected, want: "failed no-release", note: "refused", end: keep.EndRelease},
 		{name: "failed on the only account not long ago", setup: func(w *seasonShow) { w.exclude(hash, week) }, outcome: debrid.KeepReady, want: "failed no-release", note: "held", end: keep.EndAccount, until: week},
 		{name: "does not fit any more", setup: func(w *seasonShow) {
-			w.Offered = func(context.Context, *core.Title, string, core.Release) ([]core.Release, error) { return nil, nil }
+			w.Offered = func(context.Context, *core.Title, core.KeepAsker, core.Release) ([]core.Release, error) {
+				return nil, nil
+			}
 		}, want: "failed no-release", note: "unfit", end: keep.EndEpisode},
 		{name: "taken from another source by its pin", setup: func(w *seasonShow) {
-			w.Offered = func(_ context.Context, _ *core.Title, _ string, rel core.Release) ([]core.Release, error) {
+			w.Offered = func(_ context.Context, _ *core.Title, _ core.KeepAsker, rel core.Release) ([]core.Release, error) {
 				rel.ID, rel.IndexerID = "pinned", "other"
 				target := *rel.Target
 				target.PackID = "elsewhere"
@@ -142,7 +154,7 @@ func TestSeasonJob(t *testing.T) {
 			}
 		}, outcome: debrid.KeepReady, want: "done ", sent: 1, note: "arrived"},
 		{name: "has another target now", setup: func(w *seasonShow) {
-			w.Offered = func(_ context.Context, _ *core.Title, _ string, rel core.Release) ([]core.Release, error) {
+			w.Offered = func(_ context.Context, _ *core.Title, _ core.KeepAsker, rel core.Release) ([]core.Release, error) {
 				rel.Target = &core.ReleaseTarget{Season: 1, Episode: 5, PackID: "parent"}
 				return []core.Release{rel}, nil
 			}
@@ -167,12 +179,12 @@ func TestSeasonJob(t *testing.T) {
 			}
 		}, want: "failed no-release"},
 		{name: "not known whether it fits", setup: func(w *seasonShow) {
-			w.Offered = func(context.Context, *core.Title, string, core.Release) ([]core.Release, error) {
+			w.Offered = func(context.Context, *core.Title, core.KeepAsker, core.Release) ([]core.Release, error) {
 				return nil, core.ErrSourceUnavailable
 			}
 		}, want: "waiting waiting"},
 		{name: "adds off", err: debrid.ErrKeepAddsOff, want: "waiting adds-off", note: "not-held"},
-		{name: "the account full", outcome: debrid.KeepRejected, err: core.ErrDownloadLimit, want: "failed no-release", sent: 1, end: keep.EndNoRoom, until: executionTime.Add(keep.HeldFor)},
+		{name: "the account full", outcome: debrid.KeepRejected, err: core.ErrDownloadLimit, want: "failed no-release", sent: 1, end: keep.EndNoRoom, until: executionTime.Add(activeFullFor)},
 		{name: "the account has no turn for its list", setup: func(w *seasonShow) {
 			w.account.Err = core.ErrWaitingForSlot
 		}, want: "waiting waiting", note: "unreadable"},
@@ -266,9 +278,13 @@ func (w *seasonShow) sendTo(ep int, hash string) keep.Job {
 // arrives has what j has sent finished, by the leader's reading.
 func (w *seasonShow) arrives(j keep.Job, hash string) keep.Job {
 	w.Helper()
+	return w.arrivesAt(j, hash, executionTime.Add(time.Hour))
+}
+
+func (w *seasonShow) arrivesAt(j keep.Job, hash string, at time.Time) keep.Job {
+	w.Helper()
 	ctx := w.Context()
 	w.account.Items = map[string][]debrid.KeepItem{hash: {{ID: "item", State: debrid.ObservedFinished}}}
-	at := executionTime.Add(time.Hour)
 	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return at, nil })
 	open := must(w.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
 	if len(open) != 1 {

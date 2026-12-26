@@ -117,7 +117,7 @@ func TestReconcileBindWithoutPublication(t *testing.T) {
 		switch {
 		case open != tc.open || out.Adopt != tc.adopt || (adds == 1) != tc.charged || routes != 0 || out.Bound:
 			t.Errorf("%s: open=%v adopt=%v adds=%d routes=%d %+v", tc.name, open, out.Adopt, adds, routes, out)
-		case tc.adopt && (row.State != DispatchPending || row.ItemID != "T1" || !row.Charged || !row.ReadAt.Equal(at.Add(FollowDelay(at.Sub(d.AuthorizedAt), 0)))):
+		case tc.adopt && (row.State != DispatchPending || row.ItemID != "T1" || !row.Charged || !row.ReadAt.Equal(at.Add(FollowDelay(at.Sub(d.AuthorizedAt), 0, false)))):
 			t.Errorf("%s: row %+v", tc.name, row)
 		case tc.inline && (row.State != DispatchAuthorized || row.ItemID != "" || row.Charged || !row.ReadAt.Equal(at.Add(DownloadRecheck))):
 			t.Errorf("%s: inline changed: %+v", tc.name, row)
@@ -504,7 +504,7 @@ func TestReconcileSpentSelections(t *testing.T) {
 					}
 					row, open := openRow(t, db, d.ID)
 					name := fmt.Sprintf("spent %v, inline %v, receipt %v, round %d", spent, inlineCaller, receipt, round)
-					floor := clock.db.Add(max(DownloadRecheck, Backoff(clock.db.Sub(d.AuthorizedAt), 0.5)))
+					floor := clock.db.Add(FollowDelay(clock.db.Sub(d.AuthorizedAt), 0.5, false))
 					switch {
 					case !spent && !inlineCaller && !receipt:
 						if out.Decision.Action != DispatchFollow || row.State != DispatchPending {

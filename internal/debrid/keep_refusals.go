@@ -178,7 +178,7 @@ func (s *Service) keepRefusalWait(ctx context.Context, e *entry, hash string, no
 	}
 	st, err := s.readKeepState(ctx, e)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrKeepRecord, err)
 	}
 	if now.Before(st.Until) {
 		return keepWaitError(e.config().Kind, st.Until)

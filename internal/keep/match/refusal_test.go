@@ -56,7 +56,7 @@ func TestExecutePrivateUncachedMovesOn(t *testing.T) {
 	s.Download = func() bool { return false }
 	rows := rankedRows(3)
 	rows[0].Private = true
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 	adds := 0
 	scripted := scriptedProvider(t, s, j, config.DebridTorBox, "ready", &adds)
 	transport := providerTransport(func(r *http.Request) (*http.Response, error) {
@@ -208,7 +208,7 @@ func TestExecutePreSendRefusalOfPick(t *testing.T) {
 	rows, picked := pickRows()
 	j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(picked).encode()
 	j = must(s.Store.UpdateJob(ctx, j))
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 	sends := 0
 	s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
 		sends++
@@ -228,7 +228,7 @@ func TestRefusalKeyedByContent(t *testing.T) {
 	ctx := t.Context()
 	s, j := execution(t)
 	pass := 0
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		rows := rankedRows(1)
 		rows[0].ID = fmt.Sprintf("guid-%d", pass)
 		rows[0].InfoHash = strings.Repeat("ab", 20)
@@ -268,7 +268,7 @@ func TestExecuteInvalidReleaseRefused(t *testing.T) {
 	s, j := execution(t)
 	rows := rankedRows(3)
 	rows[0].Size = -1
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 	var asked []string
 	s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 		asked = append(asked, q.Release.ID)
@@ -292,14 +292,16 @@ func TestExecuteInvalidReleaseRefused(t *testing.T) {
 // class, every class named.
 func TestPreSendProgressOrBackoff(t *testing.T) {
 	examples := map[debrid.KeepPreSend]error{
-		debrid.KeepPreSendAbort:   fmt.Errorf("one: %w", debrid.ErrTransport),
+		debrid.KeepPreSendUnnamed: errors.New("one: something new"),
+		debrid.KeepPreSendLater:   fmt.Errorf("one: %w", debrid.ErrTransport),
+		debrid.KeepPreSendAbort:   fmt.Errorf("one: %w", debrid.ErrKeepDenied),
 		debrid.KeepPreSendWait:    fmt.Errorf("one: %w", core.ErrDownloadLimit),
 		debrid.KeepPreSendOff:     fmt.Errorf("one: %w", debrid.ErrKeepAddsOff),
 		debrid.KeepPreSendRefused: fmt.Errorf("one: %w", core.ErrNotCached),
 		debrid.KeepPreSendSpent:   fmt.Errorf("one: %w", debrid.ErrKeepSendCap),
 		debrid.KeepPreSendUnread:  fmt.Errorf("one: %w", debrid.ErrAuth),
 	}
-	for c := debrid.KeepPreSendAbort; c <= debrid.KeepPreSendUnread; c++ {
+	for c := debrid.KeepPreSendUnnamed; c <= debrid.KeepPreSendUnread; c++ {
 		if c == debrid.KeepPreSendHeld {
 			continue // TestGoesPastUnnotedHeldRelease
 		}
@@ -360,7 +362,7 @@ func TestAttemptsKeyedByContent(t *testing.T) {
 				copied := rows[0]
 				copied.ID, copied.IndexerID = "copy", "other" // a second listing of the first content
 				rows = []core.Release{rows[0], copied, rows[1]}
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 				if picked {
 					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
 				}

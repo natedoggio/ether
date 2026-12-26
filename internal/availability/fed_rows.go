@@ -57,9 +57,14 @@ CREATE INDEX availability_feed_items_kind ON availability_feed_items(feed_search
 CREATE INDEX availability_feed_items_unkeyed ON availability_feed_items(feed_keys,seen_at) WHERE feed_searched=0;`)
 }
 
-// retainedRows is how many rows that feeds brought are kept, and how many beside
-// them that only a cached search did.
-const retainedRows = 30_000
+// retainedRows is how many rows that feeds brought are kept: what ten busy feeds of
+// 2,000 releases a day bring in the seven days for which Keep offers a release, for a row
+// that goes sooner is lost to every title it is for. searchedRows is how many beside them
+// that only a cached search did.
+const (
+	retainedRows = 150_000
+	searchedRows = 30_000
+)
 
 const feedItemInsert = `INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at,policy_digest`
 
@@ -582,7 +587,11 @@ func (s *Service) pruneFeedRows(ctx context.Context, cutoff int64) (pruned bool,
 	pruned, err = s.deleteFeedRows(ctx, 0, 1, expiredSQL, cutoff)
 	for searched := 0; err == nil && searched <= 1; searched++ {
 		var over bool
-		over, err = s.deleteFeedRows(ctx, searched, searched, overLimitSQL, searched, s.rowLimit)
+		limit := s.rowLimit
+		if searched == 1 {
+			limit = s.searchedLimit
+		}
+		over, err = s.deleteFeedRows(ctx, searched, searched, overLimitSQL, searched, limit)
 		pruned = pruned || over
 	}
 	return pruned, err

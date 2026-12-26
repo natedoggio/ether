@@ -307,7 +307,7 @@ func (s *Service) loadContentIdentityState(ctx context.Context) {
 	}
 
 	if brows, err := s.db.QueryContext(ctx,
-		`SELECT b.release_id, b.content_id, COALESCE(l.content_id, ''), COALESCE(l.prefetch_id, ''), b.reason, b.updated_at, b.manual
+		`SELECT b.release_id, b.content_id, COALESCE(l.content_id, ''), COALESCE(l.prefetch_id, ''), b.reason, b.updated_at, b.manual, b.blocked_at
 		 FROM resolver_bad b
 		 LEFT JOIN resolver_content_links l ON l.release_id = b.release_id
 		 WHERE b.manual=1 OR b.updated_at>=?`,
@@ -318,12 +318,12 @@ func (s *Service) loadContentIdentityState(ctx context.Context) {
 		}
 		for brows.Next() {
 			var rid, bcid, lcid, lpre, reason string
-			var at int64
+			var at, blocked int64
 			var manual int
-			if brows.Scan(&rid, &bcid, &lcid, &lpre, &reason, &at, &manual) == nil {
-				mark := badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1}
+			if brows.Scan(&rid, &bcid, &lcid, &lpre, &reason, &at, &manual, &blocked) == nil {
+				mark := badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1, blocked: blockedAt(blocked)}
 				for _, k := range []string{bcid, lcid, storedUploadID(lpre)} {
-					if k == "" {
+					if k == "" || storedTorrent(k) != "" { // loadPersisted has the torrents
 						continue
 					}
 					if prev, exists := s.badContent[k]; exists && prev.manual && !mark.manual {
@@ -369,7 +369,7 @@ func (s *Service) markBadContentLocked(keys []string, mark badMark) {
 		}
 		m := mark
 		if prev, ok := s.badContent[k]; ok && prev.manual && !m.manual {
-			m.reason, m.manual = prev.reason, true
+			m.reason, m.manual, m.blocked = prev.reason, true, prev.blocked
 		}
 		s.badContent[k] = m
 	}
@@ -405,12 +405,18 @@ func (s *Service) ExecutableRelease(rel core.Release) bool {
 }
 
 func (s *Service) badReasonRelease(rel core.Release, extraKeys ...string) (string, bool) {
-	return s.badMarkOf(rel, false, extraKeys...)
+	return s.badMarkOf(rel, func(badMark) bool { return true }, extraKeys...)
 }
 
-// badMarkOf is the mark that rel has by its ID or its content. owners: one that the
-// owner set.
-func (s *Service) badMarkOf(rel core.Release, owners bool, extraKeys ...string) (string, bool) {
+// markedByEther reports whether Ether itself found rel to be of no use, by a check, a failed
+// download or its name. What a person blocks is not asked here (KeptRefused).
+func (s *Service) markedByEther(rel core.Release) bool {
+	_, marked := s.badMarkOf(rel, func(m badMark) bool { return !m.manual })
+	return marked || s.ExecutableRelease(rel)
+}
+
+// badMarkOf is the mark that rel has by its ID or its content, of those that count.
+func (s *Service) badMarkOf(rel core.Release, counts func(badMark) bool, extraKeys ...string) (string, bool) {
 	if s == nil {
 		return "", false
 	}
@@ -419,12 +425,12 @@ func (s *Service) badMarkOf(rel core.Release, owners bool, extraKeys ...string) 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if rel.ID != "" {
-		if m, ok := s.bad[rel.ID]; ok && m.live(now) && (m.manual || !owners) {
+		if m, ok := s.bad[rel.ID]; ok && m.live(now) && counts(m) {
 			return m.reason, true
 		}
 	}
 	for _, k := range keys {
-		if m, ok := s.badContent[k]; ok && m.live(now) && (m.manual || !owners) {
+		if m, ok := s.badContent[k]; ok && m.live(now) && counts(m) {
 			return m.reason, true
 		}
 	}
@@ -481,7 +487,8 @@ func judgedFile(ctx context.Context, rel core.Release, payload []byte) string {
 
 // badFor is badReasonRelease for whoever is about to use rel.
 func (s *Service) badFor(ctx context.Context, rel core.Release, payload []byte, extraKeys ...string) (string, bool) {
-	return s.badMarkOf(rel, judgedFile(ctx, rel, payload) != "", extraKeys...)
+	judged := judgedFile(ctx, rel, payload) != "" // then only what the owner said counts
+	return s.badMarkOf(rel, func(m badMark) bool { return m.manual || !judged }, extraKeys...)
 }
 
 // failedFor is recentlyFailedRelease for whoever is about to use rel.

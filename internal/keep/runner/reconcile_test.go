@@ -111,7 +111,7 @@ func TestReconcileBeforeWalk(t *testing.T) {
 			}
 		}
 		if due {
-			next = now.Add(keep.FollowDelay(now.Sub(epoch), 0))
+			next = now.Add(keep.FollowDelay(now.Sub(epoch), 0, false))
 		}
 	}
 	for k, j := range jobs {

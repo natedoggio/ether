@@ -8,6 +8,8 @@ import (
 	"maps"
 	"slices"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // A title whose lost torrent cannot be had goes on with another release, once next
@@ -64,28 +66,28 @@ func (s *Store) seasonsOf(ctx context.Context, keeps []int64) (map[int64]seasonK
 }
 
 // takeNZBs are those of titles that another release may come to as an NZB: the household
-// can save one, and the settings leave the title's profile an indexer that has them.
+// can save one, and the settings leave the title's version an indexer that has them.
 func (s *Store) takeNZBs(ctx context.Context, titles map[int64]*lostTitle, accounts ListAccounts) (map[int64]bool, error) {
 	out := map[int64]bool{}
 	if accounts.Configured[UsenetProvider] == "" {
 		return out, nil
 	}
 	return out, inChunks(slices.Collect(maps.Keys(titles)), func(in string, args []any) error {
-		return s.each(ctx, `SELECT id,profile FROM keep_titles WHERE id`+in, func(rows *sql.Rows) error {
+		return s.each(ctx, `SELECT id,slot,profile FROM keep_titles WHERE id`+in, func(rows *sql.Rows) error {
 			var id int64
-			var profile string
-			err := rows.Scan(&id, &profile)
-			out[id] = s.usenetSources(profile)
+			var slot, profile string
+			err := rows.Scan(&id, &slot, &profile)
+			out[id] = s.usenetSources(core.KeepAskerFor(slot, profile))
 			return err
 		}, args...)
 	})
 }
 
 // seasonFirst are the titles among those of seasons that their season sees to, and no
-// job of their own. A season gets torrents alone, by one search for all it misses. So
-// where some account takes them it goes first, and the title's own job, which may
+// job of their own. A season makes one search for all it misses, so where some account
+// takes torrents it goes first, and the title's own job, which may
 // take an NZB (nzbs), follows once the season has searched for it since the loss and has
-// nothing more to do for now, or cannot search because the title's profile has no source of
+// nothing more to do for now, or cannot search because the title's version has no source of
 // torrents, or none that can be asked now. A title that may take no NZB has only the season,
 // and where there is nothing but Usenet there is only the title's own job.
 func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, titles map[int64]*lostTitle, takes bool, nzbs map[int64]bool, now time.Time) (map[int64]bool, error) {
@@ -97,12 +99,12 @@ func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, ti
 		}
 	}
 	return out, inChunks(both, func(in string, args []any) error {
-		if err := s.each(ctx, `SELECT k.id,k.profile,COALESCE((SELECT `+unaskedSQL+` FROM keep_season_candidates c
+		if err := s.each(ctx, `SELECT k.id,k.slot,k.profile,COALESCE((SELECT `+unaskedSQL+` FROM keep_season_candidates c
  WHERE c.keep_id=k.id AND c.title_key=k.title_key),0) FROM keep_titles k WHERE k.id`+in, func(rows *sql.Rows) error {
 			var id, unasked int64
-			var profile string
-			err := rows.Scan(&id, &profile, &unasked)
-			has, known := s.seasonSources(profile)
+			var slot, profile string
+			err := rows.Scan(&id, &slot, &profile, &unasked)
+			has, known := s.seasonSources(core.KeepAskerFor(slot, profile))
 			out[id] = (has || !known) && unasked >= 0 && unasked <= ms(now)
 			return err
 		}, args...); err != nil {
@@ -110,7 +112,7 @@ func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, ti
 		}
 		// goOn has the counts begin anew when a title goes on.
 		searched, err := s.readIDs(ctx, `SELECT c.keep_id FROM keep_season_candidates c JOIN keep_seasons q ON q.show_key=c.show_key AND q.season=c.season WHERE c.searches>0
- AND q.waits IN ('`+SeasonWaitsDue+`','`+SeasonWaitsRelease+`','`+SeasonWaitsNoSource+`','`+SeasonWaitsSends+`','`+SeasonWaitsAccount+`','`+SeasonWaitsPin+`') AND c.keep_id`+in, args...)
+ AND q.waits IN ('`+SeasonWaitsDue+`','`+SeasonWaitsRelease+`','`+SeasonWaitsNoSource+`','`+SeasonWaitsSends+`','`+SeasonWaitsAccount+`','`+SeasonWaitsIndexer+`','`+SeasonWaitsPin+`') AND c.keep_id`+in, args...)
 		for _, id := range searched {
 			if t := titles[id]; t != nil && t.loss.why == lossAnother {
 				out[id] = false
@@ -242,17 +244,6 @@ func (s *Store) goOn(ctx context.Context, h Hold, account string, on goingOn, no
 	if len(on.first) == 0 && len(on.begin) == 0 {
 		return nil
 	}
-	// Whatever begins takes a place of the account that lost the copy, one in
-	// repairsWithin for all titles of the torrent, and keeps it.
-	if len(on.begin) > 0 || slices.ContainsFunc(on.first, func(g lossGoing) bool { return g.ofSeason }) {
-		if r, err := s.repairRecord(ctx, h.ContentKey, account); err != nil {
-			return err
-		} else if !r.started.After(now.Add(-repairsWithin)) {
-			if err := s.repairBegins(ctx, h.ContentKey, account, now); err != nil {
-				return err
-			}
-		}
-	}
 	if slices.ContainsFunc(on.first, func(g lossGoing) bool {
 		return slices.Contains([]string{lossFailedCopy, lossSent, lossGivenUp}, g.why)
 	}) {
@@ -293,7 +284,7 @@ func (s *Store) goOn(ctx context.Context, h Hold, account string, on goingOn, no
 			}
 			before := slices.Clone(last.Attempts)
 			for i := range before {
-				before[i].Spends = false // it has adds of its own
+				before[i].Counted = false // it has adds of its own, and may ask each account again
 			}
 			if _, goesOn := attemptsAfter(j.Attempts, before, now); goesOn {
 				j.Attempts = before

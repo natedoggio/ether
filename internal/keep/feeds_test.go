@@ -97,7 +97,7 @@ func askFor(keys ...core.RatingKey) (out []core.KeepSeasonEpisode) {
 		if key.Kind() == core.KindEpisode {
 			t.Type, t.ShowKey = core.TypeEpisode, core.ShowKey(key.TMDB())
 		}
-		out = append(out, core.KeepSeasonEpisode{Title: t, Profile: "HD"})
+		out = append(out, core.KeepSeasonEpisode{Title: t, KeepAsker: core.KeepAsker{Profile: "HD"}})
 	}
 	return out
 }

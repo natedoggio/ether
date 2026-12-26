@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -54,7 +55,7 @@ const (
 
 // keepSendCap is the most adds one Keep job may send, backup copies
 // included.
-const keepSendCap = 10
+const keepSendCap = 50
 
 var (
 	// ErrKeepAddsOff is a Keep add on a provider class whose Keep adds are
@@ -97,8 +98,12 @@ type KeepAdd struct {
 	// It runs before the add is built and at every last check. Nil: nothing
 	// is recorded.
 	Content func(context.Context) (KeepContent, error)
-	// Hinted is a release a cache-hint source listed as cached here.
+	// Hinted is a release that the caller knows a hint of. AcquireForKeep adds what
+	// this server knows (keepHinted).
 	Hinted bool
+	// Also are the info hashes that the caller may ask for next. Where the account has to
+	// be asked what it holds cached, it is asked for all of them at once.
+	Also []string
 	// Unattended is an add that nobody waits for. One that may download leaves a place of
 	// the account free for people (keep_place.go).
 	Unattended bool
@@ -167,10 +172,34 @@ func (k *keepSwitch) set(on bool, classes ...string) {
 // provider kinds whose Keep adds are switched on, on a standalone server.
 // A clustered server switches every kind off until every node that can
 // delete is known to protect Keep's items. Enabling another kind is one
-// row here; every kind here needs measured numbers (keepPaceFor).
+// row here. A kind that lacks something an add needs behind it (keepGap)
+// stays off whatever its row says.
 var keepActivation = map[string]bool{
 	config.DebridRealDebrid: true,
+	config.DebridAllDebrid:  true,
 	config.DebridTorBox:     true,
+	config.DebridOffcloud:   true,
+}
+
+// keepGap is what a provider kind lacks of all that has to be behind a Keep
+// add: a pace of its own, a rule for what an add of it may start and one for
+// its download places, the provider's word on an item that is gone, and a Play
+// that opens the recorded item. nil if nothing.
+func keepGap(kind string) error {
+	_, paced := keepPaceFor(kind, false)
+	switch policy := keepPolicies[kind]; {
+	case !paced:
+		return ErrKeepUnmeasured
+	case !policy.adds:
+		return errors.New("debrid: no rule for Keep's adds on this provider")
+	case policy.places == 0:
+		return errors.New("debrid: nobody has said whether this provider's downloads can be counted")
+	case !policy.gone:
+		return errors.New("debrid: this provider never says that an item is gone")
+	case !policy.opens:
+		return errors.New("debrid: Play cannot open a recorded item of this provider")
+	}
+	return nil
 }
 
 // ActivateKeep switches Keep adds per provider kind as keepActivation says
@@ -181,9 +210,8 @@ var keepActivation = map[string]bool{
 // switch is per kind, not per account).
 func (s *Service) ActivateKeep(clustered bool) {
 	for _, kind := range config.DebridKinds {
-		// Only measured kinds have rows (TestKeepActivation), so this
-		// never fails; switching an unmeasured kind off is a no-op.
-		_ = s.SetKeepAdds(keepActivation[kind] && !clustered, kind)
+		// Only kinds without a gap are switched on, so this never fails.
+		_ = s.SetKeepAdds(keepActivation[kind] && keepGap(kind) == nil && !clustered, kind)
 	}
 }
 
@@ -209,6 +237,29 @@ func (s *Service) KeepTakers() (out []string) {
 		}
 	}
 	return out
+}
+
+// KeepPauses is which of KeepTakers take no add now that need not be downloaded, for all that
+// KeepAddIn knows of, and until when. No request is made for that.
+func (s *Service) KeepPauses(ctx context.Context) map[string]time.Time {
+	out := map[string]time.Time{}
+	for _, e := range s.active() {
+		if s.keepTakes(e.config().Kind) && !e.keepKnown().leftNow(e.p, s.now()) {
+			if in := s.KeepAddIn(ctx, e.config().ID, KeepNeed{}); in > 0 {
+				out[e.accountFP()] = s.now().Add(in)
+			}
+		}
+	}
+	return out
+}
+
+// KeepUnread reports whether an account that Keep's adds go to cannot be read now and is
+// still waited for, as one of KeepTakers.
+func (s *Service) KeepUnread() bool {
+	return slices.ContainsFunc(s.active(), func(e *entry) bool {
+		failed, left := e.keepKnown().failing(e.p, s.now())
+		return s.keepTakes(e.config().Kind) && failed && !left
+	})
 }
 
 // KeepAddKinds lists the provider kinds whose Keep adds are on, in
@@ -273,6 +324,7 @@ type keepTicket struct {
 	private                        bool        // built for private content: a bare hash, cached only
 	allow                          func() bool // the permission now; nil: it was decided once
 	content                        func(context.Context) (KeepContent, error)
+	stays                          bool        // a cached-only add that the settings would allow as a download: nothing of it is removed
 	removes                        func() bool // an uncached item of a cached-only add is removed again, now
 
 	// What the account said of its places, under mu (keep_place.go).
@@ -285,12 +337,13 @@ type keepTicket struct {
 	// lastLook asks again, once the add's claim (its id) is stored; an
 	// account restore only.
 	lastLook   func(ctx context.Context, claim string) error
-	everyFile  bool        // the restored item has no main video: every file is wanted
-	slot       int         // the one add: free, held or spent (keepSlot*)
-	selects    int         // selection requests on the created item
-	resumeItem string      // exact item proved by ResumeKeepSelection, with the add slot spent
-	known      KeepContent // what content said last
-	denied     error       // why the boundary refused a mutation (the first cause)
+	everyFile  bool         // the restored item has no main video: every file is wanted
+	slot       int          // the one add: free, held or spent (keepSlot*)
+	selects    int          // selection requests on the created item
+	resumeItem string       // exact item proved by ResumeKeepSelection, with the add slot spent
+	known      KeepContent  // what content said last
+	unproven   func() error // why the add's item could not be told from one already there, now
+	denied     error        // why the boundary refused a mutation (the first cause)
 
 	// The receipt (keep_receipt.go), under mu.
 	sent                       bool            // an add request left, in whatever lane
@@ -472,6 +525,14 @@ func keepGateRefusal(ctx context.Context) error {
 // job's cap, a Play waiting, Keep's own wait or mark, the job's re-check,
 // the boundary's refusal (ErrKeepDenied), or the provider's answer.
 func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req KeepAdd) (KeepReceipt, error) {
+	rcpt, err := s.acquireForKeep(ctx, providerID, req)
+	if ctx.Err() == nil {
+		s.noteTurned(ctx, providerID, req, rcpt, err)
+	}
+	return rcpt, err
+}
+
+func (s *Service) acquireForKeep(ctx context.Context, providerID string, req KeepAdd) (KeepReceipt, error) {
 	rcpt := KeepReceipt{ProviderID: providerID, Purpose: req.Purpose, Outcome: KeepUnsent}
 	if req.Purpose != KeepPurposeNew && req.Purpose != KeepPurposeRestore && (req.Purpose != purposeAccountRestore || req.run == nil) {
 		return rcpt, fmt.Errorf("debrid: unknown Keep purpose %q", req.Purpose)
@@ -510,6 +571,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if !s.keepAdds.enabled(class) {
 		return rcpt, ErrKeepAddsOff
 	}
+	req.Hinted = s.keepHinted(ctx, e, rel, req.Hinted)
 	if req.Backup {
 		s.keepAdds.mu.RLock()
 		on := s.keepAdds.backup
@@ -525,7 +587,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	// A pause the provider asked for, or a login it refused, stops the look
 	// at a known item too.
 	if err := e.blocked(now); err != nil {
-		return rcpt, err
+		return rcpt, e.keepPaused(err)
 	}
 	if err := s.keepRefusalWait(ctx, e, hash, now); err != nil {
 		return rcpt, err
@@ -549,14 +611,31 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if s.closing() {
 		return rcpt, errKeepClosed
 	}
+	var reserved time.Time
+	var starts bool // the minute has a place, and what is missing is one for a download
 	if req.Unattended && download {
-		if until := s.keepWaitsForPlace(ctx, e, account); !until.IsZero() && !s.keepSaysCached(ctx, e, account, rel, req.Hinted) {
-			return rcpt, &core.SourceCooldownError{Account: kind, Until: until, Cause: ErrKeepNoPlace}
-		}
 		pace = pace.unattended()
+		if until := s.keepWaitsForPlace(ctx, e, account); !until.IsZero() && !s.keepSaysCached(ctx, e, account, hash, req.Also) {
+			err = &core.SourceCooldownError{Account: kind, Until: until, Cause: ErrKeepNoPlace}
+		}
 	}
-	reserved, err := s.reserveKeepAdd(ctx, e, pace, download, now)
+	if err == nil {
+		reserved, starts, err = s.reserveKeepAdd(ctx, e, pace, download, now)
+	}
+	// The hour may have no room for a download. What the account holds cached is none
+	// (keepSaysCached).
+	var hour time.Time
+	if starts && download && pace.uncachedShare > 0 && s.keepSaysCached(ctx, e, account, hash, req.Also) {
+		hour, download = core.SourceRetryAt(err), false
+		reserved, _, err = s.reserveKeepAdd(ctx, e, pace, download, s.now())
+	}
+	if err != nil && !errors.Is(err, errKeepPaced) {
+		err = fmt.Errorf("%w: %w", ErrKeepRecord, err)
+	}
 	if err != nil {
+		if !req.Hinted && errors.Is(err, errKeepPaced) {
+			account.lastWas(false)
+		}
 		return rcpt, err
 	}
 	t := newKeepTicket(providerID, rcpt.CredentialFP, hash, e.api, !download)
@@ -566,12 +645,12 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 			t.mu.Lock()
 			left := t.granted
 			t.mu.Unlock()
-			account.addEnds(left)
+			account.addEnds(left, rcpt.Outcome == KeepReady || rcpt.Outcome == KeepReused)
 		}()
 	}
 	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = class, req.Purpose, &s.keepAdds, req.Recheck, e.playWaiting, s.keepBeforeSend
 	t.authorize, t.authorizeSelect = req.Authorize, req.AuthorizeSelect
-	t.closing = s.keepEntryClosing(providerID, e, account)
+	t.closing, t.stays = s.keepEntryClosing(providerID, e, account), !hour.IsZero()
 	t.private, t.allow, t.content, t.known = base.Private, req.AllowDownload, req.Content, known
 	parent := ctx
 	// Once admitted, the ticket decides the lane: the add is Keep work for
@@ -579,7 +658,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	// latch an explicit Play fires). A caller that wants Play cancels and
 	// plays; Play takes the hash over as before.
 	ctx = context.WithValue(core.WithKeepAdd(keepOwnLane(ctx)), keepTicketKey{}, t)
-	if pace.spaced {
+	if pace.own {
 		ctx = context.WithValue(ctx, keepOwnPaceKey{}, true)
 	}
 	choose := func(files []File) (File, error) { return keepChooser(req.Picked)(files, rel, req.Title) }
@@ -603,10 +682,22 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	// Settlement does not depend on the caller still waiting.
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(parent), keepSettleTimeout)
 	defer cancel()
+	if granted || !req.Hinted && slices.ContainsFunc([]error{errKeepPaced, core.ErrDebridAddPaced, core.ErrBudgetExhausted}, func(paced error) bool { return errors.Is(err, paced) }) {
+		account.lastWas(req.Hinted)
+	}
 	var rerr error
 	if !granted {
 		// No add request went out: the allowance is given back.
-		rerr = s.refundKeepAdd(wctx, e, reserved)
+		if rerr = s.refundKeepAdd(wctx, e, reserved); rerr != nil {
+			rerr = fmt.Errorf("%w: %w", ErrKeepRecord, rerr)
+		}
+	}
+	switch {
+	case !granted:
+	case download && pace.uncachedShare > 0 && (rcpt.Outcome == KeepReady || rcpt.Outcome == KeepReused):
+		rerr = s.keepUncachedHour(wctx, e, reserved, false)
+	case t.stays && rcpt.Outcome == KeepPending:
+		rerr = s.keepUncachedHour(wctx, e, reserved, true) // it is a download after all
 	}
 	if vetoed != nil {
 		return rcpt, errors.Join(fmt.Errorf("%w: %w", ErrKeepVetoed, vetoed), rerr)
@@ -627,6 +718,13 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 			err = errors.Join(err, rerr)
 		}
 	}
+	if t.stays && rcpt.Outcome == KeepRejected && errors.Is(err, core.ErrNotCached) {
+		// It holds it no more, and made nothing. That is no word on the release: it may
+		// be downloaded there once the hour has room.
+		s.noteCached(wctx, e, hash, false)
+		rcpt.Sent, rcpt.Outcome = false, KeepUnsent
+		err = keepDownloadUntil(kind, hour)
+	}
 	if denied != nil {
 		// The boundary's refusal wins over how the acquisition classified
 		// it later (a takeover check's wait, say): the error always carries
@@ -638,6 +736,29 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		}
 	}
 	return rcpt, err
+}
+
+// keepHinted reports whether rel is hinted as cached on e, and nothing newer says that it
+// is not: then a Real-Debrid add has the pace of cached ones (keepPaceFor). An add that
+// found it uncached is remembered, and the next one is not taken for a cached one, whatever
+// the source still says.
+func (s *Service) keepHinted(ctx context.Context, e *entry, rel core.Release, hinted bool) bool {
+	if !hinted && !s.hintsCached(e, rel) {
+		return false
+	}
+	cached, known, _ := s.knownFor(ctx, e.serviceRef().ID, rel.InfoHash)
+	return cached || !known
+}
+
+// keepPaused is err of blocked for a Keep add, with the time at which the account
+// is asked again. One that names its own cause is as it is.
+func (e *entry) keepPaused(err error) error {
+	if errors.Is(err, ErrAuth) || !core.SourceRetryAt(err).IsZero() {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return &core.SourceCooldownError{Account: e.config().Kind, Until: e.until, Cause: fmt.Errorf("%w: %w", errKeepAccountPaused, err)}
 }
 
 // keepEntryClosing is a Keep mutation's closing check on the account entry
@@ -751,15 +872,13 @@ func keepBackupAllowed(setting bool, kind string, hinted, download bool) bool {
 // playWaiting reports a Play queued at the account: at its request slots
 // or its pacer. A Keep add then sends nothing.
 func (e *entry) playWaiting() bool {
-	e.sem.mu.Lock()
-	waiting := e.sem.waiting > 0
-	e.sem.mu.Unlock()
+	waiting := e.sem.wanted()
 	if waiting || e.api == nil {
 		return waiting
 	}
 	e.api.mu.Lock()
 	defer e.api.mu.Unlock()
-	return e.api.waiting > 0 || e.api.foreground > 0
+	return e.api.waiting > 0 || e.api.foreground > 0 || e.api.reads.ordinary > 0
 }
 
 // keepWaitError is Keep's own wait on an account: retryable at until.

@@ -1,7 +1,6 @@
 package newznab
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -241,9 +240,9 @@ type budgetCeiling struct {
 	limit  int
 }
 
-type budgetCeilings [3]budgetCeiling
+type budgetCeilings [2]budgetCeiling
 
-func requestCeilings(kind string, limit, totalLimit, feedLimit int) budgetCeilings {
+func requestCeilings(kind string, limit, totalLimit int) budgetCeilings {
 	column := "hits"
 	if kind == "grab" {
 		column = "grabs"
@@ -251,7 +250,6 @@ func requestCeilings(kind string, limit, totalLimit, feedLimit int) budgetCeilin
 	return budgetCeilings{
 		{column, limit},
 		{"combined", totalLimit},
-		{"feed", feedLimit},
 	}
 }
 
@@ -261,8 +259,6 @@ func (b budgetCeiling) used(counts memBudget) int {
 		return counts.hits
 	case "grabs":
 		return counts.grabs
-	case "feed":
-		return counts.feedHits
 	default:
 		return counts.hits + counts.grabs
 	}
@@ -361,7 +357,7 @@ func (c *Client) backgroundBudgetRefusal(ctx context.Context, kind string) error
 	used, serviceLimit := snap.serviceBudget(kind)
 	serviceSpent := !cfg.UnlimitedDailyLimit && serviceLimit > 0 &&
 		used >= backgroundCap(serviceLimit, 100-max(20, core.ForegroundReserve(ctx)), kind == "hit")
-	_, personalSpent := requestCeilings(kind, limit, totalLimit, 0).exhausted(snap.local)
+	_, personalSpent := requestCeilings(kind, limit, totalLimit).exhausted(snap.local)
 	if serviceSpent || personalSpent {
 		return c.keepShareRefusal(ctx, kind, snap, fmt.Errorf("indexer %q %s budget: %w: %w: %w", c.Name(), kind, errLocalBudget, errSpeculativeShare, core.ErrBudgetExhausted))
 	}
@@ -371,17 +367,17 @@ func (c *Client) backgroundBudgetRefusal(ctx context.Context, kind string) error
 // keepShareRefusal marks a budget refusal of a Keep request that playback
 // would not meet (only Keep's half, or the background allowance it is
 // counted in, is spent) as a spent Keep share, free again on the next
-// budget day. Other refusals are returned unchanged, but every one of an NZB
-// download says when Keep may try again.
+// budget day. Where playback would be refused as well the error says until when
+// (SpentUntil), and every one of an NZB download says when Keep may try again.
 func (c *Client) keepShareRefusal(ctx context.Context, kind string, snap budgetSnapshot, err error) error {
 	if !keepFlight(ctx) {
 		return err
 	}
 	cfg := c.Config()
-	if keepGrabFor(ctx, kind) != nil {
-		// Keep waits for the next day whatever is spent, unless its half is
+	if grab := keepGrabFor(ctx, kind); grab != nil {
+		// Keep waits for the next day whatever is spent, unless its share is
 		// nothing on any day.
-		if _, half, limited := keepHalf(cfg, snap, kind); limited && half == 0 {
+		if _, half, limited := keepHalf(cfg, snap, kind); limited && grab.share(half) == 0 {
 			return &core.KeepPolicyError{Kind: core.KeepCoverageSourceLimit, Err: err}
 		}
 		return &core.KeepShareError{Kind: core.KeepCoverageIndexerShare, Until: nextBudgetDay(c.now()), Err: err}
@@ -393,11 +389,19 @@ func (c *Client) keepShareRefusal(ctx context.Context, kind string, snap budgetS
 	if cfg.UnlimitedDailyLimit {
 		total = 0
 	}
-	if _, whole := requestCeilings(kind, limit, total, 0).exhausted(snap.local); whole {
-		return err
+	_, whole := requestCeilings(kind, limit, total).exhausted(snap.local)
+	if used, cap := snap.serviceBudget(kind); whole || !cfg.UnlimitedDailyLimit && cap > 0 && used >= cap {
+		return c.dayRefusal(ctx, err)
 	}
-	if used, cap := snap.serviceBudget(kind); !cfg.UnlimitedDailyLimit && cap > 0 && used >= cap {
-		return err
+	return &core.KeepShareError{Kind: core.KeepCoverageIndexerShare, Until: nextBudgetDay(c.now()), Err: err}
+}
+
+// dayRefusal is err, the refusal of a search because the day of the indexer is used up,
+// whoever used it, with the time when the next one begins. For a list of titles that is as if
+// Keep's share of it was: it waits for the next day, as often as it takes.
+func (c *Client) dayRefusal(ctx context.Context, err error) error {
+	if !core.ListSearch(ctx) {
+		return SpentUntil(nextBudgetDay(c.now()), err)
 	}
 	return &core.KeepShareError{Kind: core.KeepCoverageIndexerShare, Until: nextBudgetDay(c.now()), Err: err}
 }
@@ -407,9 +411,9 @@ func (c *Client) keepShareRefusal(ctx context.Context, kind string, snap budgetS
 // assumed limit when neither says. used is what Keep spent of it. Playback
 // never looks at it. A download also counts in the combined limit, so that
 // one bounds it too. The unlimited setting lifts the combined and the assumed
-// limit; a download limit that is known still halves. Without a known one Keep
-// may download the indexer's KeepDailyGrabs, whole: a service with no limit in
-// writing often has one for fair use.
+// limit; a download limit that is known still halves. Without a known one there
+// is none for Keep either, unless the owner sets the indexer's KeepDailyGrabs,
+// which counts whole: a service with no limit in writing can have one for fair use.
 //
 // Keep stays inside the part of the day open to background work as well. With
 // a small limit that can close the day before its half is used: at a limit of
@@ -428,14 +432,22 @@ func keepHalf(cfg config.Indexer, b budgetSnapshot, kind string) (used, half int
 	}
 	if daily == 0 {
 		switch {
-		case cfg.UnlimitedDailyLimit && kind == "grab":
-			return used, cmp.Or(cfg.KeepDailyGrabs, config.DefaultKeepDailyGrabs), true
+		case cfg.UnlimitedDailyLimit && kind == "grab" && cfg.KeepDailyGrabs > 0:
+			return used, cfg.KeepDailyGrabs, true
 		case cfg.UnlimitedDailyLimit:
 			return used, 0, false
 		}
 		daily = config.AssumedDailyLimit
 	}
 	return used, daily / 2, true
+}
+
+// hitShare is what ctx's Keep search may use of a day at an indexer: Keep's half of it
+// (keepHalf), or a part of that (core.KeepShare). With a limit of three or less that part is
+// nothing on any day.
+func hitShare(ctx context.Context, cfg config.Indexer, b budgetSnapshot) (used, share int, limited bool) {
+	used, share, limited = keepHalf(cfg, b, "hit")
+	return used, core.KeepShare(ctx, share), limited
 }
 
 // PendingHit lets a backend with its own site delay release a provisional
@@ -547,46 +559,20 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 		}
 		return fmt.Errorf("indexer %q %s budget: %w: %w", name, kind, errLocalBudget, core.ErrBudgetExhausted)
 	}
-	feedLimit := 0
-	if feed && !cfg.UnlimitedDailyLimit {
-		feedLimit = maxDailyFeedHits
-	}
-	ceilings := requestCeilings(kind, limit, totalLimit, feedLimit)
+	ceilings := requestCeilings(kind, limit, totalLimit)
 	at := c.now()
 	day := at.UTC().Format("2006-01-02")
 	ep := quotaEndpoint{id: indexerIDFor(cfg), fingerprint: capsEndpointFor(cfg)}
-	pct := 100 - max(20, core.ForegroundReserve(ctx))
 	var refusedBound budgetCeiling
 	var refusedUsed int
 	check := func(snap budgetSnapshot) error {
-		if daily := lowerLimit(cfg.DailyLimit, snap.apiMax); core.FewRequests(ctx) && kind == "hit" && !cfg.UnlimitedDailyLimit && daily > 0 && daily/4 == 0 {
-			// Its share is nothing on any day.
-			return &core.KeepPolicyError{Kind: core.KeepCoverageSourceLimit, Err: budgetError()}
+		if kind == "hit" && (core.FewRequests(ctx) || core.ListSearch(ctx)) {
+			if _, share, limited := hitShare(ctx, cfg, snap); limited && share == 0 {
+				return &core.KeepPolicyError{Kind: core.KeepCoverageSourceLimit, Err: budgetError()}
+			}
 		}
 		refused := func(b budgetSnapshot) (budgetCeiling, int, bool) {
-			if keepGrab != nil || kind == "hit" && keepFlight(ctx) {
-				if used, share, limited := keepHalf(cfg, b, kind); limited {
-					if kind == "hit" && core.FewRequests(ctx) {
-						share /= 2 // a quarter, of all Keep has used
-					}
-					if used >= share {
-						return budgetCeiling{metric: ceilings[0].metric, limit: share}, used, true
-					}
-				}
-			}
-			if bound, exhausted := ceilings.exhausted(b.local); exhausted {
-				return bound, bound.used(b.local), true
-			}
-			used, cap := b.serviceBudget(kind)
-			if !manual && (!cfg.UnlimitedDailyLimit || keepGrab != nil) && cap > 0 {
-				if background {
-					cap = backgroundCap(cap, pct, kind == "hit")
-				}
-				if used >= cap {
-					return budgetCeiling{metric: ceilings[0].metric, limit: cap}, used, true
-				}
-			}
-			return budgetCeiling{}, 0, false
+			return refusedBy(ctx, cfg, kind, ceilings, background, b)
 		}
 		if bound, used, exhausted := refused(snap); exhausted {
 			refusedBound, refusedUsed = bound, used
@@ -689,6 +675,36 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 	}), nil
 }
 
+// refusedBy is the ceiling that keeps a request of this kind from leaving, by what was used of
+// the day so far, and how much of it that is.
+func refusedBy(ctx context.Context, cfg config.Indexer, kind string, ceilings budgetCeilings, background bool, b budgetSnapshot) (budgetCeiling, int, bool) {
+	keepGrab := keepGrabFor(ctx, kind)
+	if keepGrab != nil || kind == "hit" && keepFlight(ctx) {
+		used, share, limited := keepHalf(cfg, b, kind)
+		if keepGrab != nil {
+			share = keepGrab.share(share)
+		} else {
+			used, share, limited = hitShare(ctx, cfg, b)
+		}
+		if limited && used >= share {
+			return budgetCeiling{metric: ceilings[0].metric, limit: share}, used, true
+		}
+	}
+	if bound, exhausted := ceilings.exhausted(b.local); exhausted {
+		return bound, bound.used(b.local), true
+	}
+	used, cap := b.serviceBudget(kind)
+	if core.IndexerPurpose(ctx) != core.IndexerPurposeTest && (!cfg.UnlimitedDailyLimit || keepGrab != nil) && cap > 0 {
+		if background {
+			cap = backgroundCap(cap, 100-max(20, core.ForegroundReserve(ctx)), kind == "hit")
+		}
+		if used >= cap {
+			return budgetCeiling{metric: ceilings[0].metric, limit: cap}, used, true
+		}
+	}
+	return budgetCeiling{}, 0, false
+}
+
 func (c *Client) reserveMemoryBudget(ep quotaEndpoint, day, kind string, feed, pending, keep bool, check func(budgetSnapshot) error) (func(bool) (bool, error), error) {
 	apiMax, grabMax := c.reportedLimit("hit"), c.reportedLimit("grab")
 	c.budgetMu.Lock()
@@ -777,8 +793,8 @@ func (c *Client) remaining(ctx context.Context, includePending bool) (Remaining,
 	}
 	r.HitsLimit = lowerLimit(combinedLimit, snap.apiMax)
 	r.GrabsLimit = lowerLimit(cfg.DailyGrabs, snap.grabMax)
-	r.HitsRemaining = requestCeilings("hit", 0, combinedLimit, 0).remaining(snap.local)
-	r.GrabsRemaining = requestCeilings("grab", cfg.DailyGrabs, combinedLimit, 0).remaining(snap.local)
+	r.HitsRemaining = requestCeilings("hit", 0, combinedLimit).remaining(snap.local)
+	r.GrabsRemaining = requestCeilings("grab", cfg.DailyGrabs, combinedLimit).remaining(snap.local)
 	if snap.apiMax > 0 {
 		r.HitsRemaining = lowerRemaining(r.HitsRemaining, snap.apiMax-snap.serviceHits)
 	}

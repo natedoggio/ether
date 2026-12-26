@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -202,13 +203,13 @@ func TestReviewSeasonForKeep(t *testing.T) {
 	// The pick's way back: the same rows, and the title search does not
 	// ask for the season.
 	for _, i := range []int{0, 1} {
-		rows, err := s.SearchSeasonForKeep(t.Context(), episodes[i].Title, "1080p", "idx")
+		rows, err := s.SearchSeasonForKeep(t.Context(), episodes[i].Title, core.KeepAsker{Profile: "1080p"}, "idx")
 		if err != nil || !reflect.DeepEqual(rows, got[i].Eligible) {
 			t.Errorf("episode %d: found again %v %v, want %v", i, names(rows), err, names(got[i].Eligible))
 		}
 	}
 	idx.asked = nil
-	if _, err := s.SearchForKeep(t.Context(), episodes[0].Title, "1080p"); err != nil || len(idx.asked) != 1 || idx.asked[0].Episode != 1 {
+	if _, err := s.SearchForKeep(t.Context(), episodes[0].Title, core.KeepAsker{Profile: "1080p"}); err != nil || len(idx.asked) != 1 || idx.asked[0].Episode != 1 {
 		t.Errorf("title search %+v %v", idx.asked, err)
 	}
 }
@@ -232,7 +233,7 @@ func TestKeepSeasonRefusals(t *testing.T) {
 	if err != nil || !errors.Is(got[0].Err, ErrUnknownProfile) {
 		t.Error(got, err)
 	}
-	if _, err := s.SearchSeasonForKeep(t.Context(), lanternEpisode(2, 1), "gone", ""); !errors.Is(err, ErrUnknownProfile) {
+	if _, err := s.SearchSeasonForKeep(t.Context(), lanternEpisode(2, 1), core.KeepAsker{Profile: "gone"}, ""); !errors.Is(err, ErrUnknownProfile) {
 		t.Error(err)
 	}
 	if len(idx.asked) != 0 {
@@ -368,7 +369,7 @@ func TestSeasonRankingIsTheEpisodesOwn(t *testing.T) {
 			var episodes []core.KeepSeasonEpisode
 			for n := 1; n <= 3; n++ {
 				for _, profile := range []string{"1080p", "4K"} {
-					episodes = append(episodes, core.KeepSeasonEpisode{Title: tc.title(2, n), Profile: profile})
+					episodes = append(episodes, core.KeepSeasonEpisode{Title: tc.title(2, n), KeepAsker: core.KeepAsker{Profile: profile}})
 				}
 			}
 			got, err := reviewSeason(t.Context(), s, episodes)
@@ -379,7 +380,7 @@ func TestSeasonRankingIsTheEpisodesOwn(t *testing.T) {
 				t.Errorf("asked with anime %v", q.Anime)
 			}
 			for i, e := range episodes {
-				own, err := s.ReviewForKeep(t.Context(), e.Title, e.Profile)
+				own, err := s.ReviewForKeep(t.Context(), e.Title, core.KeepAsker{Profile: e.Profile})
 				if err != nil || len(own.Eligible) < 3 || len(own.RuledOut) == 0 {
 					t.Fatal(names(own.Eligible), err)
 				}
@@ -413,7 +414,7 @@ func TestSeasonRowsNameNoFile(t *testing.T) {
 			if r.FileName != "" || r.Target == nil || r.Target.FileName != "" || r.Target.Episode != n {
 				t.Errorf("%s, episode %d: file %q, target %+v", name, n, r.FileName, r.Target)
 			}
-			again, err := s.SearchSeasonForKeep(t.Context(), lanternEpisode(2, n), "1080p", "idx")
+			again, err := s.SearchSeasonForKeep(t.Context(), lanternEpisode(2, n), core.KeepAsker{Profile: "1080p"}, "idx")
 			if err != nil || !reflect.DeepEqual(again, got[0].Eligible) {
 				t.Errorf("%s, episode %d: found again %+v, %v", name, n, again, err)
 			}
@@ -438,7 +439,7 @@ func TestSeasonPickAsksItsSource(t *testing.T) {
 	dated := lanternEpisode(2, 1)
 	dated.Genres = []string{"Talk Show"}
 	for name, e := range map[string]*core.Title{"season": lanternEpisode(2, 1), "dated": dated} {
-		if _, err := s.SearchSeasonForKeep(t.Context(), e, "1080p", "idx"); err != nil || !slices.Equal(asked, []string{"idx"}) {
+		if _, err := s.SearchSeasonForKeep(t.Context(), e, core.KeepAsker{Profile: "1080p"}, "idx"); err != nil || !slices.Equal(asked, []string{"idx"}) {
 			t.Errorf("%s: asked %v, %v", name, asked, err)
 		}
 	}
@@ -447,7 +448,7 @@ func TestSeasonPickAsksItsSource(t *testing.T) {
 	if idx.ended != 0 {
 		t.Errorf("%d searches of one source counted as the title's", idx.ended)
 	}
-	if _, err := s.SearchForKeep(t.Context(), dated, "1080p"); err != nil || idx.ended != 1 {
+	if _, err := s.SearchForKeep(t.Context(), dated, core.KeepAsker{Profile: "1080p"}); err != nil || idx.ended != 1 {
 		t.Errorf("an ordinary search ended %d times, %v", idx.ended, err)
 	}
 	if _, err := reviewSeason(t.Context(), s, []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}}); err != nil || len(asked) != 2 {
@@ -479,21 +480,21 @@ func TestSeasonSearchLeavesPlaysNumbers(t *testing.T) {
 		}
 		var episodes []core.KeepSeasonEpisode
 		for n := 1; n <= 2; n++ {
-			episodes = append(episodes, core.KeepSeasonEpisode{Title: lanternEpisode(2, n), Profile: "1080p"})
+			episodes = append(episodes, core.KeepSeasonEpisode{Title: lanternEpisode(2, n), KeepAsker: core.KeepAsker{Profile: "1080p"}})
 		}
 		got, err := reviewSeason(t.Context(), s, episodes)
 		if err != nil || len(got[0].Eligible) != 1 || len(got[1].Eligible) != 1 {
 			t.Fatal(from, got, err)
 		}
 		for _, e := range episodes {
-			if again, err := s.SearchSeasonForKeep(t.Context(), e.Title, "1080p", "idx"); err != nil || len(again) != 1 {
+			if again, err := s.SearchSeasonForKeep(t.Context(), e.Title, core.KeepAsker{Profile: "1080p"}, "idx"); err != nil || len(again) != 1 {
 				t.Fatal(from, again, err)
 			}
 		}
 		if len(s.seasonReleaseNumbers) != 0 {
 			t.Errorf("%s: stored %+v", from, s.seasonReleaseNumbers)
 		}
-		if _, err := s.SearchForKeep(t.Context(), episodes[0].Title, "1080p"); err != nil || len(s.seasonReleaseNumbers) != 1 {
+		if _, err := s.SearchForKeep(t.Context(), episodes[0].Title, core.KeepAsker{Profile: "1080p"}); err != nil || len(s.seasonReleaseNumbers) != 1 {
 			t.Errorf("%s: the episode's own search stored %+v, %v", from, s.seasonReleaseNumbers, err)
 		}
 	}
@@ -512,7 +513,7 @@ func TestSeasonPickRefusedBySource(t *testing.T) {
 			return nil, errors.New("refused")
 		}
 		for name, e := range map[string]*core.Title{"season": lanternEpisode(2, 1), "dated": dated} {
-			if _, err := s.SearchSeasonForKeep(t.Context(), e, "1080p", "idx"); !errors.Is(err, core.ErrSourceUnavailable) {
+			if _, err := s.SearchSeasonForKeep(t.Context(), e, core.KeepAsker{Profile: "1080p"}, "idx"); !errors.Is(err, core.ErrSourceUnavailable) {
 				t.Errorf("%s, %s: %v", kind, name, err)
 			}
 		}
@@ -520,7 +521,7 @@ func TestSeasonPickRefusedBySource(t *testing.T) {
 		if err != nil || got[0].Err != nil {
 			t.Errorf("%s: a press %v, %+v", kind, err, got)
 		}
-		if _, err := s.SearchForKeep(t.Context(), lanternEpisode(2, 1), "1080p"); err != nil {
+		if _, err := s.SearchForKeep(t.Context(), lanternEpisode(2, 1), core.KeepAsker{Profile: "1080p"}); err != nil {
 			t.Errorf("%s: an episode's own search %v", kind, err)
 		}
 	}
@@ -566,5 +567,34 @@ func TestReviewSteps(t *testing.T) {
 	}
 	if len(steps) != 3 || steps["S02.1080p.WEB-DL.H264-GRP"] != steps["S02E01.1080p.BluRay.H264-GRP"] || steps["S02.720p.WEB-DL.H264-GRP"] >= steps["S02.1080p.WEB-DL.H264-GRP"] {
 		t.Errorf("%v", steps)
+	}
+}
+
+// So does the search of a season for a list of titles. One that a person waits for goes on.
+func TestSeasonOfAListWaitsForAPlay(t *testing.T) {
+	for name, tc := range map[string]struct {
+		as    func(context.Context) context.Context
+		waits bool
+	}{
+		"a list's":                {core.WithListSearch, true},
+		"one with a few requests": {core.WithFewRequests, true},
+		"a person's":              {func(ctx context.Context) context.Context { return ctx }, false},
+	} {
+		s, _ := seasonService(t, lanternRow("pack", "Paper.Lanterns.S02.1080p.WEB-DL.H264-GRP", 2000))
+		var over atomic.Bool
+		s.plays.now.Store(1)
+		play := time.AfterFunc(500*time.Millisecond, func() {
+			over.Store(true)
+			s.plays.now.Store(0)
+		})
+		if err := s.ReviewSeasonForKeep(tc.as(t.Context()), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}}, func(core.KeepSeasonReview) error {
+			if over.Load() != tc.waits {
+				t.Errorf("%s: ranked after the play had started %t", name, over.Load())
+			}
+			return nil
+		}); err != nil {
+			t.Error(name, err)
+		}
+		play.Stop()
 	}
 }

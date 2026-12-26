@@ -27,7 +27,7 @@ func settled(s State) bool {
 
 // copiesSQL has what the state of a title that is ready goes by, with a row for each route.
 // It decides nothing: that is StateOf's. The rows of a title follow each other.
-const copiesSQL = `SELECT b.keep_id,b.title_key,b.hold_id IS NOT NULL,b.file_path,CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END,
+const copiesSQL = `SELECT b.keep_id,b.title_key,b.hold_id IS NOT NULL,b.file_path,CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END,` + refusedSQL + `,
  COALESCE(r.provider_id,''),COALESCE(r.account_fp,''),COALESCE(r.status,''),COALESCE(r.selection,''),
  p.rating_key IS NOT NULL OR r.first_miss_at IS NOT NULL,
  v.key IS NOT NULL AND (h.protocol<>'usenet' AND v.crc=b.payload_crc OR h.protocol='usenet' AND EXISTS(SELECT 1 FROM vault_members m WHERE m.key=v.key AND m.file_sum=b.payload_crc))
@@ -88,15 +88,15 @@ func (s *Store) openTitles(ctx context.Context, configured map[string]string, ou
 	err = s.each(ctx, copiesSQL, func(rows *sql.Rows) error {
 		var id, renumbered int64
 		var title core.RatingKey
-		var bound, unsure, payload bool
+		var bound, refused, unsure, payload bool
 		var file, selection, provider, account, status string
-		if err := rows.Scan(&id, &title, &bound, &file, &renumbered, &provider, &account, &status, &selection, &unsure, &payload); err != nil {
+		if err := rows.Scan(&id, &title, &bound, &file, &renumbered, &refused, &provider, &account, &status, &selection, &unsure, &payload); err != nil {
 			return err
 		}
 		if id != keep || title != key {
 			decide()
 			keep, key, doubt = id, title, 0
-			in = Input{Bound: bound, Payload: payload, Renumbered: renumbered != 0, Rests: rests[id]}
+			in = Input{Bound: bound, Payload: payload, Refused: refused, Renumbered: renumbered != 0, Rests: rests[id]}
 		}
 		if unsure {
 			doubt = id // a strict pin, or an article that was missing: more is read of it below
@@ -198,8 +198,11 @@ type lastItem struct {
 // anImport is what a row of an import names. It is kept as numbers: a server's files can
 // be hundreds of thousands. Two that share one by chance keep an item.
 type anImport struct {
+	key      core.RatingKey
 	stamp    string   // of the row: its record is written anew only with another
+	missing  bool     // it is open: nothing was there for it
 	title    string   // the other server's name of the title
+	named    bool     // which is one (add)
 	names    []uint64 // NameKey of what the torrents of its copies can be called
 	torrents []uint64
 }
@@ -222,6 +225,11 @@ type LookedForItems struct {
 	// Unread: the names of an anime among the titles are not known, so that any item can
 	// be of it. They are being loaded.
 	Unread bool
+	// Nameless is how many of the titles have no name that anybody knows, and PartlyNamed
+	// how many others may have more names than are known here: nobody has read their
+	// details, or only an import tells of them. What belongs to one of these under another
+	// name is found by its hash alone.
+	Nameless, PartlyNamed int
 }
 
 // Of answers for items, in their order. The names of the titles and what an import names are
@@ -259,6 +267,7 @@ func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForIte
 			ask = append(ask, key)
 		}
 	}
+	called := map[core.RatingKey]bool{} // it has a name
 	if len(ask) > 0 {
 		titles, shown, err := l.Titles(ctx, ask)
 		if err != nil {
@@ -270,12 +279,32 @@ func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForIte
 			if t.ManualSearch != "" { // a search goes by the title in these words
 				names = append(names, t.ManualSearch, releaseparse.Parse(t.ManualSearch).Title)
 			}
-			named := l.add(names...)
+			has := l.add(names...)
+			called[t.Key] = has
 			if !known {
 				out.Unread = true
 				l.Load(&t)
 			}
-			l.known[t.Key] = named && known && i < len(titles)
+			l.known[t.Key] = has && known && i < len(titles)
+		}
+	}
+	count := func(named bool) {
+		if named {
+			out.PartlyNamed++
+		} else {
+			out.Nameless++
+		}
+	}
+	for _, i := range l.imports {
+		if i.key != 0 {
+			called[i.key] = called[i.key] || i.named
+		} else if i.missing { // each is a title of its own, and nobody knows which
+			count(i.named)
+		}
+	}
+	for key := range open {
+		if key != 0 && !l.known[key] {
+			count(called[key])
 		}
 	}
 	for i, item := range items {
@@ -376,7 +405,7 @@ func (l *LookedFor) imported(ctx context.Context, open map[core.RatingKey]bool, 
 		}
 		stamp := fmt.Sprint(step, tries, after)
 		if have[id] = l.imports[id]; have[id] == nil || have[id].stamp != stamp {
-			have[id], unread = &anImport{stamp: stamp}, append(unread, id)
+			have[id], unread = &anImport{key: rootOf(key), stamp: stamp, missing: step == ImportMissing}, append(unread, id)
 		}
 		return nil
 	}); err != nil {
@@ -394,7 +423,7 @@ func (l *LookedFor) imported(ctx context.Context, open map[core.RatingKey]bool, 
 			return err
 		}
 		for _, id := range part {
-			l.add(have[id].title)
+			have[id].named = l.add(have[id].title)
 		}
 	}
 	l.imports = have

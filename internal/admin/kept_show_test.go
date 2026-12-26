@@ -1,6 +1,7 @@
 package admin_test
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -28,7 +29,7 @@ func (f *keptFixture) send(token, method, path, body string, want int) map[strin
 func (f *keptFixture) seen(show any) {
 	f.t.Helper()
 	for done, err := false, error(nil); !done; {
-		if _, done, err = f.st.ReconcileShow(f.t.Context(), int64(show.(float64)), f.svc.Episodes, 9); err != nil {
+		if _, done, err = f.st.ReconcileShow(f.t.Context(), int64(show.(float64)), f.svc.Episodes, 9); err != nil && !errors.Is(err, keep.ErrStale) { // it is due again then
 			f.t.Fatal(err)
 		}
 	}

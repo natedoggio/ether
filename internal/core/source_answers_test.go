@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 )
@@ -86,5 +87,50 @@ func TestAnswersForAPolicy(t *testing.T) {
 	}
 	if until, _ := shared.For(nil).Again(); !shared.For(nil).Answered() || !until.Equal(at) {
 		t.Error("whoever may use both has not both")
+	}
+}
+
+// What a search went without only for the share that lists have is known also in the record that
+// one profile has of it, whoever that is for.
+func TestSparedForPeople(t *testing.T) {
+	kept := WithIndexerPurpose(WithKeptBackground(t.Context()), IndexerPurposeKeep)
+	a, b := IndexerSource{ID: "a", Protocol: ProtocolTorrent}, IndexerSource{ID: "b", Protocol: ProtocolTorrent}
+	of := func(s IndexerSource) *SourcePolicy {
+		return NewSourcePolicy(nil, "", &ReleaseSources{Indexers: []string{s.ID}})
+	}
+	ctx, all := WithSourceAnswers(WithSearchFor(kept, of(a)))
+	for _, s := range []IndexerSource{a, b} { // a for a person, b for a list; neither has any left
+		one, part := WithSourceAnswers(kept)
+		NoteSourceAnswer(one, SourceHeld, time.Unix(1000, 0), KeepCoverageIndexerShare)
+		NoteSourcePart(ctx, s, part)
+	}
+	for name, got := range map[string]*SourceAnswers{"all": all, "for both": all.For(nil), "again": all.For(nil).For(nil)} {
+		if !got.SparedFor(nil) || !got.SparedFor(of(b)) || got.SparedFor(of(a)) {
+			t.Errorf("%s: %t, a %t, b %t", name, got.SparedFor(nil), got.SparedFor(of(a)), got.SparedFor(of(b)))
+		}
+	}
+	if own := all.For(of(a)); own.SparedFor(nil) {
+		t.Error("whoever may not use it went without it")
+	}
+}
+
+// Held back is a source that was asked nothing and says when it can be, also in the record
+// that one profile has of a search for several.
+func TestSourceAnswersHeldBack(t *testing.T) {
+	at := time.Unix(1_800_000_000, 0)
+	ctx, all := WithSourceAnswers(t.Context())
+	for _, s := range []struct {
+		id    string
+		how   SourceAnswer
+		until time.Time
+	}{{"answered", SourceAnswered, time.Time{}}, {"half", SourceFailed, at}, {"failed before", SourceHeld, time.Time{}}, {"later", SourceHeld, at.Add(time.Hour)}, {"paced", SourceHeld, at.Add(time.Minute)}, {"never", SourceRefused, time.Time{}}} {
+		one, part := WithSourceAnswers(t.Context())
+		NoteSourceAnswer(one, s.how, s.until)
+		NoteSourcePart(ctx, IndexerSource{ID: s.id}, part)
+	}
+	for _, a := range []*SourceAnswers{all, all.For(nil)} {
+		if ids, until := a.HeldBack(); !slices.Equal(ids, []string{"later", "paced"}) || !until.Equal(at.Add(time.Minute)) {
+			t.Error(ids, until)
+		}
 	}
 }

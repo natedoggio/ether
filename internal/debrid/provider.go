@@ -3,6 +3,7 @@ package debrid
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -130,6 +131,7 @@ func (e *rateLimitError) Unwrap() error { return ErrRateLimited }
 type pendingError struct {
 	torrentID string
 	err       error
+	due       bool // the next start is to remove it (left)
 }
 
 // untrackedPending marks a successful submission by a provider that does not
@@ -182,6 +184,40 @@ func pending(torrentID string, err error) error {
 		return err
 	}
 	return &pendingError{torrentID: torrentID, err: err}
+}
+
+// left is pending for what a trial left on the account. An item that the next
+// start is to remove is named to the caller alone.
+func (r AcquireRequest) left(id string, err error) error {
+	if id == "" || !r.claims.leavesDue() {
+		return pending(id, err)
+	}
+	return &pendingError{torrentID: id, err: err, due: true}
+}
+
+// notReady ends an add whose item id is not ready with err, which says so. A
+// trial is removed. unread is what its polls ended with when they got no answer:
+// then only a look that let the delete go has seen that the item is not cached.
+func (r AcquireRequest) notReady(id string, err, unread error, cleanup func(claimReason) bool) error {
+	removed := r.CachedOnly && cleanup(reasonUncachedTrial)
+	if unread != nil && (!removed || r.claims.attemptFor(id).offCaller()) {
+		err = unread
+	}
+	if removed {
+		return err
+	}
+	return r.left(id, err)
+}
+
+// followTorrent is the item of err that a later acquisition goes on with. To
+// record one as that adopts it (adoptionRecorded), which would keep an item
+// that is due for removal.
+func followTorrent(err error) string {
+	var p *pendingError
+	if errors.As(err, &p) && p.due {
+		return ""
+	}
+	return pendingTorrent(err)
 }
 
 type itemEndedError struct{}
@@ -285,7 +321,7 @@ func (r AcquireRequest) finishCancelledTrial(ctx context.Context, err error, id 
 	} else if cleanup(reasonUncachedTrial) {
 		return err
 	}
-	return pending(id, err)
+	return r.left(id, err)
 }
 
 func acquireCancelled(ctx context.Context, err error) bool {
@@ -372,6 +408,9 @@ type Provider interface {
 	Account(ctx context.Context) (Account, error)
 }
 
+// readyPolls is ProviderOptions.ReadyPolls where nothing else is said.
+const readyPolls = 6
+
 // ProviderOptions are shared by provider constructors (tests point BaseURL
 // at an httptest server and shorten the polls).
 type ProviderOptions struct {
@@ -407,7 +446,7 @@ func (o ProviderOptions) withDefaults(base string) ProviderOptions {
 		o.PollInterval = 500 * time.Millisecond
 	}
 	if o.ReadyPolls <= 0 {
-		o.ReadyPolls = 6
+		o.ReadyPolls = readyPolls
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -842,10 +881,14 @@ func lastCheck(ctx context.Context, r apiRequest, class string) error {
 			*r.dispatched = true
 		}
 	}
-	if class == "delete" {
-		return guardRemove(ctx)
+	if class != "delete" {
+		return guardRemovalRead(ctx)
 	}
-	return guardRemovalRead(ctx)
+	if err := guardRemove(ctx); err != nil {
+		return err
+	}
+	noteRemovalLeft(ctx)
+	return nil
 }
 
 // call performs an API request and returns the status and body. Errors
@@ -901,12 +944,17 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if auth != nil {
 		auth(req)
 	}
-	mutation := req.Method != http.MethodGet && req.Method != http.MethodHead
+	// Some services delete by a GET, which the transport would send again.
+	getsDelete := class == "delete" && req.Method == http.MethodGet
+	mutation := getsDelete || req.Method != http.MethodGet && req.Method != http.MethodHead
 	// A Keep mutation leaves once, paced or not: the transport may not
 	// replay it on its own.
-	once := r.paced || mutation && keepSent(ctx)
+	once := r.paced || getsDelete || mutation && keepSent(ctx)
 	if once && mutation {
 		req.GetBody = nil
+	}
+	if keepGivesWay(ctx) {
+		return 0, nil, core.ErrWaitingForSlot
 	}
 	pace := r.pace
 	if pace != nil {
@@ -927,7 +975,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		defer cancel(nil)
 		var connectionSeen atomic.Bool
 		trace := &httptrace.ClientTrace{
-			GotConn: func(httptrace.GotConnInfo) {
+			GotConn: func(info httptrace.GotConnInfo) {
 				if !connectionSeen.Swap(true) {
 					return
 				}
@@ -935,6 +983,14 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 				// Mutations must return control to the provider adapter.
 				if once && mutation {
 					cancel(fmt.Errorf("%w: API mutation replay interrupted", ErrTransport))
+					if getsDelete {
+						// The transport would write it without another look at the context.
+						// HTTP/2 repeats only what the server says it did not take.
+						c, ok := info.Conn.(interface{ ConnectionState() tls.ConnectionState })
+						if info.Conn != nil && (!ok || c.ConnectionState().NegotiatedProtocol != "h2") {
+							_ = info.Conn.Close()
+						}
+					}
 					return
 				}
 				if pace == nil {
@@ -1049,7 +1105,8 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		*r.reply = apiReply{status: resp.StatusCode, header: resp.Header}
 	}
 	limit := int64(maxAPIResponse)
-	keep := keepSent(ctx) || whole != nil // Keep takes no answer that was cut
+	removes := class == "delete"
+	keep := keepSent(ctx) || whole != nil || removes // Keep takes no answer that was cut, and no removal does
 	if r.maxResponseBytes > 0 {
 		limit = r.maxResponseBytes + 1
 	} else if keep {
@@ -1067,12 +1124,15 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		r.reply.size, r.reply.body = int64(len(data)), data
 	}
 	cut := keep && r.maxResponseBytes == 0 && int64(len(data)) == limit
-	if cut || resp.StatusCode == http.StatusPartialContent && keepUnread(ctx, r, class) {
+	if cut || resp.StatusCode == http.StatusPartialContent && (removes || keepUnread(ctx, r, class)) {
 		if r.reply != nil {
 			r.reply.body = nil // proves nothing
 		}
 		if claimed {
 			return resp.StatusCode, nil, fmt.Errorf("debrid: the add's answer came in part: %w", ErrTransport)
+		}
+		if removes {
+			return resp.StatusCode, nil, fmt.Errorf("debrid: the removal's answer came in part: %w", ErrTransport)
 		}
 		return resp.StatusCode, nil, fmt.Errorf("debrid: the answer came in part: %w", ErrListIncomplete)
 	}

@@ -335,7 +335,7 @@ func TestFedTitleNotNow(t *testing.T) {
 		},
 		"an account is unreadable":   func(j *Job) { j.Outcome, j.Reason = JobWaiting, ReasonAccountUnreadable },
 		"no evidence":                func(j *Job) { j.Reason, j.Park, j.WaitUntil = ReasonUnverified, ParkEvidence, Passive },
-		"it has sent all it may":     func(j *Job) { j.Adds = MaxAdds },
+		"it has sent all it may":     func(j *Job) { j.Adds = FirstTries },
 		"it is looked at right now":  func(j *Job) { j.WaitUntil = testEpoch },
 		"it is about to be replaced": func(j *Job) { j.Outcome = JobNoRelease },
 	} {
@@ -406,19 +406,52 @@ func TestFedTitleAndSearch(t *testing.T) {
 	film := w.waiting(core.MovieKey(1), nil)
 	picks := []Pick{{Version: 1, Source: "s", Release: "r", Content: fedHash("p")}}
 	must(w.s.SupersedeJob(t.Context(), film, JobRetry))
-	if ok, err := w.s.offerFed(t.Context(), film, picks); ok || err != nil {
+	if ok, err := w.s.offerFed(t.Context(), film, picks, false); ok || err != nil {
 		t.Errorf("offered to a job that is over: %v", err)
 	}
 	film = w.waiting(core.MovieKey(2), nil)
-	if ok, err := w.s.offerFed(t.Context(), film, picks); !ok || err != nil {
+	if ok, err := w.s.offerFed(t.Context(), film, picks, false); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	if ok, _ := w.s.offerFed(t.Context(), must(w.s.Job(t.Context(), film.ID)), picks); ok {
+	if ok, _ := w.s.offerFed(t.Context(), must(w.s.Job(t.Context(), film.ID)), picks, false); ok {
 		t.Error("offered twice: how it waited is lost")
 	}
 	next := must(w.s.SupersedeJob(t.Context(), must(w.s.Job(t.Context(), film.ID)), JobRetry))
 	if _, fed := next.Fed(); fed {
 		t.Error("the new job has the offer of the old one")
+	}
+}
+
+// A job that waits for another version with what it was offered holds up no other try, and its
+// own is not over: what comes of it is heard at the end, and the rest is offered again then.
+func TestTryThatWaitsForAVersion(t *testing.T) {
+	w := newFedHousehold(t)
+	film := w.waiting(core.MovieKey(1), nil)
+	w.work()
+	w.brings("film", "one", filmName(1), 2)
+	if w.told(); w.trying() != film.ID {
+		t.Fatal("nothing was offered")
+	}
+	waits := must(w.s.Job(t.Context(), film.ID))
+	waits.Outcome, waits.Status, waits.WaitUntil, waits.OthersUntil = JobDownloading, JobParked, w.clock.db.Add(5*time.Minute), w.clock.db.Add(OthersWait)
+	waits = must(w.s.UpdateJob(t.Context(), waits))
+	for range 3 {
+		on, _, err := w.seasons.tries(t.Context(), true, w.clock.db)
+		if err != nil || on || len(w.seasons.hints.tries) != 1 || w.trying() != 0 {
+			t.Fatalf("the others wait %t, tries %+v, %v", on, w.seasons.hints.tries, err)
+		}
+		w.clock.db = w.clock.db.Add(seasonRetry)
+	}
+	waits = must(w.s.Job(t.Context(), waits.ID))
+	if picks, fed := waits.Fed(); !fed || len(picks) != 1 {
+		t.Errorf("its offer is gone: %+v", waits)
+	}
+	w.cannotNow(waits)
+	if on, _, err := w.seasons.tries(t.Context(), true, w.clock.db); err != nil || on || len(w.seasons.hints.tries) != 0 {
+		t.Errorf("then tries %+v, %v", w.seasons.hints.tries, err)
+	}
+	if _, again := w.seasons.hints.due[seasonKey{film.TitleKey, aTitle}]; !again {
+		t.Error("nothing was said of the release, and the title is not looked at again")
 	}
 }
 
@@ -629,6 +662,10 @@ func TestPressDuringTry(t *testing.T) {
 		{"its add is open", func(j *Job, at time.Time) {
 			j.Outcome, j.WaitUntil, j.WaitingSince = JobDownloading, at.Add(time.Minute), at
 		}},
+		{"it waits for another version", func(j *Job, at time.Time) {
+			j.Outcome, j.WaitUntil, j.WaitingSince = JobDownloading, at.Add(time.Minute), at
+			j.OthersUntil = at.Add(OthersWait)
+		}},
 	} {
 		for _, tc := range []struct {
 			outcome        JobOutcome
@@ -651,6 +688,9 @@ func TestPressDuringTry(t *testing.T) {
 			}
 			if picks, _ := must(w.s.Job(t.Context(), film.ID)).Fed(); len(picks) != 1 {
 				t.Errorf("%s, %+v: the try is over", now.name, tc)
+			}
+			if left := must(w.s.Job(t.Context(), film.ID)).OthersUntil; !left.Equal(j.OthersUntil) {
+				t.Errorf("%s, %+v: it waits for others until %v", now.name, tc, left)
 			}
 			w.comesToNothing(film)
 			got := must(w.s.Job(t.Context(), film.ID))
@@ -693,7 +733,7 @@ func TestWaitingPlans(t *testing.T) {
 
 	const film = 2*5000 + 2
 	job := must(s.waitingJobs(ctx, core.MovieKey(film), testEpoch))
-	if len(job) != 1 || job[0].KeepID != film || job[0].profile != "film" {
+	if len(job) != 1 || job[0].KeepID != film || job[0].as != core.KeepAskerFor("", "film") {
 		t.Fatalf("%+v", job)
 	}
 	keys, last, err := s.waitingTitles(ctx, film, sweepPart, testEpoch)

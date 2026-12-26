@@ -29,16 +29,24 @@ type Attempt struct {
 	// search and two indexers can list it under different ids.
 	Content string `json:"content,omitempty"`
 	// Until, on a "held" note, is when the release may be tried again (Unix
-	// milliseconds).
+	// milliseconds). After an account's no it is how long the job waits for accounts that
+	// cannot be asked (Job.WaitsForOthers), and with NoThere it is both.
 	Until int64 `json:"until,omitempty"`
 	// Account, on a "failed" or "stalled" attempt, is the account that did not
-	// get the torrent done: the release stays open on every other one. A
+	// get the torrent done (there): the release stays open on every other one. A
 	// "failed" attempt without it says that the release is of no use anywhere.
-	// The word is the same because an older server knows it.
+	// The word is the same because an older server knows it. On any other end after
+	// which the release may be sent again it is the account that had the add.
 	Account string `json:"account,omitempty"`
-	// Spends says that an add was used up for good: its end leaves the release open
-	// for no other account (CountAnew).
-	Spends bool `json:"spends,omitempty"`
+	// Counted says that the add took one of the job's tries (Job.TriesUsed).
+	Counted bool `json:"counted,omitempty"`
+	// No, with an Account, is that account's no to the add (Settlement.No), and Size
+	// what was too large for it.
+	No   string `json:"no,omitempty"`
+	Size int64  `json:"size,omitempty"`
+	// Indexer, on a "held" note of an NZB, is the one that gives out nothing to Keep before
+	// Until, whatever the release.
+	Indexer string `json:"indexer,omitempty"`
 }
 
 // about reports whether a is an attempt on the release id of content hash:
@@ -56,6 +64,11 @@ func (a Attempt) Same(b Attempt) bool {
 	return a.about(b.ReleaseID, b.Content) && a.Account == b.Account
 }
 
+// there reports an attempt on which its account did not get the torrent done.
+func (a Attempt) there() bool {
+	return a.Account != "" && (a.Outcome == attemptFailed || a.Outcome == attemptStalled)
+}
+
 // attemptGone is the note of a pick that a complete search no longer lists.
 const attemptGone = "gone"
 
@@ -69,12 +82,37 @@ func (a Attempt) seen() bool {
 	return false
 }
 
+// HadToDoWith are the torrents that j sent, was refused, passed over or saw on their way to
+// an account: not those that a search only looked for, nor any that has nothing for the title.
+func (j Job) HadToDoWith() (out []string) {
+	for _, a := range j.Attempts {
+		switch {
+		case a.Content == "":
+		case a.Outcome == AttemptUnfit || a.Outcome == WrongFile || a.Outcome == AttemptNoFile:
+			out = slices.DeleteFunc(out, func(hash string) bool { return hash == a.Content })
+		case (!a.seen() || a.Outcome == "pending") && !slices.Contains(out, a.Content):
+			out = append(out, a.Content)
+		}
+	}
+	return out
+}
+
 // Holds reports a hold (HeldNote) that has not ended at now.
 func (a Attempt) Holds(now time.Time) bool { return a.Outcome == attemptHeld && a.Until > ms(now) }
 
+// holds are the attempts of j that say when their release may be tried again.
+func (j Job) holds(now time.Time) (out []Attempt) {
+	for _, a := range j.Attempts {
+		if a.Holds(now) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 // attemptNotes bounds a job's search notes, and by itself its refusals and
 // the NZBs it tried.
-// Sends are bounded by MaxAdds.
+// Sends are bounded by the job's tries.
 const attemptNotes = 256
 
 // NoteAttempts is how a step's notes get into j's history. A note equal to the
@@ -84,7 +122,7 @@ const attemptNotes = 256
 // after a note with an account, and not once the history is full. A hold or a
 // note with an account takes the place of the oldest thing a search saw, or
 // else of the oldest hold that is over (attemptsAfter). That a pick is gone is
-// always noted.
+// always noted. An NZB that was downloaded and gave no copy takes a try (countsNZB).
 func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 	refusals := 0
 	for _, a := range j.Attempts {
@@ -108,7 +146,7 @@ func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 			}
 			refusals++
 		case a.seen():
-			if full || last.Holds(now) || slices.ContainsFunc(j.Attempts, func(o Attempt) bool { return o.Account != "" && o.about(a.ReleaseID, a.Content) }) {
+			if full || last.Holds(now) || slices.ContainsFunc(j.Attempts, func(o Attempt) bool { return o.there() && o.about(a.ReleaseID, a.Content) }) {
 				continue
 			}
 		case a.Outcome == attemptHeld || a.Account != "":
@@ -127,14 +165,17 @@ func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 		case full:
 			continue
 		}
+		if j.countsNZB(a) {
+			j.Adds++
+		}
 		j = addAttempt(j, a)
 	}
 	return j
 }
 
-// droppable reports a note that a full history may lose.
+// droppable reports a note that a full history may lose. An add that counts is none.
 func (a Attempt) droppable(now time.Time) bool {
-	return a.seen() || a.Outcome == attemptHeld && !a.Holds(now)
+	return a.seen() || a.Outcome == attemptHeld && !a.Counted && !a.Holds(now)
 }
 
 // attemptsAfter is what next has beyond the history old. ok is false when old
@@ -151,20 +192,20 @@ func attemptsAfter(old, next []Attempt, now time.Time) (added []Attempt, ok bool
 	return next, true
 }
 
-// MaxAdds applies to one job for one title, including after a restart.
-const MaxAdds = 10
-
 const (
 	ReasonAwaitingAdd       = "awaiting-add"
 	ReasonAccountUnreadable = "account-unreadable"
 	ReasonPicked            = "picked"
 	ReasonUnverified        = "health-unverified"
+	ReasonFull              = "history-full" // of a job that ended as there is no room for what became of its release
 	// ReasonInvalidJob marks a job closed because no claim could accept
 	// its stored record.
 	ReasonInvalidJob = "invalid-job"
 )
 
-// ReasonWaitingForSlot accompanies JobWaiting on a local capacity refusal.
+// ReasonWaitingForSlot accompanies JobWaiting on a local capacity refusal, and of an upgrade
+// that waits for an account. Nothing here goes by it (Job.WaitsForAccount): it is for a server
+// from before wait_need.
 const ReasonWaitingForSlot = "waiting for a free slot"
 
 // Passive is the wait of a job that only a change or an owner action ends.
@@ -184,54 +225,102 @@ const (
 	ParkPermanent = "permanent"
 )
 
-// SetAccountWait starts a single deadline per uninterrupted account wait.
-// Retrying after the release ages out of the recent window never moves it.
-func (j *Job) SetAccountWait(provider, fp string, now, released time.Time) {
+// WaitsForAccount reports whether the job waits for an account to take its add. That is said by
+// the account that its row names, from the first minute on.
+func (j Job) WaitsForAccount() bool {
+	return j.WaitAccountFP != "" && j.Park == "" && j.SelectionStop == "" && (j.Outcome == JobWaiting || j.Outcome == JobWaitedTooLong)
+}
+
+// Needs is what the account that the job waits for has to take, "" if it does not wait for
+// that alone: then something else may be had for its title, and it searches.
+func (j Job) Needs() string {
+	if !j.WaitsForAccount() {
+		return "" // an older server leaves the need as it was
+	}
+	return j.WaitNeed
+}
+
+// SetAccountWait has a job that waits say for which account, and what that has to take. Once
+// the wait is no matter of a few minutes (AccountWaited) it gets its one time for a warning,
+// counted from the start of the wait: no retry and no other account moves it. A season and an
+// upgrade warn nobody.
+func (j *Job) SetAccountWait(provider, fp, need string, now, released time.Time) {
 	if fp == "" || j.Status != JobParked || j.Outcome != JobWaiting {
-		j.WaitProviderID, j.WaitAccountFP, j.FlagAt = "", "", time.Time{}
+		j.WaitProviderID, j.WaitAccountFP, j.WaitNeed, j.FlagAt = "", "", "", time.Time{}
 		return
 	}
-	j.WaitProviderID = provider
-	if j.WaitAccountFP != fp || j.FlagAt.IsZero() {
+	j.WaitProviderID, j.WaitAccountFP, j.WaitNeed = provider, fp, need
+	if j.WaitingSince.IsZero() {
+		j.WaitingSince = now
+	}
+	last := j.WaitingSince.Add(AccountWaited)
+	switch {
+	case j.Kind == JobSeason || j.Kind == JobUpgrade:
+		j.FlagAt = time.Time{}
+	case j.FlagAt.IsZero() && (now.After(last) || j.WaitUntil.After(last) || j.InLine()): // a row in line is not written again for that
 		delay := 24 * time.Hour
 		if age := now.Sub(released); !released.IsZero() && age >= 0 && age <= 14*24*time.Hour {
 			delay = 6 * time.Hour
 		}
-		j.WaitAccountFP, j.FlagAt = fp, now.Add(delay)
+		j.FlagAt = j.WaitingSince.Add(delay)
 	}
-	if !now.Before(j.FlagAt) {
+	if !j.FlagAt.IsZero() && !now.Before(j.FlagAt) {
 		j.Outcome = JobWaitedTooLong
 	}
 }
 
-// CountsAnew reports whether the count of the job's adds may begin anew. That is only
-// for one that has used them all when it begins to wait for a full account to have
-// room: that one was not asked for what the others said no to. The other ends count on
-// (Attempt.Spends), and there can be MaxAdds of those. The history keeps each no of an
-// account, so there is an end to it too: attemptNotes of them.
-func (j Job) CountsAnew() bool {
-	_, ok := j.countAnew()
-	return ok
+// SaidNo reports that account said no to an add of the release id of content hash and
+// size in this job, or to one that was too large for it and no larger. It is not asked
+// again (excluded).
+func (j Job) SaidNo(id, hash string, size int64, account string) bool {
+	return slices.ContainsFunc(j.Attempts, func(a Attempt) bool {
+		return a.saidNo() && a.Account == account && (a.about(id, hash) || a.Size > 0 && size >= a.Size)
+	})
 }
 
-func (j Job) countAnew() (adds int, ok bool) {
-	noes := 0
+// saidNo reports an account's no to an add of the job itself.
+func (a Attempt) saidNo() bool {
+	return a.Counted && a.Outcome == attemptFailed && a.there() && a.No != NoThere
+}
+
+// Refused reports that any account said no in this job to an add of the release id of
+// content hash.
+func (j Job) Refused(id, hash string) bool {
+	return slices.ContainsFunc(j.Attempts, func(a Attempt) bool { return a.saidNo() && a.about(id, hash) })
+}
+
+// There is until when account is not asked for the release id of content hash, for it
+// said in this job that it has the torrent under an item that is not Keep's.
+func (j Job) There(id, hash, account string) time.Time {
+	var until int64
 	for _, a := range j.Attempts {
-		if a.Account != "" {
-			noes++
-		}
-		if a.Spends {
-			adds++
+		if a.No == NoThere && a.Account == account && a.about(id, hash) {
+			until = max(until, a.Until)
 		}
 	}
-	return adds, j.Adds >= MaxAdds && adds < MaxAdds && noes < attemptNotes
+	return fromMS(until)
 }
 
-// CountAnew does so. Every other update refuses a smaller number.
-func (j *Job) CountAnew() {
-	if adds, ok := j.countAnew(); ok {
-		j.Adds, j.anew = adds, true
+// WaitsForOthers is until when the job waits for accounts that cannot be asked for what
+// others answered an add of: HeldFor from the first no, whatever comes after it. While
+// none said no and one has the torrent already, it is HeldFor from that. An upgrade waits as
+// long as it holds out (UpgradeHolds). Zero: no account answered so.
+func (j Job) WaitsForOthers() time.Time {
+	var no, has int64
+	for _, a := range j.Attempts {
+		switch {
+		case a.Until <= 0:
+		case a.saidNo() && (no == 0 || a.Until < no):
+			no = a.Until
+		case a.No == NoThere && (has == 0 || a.Until < has):
+			has = a.Until
+		}
 	}
+	until := fromMS(cmp.Or(no, has))
+	if j.Kind == JobUpgrade && !until.IsZero() && j.HoldsUntil().After(until) {
+		return j.HoldsUntil()
+	}
+	return until
 }
 
 // SetSelectionStop records a safe selection verdict from the original
@@ -291,22 +380,22 @@ func (j Job) active() bool {
 
 // jobColumnsStep is the newest keep version jobColumns reads a column of; a
 // read that can run before it waits for it.
-const jobColumnsStep = 21
+const jobColumnsStep = othersUntilStep
 
-const jobColumns = `id,keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,revision,created_at,updated_at,wait_provider_id,wait_account_fp,COALESCE(flag_at,0),selection_stop,found`
+const jobColumns = `id,keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,revision,created_at,updated_at,wait_provider_id,wait_account_fp,COALESCE(flag_at,0),selection_stop,found,wait_need,wait_skip,others_until`
 
-func scanJob(row interface{ Scan(...any) error }) (Job, error) {
-	var j Job
-	var until, since, created, updated, retry, lease, flag int64
+func (s *Store) scanJob(row interface{ Scan(...any) error }) (Job, error) {
+	j := Job{tries: s.tries()}
+	var until, since, created, updated, retry, lease, flag, others int64
 	var attempts string
-	err := row.Scan(&j.ID, &j.KeepID, &j.TitleKey, &j.KeepRevision, &j.BindingRevision, &j.Batch, &j.Kind, &j.Status, &j.Outcome, &j.Reason, &j.Adds, &j.Tried, &attempts, &retry, &j.OwnerNode, &lease, &j.ResumeRelease, &until, &since, &j.Park, &j.Coverage, &j.Revision, &created, &updated, &j.WaitProviderID, &j.WaitAccountFP, &flag, &j.SelectionStop, &j.Found)
+	err := row.Scan(&j.ID, &j.KeepID, &j.TitleKey, &j.KeepRevision, &j.BindingRevision, &j.Batch, &j.Kind, &j.Status, &j.Outcome, &j.Reason, &j.Adds, &j.Tried, &attempts, &retry, &j.OwnerNode, &lease, &j.ResumeRelease, &until, &since, &j.Park, &j.Coverage, &j.Revision, &created, &updated, &j.WaitProviderID, &j.WaitAccountFP, &flag, &j.SelectionStop, &j.Found, &j.WaitNeed, &j.WaitSkip, &others)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, ErrNotFound
 	}
 	if err != nil {
 		return Job{}, err
 	}
-	j.FlagAt = fromMS(flag)
+	j.FlagAt, j.OthersUntil = fromMS(flag), fromMS(others)
 	j.RetryAt, j.LeaseUntil = fromMS(retry), fromMS(lease)
 	j.WaitUntil, j.WaitingSince, j.CreatedAt, j.UpdatedAt = fromMS(until), fromMS(since), fromMS(created), fromMS(updated)
 	if err = json.Unmarshal([]byte(attempts), &j.Attempts); err != nil {
@@ -352,7 +441,7 @@ func (s *Store) addJob(ctx context.Context, j Job) (Job, error) {
 		if !k.covers(j.TitleKey) {
 			return fmt.Errorf("keep: invalid job title")
 		}
-		out, err = activeJob(ctx, tx, k.ID, j.TitleKey)
+		out, err = s.activeJob(ctx, tx, k.ID, j.TitleKey)
 		if err == nil && out.Kind == JobUpgrade && j.Kind != JobUpgrade {
 			err = s.WithTx(tx).giveWay(ctx, out)
 		}
@@ -368,31 +457,33 @@ func (s *Store) addJob(ctx context.Context, j Job) (Job, error) {
 		if err != nil {
 			return err
 		}
-		lists, err := s.WithTx(tx).ListOnly(ctx, k.ID)
+		lists, err := s.WithTx(tx).onlyLists(ctx, j)
 		if err != nil {
 			return err
 		}
+		since := now // unless it goes on for another one (beginAnew)
+		if !j.CreatedAt.IsZero() {
+			since = ms(j.CreatedAt)
+		}
 		rank, value := ``, ``
-		behind := lists // else it has the column's default, if that is there yet
+		behind := j.behind(lists) // else it has the column's default, if that is there yet
 		if j.Kind == JobPutBack {
 			if behind, err = s.WithTx(tx).applied(ctx, "keep", listStep); err != nil {
 				return err
 			}
-		} else if j.Kind == JobUpgrade { // a person's press, whoever wants the title, or nobody's
-			behind = j.Automatic()
 		}
 		if behind {
 			rank, value = `,rank`, `,1`
 		}
-		out, err = scanJob(tx.QueryRowContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,due_at,revision,created_at,updated_at,wait_provider_id,wait_account_fp,flag_at,selection_stop`+rank+`)
+		out, err = s.scanJob(tx.QueryRowContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,due_at,revision,created_at,updated_at,wait_provider_id,wait_account_fp,flag_at,selection_stop`+rank+`)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGINT),0),?`+value+`) RETURNING `+jobColumns,
-			j.KeepID, j.TitleKey, k.Revision, revision, j.Batch, j.Kind, j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, dueAt(j), now, now, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop))
+			j.KeepID, j.TitleKey, k.Revision, revision, j.Batch, j.Kind, j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, dueAt(j), since, now, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop))
 		if err != nil {
 			return err
 		}
 		created = true
 		switch {
-		case j.Kind == JobSeason || j.Kind == JobPutBack || j.Automatic(): // nobody pressed
+		case j.Kind == JobSeason || j.Kind == JobPutBack || j.Automatic() || since != now: // nobody pressed
 		case j.Kind == JobUpgrade: // the season misses nothing here
 			s.measure(tx, func(m *measures) { m.presses++ })
 		case lists: // nor here, but the episode has a job of its own
@@ -415,8 +506,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 }
 
 // activeJob is the title's queued, running or waiting job, or ErrNotFound.
-func activeJob(ctx context.Context, tx *sql.Tx, keepID int64, key core.RatingKey) (Job, error) {
-	return scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE keep_id=? AND title_key=? AND status IN ('queued','running','waiting')`, keepID, key))
+func (s *Store) activeJob(ctx context.Context, tx *sql.Tx, keepID int64, key core.RatingKey) (Job, error) {
+	return s.scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE keep_id=? AND title_key=? AND status IN ('queued','running','waiting')`, keepID, key))
 }
 
 // SupersedeJob cancels exactly the version the caller observed and
@@ -445,6 +536,9 @@ func (s *Store) supersede(ctx context.Context, old Job, next Job) (Job, error) {
  WHERE id=? AND keep_id=? AND title_key=? AND revision=? AND status IN ('queued','running','waiting')`, ms(at), old.ID, old.KeepID, old.TitleKey, old.Revision)); err != nil {
 			return err
 		}
+		if next.Kind == JobRetry && old.InLine() {
+			next.WaitingSince = old.WaitingSince
+		}
 		if next.Kind == JobUpgrade {
 			out, err = st.addJob(ctx, next)
 		} else {
@@ -470,7 +564,7 @@ func validateJob(j Job, now time.Time, recordedAdds int) error {
 	}
 	// A late publication can take a job over the dispatch cap. Allow
 	// closing it with the exact count already recorded.
-	if j.Tried < 0 || j.Adds < 0 || j.Adds > MaxAdds && (j.active() || j.Adds != recordedAdds) {
+	if j.Tried < 0 || j.Adds < 0 || j.Adds > MostTries && (j.active() || j.Adds != recordedAdds) {
 		return fmt.Errorf("%w add count", ErrInvalidJob)
 	}
 	for _, a := range j.Attempts {
@@ -482,7 +576,7 @@ func validateJob(j Job, now time.Time, recordedAdds int) error {
 		return fmt.Errorf("%w coverage", ErrInvalidJob)
 	}
 	// Deadlines are stored in milliseconds from 1970 up to Passive.
-	for _, t := range []time.Time{j.RetryAt, j.LeaseUntil, j.WaitUntil, j.WaitingSince, j.FlagAt} {
+	for _, t := range []time.Time{j.RetryAt, j.LeaseUntil, j.WaitUntil, j.WaitingSince, j.FlagAt, j.OthersUntil} {
 		if !t.IsZero() && (ms(t) < 0 || ms(t) > ms(Passive)) {
 			return fmt.Errorf("%w time", ErrInvalidJob)
 		}
@@ -491,7 +585,7 @@ func validateJob(j Job, now time.Time, recordedAdds int) error {
 	if passive != (j.Park == ParkEvidence || j.Park == ParkPermanent) || !passive && j.Park != "" {
 		return fmt.Errorf("%w park", ErrInvalidJob)
 	}
-	known := j.Reason == ReasonUnverified || j.Reason == ReasonAwaitingAdd || j.Reason == ReasonAccountUnreadable || j.Reason == ReasonPicked || j.Reason == ReasonInvalidJob
+	known := j.Reason == ReasonUnverified || j.Reason == ReasonAwaitingAdd || j.Reason == ReasonAccountUnreadable || j.Reason == ReasonPicked || j.Reason == ReasonInvalidJob || j.Reason == ReasonFull || j.needless()
 	slotWait := j.Reason == ReasonWaitingForSlot && j.Outcome == JobWaiting
 	if !slices.Contains([]JobKind{JobAdd, JobRetry, JobPutBack, JobSeason, JobUpgrade}, j.Kind) || j.active() && !j.carries() || !slices.Contains(jobOutcomes, j.Outcome) || j.Reason != "" && !known && !slotWait && !slices.Contains(needNames[1:], j.Reason) {
 		return fmt.Errorf("%w kind, outcome or reason", ErrInvalidJob)
@@ -501,7 +595,7 @@ func validateJob(j Job, now time.Time, recordedAdds int) error {
 
 // Job returns the progress saved for id.
 func (s *Store) Job(ctx context.Context, id int64) (Job, error) {
-	return scanJob(s.db.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`, id))
+	return s.scanJob(s.db.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`, id))
 }
 
 // UpdateJob writes j's progress if j.Revision is still current and returns
@@ -523,10 +617,6 @@ func (s *Store) UpdateJob(ctx context.Context, j Job) (Job, error) {
 }
 
 func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
-	adds := `adds<=?` // it only grows
-	if j.anew {
-		adds = `adds>=?` // but in CountAnew
-	}
 	// The revision predicate below fences this prefix check against both
 	// other workers and a spent add published after a lease change.
 	current, err := s.Job(ctx, j.ID)
@@ -569,10 +659,10 @@ func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
 		j.OwnerNode = ""
 		j.LeaseUntil = time.Time{}
 	}
-	out, err := scanJob(s.db.QueryRowContext(ctx, `UPDATE keep_jobs SET adopting_hash=CASE WHEN status='running' THEN adopting_hash ELSE '' END,
- status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,wait_provider_id=?,wait_account_fp=?,flag_at=NULLIF(CAST(? AS BIGINT),0),selection_stop=?,found=?,due_at=?,revision=revision+1,updated_at=?
-WHERE id=? AND revision=? AND `+adds+` AND tried<=? AND status IN ('queued','running','waiting') AND (status<>'running' OR (owner_node=? AND lease_until>?)) RETURNING `+jobColumns,
-		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop, store.BoolInt(j.Found), dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
+	out, err := s.scanJob(s.db.QueryRowContext(ctx, `UPDATE keep_jobs SET adopting_hash=CASE WHEN status='running' THEN adopting_hash ELSE '' END,
+ status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,wait_provider_id=?,wait_account_fp=?,flag_at=NULLIF(CAST(? AS BIGINT),0),selection_stop=?,found=?,wait_need=?,wait_skip=?,others_until=?,due_at=?,revision=revision+1,updated_at=?
+WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','running','waiting') AND (status<>'running' OR (owner_node=? AND lease_until>?)) RETURNING `+jobColumns,
+		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop, store.BoolInt(j.Found), j.WaitNeed, j.WaitSkip, ms(j.OthersUntil), dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
 	if errors.Is(err, ErrNotFound) {
 		return Job{}, ErrStale
 	}
@@ -633,7 +723,8 @@ const (
 	rankLists  = `rank=1 AND NOT (kind='upgrade' AND batch='') AND `
 
 	// dueUpgradesSQL are the upgrades nobody pressed for (Job.Automatic) that are due.
-	// There is one at a time, among jobs of lists that wait.
+	// There can be many, for one that downloads or waits for its account holds up no other;
+	// a pass does a few, so that its next one can begin with what came meanwhile.
 	dueUpgradesSQL = `SELECT id,keep_id,revision FROM keep_jobs WHERE rank=1 AND kind='upgrade' AND batch='' AND due_at IS NOT NULL AND due_at<=? ORDER BY due_at,id LIMIT 4`
 
 	duePeopleSQL = `SELECT id,revision,due_at FROM keep_jobs WHERE rank=0 AND due_at IS NOT NULL ORDER BY due_at,id`
@@ -705,7 +796,10 @@ func (s *Store) DueJobs(ctx context.Context, n int) ([]Job, error) {
 // failing job nor work that becomes due during the pass can monopolize it.
 // Each page closes its rows before visit runs.
 //
-// visit reports whether the job was claimed.
+// visit reports whether the job was claimed. Before each job of a person that is due,
+// what somebody has just pressed for has its turn, and then one title of a list that is
+// searched for (Between). While that list goes on a pass does one job of the others' lists.
+// What is pressed for goes before each of these too.
 //
 // The jobs of titles people want come first, all that are due, and then those of
 // titles only lists want. Before each of these the pass asks whether titles are to
@@ -713,69 +807,154 @@ func (s *Store) DueJobs(ctx context.Context, n int) ([]Job, error) {
 // whether a job of a person is due that it has not visited as it is now. It ends if
 // so: the next one begins with that. So a press waits for one job of a list at
 // most, and every pass does one of these if it may. Upgrades that nobody pressed for
-// come last: a pass that claimed anything else leaves them to the next one. Until the
+// come last, with the same questions before each: a pass that claimed anything else leaves
+// them to the next one. Until the
 // index for that is built all jobs are of one rank.
-func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) (claimed bool, err error)) (time.Time, error) {
+func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, between Between, visit func(Job) (claimed bool, err error)) (time.Time, error) {
+	now, _, err := s.WalkJobs(ctx, pageSize, between, func(j Job, _ bool) (bool, error) { return visit(j) }, nil)
+	return now, err
+}
+
+// WalkJobs is WalkDueJobs with the titles that wait for an account (line.go), which it visits
+// in line, those of each rank after the jobs of that rank that are due. Before each of them
+// what has come due for people meanwhile goes, so a press waits for one job at most. And
+// before an account is asked for the next of them goes what is Between.
+func (s *Store) WalkJobs(ctx context.Context, pageSize int, between Between, visit func(j Job, inLine bool) (claimed bool, err error), line LineFunc) (now time.Time, left LineLeft, err error) {
 	if pageSize <= 0 {
-		return time.Time{}, nil
+		return time.Time{}, left, nil
 	}
-	now, err := s.DatabaseTime(ctx)
-	if err != nil {
-		return time.Time{}, err
+	if now, err = s.DatabaseTime(ctx); err != nil {
+		return time.Time{}, left, err
 	}
 	var last int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM keep_jobs`).Scan(&last); err != nil {
-		return now, err
+		return now, left, err
 	}
 	if ok, err := s.applied(ctx, "keep", listStep, listRankStep); err != nil {
-		return now, err
+		return now, left, err
 	} else if !ok {
-		return now, s.walkDue(ctx, "", now, last, pageSize, func(j Job) error { _, err := visit(j); return err })
+		return now, left, s.walkDue(ctx, "", now, last, pageSize, func(j Job) error { _, err := visit(j, false); return err })
 	}
-	busy := false                // a job was claimed
+	busy := false // a job was claimed
+	var b turns
 	visited := map[int64]int64{} // people's jobs, by their revision; soon only those that are due still
-	if err := s.walkDue(ctx, rankPeople, now, last, pageSize, func(j Job) error {
+	people := func(j Job, inLine bool) (bool, error) {
 		visited[j.ID] = j.Revision
-		claimed, err := visit(j)
-		busy = busy || claimed
+		claimed, err := visit(j, inLine)
+		busy, b.ran = busy || claimed, b.ran || claimed
+		return claimed, err
+	}
+	b = turns{Between: between, s: s, visit: func(j Job) (bool, error) { return people(j, false) }, went: map[int64]bool{}}
+	if err := s.walkDue(ctx, rankPeople, now, last, pageSize, func(j Job) error {
+		if b.went[j.ID] {
+			return nil
+		}
+		over, err := b.next(ctx, j)
+		if err == nil && !over {
+			_, err = people(j, false)
+		}
 		return err
 	}); err != nil {
-		return now, err
+		return now, left, err
 	}
-	errOver := errors.New("something comes before the jobs of lists")
-	done := false
-	if err := s.walkDue(ctx, rankLists, now, last, pageSize, func(j Job) error {
+	if !b.listed {
+		if err := b.title(ctx); err != nil {
+			return now, left, err
+		}
+	}
+	errOver := errors.New("something comes before the next job")
+	pressed := func() error {
+		due, err := s.peopleDue(ctx)
+		if err != nil {
+			return err
+		}
+		for id, revision := range due {
+			if at, met := visited[id]; !met || at != revision {
+				return errOver
+			}
+		}
+		if len(due) > stuckPeople {
+			return errOver
+		}
+		visited = due
+		return nil
+	}
+	over := func(err error) error {
+		if errors.Is(err, errOver) {
+			return nil // that is due, and the next pass begins with it
+		}
+		return err
+	}
+	had := map[int64]bool{} // of the line
+	if line != nil {
+		first := true
+		if err := s.walkLine(ctx, 0, b.before(line, func(ctx context.Context) error { _, err := b.next(ctx, Job{}); return err }), had, &left, func(j Job) error {
+			if !first {
+				if err := pressed(); err != nil {
+					return err
+				}
+			}
+			first = false
+			_, err := people(j, true)
+			return err
+		}); err != nil || left.Again {
+			return now, left, over(err)
+		}
+	}
+	if len(b.went) > 0 || len(visited) > 0 { // during the last step
+		if err := b.presses(ctx); err != nil {
+			return now, left, err
+		}
+	}
+	met, done := false, false // one was visited, and one was claimed
+	one := func(j Job, inLine bool) error {
+		if !inLine && b.went[j.ID] {
+			return nil
+		}
 		if leaving, err := s.Departures(ctx); err != nil || leaving {
 			return cmp.Or(err, errOver)
 		}
+		if done && between.More != nil && between.More() {
+			return errOver
+		}
 		if done {
-			due, err := s.peopleDue(ctx)
-			if err != nil {
+			if err := pressed(); err != nil {
 				return err
 			}
-			for id, revision := range due {
-				if at, met := visited[id]; !met || at != revision {
-					return errOver
+			if line != nil {
+				if _, ok, _, err := line(ctx, 0, had); err != nil || ok {
+					left.Again = ok
+					return cmp.Or(err, errOver)
 				}
 			}
-			if len(due) > stuckPeople {
-				return errOver
-			}
-			visited = due
 		}
-		claimed, err := visit(j)
+		if !inLine && (met || !b.begun) { // else it was looked for right before
+			if err := b.presses(ctx); err != nil || b.went[j.ID] {
+				return err
+			}
+		}
+		met = true
+		claimed, err := visit(j, inLine)
 		done = done || claimed
 		return err
-	}); errors.Is(err, errOver) {
-		return now, nil
-	} else if err != nil || busy || done {
-		return now, err
 	}
-	return now, s.walkUpgrades(ctx, now, last, visit)
+	err = s.walkDue(ctx, rankLists, now, last, pageSize, func(j Job) error { return one(j, false) })
+	if err == nil && line != nil {
+		err = s.walkLine(ctx, 1, b.before(line, b.presses), had, &left, func(j Job) error { return one(j, true) })
+	}
+	if err == nil && !busy && !done {
+		err = s.walkUpgrades(ctx, now, last, func(j Job) error {
+			if err := one(j, false); err != nil {
+				return err
+			}
+			return b.presses(ctx)
+		})
+	}
+	return now, left, over(err)
 }
 
 // walkUpgrades visits the upgrades nobody pressed for that were due at now.
-func (s *Store) walkUpgrades(ctx context.Context, now time.Time, last int64, visit func(Job) (bool, error)) error {
+func (s *Store) walkUpgrades(ctx context.Context, now time.Time, last int64, visit func(Job) error) error {
 	var due []Job
 	if err := s.each(ctx, dueUpgradesSQL, func(rows *sql.Rows) error {
 		var j Job
@@ -784,14 +963,11 @@ func (s *Store) walkUpgrades(ctx context.Context, now time.Time, last int64, vis
 			due = append(due, j)
 		}
 		return err
-	}, ms(now)); err != nil || len(due) == 0 {
-		return err
-	}
-	if leaving, err := s.Departures(ctx); err != nil || leaving {
+	}, ms(now)); err != nil {
 		return err
 	}
 	for _, j := range due {
-		if _, err := visit(j); err != nil {
+		if err := visit(j); err != nil {
 			return err
 		}
 	}
@@ -1005,7 +1181,7 @@ func (s *Store) FlagAccountWaits(ctx context.Context, at time.Time) (int, error)
 			if !current {
 				j.Status = JobCancelled
 			}
-			j.SetAccountWait(j.WaitProviderID, j.WaitAccountFP, now, time.Time{})
+			j.SetAccountWait(j.WaitProviderID, j.WaitAccountFP, j.WaitNeed, now, time.Time{})
 			return j, nil
 		})
 		if errors.Is(err, ErrInvalidJob) {
@@ -1366,7 +1542,7 @@ func (s *Store) Unblock(ctx context.Context, id, revision int64) (Unblocked, err
 		case err != nil || current != revision:
 			return 0, err
 		}
-		j, err := scanJob(st.db.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`, id))
+		j, err := s.scanJob(st.db.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`, id))
 		if err != nil && !errors.Is(err, ErrInvalidJob) {
 			return 0, err
 		}
@@ -1440,7 +1616,7 @@ func (s *Store) jobs(ctx context.Context, query string, args ...any) ([]Job, err
 	defer rows.Close()
 	var out []Job
 	for rows.Next() {
-		j, err := scanJob(rows)
+		j, err := s.scanJob(rows)
 		// One unreadable attempt list does not hide the other jobs; the
 		// runner closes the job, with a warning, when it is due.
 		if err != nil && !errors.Is(err, ErrInvalidJob) {

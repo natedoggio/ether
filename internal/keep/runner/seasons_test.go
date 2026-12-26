@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -21,6 +22,18 @@ type seasonSource struct {
 	begun    chan struct{}
 	hold     chan struct{}
 	known    atomic.Bool
+	paced    bool        // it can be asked once, and again when a test says so (rested)
+	asked    atomic.Bool // since then
+}
+
+func (s *seasonSource) rested() { s.asked.Store(false) }
+
+func (s *seasonSource) turns(context.Context, core.KeepAsker, bool, bool) ([]core.SourceTurn, bool) {
+	turn := core.SourceTurn{ID: "ix"}
+	if s.asked.Load() {
+		turn.After = 2 * time.Minute
+	}
+	return []core.SourceTurn{turn}, s.paced
 }
 
 func (h *harness) season(releases int) *seasonSource {
@@ -33,8 +46,8 @@ func (h *harness) season(releases int) *seasonSource {
 
 // noSource has no profile have a source to ask.
 func (h *harness) noSource() {
-	h.seasons.sources = map[string][]string{}
-	h.s.SetSeasonSources(func(string) (bool, bool) { return false, true })
+	h.seasons.sources = map[core.KeepAsker][]string{}
+	h.s.SetSeasonSources(func(core.KeepAsker) (bool, bool) { return false, true })
 }
 
 // sources is season without a show.
@@ -46,19 +59,23 @@ func (h *harness) sources(releases int) *seasonSource {
  pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`))
 	h.waits = make(chan time.Duration, 256)
 	h.seasons = &Seasons{Term: func(leader *keep.Store) *keep.Seasons {
-		svc := keep.Service{Store: leader, Season: func(t *core.Title) (int, bool) { return t.Season, true }, ReviewSeason: src.review,
-			CatalogTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
-				return &core.Title{Key: key, Type: core.TypeEpisode, Season: key.Season(), Episode: key.Episode(), Released: longAgo}, nil
-			}}
-		return &keep.Seasons{Store: leader, Search: svc.SearchSeasonAuto, AddsOn: func() bool { return true },
+		return &keep.Seasons{Store: leader, Search: src.service(leader).SearchSeasonAuto, AddsOn: func() bool { return true }, Turns: src.turns,
 			Known:      func(context.Context) (bool, error) { return src.known.Load(), nil },
 			Searchable: func(context.Context, core.RatingKey) (bool, error) { return true, nil }}
 	}}
 	return src
 }
 
+func (s *seasonSource) service(leader *keep.Store) keep.Service {
+	return keep.Service{Store: leader, Season: func(t *core.Title) (int, bool) { return t.Season, true }, ReviewSeason: s.review,
+		CatalogTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: key, Type: core.TypeEpisode, Season: key.Season(), Episode: key.Episode(), Released: longAgo}, nil
+		}}
+}
+
 func (s *seasonSource) review(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
 	s.searches.Add(1)
+	s.asked.Store(true)
 	s.begun <- struct{}{}
 	if s.hold != nil {
 		select {
@@ -110,6 +127,56 @@ func TestSeasonGoesOnWhenALeadEnds(t *testing.T) {
 	}
 	if leads.Load() != 3 || src.searches.Load() != 1 {
 		t.Errorf("%d leads, %d searches", leads.Load(), src.searches.Load())
+	}
+}
+
+// A lead that no account took for as long as one may wait says nothing of its season, which
+// rests no sooner for it; one that was refused does.
+func TestLeadThatNobodyTook(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result func(keep.Pick) Result
+		late   bool // its time is over before it is looked at again
+		misses int
+	}{
+		{"nobody took it", func(keep.Pick) Result { return Result{WaitProviderID: "rd", WaitAccountFP: "acct"} }, true, 0},
+		{"refused", func(p keep.Pick) Result {
+			return Result{Verdict: NoRelease, Attempts: []keep.Attempt{{ReleaseID: p.Release, Content: p.Content, Outcome: "refused"}}}
+		}, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.season(1)
+			h.step = func(_ context.Context, j keep.Job) Result {
+				p, _ := keep.ParsePick(j.ResumeRelease)
+				return tc.result(p)
+			}
+			h.start()
+			ctx := t.Context()
+			until := func(what, query string) {
+				t.Helper()
+				for end := time.Now().Add(hang); ; time.Sleep(5 * time.Millisecond) {
+					var is bool
+					if err := h.db.QueryRowContext(ctx, query).Scan(&is); err != nil {
+						t.Fatal(err)
+					} else if is {
+						return
+					} else if time.Now().After(end) {
+						t.Fatal(what)
+					}
+				}
+			}
+			if tc.late {
+				until("it does not wait", `SELECT EXISTS(SELECT 1 FROM keep_jobs WHERE kind='season' AND status='waiting' AND wait_account_fp='acct')`)
+				must(h.db.ExecContext(ctx, `UPDATE keep_jobs SET created_at=created_at-?,retry_at=0,wait_until=0,due_at=0,revision=revision+1 WHERE kind='season'`, keep.SeasonJobWait.Milliseconds()))
+				h.s.Changed(ctx)
+			}
+			until("it is not over", `SELECT EXISTS(SELECT 1 FROM keep_jobs WHERE kind='season' AND status='failed') AND NOT EXISTS(SELECT 1 FROM keep_seasons WHERE leads<>'')`)
+			var misses int
+			if err := h.db.QueryRowContext(ctx, `SELECT misses FROM keep_seasons`).Scan(&misses); err != nil || misses != tc.misses {
+				t.Errorf("%d misses, want %d: %v", misses, tc.misses, err)
+			}
+		})
 	}
 }
 
@@ -227,13 +294,31 @@ func TestSourcesChanged(t *testing.T) {
 		{of{"HD": {"b"}, "UHD": {"b", "c"}}, true, true},
 	} {
 		before := woken
-		r.SourcesChanged(t.Context(), step.on)
-		if got := r.Seasons.source.Swap(false); got != step.added || (woken > before) != step.added {
+		on := map[core.KeepAsker][]string{}
+		for name, of := range step.on {
+			on[core.KeepAsker{Profile: name}] = of
+		}
+		r.SourcesChanged(t.Context(), on)
+		if got := len(r.Seasons.takeGained()) > 0; got != step.added || (woken > before) != step.added {
 			t.Errorf("%d: added %t, woken %d", i, got, woken-before)
 		}
 		if got := r.Seasons.anySource(); got != step.any {
 			t.Errorf("%d: any %t", i, got)
 		}
+	}
+}
+
+// Each is told of once, however often its source is switched before somebody takes them.
+func TestSourcesChangedAgainAndAgain(t *testing.T) {
+	h := newHarness(t)
+	r := Runner{Store: h.s, Seasons: &Seasons{}}
+	hd, far := core.KeepAsker{Profile: "HD"}, core.KeepAsker{Version: "far", Profile: "HD"}
+	for range 3 {
+		r.SourcesChanged(t.Context(), map[core.KeepAsker][]string{hd: nil, far: nil})
+		r.SourcesChanged(t.Context(), map[core.KeepAsker][]string{hd: {"a"}, far: {"a"}})
+	}
+	if got := r.Seasons.takeGained(); len(got) != 2 || !slices.Contains(got, hd) || !slices.Contains(got, far) {
+		t.Errorf("told of %v", got)
 	}
 }
 
@@ -244,6 +329,7 @@ func TestShowUpdatesBesideSeasons(t *testing.T) {
 	h := newHarness(t)
 	src := h.season(0)
 	src.hold = make(chan struct{})
+	src.known.Store(false) // no season is searched before the refresh, whichever is ready first
 	asked := make(chan int64, 9)
 	h.seasons.Updates = func(leader *keep.Store) *keep.ShowUpdates {
 		return &keep.ShowUpdates{Store: leader,
@@ -273,6 +359,8 @@ func TestShowUpdatesBesideSeasons(t *testing.T) {
 	case <-time.After(hang):
 		t.Fatal("no refresh")
 	}
+	src.known.Store(true)
+	h.s.Changed(t.Context())
 	select {
 	case <-src.begun:
 	case <-time.After(hang):
@@ -280,7 +368,7 @@ func TestShowUpdatesBesideSeasons(t *testing.T) {
 	}
 	must(0, h.s.LookAt(t.Context(), core.ShowKey(1)))
 	close(src.hold)
-	for src.sleeps() != 5*time.Second {
+	for src.sleeps() != 250*time.Millisecond { // the pause
 	}
 	if len(asked) != 0 {
 		t.Error("asked again")
@@ -334,7 +422,7 @@ func TestSeasonGoesOnWithAnotherProfile(t *testing.T) {
 		h := newHarness(t)
 		src := h.season(0)
 		must(h.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='Old'`))
-		h.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "Old", true })
+		h.s.SetSeasonSources(func(as core.KeepAsker) (bool, bool) { return as.Profile != "Old", true })
 		h.start()
 		synctest.Wait() // until everybody sleeps
 		var waits string

@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -21,7 +22,7 @@ func TestLibraryTitles(t *testing.T) {
 	w, m := newListWorld(t)
 	ctx := t.Context()
 	exec := func(q string, args ...any) { must(w.db.ExecContext(ctx, q, args...)) }
-	torrent := 100
+	torrent, refused := 100, map[core.RatingKey]bool{}
 	ready := func(key core.RatingKey) Keep {
 		torrent++
 		k, _ := w.readyTitle(key, torrent, "p", "a")
@@ -33,6 +34,10 @@ func TestLibraryTitles(t *testing.T) {
 	}
 	status := func(k Keep, to RouteStatus) {
 		exec(`UPDATE keep_routes SET status=? WHERE hold_id=(SELECT hold_id FROM keep_bindings WHERE keep_id=?)`, to, k.ID)
+	}
+	refuse := func(key core.RatingKey) {
+		compared(t, w.s, RepairEnv{Refused: func(title core.RatingKey, _ core.Release, _ time.Time) bool { return title == key || refused[title] }})
+		refused[key] = true
 	}
 	// second keeps a title in two versions and puts a copy of the second there.
 	second := func(key core.RatingKey) {
@@ -54,6 +59,8 @@ func TestLibraryTitles(t *testing.T) {
 		{"a film without one", kept, false, func(n int64) { keep(core.MovieKey(n)) }},
 		{"a film on its way", kept, false, func(n int64) { status(ready(core.MovieKey(n)), RoutePending) }},
 		{"a film whose copy went", kept, false, func(n int64) { status(ready(core.MovieKey(n)), RouteGone) }},
+		{"a film whose copy is blocked", kept, false, func(n int64) { ready(core.MovieKey(n)); refuse(core.MovieKey(n)) }},
+		{"an episode whose copy is blocked", kept, true, func(n int64) { ready(core.EpisodeKey(n, 1, 1)); refuse(core.EpisodeKey(n, 1, 1)) }},
 		{"a film a service has without an item", both, false, func(n int64) { status(ready(core.MovieKey(n)), RouteCached) }},
 		{"a film a list let go, with its copy", here, false, func(n int64) { left(ready(core.MovieKey(n))) }},
 		{"a film a list let go, without one", neither, false, func(n int64) { left(keep(core.MovieKey(n))) }},
@@ -73,6 +80,12 @@ func TestLibraryTitles(t *testing.T) {
 		}},
 		{"one episode in two versions, with a copy of one", both, true, func(n int64) { second(keep(core.EpisodeKey(n, 1, 1)).TitleKey) }},
 		{"a show of which nothing is here", kept, true, func(n int64) { byShow(t, w.s, keptShow(t, w.s, n), 1) }},
+		{"a show whose only copy is blocked", kept, true, func(n int64) {
+			show := keptShow(t, w.s, n)
+			byShow(t, w.s, show, 1)
+			exec(`DELETE FROM keep_reasons WHERE reason='owner' AND keep_id=?`, ready(core.EpisodeKey(n, 1, 1)).ID)
+			refuse(core.EpisodeKey(n, 1, 1))
+		}},
 		{"a show with one episode of three", both, true, func(n int64) {
 			show := keptShow(t, w.s, n)
 			for e := 1; e <= 3; e++ {
@@ -155,6 +168,31 @@ func TestLibraryHereIsWithACopy(t *testing.T) {
 			}
 		}
 	}
+	s, db, _ := newTestStore(t)
+	nameTables(t, db)
+	// Whoever asked and a library go by the same.
+	here := func(k Keep, row listRow) bool {
+		t.Helper()
+		ctx := t.Context()
+		must(db.ExecContext(ctx, `DELETE FROM keep_list`))
+		must(db.ExecContext(ctx, `INSERT INTO keep_list(keep_id,status,state) VALUES(?,?,?)`, k.ID, int(row.status), row.state))
+		var asked, library bool
+		check(t, db.QueryRowContext(ctx, `SELECT `+hereSQL+` FROM (SELECT CAST(? AS BIGINT) AS title_key) r`, int64(k.TitleKey)).Scan(&asked))
+		check(t, s.each(ctx, libraryRowsSQL, func(rows *sql.Rows) error {
+			var key, show core.RatingKey
+			var scope Scope
+			var wanted, is int
+			err := rows.Scan(&key, &scope, &wanted, &is, &show)
+			library = library || key == k.TitleKey && is != 0
+			return err
+		}))
+		if asked != library {
+			t.Errorf("%q: asked for %t, in a library %t", row.state, asked, library)
+		}
+		return asked
+	}
+	film := must(s.Add(t.Context(), Keep{TitleKey: core.MovieKey(1), Profile: "HD"}, owner))
+	series := must(s.Add(t.Context(), Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow, Profile: "HD"}, owner))
 	if counted != 1 {
 		t.Errorf("%d states besides Ready count as a copy", counted)
 	}
@@ -172,8 +210,8 @@ func TestLibraryHereIsWithACopy(t *testing.T) {
 				k.Rows, want = append(k.Rows, second), want || second.Plays()
 			}
 			row := k.listRow(core.Title{}, nil)
-			if here := listedHere(ScopeTitle, row.status, row.state); here != want {
-				t.Errorf("%q: here %t, want %t", row.state, here, want)
+			if got := here(film, row); got != want {
+				t.Errorf("%q: here %t, want %t", row.state, got, want)
 			}
 		}
 	}
@@ -182,7 +220,7 @@ func TestLibraryHereIsWithACopy(t *testing.T) {
 		here, want bool
 	}{{0, false, false}, {0, true, true}, {1, false, true}, {12, false, true}} {
 		row := Entry{Sum: &ShowSum{Held: tc.held, Wanted: 12, Status: StatusProblem}, here: tc.here}.showRow(core.Title{})
-		if got := listedHere(ScopeShow, row.status, row.state); got != tc.want {
+		if got := here(series, row); got != tc.want {
 			t.Errorf("a show that holds %d, and has a copy %t, is here %t", tc.held, tc.here, got)
 		}
 	}

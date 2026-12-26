@@ -10,6 +10,7 @@ import {
 } from "../../lib/keptLists";
 import { Disclosure } from "../Disclosure";
 import { ListError } from "./ListError";
+import { alsoIn } from "../../lib/keptVersions";
 
 const TYPING_MS = 300;
 
@@ -87,7 +88,7 @@ export function KeepListPreview({
 function Begins({ of, neverRead }: { of: PreviewedChoice; neverRead: boolean }) {
   const {
     choice,
-    preview: { titles, counts, stopped, films, shows, days },
+    preview: { titles, counts, stopped, films, shows, versions },
   } = of;
   const kept = films.kept + shows.kept;
   const kinds = [
@@ -95,6 +96,11 @@ function Begins({ of, neverRead }: { of: PreviewedChoice; neverRead: boolean }) 
     shows.counts ? tn(shows.counts, "{count} show", "{count} shows") : "",
   ].filter(Boolean);
   const lines = [
+    versions?.length
+      ? t("Kept in other versions too: {names}", {
+          names: alsoIn(versions, films.counts > 0 && shows.counts > 0),
+        })
+      : "",
     kept ? tn(kept, "{count} already kept", "{count} already kept") : "",
     stopped
       ? tn(stopped, "{count} stopped by hand stays so", "{count} stopped by hand stay so")
@@ -102,7 +108,6 @@ function Begins({ of, neverRead }: { of: PreviewedChoice; neverRead: boolean }) 
     shows.seasons
       ? tn(shows.seasons, "{count} season to look for", "{count} seasons to look for")
       : "",
-    days ? tn(days, "At least about {count} day", "At least about {count} days") : "",
   ].filter(Boolean);
   const details = [
     films.waiting

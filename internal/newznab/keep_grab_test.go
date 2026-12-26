@@ -151,8 +151,8 @@ func eachGrabStore(t *testing.T, kinds []string, f func(*testing.T, *grabHouse))
 	}
 }
 
-// Keep downloads at most half of what an indexer allows a day, and at one set
-// to unlimited that names no limit a number of its own. Playback gets all the
+// Keep downloads at most half of what an indexer allows a day. One set to
+// unlimited that names no limit has none for Keep, or the number its owner gives. Playback gets all the
 // rest and never meets Keep's limit.
 func TestKeepGrabHalf(t *testing.T) {
 	for _, tc := range []struct {
@@ -160,7 +160,7 @@ func TestKeepGrabHalf(t *testing.T) {
 		own, combined, reported int // DailyGrabs, DailyLimit, the service's
 		unlimited               bool
 		keep                    int // KeepDailyGrabs
-		half                    int
+		half                    int // -1: no limit
 		limit                   int // what playback may spend, 0: not tried
 	}{
 		{name: "no limit known", half: config.AssumedDailyLimit / 2},
@@ -173,8 +173,8 @@ func TestKeepGrabHalf(t *testing.T) {
 		{name: "the owner's below the reported", own: 6, reported: 100, half: 3, limit: 6},
 		{name: "combined limit only", combined: 8, half: 4, limit: 8},
 		{name: "combined below the downloads", own: 20, combined: 8, half: 4, limit: 8},
-		{name: "unlimited", unlimited: true, half: 100},
-		{name: "unlimited, the combined does not count", unlimited: true, combined: 4, half: 100},
+		{name: "unlimited", unlimited: true, half: -1},
+		{name: "unlimited, the combined does not count", unlimited: true, combined: 4, half: -1},
 		{name: "unlimited, the owner's number for Keep", unlimited: true, keep: 7, half: 7},
 		{name: "unlimited, one for Keep", unlimited: true, keep: 1, half: 1},
 		{name: "a known limit before the number for Keep", unlimited: true, own: 6, keep: 50, half: 3, limit: 6},
@@ -190,6 +190,14 @@ func TestKeepGrabHalf(t *testing.T) {
 				c := h.client(Options{})
 				if tc.reported > 0 {
 					h.report(c, tc.reported)
+				}
+				if tc.half < 0 {
+					// Never stricter than one whose limit is not known.
+					h.seed(c, config.AssumedDailyLimit, config.AssumedDailyLimit)
+					if err := h.keepFetch(c, h.release("a")); err != nil {
+						t.Fatalf("without a limit: %v", err)
+					}
+					return
 				}
 				if tc.half > 0 {
 					h.seed(c, tc.half-1, tc.half-1)
@@ -234,6 +242,108 @@ func TestKeepGrabHalf(t *testing.T) {
 					t.Fatalf("playback beyond the limit: %v", err)
 				}
 			})
+		})
+	}
+}
+
+// What nobody waits for leaves a fifth of Keep's downloads of a day to what people do. Its
+// receipt says so, and nothing else.
+func TestKeepGrabShareOfWhatNobodyWaitsFor(t *testing.T) {
+	eachGrabStore(t, grabStores, func(t *testing.T, h *grabHouse) {
+		h.cfg.DailyGrabs = 20
+		c := h.client(Options{})
+		list := func(name string) error {
+			_, err := c.FetchNZB(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrabFor(keep.Job{}, true)), h.release(name))
+			return err
+		}
+		h.seed(c, 7, 7)
+		if err := list("a"); err != nil {
+			t.Fatalf("the last of its share: %v", err)
+		}
+		var share *core.KeepShareError
+		if err := list("b"); !errors.As(err, &share) || !share.Until.After(h.now()) {
+			t.Fatalf("beyond its share: %v", err)
+		}
+		if _, err := c.FetchNZB(core.WithListSearch(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrab())), h.release("b")); err != nil {
+			t.Fatalf("a person's has the rest, however its search was marked: %v", err)
+		}
+	})
+}
+
+// Whose part of the day a download is on is read as it leaves, and not as its step began: it can
+// have waited since, and meanwhile a person has gone or come.
+func TestKeepGrabIsOnTheShareOfWhoWantsItNow(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second string // who wants the title when the step begins, and when the download leaves
+		used          int    // of the ten that Keep has, eight of them for lists
+		leaves        bool
+	}{
+		{"the person has gone", "owner", keep.ReasonList, 8, false},
+		{"the person has gone, and the lists have one left", "owner", keep.ReasonList, 7, true},
+		{"a person has come", keep.ReasonList, "owner", 8, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachGrabStore(t, grabStores, func(t *testing.T, h *grabHouse) {
+				ctx := t.Context()
+				h.cfg.DailyGrabs = 20
+				c := h.client(Options{})
+				h.seed(c, tc.used, tc.used)
+				wants := func(who string) {
+					t.Helper()
+					if _, err := h.db.ExecContext(ctx, `UPDATE keep_reasons SET reason=?,source='5'`, who); err != nil {
+						t.Fatal(err)
+					}
+				}
+				k, err := h.receipts.Add(ctx, keep.Keep{TitleKey: core.MovieKey(1), Profile: "HD"}, keep.Reason{Reason: "owner"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				j, err := h.receipts.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd})
+				if err != nil {
+					t.Fatal(err)
+				}
+				at, err := h.receipts.DatabaseTime(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "a", at.Add(time.Hour)
+				if j, err = h.receipts.UpdateJob(ctx, j); err != nil {
+					t.Fatal(err)
+				}
+				wants(tc.first)
+				nobody, err := h.receipts.Unattended(ctx, j)
+				if err != nil || nobody != (tc.first == keep.ReasonList) {
+					t.Fatal(nobody, err)
+				}
+				g := h.receipts.NewGrabFor(j, nobody)
+				wants(tc.second)
+				_, err = c.FetchNZB(core.WithKeepGrab(keptContext(ctx), g), h.release("a"))
+				var share *core.KeepShareError
+				if tc.leaves && err != nil || !tc.leaves && !errors.As(err, &share) {
+					t.Errorf("%v", err)
+				}
+				if sent := h.requests.Load() == 1; sent != tc.leaves || h.receipted(c, h.release("a")) != tc.leaves || g.Unattended() != (tc.second == keep.ReasonList) {
+					t.Errorf("%d requests, for a list %t", h.requests.Load(), g.Unattended())
+				}
+			})
+		})
+	}
+}
+
+// The one download that Keep has at a small indexer is for what people wait for.
+func TestOneDownloadIsForPeople(t *testing.T) {
+	for _, daily := range []int{2, 3} {
+		eachGrabStore(t, grabStores, func(t *testing.T, h *grabHouse) {
+			h.cfg.DailyGrabs = daily
+			c := h.client(Options{})
+			var policy *core.KeepPolicyError
+			if _, err := c.FetchNZB(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrabFor(keep.Job{}, true)), h.release("a")); !errors.As(err, &policy) || h.requests.Load() != 0 {
+				t.Fatalf("%v, %d requests", err, h.requests.Load())
+			}
+			if err := h.keepFetch(c, h.release("a")); err != nil {
+				t.Fatalf("a person's: %v", err)
+			}
 		})
 	}
 }
@@ -442,6 +552,7 @@ type anyReceipt struct{}
 
 func (anyReceipt) Depart(context.Context, *sql.Tx, string, []string) error { return nil }
 func (anyReceipt) Return(context.Context, *sql.Tx) error                   { return nil }
+func (anyReceipt) Unattended() bool                                        { return false }
 
 // flightWatch is an empty vault that counts the client's flights at each look.
 type flightWatch struct {

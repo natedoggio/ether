@@ -26,7 +26,7 @@ func TestKeepTargetAccount(t *testing.T) {
 					t.Errorf("unexpected target %s (%d calls)", name, n.Load())
 				}
 			}
-			if (o.MissingLookup() != nil) != (kind == config.DebridTorBox) {
+			if (o.MissingLookup() != nil) != (kind == config.DebridTorBox || kind == config.DebridOffcloud) {
 				t.Error("wrong exact lookup authority")
 			}
 			if o.CanShowPresence() != slices.Contains(obsListingKinds, kind) || o.CanProveAbsence() != slices.Contains(obsAbsenceKinds, kind) {
@@ -196,7 +196,7 @@ func TestKeepOrdinaryResponseParity(t *testing.T) {
 // lookup go ahead.
 func TestKeepTargetEmptyAnswers(t *testing.T) {
 	prefix := func(status int, total string) func(r *http.Request) (int, string, http.Header) {
-		big := "[" + strings.Repeat(" ", rdListPageBytes+16)
+		big := "[" + strings.Repeat(" ", int(rdKeepBounds.page)+16)
 		var rows []string
 		for i := range rdKeepBounds.again {
 			if fmt.Sprint(i) == total {

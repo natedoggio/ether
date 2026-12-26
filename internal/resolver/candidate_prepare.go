@@ -648,6 +648,12 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			v.err = core.ErrNotMediaFile
 			return v
 		}
+		if !pinned && title != nil && s.titleReleaseBlocked(key, rel) {
+			// The owner's choice for this title says nothing against the source:
+			// go on with the next one and record no failure.
+			v.err = core.ErrReleaseIdentity
+			return v
+		}
 		if !pinned && title != nil && s.TitleReleaseRejected(ctx, key, rel) {
 			v.err = core.ErrReleaseRejected
 			return v

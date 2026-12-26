@@ -29,9 +29,9 @@ func TestCleanupCopyWithFewerFiles(t *testing.T) {
 			}
 			var res CleanupResult
 			if spare {
-				res, err = p.RemoveDuplicate(t.Context(), 0)
+				res, err = p.duplicate(t.Context(), 0)
 			} else {
-				res, err = p.RemoveConfirmed(t.Context(), 0, false)
+				res, err = p.confirmed(t.Context(), 0, false)
 			}
 			if err != nil || res.Outcome == CleanupRemoved || len(r.removed) != 0 {
 				t.Errorf("the copy with all three files: %+v %v, removed %v", res, err, r.removed)
@@ -61,7 +61,7 @@ func TestCleanupCopyWithUnrecordedFiles(t *testing.T) {
 		files int
 		path  string
 	}{{"too many", keepListMax + 1, "a"}, {"a link as a path", 3, "a://"}} {
-		for j, how := range []string{"RemoveDuplicate", "RemoveConfirmed", "ReadFiles"} {
+		for j, how := range []string{"RemoveDuplicate", "RemoveConfirmed"} {
 			t.Run(tc.name+", "+how, func(t *testing.T) {
 				r := newCleanupRig(t, db, config.DebridRealDebrid, 8900+10*i+j)
 				r.files = list(tc.files, tc.files, tc.path)
@@ -74,17 +74,12 @@ func TestCleanupCopyWithUnrecordedFiles(t *testing.T) {
 				switch how {
 				case "RemoveDuplicate":
 					var res CleanupResult
-					res, err = p.RemoveDuplicate(t.Context(), 0)
-					why = res.Reasons
-				case "RemoveConfirmed":
-					var res CleanupResult
-					res, err = p.RemoveConfirmed(t.Context(), 0, false)
+					res, err = p.duplicate(t.Context(), 0)
 					why = res.Reasons
 				default:
-					var uses []CleanupUse
-					if uses, err = p.ReadFiles(t.Context(), []int{0}); err == nil {
-						why = uses[0].Reasons
-					}
+					var res CleanupResult
+					res, err = p.confirmed(t.Context(), 0, false)
+					why = res.Reasons
 				}
 				if err != nil || !slices.Contains(why, CleanupFiles) || len(r.removed) != 0 {
 					t.Errorf("%q %v, removed %v", why, err, r.removed)

@@ -65,15 +65,74 @@ func TestSeasonsPeopleFirst(t *testing.T) {
 	}
 	for _, line := range []string{SeasonWaitsLead, SeasonWaitsSearch} {
 		must(h.db.ExecContext(t.Context(), `UPDATE keep_seasons SET waits=?,look_at=NULL`, line))
-		first := must(h.seasons.inLine(t.Context(), map[string]string{SeasonWaitsLead: leadLineSQL, SeasonWaitsSearch: searchLineSQL}[line], h.clock.db, false))
+		first := must(h.seasons.inLine(t.Context(), map[string]string{SeasonWaitsLead: leadLineSQL, SeasonWaitsSearch: searchLineSQL}[line], h.clock.db, false, func(seasonKey, bool) bool { return true }, nil))
 		if first == nil || first.show != core.ShowKey(2) {
 			t.Errorf("%s: first %v", line, first)
 		}
 	}
 }
 
-// The leads of lists take four of the five places, however long they last: a season of
-// a person's show gets the last one at once.
+// Only a lead that waits for an account to take its release has one of the five places.
+// One that downloads has none, however long that lasts, so any number of them holds up no
+// other season; nor has one whose job is over while its add is still open.
+func TestSeasonsDownloadsTakeNoPlace(t *testing.T) {
+	for _, tc := range []struct {
+		name, set string
+		next      bool // the next season gets its lead
+	}{
+		{"not begun", `status='queued'`, false},
+		{"at work", `status='running'`, false},
+		{"refused for a moment", `status='waiting',outcome='waiting'`, false},
+		{"waits for an account", `status='waiting',outcome='waiting',wait_account_fp='a'`, false},
+		{"downloads", `status='waiting',outcome='downloading'`, true},
+		{"its download is read", `status='running',outcome='downloading'`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHousehold(t)
+			later := ms(h.clock.db.Add(time.Hour))
+			turns := func() {
+				for range 200 {
+					if did, _, err := h.seasons.Next(t.Context()); err != nil || !did {
+						check(t, err)
+						return
+					}
+				}
+				t.Fatal("no end")
+			}
+			for n := range int64(3 * seasonLeads) {
+				h.keep(n+1, 1)
+			}
+			leads := func() (n int) {
+				check(t, h.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_jobs WHERE kind='season'`).Scan(&n))
+				return n
+			}
+			turns()
+			if n := leads(); n != seasonLeads {
+				t.Fatalf("%d leads at first", n)
+			}
+			want := seasonLeads
+			for range 2 {
+				must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET `+tc.set+`,due_at=?`, later))
+				if turns(); tc.next {
+					want += seasonLeads
+				}
+				if n := leads(); n != want {
+					t.Fatalf("%d leads, want %d", n, want)
+				}
+			}
+			// None begins while every account is full, whatever became of those before.
+			h.keep(100, 1)
+			must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='waiting',outcome='downloading',due_at=?`, later))
+			must(h.db.ExecContext(t.Context(), `INSERT INTO keep_account_full(credential_fp,until) VALUES('cred',?)`, later))
+			if turns(); leads() != want || h.waits(100, 1) != SeasonWaitsAccount {
+				t.Errorf("%d leads with full accounts, want %d; the last waits for %q", leads(), want, h.waits(100, 1))
+			}
+		})
+	}
+}
+
+// Of the five leads that wait for an account those of lists are four at the most: a season
+// of a person's show gets the last place at once.
 func TestSeasonsKeepAPlaceForPeople(t *testing.T) {
 	h := newHousehold(t)
 	turn := func() (of map[core.RatingKey]bool) {
@@ -86,7 +145,7 @@ func TestSeasonsKeepAPlaceForPeople(t *testing.T) {
 			if !did {
 				h.clock.db = h.clock.db.Add(wait)
 			}
-			if wait > 2*seasonPace {
+			if wait > 4*time.Minute {
 				break
 			}
 		}
@@ -140,7 +199,7 @@ func TestSeasonLineOfManyShows(t *testing.T) {
 		}
 	}
 	began := time.Now()
-	first := must(h.seasons.inLine(t.Context(), searchLineSQL, h.clock.db, false))
+	first := must(h.seasons.inLine(t.Context(), searchLineSQL, h.clock.db, false, func(seasonKey, bool) bool { return true }, nil))
 	t.Logf("3000 seasons in line: %s", time.Since(began))
 	if first == nil || first.show != core.ShowKey(600) {
 		t.Errorf("first %v", first)
@@ -177,7 +236,7 @@ func TestSeasonsWhileTitlesLeave(t *testing.T) {
 		const later = 1 << 40
 		must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET due_at=due_at+?,retry_at=retry_at+? WHERE rank=1`, later, later))
 		h.keep(2, 1)
-		h.clock.db = h.clock.db.Add(seasonPace)
+		h.clock.db = h.clock.db.Add(time.Minute)
 		h.seasons.Next(t.Context()) // counts what the list's lead is at
 		h.work()
 		if after := must(h.s.readSeason(t.Context(), season)); after.marks != before.marks || after.waits != before.waits || !after.lookAt.Equal(before.lookAt) || len(after.leads) != len(before.leads) ||
@@ -189,7 +248,7 @@ func TestSeasonsWhileTitlesLeave(t *testing.T) {
 		}
 		must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET due_at=due_at-?,retry_at=retry_at-? WHERE rank=1`, later, later))
 		h.departs(ms(h.clock.db.Add(time.Hour))) // it could not be let go of just now
-		h.clock.db = h.clock.db.Add(seasonPace)
+		h.clock.db = h.clock.db.Add(time.Minute)
 		h.work()
 		if n := h.missing(); n != 1 {
 			t.Errorf("after %d: %d missing at the end", steps, n)
@@ -219,7 +278,7 @@ func TestLeadWhileTitlesLeave(t *testing.T) {
 				break
 			}
 		}
-		st, f, show, err := h.s.lookAtSeason(t.Context(), seasonKey{core.ShowKey(1), 1}, true, nil)
+		st, f, show, err := h.s.lookAtSeason(t.Context(), seasonKey{core.ShowKey(1), 1}, seasonMeans{adds: true})
 		check(t, err)
 		step := nextStep(f)
 		if step.do != stepLead {

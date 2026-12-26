@@ -45,50 +45,50 @@ func TestSearchIsTold(t *testing.T) {
 			j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(named(3)[1]).encode()
 		}, &keep.HistorySearch{Found: 3, Name: "Release.1", Size: 101, Why: keep.ChosePicked}},
 		{"some not asked", func(s *Sources, _ *keep.Job) {
-			s.Search = func(ctx context.Context, _ *core.Title, _ string) ([]core.Release, error) {
+			s.Search = func(ctx context.Context, _ *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 				core.NoteKeepPolicy(ctx, core.KeepCoverageTunnel)
 				return named(3), nil
 			}
 		}, &keep.HistorySearch{Found: 3, Name: "Release.0", Size: 100, Why: keep.ChoseBest, Coverage: "tunnel"}},
 		{"nothing found", func(s *Sources, _ *keep.Job) {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return nil, nil }
 		}, &keep.HistorySearch{}},
 		{"some did not answer", func(s *Sources, _ *keep.Job) {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return named(1), core.ErrSourceUnavailable
 			}
 		}, &keep.HistorySearch{Found: 1, Name: "Release.0", Size: 100, Why: keep.ChoseBest, Missing: true}},
 		{"some were not asked yet", func(s *Sources, _ *keep.Job) {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return named(1), &core.KeepGapError{Until: executionTime.Add(time.Second), Near: true, Err: core.ErrSourceUnavailable}
 			}
 		}, nil},
 		{"some were not asked yet, but an account has one", func(s *Sources, _ *keep.Job) {
 			heldItems(s, rankedHash(0))
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return named(1), &core.KeepGapError{Until: executionTime.Add(time.Second), Near: true, Err: core.ErrSourceUnavailable}
 			}
 		}, &keep.HistorySearch{Found: 1, Name: "Release.0", Size: 100, Why: keep.ChoseHeld, Missing: true}},
 		{"all of it refused", func(s *Sources, j *keep.Job) {
 			j.Attempts = []keep.Attempt{{ReleaseID: "r000", Outcome: "refused"}}
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return named(1), core.ErrSourceUnavailable
 			}
 		}, &keep.HistorySearch{Found: 1, Missing: true}},
 		{"some did not answer, and the others have nothing", func(s *Sources, _ *keep.Job) {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return nil, core.ErrSourceUnavailable
 			}
 		}, &keep.HistorySearch{Missing: true}},
 		{"failed", func(s *Sources, _ *keep.Job) {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return named(1), errors.New("store")
 			}
 		}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return named(3), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return named(3), nil }
 			s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
 			}
@@ -178,7 +178,7 @@ func TestSearchResultsAreExplained(t *testing.T) {
 		"adding":   answer(true, debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, nil),
 		"not-sent": answer(true, debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrKeepDenied),
 		"no-release": func(_ *testing.T, s *Sources, _ *keep.Job) {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return nil, nil }
 		},
 		"exhausted": func(_ *testing.T, _ *Sources, j *keep.Job) {
 			for _, r := range rankedRows(3) {
@@ -196,7 +196,7 @@ func TestSearchResultsAreExplained(t *testing.T) {
 		"account-unreadable": item(debrid.KeepItem{ID: "item", State: debrid.ObservedFinished}, errors.New("detail unavailable")),
 		// The one release is passed over for now.
 		"selection-stopped": func(_ *testing.T, s *Sources, j *keep.Job) {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 			j.Attempts = []keep.Attempt{keep.HeldNote("r000", rankedHash(0), executionTime.Add(time.Hour))}
 		},
 	}

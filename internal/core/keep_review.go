@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"time"
 )
@@ -45,14 +46,40 @@ type KeepReview struct {
 // KeepRound is what a version of a kept title asks of the search that its versions share
 // (resolver.Service.ReviewVersionForKeep).
 type KeepRound struct {
-	Profile string
-	// Now is the time of the search, and Since is since when the version is to be searched
-	// for: an answer from before that is none.
+	KeepAsker
+	// Now is the time of the search. Since is when a person pressed for it, zero if none did: an
+	// answer has to be younger.
 	Now, Since time.Time
-	// Due are the profiles of the other versions that are to be searched for now, and Beside
-	// those of the versions that wait for their next search: nobody is asked for them.
-	Due, Beside []string
+	// Due are the other versions that are to be searched for now, and Beside those that wait
+	// for their next search: nobody is asked for them.
+	Due, Beside []KeepVersion
+	// Held: nobody may be asked now, so it is an answer that is held already or none
+	// (ErrKeepRoundOver).
+	Held bool
 }
+
+// KeepVersion is another version in a KeepRound.
+type KeepVersion struct {
+	KeepAsker
+	List  bool      // nobody waits for it (WithListSearch)
+	Since time.Time // as of KeepRound
+}
+
+// KeepAnswer is what a version of a kept title has of such a search.
+type KeepAnswer struct {
+	KeepReview
+	// Asked: the sources were asked now. Else the answer was held, or a strict pin needs none.
+	Asked bool
+	// Serves are the versions of KeepRound.Due and Beside that have their answer with that, if
+	// the sources were asked now.
+	Serves []KeepAsker
+	// Read is the review of any of these by the same answer. It asks nobody, and fails with
+	// ErrKeepRoundOver once the answer holds no more: the settings were saved, for example.
+	Read func(ctx context.Context, t *Title, as KeepAsker) (KeepReview, error)
+}
+
+// ErrKeepRoundOver says that no answer for the version is held.
+var ErrKeepRoundOver = errors.New("no search for the versions of the title answers for this one")
 
 // KeepReviewVerdict is what a review's search lets it store.
 type KeepReviewVerdict uint8

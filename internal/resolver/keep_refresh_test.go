@@ -79,7 +79,7 @@ func TestKeepExpiredAnimeMap(t *testing.T) {
 			}
 			keep := core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)
 			if mode != "Play alone" {
-				if rows, err := s.SearchForKeep(keep, title, "1080p"); len(rows) != 0 || !errors.Is(err, core.ErrSourceUnavailable) {
+				if rows, err := s.SearchForKeep(keep, title, core.KeepAsker{Profile: "1080p"}); len(rows) != 0 || !errors.Is(err, core.ErrSourceUnavailable) {
 					t.Fatal(rows, err)
 				}
 				if err := s.flushSeaDex(keep); err != nil {
@@ -104,7 +104,7 @@ func TestKeepExpiredAnimeMap(t *testing.T) {
 					return
 				}
 				if mode == "refreshed" {
-					rows, err := s.SearchForKeep(keep, title, "1080p")
+					rows, err := s.SearchForKeep(keep, title, core.KeepAsker{Profile: "1080p"})
 					if err != nil || len(rows) == 0 || rows[0].ID != "best" {
 						t.Fatal(idsForKeep(rows), err)
 					}

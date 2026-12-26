@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -171,7 +172,7 @@ func cinemaFilm(t *testing.T, kind keep.JobKind) (s Sources, j keep.Job, searche
 	searches = new(int)
 	s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &film, nil }
 	s.Home = func(context.Context, *core.Title) (HomeRules, error) { return HomeRules{}, nil }
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		*searches++
 		return filmRows(), nil
 	}
@@ -197,7 +198,7 @@ func TestFilmWaitsForItsHomeRelease(t *testing.T) {
 	t.Run("kept", func(t *testing.T) {
 		s, j, searches := cinemaFilm(t, keep.JobAdd)
 		waits(t, s.NewPass().Run(ctx, j))
-		s.Stored = func(context.Context, *core.Title, string) ([]core.Release, error) { return filmRows()[1:], nil }
+		s.Stored = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return filmRows()[1:], nil }
 		waits(t, s.NewPass().Run(ctx, j)) // known, and on no account
 		if *searches != 0 {
 			t.Fatal("searched")
@@ -206,7 +207,7 @@ func TestFilmWaitsForItsHomeRelease(t *testing.T) {
 	t.Run("on an account", func(t *testing.T) {
 		for state, want := range map[debrid.ObservedState]runner.Verdict{debrid.ObservedFinished: runner.Matched, debrid.ObservedTransfer: runner.Downloading} {
 			s, j, searches := cinemaFilm(t, keep.JobAdd)
-			s.Stored = func(context.Context, *core.Title, string) ([]core.Release, error) { return filmRows()[1:], nil }
+			s.Stored = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return filmRows()[1:], nil }
 			a := s.Inventories(ctx)[0]
 			a.Items = map[string][]debrid.KeepItem{rankedHash(1): {{ID: "item", State: state}}}
 			a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
@@ -225,7 +226,7 @@ func TestFilmWaitsForItsHomeRelease(t *testing.T) {
 	// A copy whose files the account has not listed yet is named until a look says otherwise.
 	t.Run("on an account, not to be read yet", func(t *testing.T) {
 		s, j, _ := cinemaFilm(t, keep.JobAdd)
-		s.Stored = func(context.Context, *core.Title, string) ([]core.Release, error) { return filmRows()[1:], nil }
+		s.Stored = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return filmRows()[1:], nil }
 		a := s.Inventories(ctx)[0]
 		a.Items = map[string][]debrid.KeepItem{rankedHash(1): {{ID: "item", State: debrid.ObservedFinished}}}
 		a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
@@ -288,7 +289,7 @@ func TestNoCinemaRecordingByItself(t *testing.T) {
 func TestHeldCinemaRecording(t *testing.T) {
 	for kind, want := range map[keep.JobKind]runner.Verdict{keep.JobAdd: runner.Unreleased, keep.JobRetry: runner.Matched} {
 		s, j, _ := cinemaFilm(t, kind)
-		s.Stored = func(context.Context, *core.Title, string) ([]core.Release, error) { return filmRows()[:1], nil }
+		s.Stored = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return filmRows()[:1], nil }
 		a := s.Inventories(t.Context())[0]
 		a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item", State: debrid.ObservedFinished}}}
 		a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
@@ -324,7 +325,7 @@ func newFilmRun(t *testing.T) *filmRun {
 	j.Status, j.LeaseUntil = keep.JobQueued, time.Time{}
 	must(w.Store.UpdateJob(t.Context(), j))
 	must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET status='cancelled',due_at=NULL WHERE title_key=?`, int64(episode.Key)))
-	w.Offered = func(_ context.Context, _ *core.Title, _ string, r core.Release) ([]core.Release, error) {
+	w.Offered = func(_ context.Context, _ *core.Title, _ core.KeepAsker, r core.Release) ([]core.Release, error) {
 		return []core.Release{r}, nil
 	}
 	w.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
@@ -335,7 +336,23 @@ func newFilmRun(t *testing.T) *filmRun {
 		w.sent = append(w.sent, q.Release.ID)
 		return r, err
 	}
+	w.Sources = remembers(w.Sources)
 	return w
+}
+
+// ranStep notes that a step has run.
+type ranStep struct {
+	runner.Step
+	ran *atomic.Bool
+}
+
+func (s ranStep) Run(ctx context.Context, j keep.Job) runner.Result {
+	defer s.ran.Store(true)
+	return s.Step.Run(ctx, j)
+}
+
+func (s ranStep) Line(ctx context.Context, rank int, had map[int64]bool) (keep.Job, bool, time.Duration, error) {
+	return s.Step.(runner.Liner).Line(ctx, rank, had)
 }
 
 func (w *filmRun) job() keep.Job {
@@ -350,21 +367,25 @@ func (w *filmRun) search() {
 	must(keep.Service{Store: w.Store}.Act(w.Context(), keep.Principal{ID: 1, Owner: true}, w.key, keep.ActionSearch))
 }
 
-// look lets the time pass and the runner take the job until it waits.
+// look lets the time pass and the runner take the job until it waits. That it says meanwhile that
+// a title waits for too long is no step of the job.
 func (w *filmRun) look(after time.Duration) keep.Job {
 	w.Helper()
 	w.now = w.now.Add(after)
 	before := w.job()
 	ctx, stop := context.WithTimeout(w.Context(), time.Minute)
 	done := make(chan struct{})
+	var ran atomic.Bool
 	go func() {
 		defer close(done)
 		c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-		runner.Runner{Store: w.Store, Enabled: func() bool { return true }, Cluster: c, NewPass: w.LeaderPass}.Run(ctx)
+		runner.Runner{Store: w.Store, Enabled: func() bool { return true }, Cluster: c, NewPass: func(s *keep.Store) runner.Step {
+			return ranStep{w.LeaderPass(s), &ran}
+		}}.Run(ctx)
 	}()
 	defer func() { stop(); <-done }()
 	for ; ctx.Err() == nil; time.Sleep(5 * time.Millisecond) {
-		if j := w.job(); j.Revision > before.Revision && (j.Status == keep.JobParked && j.WaitUntil.After(w.now) || j.Status == keep.JobDone || j.Status == keep.JobFailed) {
+		if j := w.job(); ran.Load() && j.Revision > before.Revision && (j.Status == keep.JobParked && j.WaitUntil.After(w.now) || j.Status == keep.JobDone || j.Status == keep.JobFailed) {
 			doneHasACopy(w.T, w.Sources, j)
 			return j
 		}
@@ -450,7 +471,7 @@ func TestUnansweredSearchOfFilm(t *testing.T) {
 	w := newFilmRun(t)
 	w.look(0)
 	w.search()
-	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		*w.searches++
 		return nil, core.ErrSourceUnavailable
 	}
@@ -460,7 +481,10 @@ func TestUnansweredSearchOfFilm(t *testing.T) {
 			t.Fatalf("%+v, %d searches", j, *w.searches)
 		}
 	}
-	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { *w.searches++; return nil, nil }
+	w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		*w.searches++
+		return nil, nil
+	}
 	if j := w.look(day); j.Outcome != keep.JobNoRelease {
 		t.Fatalf("nothing found: %+v", j)
 	}
@@ -523,6 +547,9 @@ func fedRecord(j keep.Job, rows ...core.Release) string {
 		if r.Target != nil {
 			p.Target = string(must(json.Marshal(r.Target)))
 		}
+		if r.Protocol == core.ProtocolUsenet || r.InfoHash == "" {
+			p.Protocol, p.GUID, p.Link = keep.UsenetProtocol, r.ID, "https://news.example/"+r.ID
+		}
 		picks = append(picks, p)
 	}
 	return string(must(json.Marshal(map[string]any{"fed": map[string]any{"picks": picks, "was": j.ResumeRelease, "wait": j.WaitUntil.UnixMilli(), "outcome": j.Outcome}})))
@@ -536,7 +563,10 @@ func TestFilmFromTheFeeds(t *testing.T) {
 	rows[0].Name = "Paper.Harbour.2025.1080p.WEB.H264-GRP"
 	begin := func(t *testing.T) (*filmRun, keep.Job) {
 		w := newFilmRun(t)
-		w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { *w.searches++; return nil, nil }
+		w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+			*w.searches++
+			return nil, nil
+		}
 		j := w.look(40 * day)
 		if j.Outcome != keep.JobNoRelease || *w.searches != 1 {
 			t.Fatalf("%+v, %d searches", j, *w.searches)
@@ -607,7 +637,9 @@ func TestFilmFromTheFeeds(t *testing.T) {
 	}
 	t.Run("nobody would take it any more", func(t *testing.T) {
 		w, before := begin(t)
-		w.Offered = func(context.Context, *core.Title, string, core.Release) ([]core.Release, error) { return nil, nil }
+		w.Offered = func(context.Context, *core.Title, core.KeepAsker, core.Release) ([]core.Release, error) {
+			return nil, nil
+		}
 		j := w.look(time.Minute)
 		if unfit(j) != len(rows) {
 			t.Errorf("it is offered them again: %+v", j.Attempts)
@@ -747,7 +779,7 @@ func TestFilmFromTheFeedsEarly(t *testing.T) {
 			}
 			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrBlockedHash
 		}
-		w.Offered = func(ctx context.Context, _ *core.Title, _ string, r core.Release) ([]core.Release, error) {
+		w.Offered = func(ctx context.Context, _ *core.Title, _ core.KeepAsker, r core.Release) ([]core.Release, error) {
 			if want := film.HomeReleased.AddDate(0, 0, -14); !core.HomeSince(ctx).Equal(want) || !r.PubDate.Equal(executionTime) {
 				t.Errorf("%s: %+v judged with %v", tc.name, r, core.HomeSince(ctx))
 			}
@@ -807,7 +839,8 @@ func TestOfferCarriesWhatTheFeedSaid(t *testing.T) {
 }
 
 // A person's search before the home release finds an NZB while somebody plays. It is
-// downloaded later by what was written down, and no indexer is searched again.
+// downloaded at once and checked later. No indexer is searched again: what was written down
+// is what the job goes on with, and the best one here could not be.
 func TestSearchOfFilmKeepsItsNZBs(t *testing.T) {
 	w := newFilmRun(t)
 	if j := w.look(0); j.Outcome != keep.JobUnreleased {
@@ -825,28 +858,28 @@ func TestSearchOfFilmKeepsItsNZBs(t *testing.T) {
 		many = append(many, core.Release{ID: name, IndexerID: "news", GUID: "guid-" + name, NZBURL: "https://news.example/" + name + "&key",
 			Name: fmt.Sprintf("Paper.Harbour.2025.1080p.WEB-DL.H264-G%d", i), PubDate: posted, Private: true})
 	}
-	for i := range 2 * askedNZBs {
+	for i := range 2 * keep.AskedNZBs {
 		r := many[1]
 		r.ID, r.GUID = fmt.Sprintf("more%d", i), fmt.Sprintf("guid-%d", i)
 		many = append(many, r)
 	}
-	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		*w.searches++
 		return many, nil
 	}
 	var offered []core.Release
-	w.Offered = func(_ context.Context, _ *core.Title, _ string, r core.Release) ([]core.Release, error) {
+	w.Offered = func(_ context.Context, _ *core.Title, _ core.KeepAsker, r core.Release) ([]core.Release, error) {
 		offered = append(offered, r)
 		return []core.Release{r}, nil
 	}
 	w.search()
 	j := w.look(time.Minute)
 	found, ok := j.Answer()
-	if !ok || len(found) != askedNZBs || found[0].Release != "r001" || found[0].GUID != "guid-r001" || found[0].Link != "https://news.example/r001" || !found[0].Private || len(n.fetched) != 0 {
+	if !ok || len(found) != keep.AskedNZBs || found[0].Release != "r001" || found[0].GUID != "guid-r001" || found[0].Link != "https://news.example/r001" || !found[0].Private || !slices.Equal(n.fetched, []string{"elsewhere"}) || n.checked != 0 {
 		t.Fatalf("%+v, %d found, downloaded %v", j, len(found), n.fetched)
 	}
 	n.playing = false
-	if j = w.look(time.Hour); j.Status != keep.JobDone || *w.searches != 1 || !slices.Equal(n.fetched, []string{"r001"}) {
+	if j = w.look(time.Hour); j.Status != keep.JobDone || *w.searches != 1 || !slices.Equal(n.fetched, []string{"elsewhere", "r001"}) {
 		t.Fatalf("%+v, %d searches, downloaded %v", j, *w.searches, n.fetched)
 	}
 	if r := offered[0]; r.Protocol != core.ProtocolUsenet || r.NZBURL != "https://news.example/r001" || !r.PubDate.Equal(posted) {
@@ -884,8 +917,8 @@ func TestHomeDay(t *testing.T) {
 func TestSearchOfFilmKeepsWhatItsSourceSaid(t *testing.T) {
 	w := newFilmRun(t)
 	search, posted := w.Search, time.UnixMilli(1893000000000)
-	w.Search = func(ctx context.Context, title *core.Title, profile string) ([]core.Release, error) {
-		rows, err := search(ctx, title, profile)
+	w.Search = func(ctx context.Context, title *core.Title, as core.KeepAsker) ([]core.Release, error) {
+		rows, err := search(ctx, title, as)
 		for i := range rows {
 			rows[i].PubDate, rows[i].TitleIDs = posted, core.IDs{TMDB: 7}
 			rows[i].Info.Languages = append(slices.Clone(rows[i].Info.Languages), "portuguese")
@@ -894,9 +927,9 @@ func TestSearchOfFilmKeepsWhatItsSourceSaid(t *testing.T) {
 	}
 	var offered []core.Release
 	inner := w.Offered
-	w.Offered = func(ctx context.Context, title *core.Title, profile string, r core.Release) ([]core.Release, error) {
+	w.Offered = func(ctx context.Context, title *core.Title, as core.KeepAsker, r core.Release) ([]core.Release, error) {
 		offered = append(offered, r)
-		return inner(ctx, title, profile, r)
+		return inner(ctx, title, as, r)
 	}
 	w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
 		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, core.ErrDownloadLimit

@@ -147,6 +147,8 @@ type listsWorld struct {
 	stamp  ListStamp
 	failed error
 	addsOn bool
+	usenet bool
+	takes  time.Time // until when no account takes an add
 	noName map[core.RatingKey]bool
 	second []core.RatingKey // what the source of a second list has, "b:1"
 }
@@ -178,7 +180,7 @@ func newListsWorld(t *testing.T, c ListChoice, has ...core.RatingKey) *listsWorl
 		}
 		return "HD", nil
 	}}
-	w.feeder = &Lists{Store: s, Profile: w.svc.ProfileFor, AddsOn: func() bool { return w.addsOn },
+	w.feeder = &Lists{Store: s, Profile: w.svc.ProfileFor, AddsOn: func() bool { return w.addsOn }, Takes: func(context.Context, time.Time) (time.Time, bool, error) { return w.takes, w.usenet, nil },
 		Read: func(_ context.Context, source string) (ListReading, error) {
 			if source == "b:1" {
 				return own(w.second...), nil
@@ -397,9 +399,8 @@ func TestListImportCut(t *testing.T) {
 }
 
 // seasons gives a show that is kept for the reason so many seasons that wait like this.
-func (w *listsWorld) seasons(r Reason, n int, waits string, lookAt any) {
+func (w *listsWorld) seasons(show core.RatingKey, r Reason, n int, waits string, lookAt any) {
 	w.t.Helper()
-	show := core.ShowKey(7000)
 	check(w.t, w.s.tx(w.t.Context(), func(tx *sql.Tx) error {
 		_, err := w.s.WithTx(tx).keepShow(w.t.Context(), Keep{TitleKey: show, Scope: ScopeShow, Slot: AutoSlot, Profile: "HD"}, ShowPolicy{Policy: Policy{All: true}, Auto: true}, r, nil)
 		return err
@@ -407,6 +408,17 @@ func (w *listsWorld) seasons(r Reason, n int, waits string, lookAt any) {
 	w.exec(`UPDATE keep_titles SET look_at=NULL WHERE title_key=?`, show)
 	for i := range n {
 		w.exec(`INSERT INTO keep_seasons(show_key,season,waits,look_at) VALUES(?,?,?,?)`, show, i+1, waits, lookAt)
+	}
+}
+
+// shows gives n more shows a season each that waits for something, and themselves a time to
+// be looked at.
+func (w *listsWorld) shows(r Reason, n int, waits string, lookAt, showAt any) {
+	w.t.Helper()
+	for i := range int64(n) {
+		show := core.ShowKey(7000 + i)
+		w.seasons(show, r, 1, waits, lookAt)
+		w.exec(`UPDATE keep_titles SET look_at=? WHERE title_key=?`, showAt, show)
 	}
 }
 
@@ -419,35 +431,60 @@ func TestListRoom(t *testing.T) {
 	}{
 		{"searched, no release", func(w *listsWorld) {}, listAhead},
 		{"adds are off", func(w *listsWorld) { w.addsOn = false }, 0},
-		{"no room on the account", func(w *listsWorld) {
-			w.exec(`UPDATE keep_jobs SET outcome='waiting',wait_provider_id='p',wait_account_fp='a' WHERE rank=1`)
+		{"no account takes an add", func(w *listsWorld) { w.takes = w.clock.db.Add(time.Hour) }, 0},
+		{"no account does, and Usenet may have them", func(w *listsWorld) {
+			w.takes, w.usenet = w.clock.db.Add(time.Hour), true
+		}, listAhead},
+		{"that, and many wait for the account", func(w *listsWorld) {
+			w.takes, w.usenet = w.clock.db.Add(time.Hour), true
+			w.exec(`UPDATE keep_jobs SET outcome='waiting',wait_provider_id='p',wait_account_fp='a',due_at=? WHERE rank=1`, ms(w.clock.db.Add(2*time.Hour)))
 		}, 0},
+		{"many are due that waited for the account", func(w *listsWorld) {
+			w.exec(`UPDATE keep_jobs SET outcome='waiting',wait_provider_id='p',wait_account_fp='a',due_at=? WHERE rank=1`, ms(w.clock.db))
+		}, 0},
+		{"many wait for an account, and another takes adds", func(w *listsWorld) {
+			w.exec(`UPDATE keep_jobs SET outcome='waiting',wait_provider_id='p',wait_account_fp='a',due_at=? WHERE rank=1`, ms(w.clock.db.Add(20*time.Minute)))
+		}, listAhead},
+		{"upgrades that wait for a full account", func(w *listsWorld) {
+			w.exec(`UPDATE keep_jobs SET kind='upgrade',batch='',outcome='waiting',wait_provider_id='p',wait_account_fp='a',due_at=? WHERE rank=1`, ms(w.clock.db.Add(24*time.Hour)))
+		}, listAhead},
+		{"a source answers tomorrow", func(w *listsWorld) {
+			w.exec(`UPDATE keep_jobs SET outcome='waiting',found=0,retry_at=?,due_at=? WHERE rank=1`, ms(w.clock.db.Add(24*time.Hour)), ms(w.clock.db.Add(24*time.Hour)))
+		}, listAhead},
 		{"tried again soon", func(w *listsWorld) {
 			w.exec(`UPDATE keep_jobs SET outcome='waiting',due_at=? WHERE rank=1`, ms(w.clock.db.Add(20*time.Minute)))
 		}, 0},
 		{"waited too long for the account", func(w *listsWorld) {
 			w.exec(`UPDATE keep_jobs SET outcome='waited-too-long',wait_provider_id='p',wait_account_fp='a',due_at=? WHERE rank=1`, ms(w.clock.db.Add(30*time.Minute)))
-		}, 0},
+		}, listAhead},
 		{"downloading", func(w *listsWorld) {
 			w.exec(`UPDATE keep_jobs SET outcome='downloading',due_at=? WHERE rank=1`, ms(w.clock.db.Add(20*time.Minute)))
 		}, listAhead},
 		{"in cinemas", func(w *listsWorld) {
 			w.exec(`UPDATE keep_jobs SET outcome='unreleased',due_at=? WHERE rank=1`, ms(w.clock.db.Add(20*time.Minute)))
 		}, listAhead},
-		{"many seasons to be searched", func(w *listsWorld) { w.seasons(w.list.reason(), 30, SeasonWaitsSearch, nil) }, 0},
-		{"many with a release to be got", func(w *listsWorld) { w.seasons(w.list.reason(), 30, SeasonWaitsLead, nil) }, 0},
-		{"many to be looked at, as a pass leaves them", func(w *listsWorld) { w.seasons(w.list.reason(), 30, "", ms(w.clock.db)) }, 0},
-		{"a few seasons in line", func(w *listsWorld) {
-			w.seasons(w.list.reason(), listMostlyDone-1, SeasonWaitsSearch, nil)
+		{"many shows to be searched", func(w *listsWorld) { w.shows(w.list.reason(), 30, SeasonWaitsSearch, nil, nil) }, 0},
+		{"many with a release to be got", func(w *listsWorld) { w.shows(w.list.reason(), 30, SeasonWaitsLead, nil, nil) }, 0},
+		{"many to be looked at, as a pass leaves them", func(w *listsWorld) { w.shows(w.list.reason(), 30, "", ms(w.clock.db), nil) }, 0},
+		{"many that no pass has seen yet", func(w *listsWorld) { w.shows(w.list.reason(), 30, SeasonWaitsRelease, nil, ms(w.clock.db)) }, 0},
+		{"a few shows in line", func(w *listsWorld) {
+			w.shows(w.list.reason(), listMostlyDone-1, SeasonWaitsSearch, nil, nil)
 		}, listAhead - listMostlyDone + 1},
+		{"one show with many seasons in line, that is to be looked at too", func(w *listsWorld) {
+			w.seasons(core.ShowKey(7000), w.list.reason(), 30, SeasonWaitsSearch, nil)
+			w.exec(`UPDATE keep_seasons SET waits='',look_at=? WHERE season>20`, ms(w.clock.db))
+			w.exec(`UPDATE keep_seasons SET waits='lead' WHERE season<10`)
+			w.exec(`UPDATE keep_titles SET look_at=? WHERE title_key=?`, ms(w.clock.db), core.ShowKey(7000))
+		}, listAhead - 1},
 		{"many that wait for a time", func(w *listsWorld) {
-			w.seasons(w.list.reason(), 30, SeasonWaitsDue, ms(w.clock.db.Add(time.Hour)))
+			w.shows(w.list.reason(), 30, SeasonWaitsDue, ms(w.clock.db.Add(time.Hour)), nil)
 		}, listAhead},
 		{"many that could not be looked at", func(w *listsWorld) {
-			w.seasons(w.list.reason(), 30, SeasonWaitsRetry, ms(w.clock.db.Add(seasonRetry)))
+			w.shows(w.list.reason(), 30, SeasonWaitsRetry, ms(w.clock.db.Add(seasonRetry)), nil)
 		}, listAhead},
-		{"many that rest", func(w *listsWorld) { w.seasons(w.list.reason(), 30, SeasonWaitsRelease, nil) }, listAhead},
-		{"many of a person's show", func(w *listsWorld) { w.seasons(owner, 30, SeasonWaitsSearch, nil) }, listAhead},
+		{"many that rest", func(w *listsWorld) { w.shows(w.list.reason(), 30, SeasonWaitsRelease, nil, nil) }, listAhead},
+		{"many of a person's shows", func(w *listsWorld) { w.shows(owner, 30, SeasonWaitsSearch, nil, nil) }, listAhead},
+		{"a person's shows that no pass has seen yet", func(w *listsWorld) { w.shows(owner, 30, SeasonWaitsRelease, nil, ms(w.clock.db)) }, listAhead},
 		{"half is still to be done", func(w *listsWorld) {
 			w.exec(`UPDATE keep_jobs SET status='queued',due_at=0 WHERE id<=10`)
 		}, 0},
@@ -1503,24 +1540,28 @@ func TestListsPlans(t *testing.T) {
 		w.exec(`ANALYZE ` + table)
 	}
 	now := ms(testEpoch)
+	counted := func(jobs string) string {
+		return `SELECT title_key FROM ` + jobs + ` LIMIT ` + strconv.Itoa(listRows)
+	}
 	for _, q := range []planRow{
-		{"jobs due", "keep_jobs_rank", listJobsDueSQL, []any{now + 3600_000, now, 20}},
-		{"jobs that wait for an account", "keep_jobs_wait_account", listJobsFullSQL(store.DialectOf(w.db)), []any{now, 20}},
+		{"jobs due", "keep_jobs_rank", counted(listJobsDueSQL + aheadSQL), []any{now + 3600_000, now, now}},
+		{"jobs that wait for an account", "keep_jobs_wait_account", counted(listJobsWaitSQL(store.DialectOf(w.db))), []any{now}},
 		{"shows due", "keep_titles_look", listShowsDueSQL, []any{now, 20}},
 		{"leaving", "keep_list_titles_leaving", leavingTitleSQL, []any{now}},
 		{"departures", "keep_list_titles_leaving", `SELECT EXISTS(` + leavingTitleSQL + `)`, []any{now}},
 		{"waiting", "keep_list_titles_waiting", waitingTitleSQL, []any{now, now}},
 		{"next", "keep_list_titles_after", nextAfterSQL, []any{now}},
-		{"seasons to be looked at", "keep_seasons_look", listSeasonsSQL[0], []any{now, 20}},
-		{"seasons with a release", "keep_seasons_lead_line", listSeasonsSQL[1], []any{20}},
-		{"seasons to be searched", "keep_seasons_search_line", listSeasonsSQL[2], []any{20}},
+		{"shows with seasons to be looked at", "keep_seasons_look", listShowsSQL[0], []any{now, 20}},
+		{"shows with seasons with a release", "keep_seasons_lead_line", listShowsSQL[1], []any{20}},
+		{"shows with seasons to be searched", "keep_seasons_search_line", listShowsSQL[2], []any{20}},
 	} {
 		plan := explain(t, w.db, q.query, q.args)
-		if !strings.Contains(plan, q.index) || strings.Contains(plan, "SCAN keep_jobs\n") || strings.Contains(plan, "SCAN keep_list_titles\n") || strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "Seq Scan on keep_jobs") || strings.Contains(plan, "Seq Scan on keep_list_titles") {
+		if !strings.Contains(plan, q.index) || strings.Contains(plan, "SCAN keep_jobs\n") || strings.Contains(plan, "SCAN keep_list_titles\n") || strings.Contains(plan, "TEMP B-TREE") && !strings.Contains(q.query, "DISTINCT") || // twenty shows are told apart in memory
+			strings.Contains(plan, "Seq Scan on keep_jobs") || strings.Contains(plan, "Seq Scan on keep_list_titles") {
 			t.Errorf("%s does not read %s:\n%s", q.name, q.index, plan)
 		}
 	}
-	if n := must(w.s.listWork(ctx, testEpoch)); n != 1 {
+	if n := must(w.s.listWork(ctx, true, testEpoch)); n != 1 {
 		t.Errorf("%d jobs at work", n)
 	}
 }
@@ -2321,7 +2362,7 @@ func TestManyLeave(t *testing.T) {
 	check(t, w.svc.SwitchOffList(ctx, keeper, w.list.ID))
 	marked := time.Since(begun)
 	visit := func() (got []int64) {
-		must(w.s.WalkDueJobs(ctx, 64, func(j Job) (bool, error) {
+		must(w.s.WalkDueJobs(ctx, 64, Between{}, func(j Job) (bool, error) {
 			got = append(got, j.KeepID)
 			_, err := w.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, j.ID)
 			return true, err
@@ -2465,5 +2506,116 @@ func TestSwitchOffLocksLossLast(t *testing.T) {
 	}
 	if r := must(w.s.Reasons(ctx, k.ID)); slices.Contains(r, two.reason()) {
 		t.Error("still kept for that person:", r)
+	}
+}
+
+// With room for another title nobody waits for the accounts, also while none takes an add and
+// Usenet goes on; without it that says when to look again.
+func TestRoomFrom(t *testing.T) {
+	now := time.UnixMilli(1_900_000_000_000)
+	for _, tc := range []struct {
+		usenet bool
+		work   int
+		room   bool
+		from   time.Time
+	}{{true, 0, true, time.Time{}}, {true, listAhead, false, now.Add(time.Minute)}, {false, 0, false, now.Add(time.Minute)}} {
+		var f filling
+		room, from, err := roomFor(t.Context(), nil, func(context.Context, time.Time) (time.Time, bool, error) { return now.Add(time.Minute), tc.usenet, nil }, &f,
+			func(context.Context, bool, time.Time) (int, error) { return tc.work, nil }, now)
+		if err != nil || room != tc.room || !from.Equal(tc.from) {
+			t.Errorf("%+v: %t from %s, %v", tc, room, from, err)
+		}
+	}
+}
+
+// The places of lists are for titles: each has one, in however many versions it is, and also
+// if one version is due while another waits for an account.
+func TestListRoomIsForTitles(t *testing.T) {
+	const search, wait, line, rest = `status='queued',due_at=0`,
+		`status='waiting',outcome='waiting',wait_provider_id='p',wait_account_fp='a',wait_need='download',due_at=9000000000000`,
+		`status='waiting',outcome='waiting',wait_provider_id='p',wait_account_fp='a',wait_need='add',due_at=9000000000000`,
+		`status='waiting',outcome='no-release',due_at=9000000000000`
+	world := func(n int) *listsWorld {
+		w := newListsWorld(t, ListChoice{}, films(1, n)...)
+		w.svc.Further = furtherOf
+		w.feeder.InVersions = func(ctx context.Context, k Keep) Keep { return w.svc.InVersions(ctx, k) }
+		w.feed()
+		return w
+	}
+	for _, tc := range []struct {
+		name        string
+		auto, uhd   string
+		takes, none int // titles at work of 4, while an account takes one, and while none does
+	}{
+		{"all are searched for", search, search, 4, 4},
+		{"one is, the other waits for an account", search, wait, 4, 4},
+		{"one is, the other is in line for an add", search, line, 4, 4},
+		{"both wait for an account", wait, wait, 0, 4},
+		{"both are in line for an add", line, line, 4, 4},
+		{"one is in line, the other rests", line, rest, 4, 4},
+		{"both rest", rest, rest, 0, 0},
+	} {
+		w := world(4)
+		w.exec(`UPDATE keep_jobs SET ` + tc.auto + ` WHERE keep_id IN (SELECT id FROM keep_titles WHERE version_of IS NULL)`)
+		w.exec(`UPDATE keep_jobs SET ` + tc.uhd + ` WHERE keep_id IN (SELECT id FROM keep_titles WHERE version_of IS NOT NULL)`)
+		for takes, want := range map[bool]int{true: tc.takes, false: tc.none} {
+			if n := must(w.s.listWork(t.Context(), takes, w.clock.db)); n != want {
+				t.Errorf("%s, an account takes one: %v: %d at work, want %d", tc.name, takes, n, want)
+			}
+		}
+	}
+
+	w := world(100)
+	kept := func() (n int) {
+		check(t, w.db.QueryRowContext(t.Context(), `SELECT COUNT(DISTINCT title_key) FROM keep_titles`).Scan(&n))
+		return n
+	}
+	if n := kept(); n != listAhead {
+		t.Errorf("%d titles are kept at first, want %d", n, listAhead)
+	}
+	w.exec(`UPDATE keep_jobs SET due_at=? WHERE keep_id IN (SELECT id FROM keep_titles WHERE version_of IS NULL)`, ms(w.clock.db.Add(48*time.Hour)))
+	w.feed()
+	if n := kept(); n != listAhead {
+		t.Errorf("%d titles are kept while versions of the first ones wait", n)
+	}
+}
+
+// Whose show an episode is that TMDB has no number of is in the catalogue: it takes the place
+// of that show, for lists and for imports.
+func TestListRoomOfEpisodesWithoutNumber(t *testing.T) {
+	alloc := func(n int64) core.RatingKey {
+		key, _ := core.AllocatedKey(core.KindEpisode, n)
+		return key
+	}
+	one, two := core.ShowKey(7001), core.ShowKey(7002)
+	for _, tc := range []struct {
+		name  string
+		shows map[core.RatingKey]core.RatingKey // of episodes with a job, 0 for one the catalogue does not know
+		want  int
+	}{
+		{"two shows", map[core.RatingKey]core.RatingKey{alloc(1): one, alloc(2): two}, 2},
+		{"two of one show", map[core.RatingKey]core.RatingKey{alloc(1): one, alloc(2): one}, 1},
+		{"beside one with a number", map[core.RatingKey]core.RatingKey{alloc(1): one, core.EpisodeKey(7001, 1, 1): one}, 1},
+		{"beside the seasons of its show", map[core.RatingKey]core.RatingKey{alloc(1): core.ShowKey(7000)}, 1},
+		{"beside the seasons of another", map[core.RatingKey]core.RatingKey{alloc(1): one}, 2},
+		{"two that nobody knows", map[core.RatingKey]core.RatingKey{alloc(1): 0, alloc(2): 0}, 2},
+	} {
+		w := newListsWorld(t, ListChoice{})
+		nameTables(t, w.db)
+		w.exec(`DELETE FROM catalog_titles`)
+		if strings.HasPrefix(tc.name, "beside the") {
+			w.seasons(core.ShowKey(7000), w.list.reason(), 3, SeasonWaitsSearch, nil)
+		}
+		for key, show := range tc.shows {
+			if show != 0 {
+				w.exec(`INSERT INTO catalog_titles(key,type,show_key) VALUES(?,'episode',?)`, key, show)
+			}
+			k := must(w.s.add(t.Context(), Keep{TitleKey: key, Profile: "HD"}, w.list.reason(), "a list"))
+			w.exec(`DELETE FROM keep_jobs WHERE keep_id=?`, k.ID)
+			w.exec(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,due_at,rank,created_at,updated_at) VALUES(?,?,1,1,'add','queued',0,1,1,1)`, k.ID, key)
+		}
+		if list, all := must(w.s.listWork(t.Context(), true, w.clock.db)), must(w.s.allWork(t.Context(), true, w.clock.db)); list != tc.want || all != tc.want {
+			t.Errorf("%s: %d places for lists and %d for all, want %d", tc.name, list, all, tc.want)
+		}
 	}
 }

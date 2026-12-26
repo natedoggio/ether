@@ -142,7 +142,10 @@ func (c *Client) keepAdmission(ctx context.Context, rawURL, kind string) (contex
 	for {
 		started := time.Now()
 		var err error
-		if key != "" {
+		if core.ListSearch(ctx) && !core.FewRequests(ctx) {
+			err = c.hosts.pacer(c.fewPace()).keptForFew()
+		}
+		if key != "" && err == nil {
 			err = c.hosts.pacer(key).waitTurn(ctx, paceClassFor(ctx), c.paceHeadroom(ctx), true)
 		}
 		waited := false
@@ -347,6 +350,22 @@ func (l *HostLimiter) Acquire(ctx context.Context, rawURL, indexerID string) (fu
 			deref()
 		})
 	}, nil
+}
+
+// busy reports whether background work has a request under way at the indexer now, so that
+// another one's would be refused.
+func (l *HostLimiter) busy(rawURL, indexerID string) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	g := l.hosts[hostKey(rawURL)]
+	if g == nil {
+		return false
+	}
+	_, busy := g.indexers[indexerID]
+	return busy
 }
 
 // ErrFewRequestsHold refuses a slot to a Keep search because a search with few

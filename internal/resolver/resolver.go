@@ -141,14 +141,17 @@ type Options struct {
 	// have changed (zero: every title): after this node's pin writes and
 	// before a reload of pins another node changed. It must not block.
 	PinChanged func(core.RatingKey)
-	// KeptCopy reads the kept copy of a title the Kept page calls Ready
-	// (keep.Mirror.Lookup in the Auto slot); nil: kept titles play the
-	// ordinary way.
-	KeptCopy func(core.RatingKey) (keep.Held, bool)
-	// KeptContent is the info hash of the torrent, or the content key of the NZB,
-	// that a title is kept with (keep.Mirror.Content in the Auto slot), empty for
-	// none.
-	KeptContent func(core.RatingKey) string
+	// BlocksChanged is called when what a person blocks (KeptRefused) may have changed,
+	// here or on another node, once this node answers by it. It must not block.
+	BlocksChanged func()
+	// KeptCopies appends the kept copies of a title that the Kept page calls Ready,
+	// one for each version (keep.Mirror.LookupAll); nil: kept titles play the ordinary
+	// way.
+	KeptCopies func(core.RatingKey, []keep.Held) []keep.Held
+	// KeptContents are the info hashes of the torrents, and the content keys of the
+	// NZBs, that a title is kept with in all its versions (keep.Mirror.Contents), in one
+	// order. They are only read.
+	KeptContents func(core.RatingKey) []string
 	// KeptMissing is told which file of which stored NZB (VaultKey, FilePath) could not
 	// be read, before a play or in the middle of one. It must not block.
 	KeptMissing func(keep.Held)
@@ -323,6 +326,9 @@ type Trace struct {
 	Chooser string `json:"chooser,omitempty"`
 	// ChosenVersion is the release name when Chooser is "viewer".
 	ChosenVersion string `json:"chosenVersion,omitempty"`
+	// KeptVersion is the version whose kept copy plays, of a title that is kept in several
+	// ("auto" is the first one).
+	KeptVersion string `json:"keptVersion,omitempty"`
 	// Unverified marks a winner played after every health check timed
 	// out without a confirmed failure (unverified.go).
 	Unverified bool `json:"unverified,omitempty"`
@@ -502,7 +508,7 @@ type Service struct {
 	subVerdicts          map[string]bool
 	rejectionWriteMu     sync.Mutex
 	rejections           map[core.RatingKey][]core.Release
-	titleBlocks          map[core.RatingKey]map[string]string
+	titleBlocks          map[core.RatingKey]map[string]titleBlock // by release ID
 	searchObserved       func(context.Context, *core.Title, []core.Release)
 	discovered           func(context.Context, *core.Title) []core.Release
 	offlineLocalFile     func(context.Context, core.SearchRequest, bool) (offline, recovered bool)
@@ -513,8 +519,9 @@ type Service struct {
 	pinVisibilityChanged func()
 	pinsChanged          func()
 	pinChanged           func(core.RatingKey)
-	keptCopy             func(core.RatingKey) (keep.Held, bool)
-	keptContent          func(core.RatingKey) string
+	blocksChanged        func()
+	keptCopies           func(core.RatingKey, []keep.Held) []keep.Held
+	keptContents         func(core.RatingKey) []string
 	keptMissing          func(keep.Held)
 	keptCredentials      func() map[string]string
 	fetchHeld            func(context.Context, core.Release, debrid.HeldItem) ([]byte, error)
@@ -557,6 +564,7 @@ type Service struct {
 	quality              config.Quality // without what matters for kept titles only (withoutUpgrades)
 	keepUpgrades         map[string]*core.ProfileUpgrade
 	keepFallbacks        map[string]*releasepolicy.Policy // fallbackRules
+	keepVersions         map[string]string                // the names of the further versions
 	keepByName           *FormatScorer                    // scorer for a kept copy whose size does not count (keepScale)
 	keepBySize           *FormatScorer                    // and for one whose size does
 	catalogLang          string                           // catalogue metadata language ("en-US"): the server's language
@@ -589,6 +597,7 @@ type Service struct {
 
 	mu                   sync.RWMutex
 	bad                  map[string]badMark     // release id -> blocklist mark
+	badByID              map[string]struct{}    // of these, what a person blocked and no torrent is known of
 	badContent           map[string]badMark     // cross-indexer content id -> blocklist mark
 	contentByRelease     map[string]contentLink // release id -> learned content identities
 	failedGrabs          map[string]failedGrabMark
@@ -714,8 +723,9 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		pinVisibilityChanged: opts.PinVisibilityChanged,
 		pinsChanged:          opts.PinsChanged,
 		pinChanged:           opts.PinChanged,
-		keptCopy:             opts.KeptCopy,
-		keptContent:          opts.KeptContent,
+		blocksChanged:        opts.BlocksChanged,
+		keptCopies:           opts.KeptCopies,
+		keptContents:         opts.KeptContents,
 		keptMissing:          opts.KeptMissing,
 		keptCredentials:      opts.KeptCredentials,
 		keepUsenet:           opts.KeepUsenet,
@@ -870,7 +880,7 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	s.cfgMu.Lock()
 	s.rcfg = cfg.Resolver
 	s.quality, s.keepUpgrades = withoutUpgrades(cfg.Quality)
-	s.keepFallbacks = fallbackRules(cfg.Quality)
+	s.keepFallbacks, s.keepVersions = fallbackRules(cfg.Quality), cfg.Keep.VersionNames()
 	s.catalogLang = cfg.Catalog.Language
 	s.debridCachedOnly = cfg.Debrid.CachedOnly
 	s.debridOrder = make(map[string]int, len(cfg.Debrid.Providers))
@@ -1098,9 +1108,9 @@ func (s *Service) MarkBad(ctx context.Context, releaseID string, reason string) 
 	if prev, ok := s.bad[releaseID]; ok && prev.manual {
 		// An automatic mark never downgrades an owner block (persistBad
 		// keeps the owner's reason too); it only refreshes the clock.
-		m.reason, m.manual = prev.reason, true
+		m.reason, m.manual, m.blocked, m.torrent = prev.reason, true, prev.blocked, prev.torrent
 	}
-	s.bad[releaseID] = m
+	s.setBadLocked(releaseID, m)
 	s.markBadContentLocked(contentKeys, m)
 	s.mu.Unlock()
 	if err := s.forgetVerifiedWithContent(ctx, releaseID, contentKeys...); err != nil {
@@ -1131,6 +1141,10 @@ type badMark struct {
 	reason string
 	at     time.Time // when it was (last) marked
 	manual bool
+	// blocked is when the owner blocked it last, zero for a block from before that was
+	// written down. A mark that Ether sets meanwhile leaves it as it is.
+	blocked time.Time
+	torrent string // what the release held when the owner blocked it (blockedTorrent)
 }
 
 func (m badMark) live(now time.Time) bool {
@@ -2352,7 +2366,7 @@ func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveReques
 		// Keep the viewer's plugin rules above, and use cached metadata for the final check.
 		ctx = core.WithLocalResponse(ctx)
 	}
-	env.bound, env.ownCopies = s.boundContent(req.Title), true
+	env.bound, env.ownCopies = s.boundContents(req.Title), true
 	env.seaDex = s.seaDexForRank(ctx, sreq, !core.LocalResponse(ctx) && seaDexFetchAllowed(ctx, req))
 	return s.rankWith(ctx, env, req, sreq, profile, results, trace, pinID)
 }
@@ -2363,6 +2377,7 @@ func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveReques
 type rankEnv struct {
 	cacheFit               bool
 	keep                   bool
+	version                string        // that Keep ranks for (core.KeepAsker)
 	sources                sourceRule    // who may serve this ranking
 	savedChoice            func() string // the release the viewer saved for the title
 	anySource              bool          // the rows are held already, wherever they came from
@@ -2389,7 +2404,7 @@ type rankEnv struct {
 	// no evidence one release lends another, and no reused ranking.
 	descriptorOnly bool
 	homeSince      time.Time // core.HomeSince, of Keep's rankings alone
-	bound          string    // the torrent or NZB that a film is kept with (boundContent)
+	bound          []string  // the torrents and NZBs that a film is kept with (boundContents)
 	ownCopies      bool      // what the title is pinned to or kept with counts, as it does not in a feed's stored verdict
 }
 
@@ -2406,7 +2421,11 @@ func (s *Service) rankWith(ctx context.Context, env rankEnv, req core.ResolveReq
 		return nil, false, core.ErrNotFound
 	}
 	env.keep = core.KeepWork(ctx)
-	env.sources = s.sourceRule(profile, env.keep)
+	if env.keep {
+		env.sources = s.keepRule(profile, env.version)
+	} else {
+		env.sources = s.playRule(profile)
+	}
 	if env.sources.limits() && !env.keep {
 		env.savedChoice = sync.OnceValue(func() string {
 			if saved := s.viewerTitleChoiceForResolve(ctx, req, nil); saved != nil {
@@ -2483,7 +2502,7 @@ func onlyUncachedOrDead(cands []candidate, tr *Trace) bool {
 func (s *Service) rankRejection(ctx context.Context, env rankEnv, key core.RatingKey, rel core.Release) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if _, blocked := s.titleBlocks[key][rel.ID]; blocked {
+	if s.titleReleaseBlockedLocked(key, rel) {
 		return "Blocked for this title by the owner"
 	}
 	rejections := s.rejections[key]
@@ -2494,6 +2513,14 @@ func (s *Service) rankRejection(ctx context.Context, env rankEnv, key core.Ratin
 		// A runtime was measured of one file. Of another in the post it says nothing.
 		rejections = slices.DeleteFunc(slices.Clone(rejections), func(old core.Release) bool {
 			return old.RuntimeRejection != "" && old.FileName != file
+		})
+	}
+	if core.KeptBackground(ctx) && core.KeepWork(ctx) {
+		// Beside a person's block for all titles. Keep goes by what it holds (KeptRefused),
+		// and by nothing that only resembles it.
+		content := contentKeyOf(rel)
+		rejections = slices.DeleteFunc(slices.Clone(rejections), func(old core.Release) bool {
+			return old.RuntimeRejection == "" && s.bad[old.ID].manual && old.ID != rel.ID && (rel.Target == nil || old.ID != rel.Target.PackID) && (content == "" || contentKeyOf(old) != content)
 		})
 	}
 	old := releaseRejection(rejections, rel)
@@ -2549,7 +2576,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	if !env.descriptorOnly && !env.cacheFit && !req.Client.NoDeviceFit && env.animeIDOnly == nil && effectiveThreeD == core.ThreeDOff && len(results) > 0 && (menu || playbackSearch(ctx) && !channelAvailabilityCheck(ctx) && !core.DiscNavigation(ctx)) {
 		rankKey, reuseRanking = s.versionRankingKey(req, sreq, profile, pinID)
 	}
-	reuseRanking = reuseRanking && env.bound == "" && env.homeSince.IsZero() // that is for this title alone, and now
+	reuseRanking = reuseRanking && len(env.bound) == 0 && env.homeSince.IsZero() // that is for this title alone, and now
 	if menu && reuseRanking && ctx.Value(usenetRoutingKey{}) == nil {
 		if ranked, ok := s.readVersionRanking(rankKey, results); ok {
 			return rankDevicePlayback(ranked, env.rcfg.PreferDirectVersions, pinID, true, nil, mobileAuto(req.Client)), false, titleRej, nil
@@ -2658,7 +2685,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if sreq.Type == core.TypeMovie {
 			rel = withMovieSourceIdentity(rel)
 		}
-		bound := isContent(rel, env.bound) // judged when Keep took it
+		bound := isContentOf(rel, env.bound) // judged when Keep took it
 		if reason := publication.RejectSince(env.homeSince, rel); reason != "" && !bound {
 			inputs[i] = rankInput{identityReason: reason}
 			continue

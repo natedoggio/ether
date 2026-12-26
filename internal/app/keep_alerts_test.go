@@ -66,6 +66,12 @@ func TestKeptEvent(t *testing.T) {
 			t.Errorf("%s: %q\n%s", tc.name, e.Title, e.Message)
 		}
 	}
+	for id, want := range map[string]string{"v_1": "Film (2020), version Phones: it needs you.", "v_2": "Film (2020), version SD: it needs you.", "": "Film (2020): it needs you."} {
+		of := nameVersions([]keep.AlertTitle{{Key: film.Key, Need: "new", Version: id}}, map[string]string{"v_1": "Phones"}, func(keep.AlertTitle) string { return "SD" })
+		if e := keptEvent(titles(1, of...), "", names); e.Message != want {
+			t.Errorf("version %q: %s", id, e.Message)
+		}
+	}
 	long := core.Title{Key: film.Key, Title: strings.Repeat("\u4e16", 9000)}
 	if e := keptEvent(titles(1, exhausted), "", map[core.RatingKey]core.Title{film.Key: long}); len(e.Message) > 1000 {
 		t.Errorf("a message of %d bytes", len(e.Message))

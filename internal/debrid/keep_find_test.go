@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -130,7 +131,7 @@ func (a *findAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 	case strings.HasPrefix(path, "/torrents/info/"):
 		id = strings.TrimPrefix(path, "/torrents/info/")
 	case strings.HasPrefix(path, "/cloud/explore/"):
-		if id = strings.TrimPrefix(path, "/cloud/explore/"); id != "77" {
+		if id = strings.TrimPrefix(path, "/cloud/explore/"); slices.ContainsFunc(a.rows, func(r findRow) bool { return r.id == id && id != "77" && !a.gone[id] }) {
 			fmt.Fprint(w, `[{"id":"1","path":"Film.mkv","size":2000000000,"url":"https://cdn.example/film"}]`)
 			return true
 		}

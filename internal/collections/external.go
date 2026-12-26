@@ -1092,7 +1092,7 @@ func (s *Service) fetchMDBListJSON(ctx context.Context, base, path string, query
 	maxPages := ((maxItems+pageSize-1)/pageSize)*2 + 2
 	hdr := map[string]string{"Accept": "application/json"}
 	list := s.newListReader("MDBList", listWant{})
-	list.limit, list.tooLong = maxItems, fmt.Sprintf("MDBList list is incomplete: list exceeds %d items", maxItems)
+	list.limit = maxItems
 	offset := 0
 	query.Set("limit", strconv.Itoa(pageSize))
 	for page := 1; ; page++ {

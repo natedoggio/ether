@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -265,25 +266,39 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 		tc.set(hash, fmt.Sprint(100+i))
 	}
 
+	cleanupOn(a)
 	src := a.cleanupSources()
 	p, o, uses, err := a.debrid.PreviewCleanup(ctx, "box", src)
 	if err != nil || len(uses) != len(cases) {
 		t.Fatalf("%d rows, %v", len(uses), err)
 	}
+	var free []int
 	for i, use := range uses {
-		at := slices.Index(box.hashes, o.Rows[i].Hash)
-		tc := cases[at]
+		tc := cases[slices.Index(box.hashes, o.Rows[i].Hash)]
 		if use.Protected() != (tc.want != "") || tc.want != "" && !slices.Contains(use.Reasons, tc.want) {
 			t.Errorf("%s: %q, want %q", tc.name, use.Reasons, tc.want)
 		}
-		res, err := p.RemoveConfirmed(ctx, i, true)
+		if tc.want == "" {
+			free = append(free, i)
+			continue
+		}
+		var no *debrid.CleanupChoiceError
+		if _, _, err := p.Confirm(ctx, 1, []debrid.CleanupChoice{{Row: i, Ask: debrid.CleanupAskRemove}}); !errors.As(err, &no) || !slices.Contains(no.Rows[0].Reasons, tc.want) {
+			t.Errorf("%s: chosen all the same: %v", tc.name, err)
+		}
+	}
+	permit := cleanupPermit(t, p, free...)
+	for _, i := range free {
+		res, err := p.RemoveConfirmed(ctx, permit, i)
 		for err == nil && res.Outcome == debrid.CleanupLater { // as in late
 			time.Sleep(10 * time.Millisecond)
-			res, err = p.RemoveConfirmed(ctx, i, true)
+			res, err = p.RemoveConfirmed(ctx, permit, i)
 		}
-		if want := map[bool]debrid.CleanupOutcome{true: debrid.CleanupRemoved, false: debrid.CleanupSkipped}[tc.want == ""]; err != nil || res.Outcome != want {
-			t.Errorf("%s: %+v %v, want %s", tc.name, res, err, want)
+		if err != nil || res.Outcome != debrid.CleanupRemoved {
+			t.Errorf("%s: %+v %v", cases[slices.Index(box.hashes, o.Rows[i].Hash)].name, res, err)
 		}
+	}
+	for at, tc := range cases {
 		if gone := slices.Contains(box.gone, 100+at); gone != (tc.want == "") {
 			t.Errorf("%s: deleted %t", tc.name, gone)
 		}
@@ -299,10 +314,11 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 		if err != nil || at < 0 || uses[at].Protected() {
 			t.Fatalf("not free at first: %v", err)
 		}
+		permit := cleanupPermit(t, p, at)
 		set(hash)
 		for {
 			// The server's own requests to the account go first, and then it says "later".
-			res, err := p.RemoveConfirmed(ctx, at, true)
+			res, err := p.RemoveConfirmed(ctx, permit, at)
 			if err != nil || res.Outcome != debrid.CleanupLater {
 				return res, err
 			}
@@ -451,4 +467,29 @@ func TestCleanupWaitsForKeepsTables(t *testing.T) {
 			t.Errorf("before keep/%d: %v", version, err)
 		}
 	}
+}
+
+// cleanupOn is the owner's switch for the clean-up.
+func cleanupOn(a *App) {
+	cfg := a.debrid.Config()
+	cfg.AccountCleanup = true
+	a.debrid.UpdateConfig(cfg)
+}
+
+// cleanupPermit is the owner's confirmation of these rows of a preview.
+func cleanupPermit(t *testing.T, p *debrid.CleanupPreview, rows ...int) *debrid.CleanupPermit {
+	t.Helper()
+	chosen := make([]debrid.CleanupChoice, len(rows))
+	for i, row := range rows {
+		chosen[i] = debrid.CleanupChoice{Row: row, Ask: debrid.CleanupAskRemove}
+	}
+	token, _, err := p.Confirm(t.Context(), 1, chosen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit, err := p.Use(t.Context(), 1, token, func(context.Context, debrid.Observation, []debrid.ObservedItem) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return permit
 }

@@ -2,6 +2,7 @@ package newznab
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -117,13 +118,14 @@ func TestKeepFewRequests(t *testing.T) {
 	}
 }
 
-// Of an indexer's day a search with few requests leaves all that Keep has not
-// used beyond a quarter to the rest of Keep. Where a quarter is nothing, it never
-// asks.
+// Of Keep's half of an indexer's day a search with few requests leaves a fifth, and one
+// request at the least, to what people ask Keep for, whatever the rest was used for. Where
+// that leaves it nothing, it never asks.
 func TestKeepFewRequestsShare(t *testing.T) {
-	for _, tc := range []struct{ daily, few, keep int }{{20, 5, 5}, {4, 1, 1}, {3, 0, 1}} {
-		for _, mode := range []string{"memory", "database"} {
-			t.Run(fmt.Sprint(tc.daily, mode), func(t *testing.T) {
+	for _, tc := range []struct{ daily, few, keep int }{{100, 40, 10}, {20, 8, 2}, {8, 3, 1}, {4, 1, 1}, {3, 0, 1}, {2, 0, 0}, {1, 0, 0}} {
+		for _, run := range [][2]string{{"memory", "few"}, {"database", "few"}, {"memory", "list"}, {"database", "list"}} {
+			mode, mark := run[0], run[1]
+			t.Run(fmt.Sprint(tc.daily, mode, mark), func(t *testing.T) {
 				cfg := testConfig("https://index.invalid")
 				cfg.DailyLimit = tc.daily
 				clock := &fakeClock{t: time.Unix(1800000000, 0)}
@@ -142,7 +144,7 @@ func TestKeepFewRequestsShare(t *testing.T) {
 					}
 					var share *core.KeepShareError
 					var never *core.KeepPolicyError
-					if tc.daily < 4 && core.FewRequests(ctx) {
+					if tc.few == 0 && (core.FewRequests(ctx) || core.ListSearch(ctx)) {
 						if n != 0 || !errors.As(err, &never) || never.Kind != core.KeepCoverageSourceLimit {
 							t.Errorf("%d requests, %v", n, err)
 						}
@@ -152,9 +154,184 @@ func TestKeepFewRequestsShare(t *testing.T) {
 						t.Errorf("%d requests, want %d: %v", n, want, err)
 					}
 				}
-				spend(core.WithFewRequests(keepCtx(t.Context())), tc.few)
-				spend(keepCtx(t.Context()), tc.keep)
+				if mark == "few" {
+					spend(core.WithFewRequests(keepCtx(t.Context())), tc.few)
+				} else {
+					spend(core.WithListSearch(keepCtx(t.Context())), tc.few)
+				}
+				if tc.daily > 2 { // else nothing is left for anybody but a play
+					spend(keepCtx(t.Context()), tc.keep)
+				}
 			})
+		}
+	}
+}
+
+// A list of titles leaves a fifth of what Keep may use of an indexer's day, whoever used
+// the rest. The others have all of theirs, and what a list is refused is no answer for
+// somebody who asks the same at that moment.
+func TestKeepListShare(t *testing.T) {
+	for _, tc := range []struct{ daily, slow, list, keep int }{{100, 25, 40, 50}, {20, 5, 8, 10}, {10, 2, 4, 5}, {8, 2, 3, 4}, {11, 2, 4, 5}, {3, 0, 0, 1}} {
+		for _, mode := range []string{"memory", "database"} {
+			cfg := testConfig("https://index.invalid")
+			cfg.DailyLimit = tc.daily
+			clock := &fakeClock{t: time.Unix(1800000000, 0)}
+			c := New(cfg, nil, Options{Now: clock.now})
+			if mode == "database" {
+				c = New(cfg, store.OpenTest(t), Options{Now: clock.now})
+			}
+			used := 0
+			spend := func(who string, ctx context.Context, want int) {
+				t.Helper()
+				var err error
+				for ; used <= tc.daily; used++ {
+					if err = c.reserve(ctx, "hit"); err != nil {
+						break
+					}
+				}
+				var share *core.KeepShareError
+				if want == 0 { // on no day
+					var never *core.KeepPolicyError
+					if used != 0 || !errors.As(err, &never) {
+						t.Errorf("%d a day, %s, %s: %d, %v", tc.daily, mode, who, used, err)
+					}
+				} else if used != want || !errors.As(err, &share) || !share.Until.After(clock.now()) {
+					t.Errorf("%d a day, %s, %s: refused after %d, want %d: %v", tc.daily, mode, who, used, want, err)
+				}
+			}
+			spend("one at one indexer", core.WithSlowList(keepCtx(t.Context())), tc.slow)
+			spend("a list", core.WithListSearch(keepCtx(t.Context())), tc.list)
+			if s, err := (&Manager{clients: []*Client{c}}).ListShares(t.Context()); err != nil || len(s) != 1 || s[0].Day != tc.list || s[0].Source.ID != cfg.ID {
+				t.Errorf("%d a day, %s: a list is told %+v, %v, want %d", tc.daily, mode, s, err, tc.list)
+			}
+			if s, err := (&Manager{clients: []*Client{c}}).AloneSource(t.Context(), cfg.ID); err != nil || s.Day != tc.slow || !s.Limit {
+				t.Errorf("%d a day, %s: one at one indexer is told %+v, %v, want %d", tc.daily, mode, s, err, tc.slow)
+			}
+			spend("Keep", keepCtx(t.Context()), tc.keep)
+			if tc.list > 0 { // else it never asks
+				spend("a list after it", core.WithListSearch(keepCtx(t.Context())), tc.keep)
+			}
+			if err := c.reserve(core.WithListSearch(t.Context()), "hit"); err != nil {
+				t.Errorf("%d a day, %s: Play is refused: %v", tc.daily, mode, err)
+			}
+		}
+	}
+}
+
+// Only the sources that a list can ask have a share to name, unless they have no limit. One
+// whose limit nobody knows has that of the limit which is assumed.
+func TestListSharesOfOthers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set func(*config.Indexer)
+		day int // 0 for none
+	}{
+		"off":            {func(c *config.Indexer) { c.Enabled = false }, 0},
+		"an own library": {func(c *config.Indexer) { c.OwnLibrary = true }, 0},
+		"unlimited":      {func(c *config.Indexer) { c.UnlimitedDailyLimit = true }, 0},
+		"no known limit": {func(c *config.Indexer) { c.DailyLimit = 0 }, 400},
+	} {
+		cfg := testConfig("https://index.invalid")
+		cfg.Enabled, cfg.DailyLimit = true, 100
+		tc.set(&cfg)
+		s, err := (&Manager{clients: []*Client{New(cfg, nil, Options{})}}).ListShares(t.Context())
+		if err != nil || (len(s) == 0) != (tc.day == 0) || tc.day != 0 && s[0].Day != tc.day {
+			t.Errorf("%s: %+v, %v", name, s, err)
+		}
+	}
+}
+
+// A day that is used up, by playing and Keep together, is to a list as if Keep's share of it
+// was spent: it hears when the next one begins, whether the search is refused before its
+// request or with it. The rest of Keep hears what it did before.
+func TestListWaitsForTheNextDay(t *testing.T) {
+	for _, mode := range []string{"memory", "database"} {
+		cfg := testConfig("https://index.invalid")
+		cfg.DailyLimit = 5
+		clock := &fakeClock{t: time.Unix(1800000000, 0)}
+		var db *sql.DB
+		if mode == "database" {
+			db = store.OpenTest(t)
+		}
+		c := New(cfg, db, Options{Now: clock.now})
+		for range cfg.DailyLimit {
+			if err := c.reserve(t.Context(), "hit"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, list := range []bool{true, false} {
+			ctx := keepCtx(t.Context())
+			if list {
+				ctx = core.WithListSearch(ctx)
+			}
+			var share *core.KeepShareError
+			for name, err := range map[string]error{"before it": c.backgroundBudgetRefusal(ctx, "hit"), "with it": c.reserve(ctx, "hit")} {
+				if !errors.Is(err, core.ErrBudgetExhausted) || errors.As(err, &share) != list || list && !share.Until.Equal(nextBudgetDay(clock.now())) {
+					t.Errorf("%s, a list %v, refused %s: %v", mode, list, name, err)
+				}
+			}
+			heard, a := core.WithSourceAnswers(ctx)
+			_, _ = c.Search(heard, core.SearchRequest{Type: core.TypeMovie, Title: "Paper Lanterns"})
+			unasked, held, until := a.Unasked()
+			if at := a.Waits(); !unasked || !held || !until.Equal(nextBudgetDay(clock.now())) || at.IsZero() == list {
+				t.Errorf("%s, a list %v: unasked %v, held %v until %v, its share at %v", mode, list, unasked, held, until, at)
+			}
+		}
+	}
+}
+
+// A source that says itself when it can be asked again, or that its allowance is used up, is
+// only waited for: that hears the search that asked it, and one that finds it at rest. One
+// that fails, or that names no time, gave no answer. A server that starts anew knows it of a
+// long rest.
+func TestSourceNamesItsReturn(t *testing.T) {
+	refusal := func(status int, retry, body string) func() (*http.Response, error) {
+		return func() (*http.Response, error) {
+			h := http.Header{}
+			if retry != "" {
+				h.Set("Retry-After", retry)
+			}
+			return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+	}
+	for name, tc := range map[string]struct {
+		answer func() (*http.Response, error)
+		wait   time.Duration // 0: it is not waited for
+	}{
+		"429 with a time":         {refusal(429, "3600", ""), time.Hour},
+		"429 with a short time":   {refusal(429, "60", ""), time.Minute},
+		"503 with a time":         {refusal(503, "3600", ""), time.Hour},
+		"429 with a day's quota":  {refusal(429, "", `<error code="429" description="Request limit reached: 100 in the last 1 day"/>`), 24 * time.Hour},
+		"an hour's quota":         {refusal(200, "", `<error code="429" description="API limit of 20 in the last hour reached"/>`), time.Hour},
+		"a quota without a time":  {refusal(200, "", `<error code="500" description="Request limit reached"/>`), defaultRateLimitPause},
+		"429 with nothing":        {refusal(429, "", ""), 0},
+		"429 with no pause":       {refusal(429, "0", ""), 0},
+		"429 with a few seconds":  {refusal(429, "5", ""), 0},
+		"too many requests, only": {refusal(200, "", `<error code="429" description="Too many requests"/>`), 0},
+		"500":                     {refusal(500, "", ""), 0},
+		"no answer in time":       {func() (*http.Response, error) { return nil, context.DeadlineExceeded }, 0},
+	} {
+		clock := &fakeClock{t: time.Unix(1800000000, 0)}
+		db := store.OpenTest(t)
+		opts := Options{Now: clock.now, MaxPerHost: -1, UnguardedTransportForTests: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Query().Get("t") == "caps" {
+				return refusal(200, "", `<caps><searching><search available="yes" supportedParams="q"/><movie-search available="yes" supportedParams="q"/></searching></caps>`)()
+			}
+			return tc.answer()
+		})}
+		c := New(testConfig("https://index.invalid"), db, opts)
+		hears := func(what, title string, want time.Duration) {
+			t.Helper()
+			ctx, a := core.WithSourceAnswers(core.WithListSearch(keepCtx(t.Context())))
+			_, _ = c.Search(ctx, core.SearchRequest{Type: core.TypeMovie, Title: title})
+			if at := a.Waits(); a.Answered() || !a.Noted() || at.IsZero() != (want == 0) || want != 0 && !at.Equal(clock.now().Add(want)) {
+				t.Errorf("%s, %s: answered %v, waits until %v, want %v from %v", name, what, a.Answered(), at, want, clock.now())
+			}
+		}
+		hears("the first", "Paper Lanterns", tc.wait)
+		hears("the next", "Harbour Lights", tc.wait)
+		if tc.wait > defaultRateLimitPause {
+			c = New(testConfig("https://index.invalid"), db, opts)
+			hears("after a start", "Winter Orchard", tc.wait)
 		}
 	}
 }
@@ -178,6 +355,7 @@ func TestKeepSourceAnswers(t *testing.T) {
 		again    time.Duration // when it can be asked, if it did not say so itself
 		near     bool
 		why      string
+		share    bool // it is only waited for
 	}{
 		{name: "nothing found", charge: true, answered: true},
 		{name: "nothing it could be asked", unasked: true},
@@ -185,7 +363,13 @@ func TestKeepSourceAnswers(t *testing.T) {
 		{name: "signed out, found out by a request", search: refused, charge: true, why: core.KeepCoverageSignedOut},
 		{name: "share spent", search: func(context.Context) error {
 			return &core.KeepShareError{Kind: core.KeepCoverageIndexerShare, Until: until, Err: core.ErrBudgetExhausted}
-		}, unasked: true, held: true, until: time.Hour, why: core.KeepCoverageIndexerShare},
+		}, unasked: true, held: true, until: time.Hour, why: core.KeepCoverageIndexerShare, share: true},
+		{name: "share of an add-on spent", search: func(context.Context) error {
+			return &core.KeepShareError{Kind: core.KeepCoverageSourceShare, Until: until, Err: core.ErrBudgetExhausted}
+		}, unasked: true, held: true, until: time.Hour, why: core.KeepCoverageSourceShare, share: true},
+		{name: "share spent with a request", search: func(context.Context) error {
+			return &core.KeepShareError{Kind: core.KeepCoverageIndexerShare, Until: until, Err: core.ErrBudgetExhausted}
+		}, charge: true, again: time.Hour, why: core.KeepCoverageIndexerShare, share: true},
 		{name: "paused until a known time", search: func(context.Context) error {
 			return &searchGapError{until: until, err: ErrIndexerPaused}
 		}, unasked: true, held: true, until: time.Hour},
@@ -194,6 +378,9 @@ func TestKeepSourceAnswers(t *testing.T) {
 		{name: "its turn is near", search: func(context.Context) error { return &PacedBusyError{RetryAfter: 50 * time.Second} }, unasked: true, held: true, again: 50 * time.Second, near: true},
 		{name: "its turn is far", search: func(context.Context) error { return &PacedBusyError{RetryAfter: 2 * time.Minute} }, unasked: true, held: true, again: 2 * time.Minute},
 		{name: "busy after a request", search: func(context.Context) error { return core.ErrIndexerHostBusy }, charge: true, again: turnSoon, near: true},
+		{name: "refused by the site until a time it named", search: func(context.Context) error {
+			return &core.SourceCooldownError{Until: until, Cause: core.ErrBudgetExhausted, Named: true}
+		}, charge: true, again: time.Hour, share: true},
 		{name: "refused by the site", search: func(context.Context) error {
 			return &core.SourceCooldownError{Until: until, Cause: core.ErrBudgetExhausted}
 		}, charge: true, again: time.Hour},
@@ -227,6 +414,9 @@ func TestKeepSourceAnswers(t *testing.T) {
 				}
 				if tc.until != 0 && !at.Equal(until) || tc.until == 0 && (at.IsZero() != (tc.again == 0) || !at.IsZero() && !at.Equal(began.Add(tc.again))) {
 					t.Errorf("again at %s", at)
+				}
+				if share := answers.Waits(); tc.share != share.Equal(until) || tc.share == share.IsZero() {
+					t.Errorf("waited for until %s", share)
 				}
 				if answers.Answered() != tc.answered || unasked != tc.unasked || strings.Join(kinds, ",") != tc.why {
 					t.Errorf("answered %v, unasked %v %q", answers.Answered(), unasked, kinds)
@@ -380,7 +570,8 @@ func TestKeepAdmissionBesideFewRequests(t *testing.T) {
 }
 
 // A query that a search with few requests has under way, and may be refused by
-// its smaller share, is not another's: that one asks for itself.
+// its smaller share, is not another's: that one asks for itself. So with one for a list
+// of titles.
 func TestKeepFewRequestsAreNotShared(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var asked atomic.Int32
@@ -398,7 +589,7 @@ func TestKeepFewRequestsAreNotShared(t *testing.T) {
 		query := url.Values{"t": {"search"}, "q": {"Paper Lanterns S02"}}
 		id := c.identityFor(config.RequestSearch, cfg.URL, config.IdentityMediaTypeForSearch(core.SearchRequest{Type: core.TypeEpisode}))
 		var wg sync.WaitGroup
-		for _, ctx := range []context.Context{core.WithFewRequests(keepCtx(t.Context())), keepCtx(t.Context())} {
+		for _, ctx := range []context.Context{core.WithFewRequests(keepCtx(t.Context())), core.WithListSearch(keepCtx(t.Context())), keepCtx(t.Context())} {
 			wg.Go(func() {
 				if _, err := c.doSearch(ctx, query, id, config.IdentityMediaTypeForSearch(core.SearchRequest{Type: core.TypeEpisode})); err != nil {
 					t.Error(err)
@@ -406,7 +597,7 @@ func TestKeepFewRequestsAreNotShared(t *testing.T) {
 			})
 			synctest.Wait()
 		}
-		if n := asked.Load(); n != 2 {
+		if n := asked.Load(); n != 3 {
 			t.Errorf("%d requests, want one each", n)
 		}
 		close(gate)

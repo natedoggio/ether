@@ -125,7 +125,7 @@ func TestSeasonsStartOver(t *testing.T) {
 				w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,searches,searched_at,tries,tried_at) VALUES(?,?,?,?,1,1,'HD',3,5,1,6)`, keep, sxe(season, 2), w.show.TitleKey, season)
 				w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state) VALUES(?,?,'a',1,?)`, w.show.TitleKey, season, SeasonDone)
 				w.exec(`INSERT INTO keep_seasons(show_key,season) VALUES(?,?) ON CONFLICT DO NOTHING`, w.show.TitleKey, season)
-				w.exec(`UPDATE keep_seasons SET look_at=NULL,waits='release',searched_at=5,misses=10,rests_until=?,reads='[{"content":"h","until":9}]',sends=? WHERE season=?`, ms(w.clock.db.Add(time.Hour)),
+				w.exec(`UPDATE keep_seasons SET look_at=NULL,waits='release',searched_at=5,misses=10,rests_until=?,known='[4,5]',version_counts='[{"version":"one","misses":3,"known":[6]}]',reads='[{"content":"h","until":9}]',sends=? WHERE season=?`, ms(w.clock.db.Add(time.Hour)),
 					`[{"content":"a","refused":true,"keeps":[1],"keepsUntil":9},{"content":"b","until":7,"account":true}]`, season)
 				marks[season] = must(w.s.readSeason(ctx, seasonKey{w.show.TitleKey, season})).marks
 			}
@@ -133,11 +133,16 @@ func TestSeasonsStartOver(t *testing.T) {
 			tc.change(w)
 			for season, want := range map[int]string{1: tc.first, 2: tc.second} {
 				st := must(w.s.readSeason(ctx, seasonKey{w.show.TitleKey, season}))
-				if anew := len(st.reads) == 0; anew != (want != none) || (st.misses == 0) != anew || st.rests.IsZero() != anew || (len(st.sends[0].Keeps) == 0) != anew || st.searched.IsZero() != (want == all) {
+				first, further := countOf(st.counts, ""), countOf(st.counts, "one")
+				if anew := len(st.reads) == 0; anew != (want != none) || (first.Misses == 0) != anew || (first.RestsUntil == 0) != anew || (further.Misses == 0) != anew || (len(st.sends[0].Keeps) == 0) != anew || st.searched.IsZero() != (want == all) {
 					t.Errorf("season %d, want %q forgotten: %+v", season, want, st)
 				}
 				if st.marks == marks[season] || !st.lookAt.Equal(w.clock.db) || !st.sends[0].Refused || st.sends[1].Until != 7 {
 					t.Errorf("season %d not looked at again, or too much forgotten: %+v", season, st)
+				}
+				// Whom a look found missing stays: who is new since then ends a rest.
+				if !slices.Equal(first.Known, []int64{4, 5}) || !slices.Equal(further.Known, []int64{6}) {
+					t.Errorf("season %d: known are %v and %v", season, first.Known, further.Known)
 				}
 				if got := must(w.s.SeasonWaits(ctx, w.show.TitleKey, season))[keeps[season]]; (got == SeasonWait{}) != (want == all) {
 					t.Errorf("season %d, want %q forgotten: counts %+v", season, want, got)
@@ -154,7 +159,8 @@ func TestSeasonChanged(t *testing.T) {
 	ctx, season := t.Context(), seasonKey{w.show.TitleKey, 1}
 	st := must(w.s.readSeason(ctx, season))
 	later := w.clock.db.Add(time.Hour)
-	st.lookAt, st.waits, st.searched, st.newest, st.rests, st.misses, st.known = later, "search", later, later, later, 7, []int64{4, 5}
+	st.lookAt, st.waits, st.searched, st.newest = later, "search", later, later
+	st.counts = []leadCount{{Misses: 7, RestsUntil: ms(later), Known: []int64{4, 5}}, {Version: "one", Misses: 2, Known: []int64{4}}, {Version: "two", RestsUntil: ms(later)}}
 	st.leads = []seasonLead{{Job: 7, Content: hashA, Keeps: []int64{1, 2}}}
 	st.sends = []seasonSend{{Content: hashB, Refused: true, Until: 5, Account: true, Keeps: []int64{3}, KeepsUntil: 6}}
 	st.reads = []seasonRead{{Content: hashA, Useless: true, Keeps: []int64{3}, Unclear: 2, Until: 9}}
@@ -166,7 +172,7 @@ func TestSeasonChanged(t *testing.T) {
 	}
 	must(w.s.askSeason(ctx, season, w.clock.db))
 	want := must(w.s.readSeason(ctx, season))
-	st.waits, st.leads, st.misses = "due", nil, 0
+	st.waits, st.leads, st.counts = "due", nil, nil
 	if must(w.s.writeSeason(ctx, st)) {
 		t.Error("written over what somebody asked for since")
 	}

@@ -45,7 +45,7 @@ func (s Service) KeepShow(ctx context.Context, p Principal, key core.RatingKey, 
 	if want != nil {
 		policy.Policy = *want
 	}
-	return s.Store.keepShow(ctx, k, policy, p.reason(), lacking)
+	return s.Store.keepShow(ctx, s.inVersions(ctx, k), policy, p.reason(), lacking)
 }
 
 // EditShow changes a kept show. id and revision are the keep's as it was shown:
@@ -441,15 +441,12 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		for i, k := range keeps {
 			ids[i] = k.id
 		}
-		// What follows changes one keep after another. A wish of its own has their losses
-		// looked at; switched off, a keep may end with all there is of it.
-		if !on {
-			_, err = st.lockAllOf(ctx, ids)
-		} else if !ofPeople {
-			err = st.lockLossesOf(ctx, keeps)
-		}
-		if err != nil {
-			return err
+		// What follows changes one keep after another: a wish of its own begins a search for
+		// each, and switched off a keep may end with all there is of it.
+		if !on || !ofPeople && len(ids) > 1 {
+			if _, err := st.lockTitles(ctx, ids, titleLocks{oneByOne: len(ids) > 1}); err != nil {
+				return err
+			}
 		}
 		var again int64 // said by its other id before: the last word is the only one
 		if now != r.id {

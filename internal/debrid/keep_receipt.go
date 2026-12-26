@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -325,8 +324,9 @@ func keepMayLeave(adds bool, hash string, known KeepContent, bare bool, download
 }
 
 // allowed asks keepMayLeave for the request about to leave, with the values
-// of this moment. An add whose needed file selection the rule would refuse
-// now is never sent: it could only leave an item waiting on the account.
+// of this moment. Where an add starts a download, by itself or by the file
+// selection it needs (keepPolicy.starts), it is asked for that too: one that
+// the rule would refuse could only leave an item on the account.
 func (t *keepTicket) allowed() error {
 	t.mu.Lock()
 	adding, known := !t.sent && t.resumeItem == "", t.known
@@ -338,7 +338,7 @@ func (t *keepTicket) allowed() error {
 	if !adding {
 		return ask(false)
 	}
-	if err := ask(true); err != nil || t.class != config.DebridRealDebrid {
+	if err := ask(true); err != nil || !keepPolicies[t.class].starts {
 		return err
 	}
 	err := ask(false)
@@ -349,19 +349,36 @@ func (t *keepTicket) allowed() error {
 }
 
 // downloadOff is why the server does not allow the download a request can
-// start, nil when it does. An add sent as cached-only needs no permission. Its file selection starts a download when the content is
-// not cached after all, so with downloads off it leaves only while such an
-// item is removed again.
+// start, nil when it does. A cached-only add needs no permission as such. What
+// it starts where the content is not cached after all does: with downloads off
+// it leaves only while such an item is removed again, which it is only if it can
+// be told for the add's own (unproven).
 func (t *keepTicket) downloadOff(add bool) error {
 	switch on := t.allow != nil && t.allow() || t.allow == nil && !t.cachedOnly; {
 	case on, add && t.cachedOnly:
 		return nil
 	case !t.cachedOnly:
 		return errKeepDownloadOff
-	case t.trialRemoved():
+	case !t.trialRemoved():
+		return errKeepTrialStays
+	}
+	t.mu.Lock()
+	unproven := t.unproven
+	t.mu.Unlock()
+	if unproven == nil {
 		return nil
 	}
-	return errKeepTrialStays
+	return unproven()
+}
+
+// keepUnprovenBy has a Keep add ask unproven from here on, up to its last
+// check, whether the item it makes could be told from one already there.
+func keepUnprovenBy(ctx context.Context, unproven func() error) {
+	if t := keepTicketOf(ctx); t != nil {
+		t.mu.Lock()
+		t.unproven = unproven
+		t.mu.Unlock()
+	}
 }
 
 // authorizeAdd runs the caller's Authorize, once per ticket: it is spent

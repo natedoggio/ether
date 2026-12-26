@@ -370,7 +370,7 @@ func TestArrImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-		if _, known := a.keepMirror.Lookup(title.Key, keep.AutoSlot); known {
+		if len(a.keepMirror.LookupAll(title.Key, nil)) > 0 {
 			break
 		}
 	}

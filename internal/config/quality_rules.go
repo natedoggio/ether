@@ -14,10 +14,13 @@ var ruleIDEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 // NewRuleID returns a fresh opaque rule id: "r_" plus 8 lowercase base32
 // characters (40 bits of randomness).
-func NewRuleID() string {
-	var raw [5]byte
-	_, _ = rand.Read(raw[:])
-	return "r_" + strings.ToLower(ruleIDEncoding.EncodeToString(raw[:]))
+func NewRuleID() string { return newID("r_", 5) }
+
+// newID is prefix and n random bytes in lowercase base32.
+func newID(prefix string, n int) string {
+	raw := make([]byte, n)
+	_, _ = rand.Read(raw)
+	return prefix + strings.ToLower(ruleIDEncoding.EncodeToString(raw))
 }
 
 // AssignRuleIDs assigns a fresh server id to every rule in q whose ID is empty,

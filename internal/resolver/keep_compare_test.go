@@ -800,7 +800,7 @@ func TestStepsAreQualities(t *testing.T) {
 			}
 			s := New(&fakeIndexer{releases: rows}, nil, nil, cfg, Options{})
 			t.Cleanup(func() { _ = s.Close() })
-			r, err := s.ReviewForKeep(t.Context(), matrixTitle(), "p")
+			r, err := s.ReviewForKeep(t.Context(), matrixTitle(), core.KeepAsker{Profile: "p"})
 			if err != nil || len(r.Eligible) != len(names) {
 				t.Fatal(len(r.Eligible), r.RuledOut, err)
 			}

@@ -14,17 +14,21 @@ export interface KeptProfileUse {
   gone?: boolean;
 }
 
-/** The uses of all profiles, read again with `version`. None without permission to see Sources. */
-export function useKeptProfiles(version: unknown): KeptProfileUse[] {
+/** What is kept, by profile, and the ids of the further versions that something is kept in. */
+export interface KeptUses {
+  profiles: KeptProfileUse[];
+  versions?: string[];
+}
+
+/** All of that, read again with `version`. None without permission to see Sources. */
+export function useKeptUses(version: unknown): KeptUses {
   const access = keptListAccess(useAppOptional()?.boot.admins, ""); // of Sources alone
   const read = useAsync(
     (signal) =>
-      access.view
-        ? apiFetch<{ profiles: KeptProfileUse[] }>("/kept/profiles", { signal })
-        : Promise.resolve(undefined),
+      access.view ? apiFetch<KeptUses>("/kept/profiles", { signal }) : Promise.resolve(undefined),
     [access.view, version],
   );
-  return read.data?.profiles ?? [];
+  return read.data ?? { profiles: [] };
 }
 
 export const keptUseCount = (use: KeptProfileUse | undefined) =>

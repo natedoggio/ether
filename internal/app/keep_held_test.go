@@ -115,7 +115,7 @@ func TestHeldPackJudgedFromStoredCatalogue(t *testing.T) {
 		if title.EpisodeShowKey() != show {
 			t.Fatalf("show of %d is %d", key, title.EpisodeShowKey())
 		}
-		rows, err := a.resolver.RankHeldForKeep(ctx, title, "1080p", []core.Release{heldRow()})
+		rows, err := a.resolver.RankHeldForKeep(ctx, title, core.KeepAsker{Profile: "1080p"}, []core.Release{heldRow()})
 		if err != nil || len(rows) != 1 || rows[0].Target == nil || rows[0].Target.Episode != ep+1 || rows[0].Target.PackID != "pack" {
 			t.Fatalf("episode %d: %+v, %v", ep+1, rows, err)
 		}

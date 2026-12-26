@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -165,7 +166,7 @@ func TestUnlimitedIndexerBypassesAssumedAvailabilityBudget(t *testing.T) {
 		now:   &x.now,
 		sources: []core.ReleaseFeed{
 			{ID: "unlimited", Name: "Unlimited", Generation: "g", Supported: true, UnlimitedDailyLimit: true, PageMax: 100},
-			{ID: "capped", Name: "Capped", Generation: "g", Supported: true, DailyFeedLimit: 48, PageMax: 100},
+			{ID: "capped", Name: "Capped", Generation: "g", Supported: true, PageMax: 100},
 		},
 		rate: map[string]int{"unlimited": 1, "capped": 1},
 		hits: map[string]int{}, heads: map[string]int{},
@@ -193,8 +194,8 @@ func TestCancelledPaceWaitRefundsEveryBucket(t *testing.T) {
 		effort  string
 		buckets []string
 	}{
-		{"capped indexer", core.ReleaseFeed{ID: "f", Name: "Fake", Generation: "one", Supported: true, DailyLimit: 1000, DailyFeedLimit: 1000, PageMax: 100},
-			"", []string{indexerBucket("f"), feedPagesBucket("f"), "feedRequests"}},
+		{"capped indexer", core.ReleaseFeed{ID: "f", Name: "Fake", Generation: "one", Supported: true, DailyLimit: 1000, PageMax: 100},
+			"", []string{indexerBucket("f"), "feedRequests"}},
 		{"unlimited indexer with custom budgets", core.ReleaseFeed{ID: "f", Name: "Fake", Generation: "one", Supported: true, UnlimitedDailyLimit: true, PageMax: 100},
 			"custom", []string{"feedRequests"}},
 	} {
@@ -239,5 +240,38 @@ func TestCancelledPaceWaitRefundsEveryBucket(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A feed is read as often as the owner says, up to half of what the indexer allows in a
+// day. One that brought nothing new for two hours is read once an hour.
+func TestPollInterval(t *testing.T) {
+	now := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
+	busy, quiet := feedState{lastNew: now.Add(-time.Hour).Unix()}, feedState{lastNew: now.Add(-3 * time.Hour).Unix()}
+	for _, tc := range []struct {
+		name        string
+		f           core.ReleaseFeed
+		st          feedState
+		total       int // that the owner chose for all feeds, 0 for none
+		feeds       int
+		every, want time.Duration
+	}{
+		{"with room", core.ReleaseFeed{DailyLimit: 5000}, busy, 0, 1, 15 * time.Minute, 15 * time.Minute},
+		{"with room, quiet", core.ReleaseFeed{DailyLimit: 5000}, quiet, 0, 1, 15 * time.Minute, time.Hour},
+		{"without a limit", core.ReleaseFeed{UnlimitedDailyLimit: true}, quiet, 0, 5, 15 * time.Minute, 15 * time.Minute},
+		{"with a small one", core.ReleaseFeed{DailyLimit: 200}, busy, 0, 1, 15 * time.Minute, 144 * time.Minute},
+		{"one feed of a total", core.ReleaseFeed{DailyLimit: 50000}, busy, 240, 1, 5 * time.Minute, 6 * time.Minute},
+		{"five feeds of it", core.ReleaseFeed{DailyLimit: 50000}, busy, 240, 5, 5 * time.Minute, 30 * time.Minute},
+		{"five feeds of it without a limit", core.ReleaseFeed{UnlimitedDailyLimit: true}, busy, 240, 5, 5 * time.Minute, 30 * time.Minute},
+		{"five feeds and less than one poll for each", core.ReleaseFeed{DailyLimit: 5000}, busy, 4, 5, 15 * time.Minute, 24 * time.Hour},
+	} {
+		budgets := config.DefaultAvailability()
+		if tc.total > 0 {
+			budgets.Effort, budgets.FeedRequests = "custom", tc.total
+		}
+		budgets.PollMinutes = int(tc.every.Minutes())
+		if got := headPollInterval(tc.f, budgets, tc.feeds, tc.st, now); got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
+		}
 	}
 }

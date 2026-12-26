@@ -23,7 +23,9 @@ type Usenet struct {
 	// (keep.NZBCheckStep); nil for yes. While one does not, no job takes one: that
 	// server may get the job next.
 	Known func(context.Context) (bool, error)
-	// Playing reports that somebody plays on this server.
+	// SeasonsKnown is Known for the NZBs of a season's job (keep.SeasonNZBStep).
+	SeasonsKnown func(context.Context) (bool, error)
+	// Playing reports that a play on this server needs the Usenet providers.
 	Playing func() bool
 	// SameQuality reports whether the profile holds two releases for the same
 	// quality.
@@ -62,9 +64,11 @@ var nzbTime = 5 * time.Minute
 const (
 	// nzbAgain is the first wait after a round that said nothing of a
 	// release. The next is twice as long, and after nzbRounds it is a day.
-	nzbAgain = 30 * time.Minute
-	// playAgain is the wait while somebody plays.
-	playAgain = 15 * time.Minute
+	nzbAgain = keep.NZBAgain
+	// playAgain is the first wait while somebody plays from Usenet, and playLonger the
+	// longest, for a play of hours (playWait).
+	playAgain  = time.Minute
+	playLonger = 10 * time.Minute
 	// grabSettles is when a download that was cut short has certainly ended:
 	// the indexer client gives one 90 s, and it may still save the NZB.
 	grabSettles = 2 * time.Minute
@@ -75,8 +79,9 @@ type nzbEnd struct {
 	outcome string    // what became of it (keep.NZBRefused and the others)
 	until   time.Time // without an outcome: when it may be tried again
 	// undecided: this round said nothing of the release. nzbRounds of them
-	// put it behind the others.
+	// put it behind the others, or end it if it was never handed over.
 	undecided bool
+	indexer   bool  // its indexer gives out nothing to Keep until then
 	all       bool  // the wait is for every NZB, and no round
 	err       error // the step failed, and nothing is said
 }
@@ -84,6 +89,15 @@ type nzbEnd struct {
 // nzbRounds is how often a release may leave open whether it can be had
 // before all others go first.
 const nzbRounds = 3
+
+// knownFor is the question whether the servers that are up know the NZBs of such a job, nil if
+// nobody need be asked.
+func (n *Usenet) knownFor(kind keep.JobKind) func(context.Context) (bool, error) {
+	if kind == keep.JobSeason {
+		return n.SeasonsKnown
+	}
+	return n.Known
+}
 
 // nzbs reports whether Keep takes Usenet copies here now.
 func (p *pass) nzbs() bool { return p.Usenet != nil && !p.older && p.Usenet.Set() != "" }
@@ -99,14 +113,22 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 	d, release, end := p.getNZB(ctx, j, t, rel, accept || picked)
 	if len(d.routes) > 0 {
 		if picked {
-			d.binding.BoundBy = keep.BoundByPick
+			d.binding.BoundBy, d.binding.ChosenAt = keep.BoundByPick, p.chosen()
 		}
 		note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: "matched"})
 		r.Verdict, r.Err, r.Found, r.FoundContent = runner.Matched, nil, "", ""
 		r.Release = release
 		check := func() error { return nil }
-		if p.up != nil {
+		switch {
+		case p.up != nil:
 			check = p.upgradeCheck(d)
+		case j.Kind == keep.JobSeason: // as for its torrent (publicationCheck)
+			check = func() error {
+				if p.Bars != nil && p.Bars(j.TitleKey, rel) {
+					return keep.ErrStale
+				}
+				return nil
+			}
 		}
 		r.Publish = func(ctx context.Context, tx *keep.Store, j keep.Job) error {
 			if p.Usenet.Set() != d.routes[0].AccountFP {
@@ -134,10 +156,24 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 	switch rounds := undecided(j, rel); {
 	case end.outcome != "":
 	case !end.undecided:
-		said = keep.HeldNote(rel.ID, "", end.until)
+		if said = keep.HeldNote(rel.ID, "", end.until); end.indexer {
+			said.Indexer = rel.IndexerID
+		}
 	default:
 		wait := min(nzbAgain<<min(rounds, 6), 24*time.Hour)
-		if !picked && (rounds+1 >= nzbRounds || keep.Unproven(j.Attempts, rel.ID)) {
+		if behind := keep.Unproven(j.Attempts, rel.ID); !picked && (behind || rounds+1 >= nzbRounds) {
+			if !behind {
+				had, err := p.handedOver(long, rel)
+				if err != nil {
+					r.Err = err
+					return r, false
+				}
+				if !had {
+					// It was only waited for. That ends the release, and takes no try.
+					said.Outcome = keep.NZBRefused
+					break
+				}
+			}
 			// Behind the others, and from now on once a day at most.
 			note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: keep.NZBUnproven})
 			wait = 24 * time.Hour
@@ -168,6 +204,33 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 	return r, false
 }
 
+// handedOver reports whether the NZB of r was ever downloaded: its receipt says so, or the vault
+// has it. The step's own time may be over.
+func (p *pass) handedOver(ctx context.Context, r core.Release) (bool, error) {
+	ctx, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	if indexer, names := p.Usenet.Names(r); indexer != "" {
+		switch receipt, err := p.Store.LookupGrab(ctx, indexer, names); {
+		case err != nil && !errors.Is(err, keep.ErrNotFound):
+			return false, err
+		case err == nil && slices.Contains([]keep.GrabOutcome{keep.GrabSaved, keep.GrabRejected, keep.GrabIncomplete}, receipt.Outcome):
+			return true, nil
+		}
+	}
+	key, err := p.Usenet.Stored(ctx, r)
+	return key != "", err
+}
+
+// playWait is how long the job waits for a play to end: a fourth of what it has waited so
+// far. Each look is a whole step, and during a film thousands of titles can wait for it.
+func (p *pass) playWait() time.Duration {
+	var waited time.Duration
+	if since := p.job.WaitingSince; !since.IsZero() {
+		waited = p.now.Sub(since)
+	}
+	return min(max(waited/4, playAgain), playLonger)
+}
+
 // undecided is how many rounds on rel said nothing of it.
 func undecided(j keep.Job, rel core.Release) (rounds int) {
 	for _, a := range j.Attempts {
@@ -190,20 +253,28 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	// nothing was asked of it.
 	wait := func(err error) (decision, func(), nzbEnd) {
 		if p.Usenet.Playing() || errors.Is(err, core.ErrPlaybackFirst) {
-			return decision{}, nil, nzbEnd{until: p.now.Add(playAgain), all: true}
+			return decision{}, nil, nzbEnd{until: p.now.Add(p.playWait()), all: true}
 		}
 		return decision{}, nil, nzbEnd{undecided: true}
 	}
 	u := p.Usenet
-	if u.Playing() {
-		return wait(nil)
+	if p.refuses(t, r) {
+		return ended("refused") // since the search; a download would be for nothing
 	}
-	key, end := p.findNZB(ctx, j, r)
+	if !p.mayCome(t, r) {
+		return fail(keep.ErrStale) // the sources are others now, so it is searched for anew
+	}
+	// The download is one small request to the indexer. No play waits for that.
+	key, end := p.findNZB(ctx, j, t, r)
 	if key == "" {
 		return decision{}, nil, end
 	}
 	if p.up != nil && p.up.knows(string(key)) {
 		return ended(keep.AttemptUnfit) // only now is it known what it is
+	}
+	known := r
+	if known.ContentID = string(key); p.refuses(t, known) {
+		return ended("refused") // what a person blocked, under another name
 	}
 	if u.Playing() {
 		return wait(nil) // the download is kept, and that is all for now
@@ -261,8 +332,8 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 			return fail(keep.ErrStale) // it was written anew just now
 		}
 	}
-	if !p.marked.Allows(string(key), member.Name) {
-		return ended(keep.NZBWrongFile) // the file the title was marked with
+	if !p.marked.Allows(string(key), member.Name) || p.anotherNZB(t, r, rec.Layout, member.Name) {
+		return ended(keep.NZBWrongFile) // not the file the title was marked with, or named as another
 	}
 	if ok, err := p.better(t, r, debrid.File{Path: member.Name, Size: member.Size}); err != nil {
 		return fail(err)
@@ -361,8 +432,8 @@ func chooseNZB(t *core.Title, r core.Release, l *vault.Layout, picked bool) (vau
 }
 
 // findNZB is the vault key of r's NZB, downloaded when neither its receipt nor
-// the vault has it; "" with how that ended.
-func (p *pass) findNZB(ctx context.Context, j keep.Job, r core.Release) (vault.Key, nzbEnd) {
+// the vault has it and the job has a try left; "" with how that ended.
+func (p *pass) findNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Release) (vault.Key, nzbEnd) {
 	u := p.Usenet
 	indexer, names := u.Names(r)
 	receipt, err := keep.GrabReceipt{}, error(keep.ErrNotFound)
@@ -405,14 +476,24 @@ func (p *pass) findNZB(ctx context.Context, j keep.Job, r core.Release) (vault.K
 	case p.now.Before(receipt.SettledAt):
 		return "", nzbEnd{until: receipt.SettledAt}
 	}
-	return p.fetchNZB(ctx, j, r)
+	if p.up == nil && !j.TriesLeft(0) {
+		return "", nzbEnd{outcome: keep.NZBUnclear} // it is not saved any more, and a new download were a try
+	}
+	return p.fetchNZB(ctx, j, t, r)
 }
 
 // fetchNZB downloads the NZB of r once: its receipt is written with the charge
 // right before the request leaves, and stays whatever became of it. Only an
 // answer that asks to wait lets it leave again.
-func (p *pass) fetchNZB(ctx context.Context, j keep.Job, r core.Release) (vault.Key, nzbEnd) {
-	g := p.Store.NewGrabFor(j)
+func (p *pass) fetchNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Release) (vault.Key, nzbEnd) {
+	g := p.Store.NewGrabFor(j, p.nobody)
+	g.Known = p.Usenet.knownFor(j.Kind)
+	g.May = func(context.Context, *keep.Store) error {
+		if !p.mayCome(t, r) {
+			return keep.ErrStale // the sources are others since it began to wait
+		}
+		return nil
+	}
 	key, err := p.Usenet.Fetch(core.WithKeepGrab(ctx, g), r)
 	// What follows is about a download that was made: it is written even when
 	// the job was stopped meanwhile.
@@ -426,6 +507,7 @@ func (p *pass) fetchNZB(ctx context.Context, j keep.Job, r core.Release) (vault.
 		return err
 	}
 	if err == nil {
+		p.tried = true
 		if err = settle(keep.GrabSaved, key); err != nil {
 			return "", nzbEnd{err: err}
 		}
@@ -434,6 +516,8 @@ func (p *pass) fetchNZB(ctx context.Context, j keep.Job, r core.Release) (vault.
 	switch {
 	case errors.Is(err, keep.ErrStale), errors.Is(err, keep.ErrNotLeader):
 		return "", nzbEnd{err: err} // nobody wants it any more, or not from here
+	case errors.Is(err, keep.ErrOlderServer):
+		return "", nzbEnd{err: core.ErrSourceUnavailable} // it came since the step began: the job waits
 	case errors.Is(err, core.ErrKeepGrabbed):
 		return "", nzbEnd{until: p.now.Add(grabSettles)} // its receipt says how it ended
 	}
@@ -441,7 +525,11 @@ func (p *pass) fetchNZB(ctx context.Context, j keep.Job, r core.Release) (vault.
 	if lookup != nil {
 		return "", nzbEnd{err: lookup}
 	}
+	p.tried = p.tried || sent
 	end, until := p.Usenet.End(err, sent)
+	// An indexer that names a time is waited for until then. If that is near, or it names none,
+	// it is a round like any other, or one that says so each time would be asked without end.
+	undecided := end == core.KeepFetchLater && !until.After(p.now.Add(nzbAgain))
 	if !until.After(p.now) {
 		until = p.now.Add(nzbAgain)
 	}
@@ -472,7 +560,7 @@ func (p *pass) fetchNZB(ctx context.Context, j keep.Job, r core.Release) (vault.
 		if err := g.Forget(after); err != nil {
 			return "", nzbEnd{err: err}
 		}
-		return "", nzbEnd{until: until, undecided: end == core.KeepFetchLater}
+		return "", nzbEnd{until: until, undecided: undecided, indexer: !undecided}
 	}
 	if ctx.Err() != nil {
 		return "", nzbEnd{err: ctx.Err()} // the receipt stays, and says it for good

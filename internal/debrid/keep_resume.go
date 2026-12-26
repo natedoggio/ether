@@ -74,6 +74,14 @@ var (
 	errKeepTrialStays = errors.New("debrid: downloads and the removal of uncached torrents are off")
 )
 
+// errKeepCacheUnread: with downloads off, an add whose account gave no answer
+// that says whether it has the torrent cached.
+var errKeepCacheUnread = errors.New("debrid: the account's cache check cannot be read")
+
+// errKeepUnproven: with downloads off, an add whose item could not be told from
+// one that was there before, so that it would stay when it is not cached.
+var errKeepUnproven = fmt.Errorf("debrid: the account's list is not whole or too old to tell a new item by: %w", ErrListIncomplete)
+
 // KeepStopTrial is the reason a title waits for errKeepTrialStays.
 const KeepStopTrial = "cached only without removal of uncached torrents"
 
@@ -174,8 +182,9 @@ type KeepNo uint8
 const (
 	KeepNoUse      KeepNo = iota // the content, on any account; or it is no such answer
 	KeepNoBlocked                // the account blocks the torrent, or says that its item failed
-	KeepNoDeclined               // the account does not take the torrent now: declined, too large, there already, gone again
+	KeepNoDeclined               // the account does not take the torrent now: declined, there already, gone again
 	KeepNoUncached               // the account does not have it, and nothing may be downloaded
+	KeepNoTooLarge               // the torrent is larger than the account takes
 )
 
 // KeepNoOf classifies the error of an add that was rejected or failed.
@@ -186,9 +195,11 @@ func KeepNoOf(err error) KeepNo {
 	switch {
 	case is(errKeepDead, core.ErrWrongContent, errNoVideo, core.ErrReleaseRejected, core.ErrNoUsableFile, core.ErrNoMatchingReleaseFile, core.ErrNotMediaFile):
 		return KeepNoUse
+	case is(ErrTooLarge): // also when an item was made and failed for it
+		return KeepNoTooLarge
 	case is(ErrBlocked, errKeepItemFailed):
 		return KeepNoBlocked
-	case is(ErrAddRefused, ErrTooLarge, ErrGone, errKeepHeld, core.ErrDownloadRefused):
+	case is(ErrAddRefused, ErrGone, errKeepHeld, core.ErrDownloadRefused):
 		return KeepNoDeclined
 	case is(core.ErrNotCached): // the ones above say so too, and it wraps ErrPrivateUncached
 		return KeepNoUncached
@@ -238,15 +249,18 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 	if err != nil {
 		return err
 	}
-	made := lane.KeepAdd
-	if q.Restore || q.run != nil {
-		made = lane.KeptPutBack
+	made, purpose := lane.KeepAdd, KeepPurposeNew
+	switch {
+	case q.run != nil:
+		made, purpose = lane.KeptPutBack, purposeAccountRestore
+	case q.Restore:
+		made, purpose = lane.KeptPutBack, KeepPurposeRestore
 	}
 	if !found || !s.keepSelectable(c, q.ItemID, made) {
 		return errKeepSelectOwner
 	}
 	t := newKeepTicket(providerID, q.CredentialFP, hash, e.api, false)
-	t.private, t.content = q.Release.Private, q.Content
+	t.purpose, t.private, t.content = purpose, q.Release.Private, q.Content
 	t.allow = func() bool { return q.AllowDownload != nil && q.AllowDownload() }
 	t.class, t.sw, t.waiting = kind, &s.keepAdds, e.playWaiting
 	t.closing = s.keepEntryClosing(providerID, e, e.keepKnown())

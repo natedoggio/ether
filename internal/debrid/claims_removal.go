@@ -4,14 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -49,6 +52,7 @@ const removalTimeout = 10 * time.Second
 //	removing --refused before the request was sent--> removing, as without
 //	          the protection on a recorded delete
 //	removing --interrupted (ctx ended, Close, a crash) at any point--> removing
+//	removing --a Keep trial's delete that never left (stillDue)--> due
 //	removing --keepRemovingAge after its stamp, a lookup by id--> removed
 //	          (gone) or kept (still there, or never decidable, with a
 //	          reason): RecoverKeepRemovals
@@ -364,13 +368,23 @@ type itemHasher interface {
 // sameItem reports whether the provider's read of item id names hash: a
 // missing hash on either side, another hash, an unreadable answer or a
 // kind without the read is never a match.
-func sameItem(ctx context.Context, p Provider, id, hash string) bool {
+func (a *claimAttempt) sameItem(ctx context.Context, p Provider, id, hash string) bool {
 	h, ok := p.(itemHasher)
 	if !ok || hash == "" {
 		return false
 	}
-	got, err := h.itemHash(ctx, id)
-	return err == nil && got != "" && strings.EqualFold(got, hash)
+	for wait := trialRetry; ; wait = min(2*wait, trialRetryMost) {
+		got, err := h.itemHash(ctx, id)
+		// A request of Keep's that its window or a Play holds back asked nothing: it
+		// waits as the delete does (sendRemoval), and what never got its turn stays due.
+		held := core.KeepWork(ctx) && (errors.Is(err, core.ErrWaitingForSlot) || errors.Is(err, ErrRateLimited))
+		if !held || trialWait(ctx, wait) != nil {
+			return err == nil && got != "" && strings.EqualFold(got, hash)
+		}
+		if f, _, _, _ := a.snapshotFacts(id); !f.withinWindow || a.isTaken() {
+			return false // it is not removed any more, whatever it is
+		}
+	}
 }
 
 // errOtherItem is an answer that is not exactly the one item asked for.
@@ -590,7 +604,7 @@ func (a *claimAttempt) settleKept() {
 	}
 	a.mu.Lock()
 	a.kept = true
-	recorded := a.deferred || a.inline
+	recorded := a.deferred || a.inline || a.armed
 	from := removeStarting
 	if a.hookedLocked() && !a.owns {
 		from = removeDue // another decision's removing record is not this one's to end
@@ -600,6 +614,262 @@ func (a *claimAttempt) settleKept() {
 		a.write("kept", `UPDATE debrid_claims SET remove_state=?, cleanup_due=0, revision=revision+1 WHERE claim_id=? AND removed_at=0 AND remove_state IN ('', ?, ?)`,
 			nil, removeKept, a.id, removeDue, from)
 	}
+}
+
+// arm has the start-up cleanup take up a Keep trial that is provably this
+// add's from its answer on, should the process end before the trial has: the
+// row says for that long that it is not cached. The settlement writes how it
+// ended.
+func (a *claimAttempt) arm() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.armed = !a.ackedAt.IsZero()
+	armed, due := a.armed, a.ackedAt.Add(claimCleanupWindow).UnixMilli()
+	a.mu.Unlock()
+	if armed {
+		a.write("arm", `UPDATE debrid_claims SET remove_state=?, cleanup_due=?, outcome='not-cached', revision=revision+1 WHERE claim_id=? AND removed_at=0 AND remove_state=''`,
+			nil, removeDue, due, a.id)
+	}
+}
+
+// ofKeep reports an attempt of Keep's: an admitted add, or at a start its row.
+func (a *claimAttempt) ofKeep(ctx context.Context) bool {
+	if keepSent(ctx) {
+		return true
+	}
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.armed
+}
+
+// evidenceDate is dated's evidence.
+const evidenceDate = "upload_date"
+
+// dated records the date that an armed trial's item had when it was first read.
+// The item is removed only while it has that one still (removalLook).
+func (a *claimAttempt) dated(date string) {
+	if a == nil || date == "" {
+		return
+	}
+	a.mu.Lock()
+	first := a.armed && a.itemDate == ""
+	if first {
+		a.itemDate = date
+		a.evidence[evidenceDate] = date
+	}
+	evidence := encodeEvidence(a.evidence)
+	a.mu.Unlock()
+	if first {
+		a.write("dated", `UPDATE debrid_claims SET evidence=?, revision=revision+1 WHERE claim_id=?`, nil, evidence, a.id)
+	}
+}
+
+// removalLook is what the look at an item right before its delete compares.
+// AllDebrid's deletes have one, and all of Keep's on Real-Debrid: nothing that
+// Keep added is removed unseen.
+type removalLook struct {
+	hash string
+	// trial: Keep's. It is asked for again while it says nothing (sendRemoval),
+	// and it and the delete take no place in Ether's own window (readAt).
+	trial bool
+	// byDate: the item goes only while it has the date it was first read with.
+	// An upload of a torrent that is there gives others the same item, and moves
+	// its date.
+	byDate bool
+	date   string
+	// owner: the owner's removal of an item in the clean-up's preview (shown). It goes
+	// only finished, and as it was shown.
+	owner bool
+	shown *shownItem
+}
+
+type removalLookKey struct{}
+
+func removalLookOf(ctx context.Context) (removalLook, bool) {
+	l, ok := ctx.Value(removalLookKey{}).(removalLook)
+	return l, ok
+}
+
+// lookFor is the look that the attempt's delete needs.
+func (a *claimAttempt) lookFor(ctx context.Context) (removalLook, bool) {
+	keep, ad := a.ofKeep(ctx), a.scope.kind == config.DebridAllDebrid
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return removalLook{hash: a.scope.hash, trial: keep, byDate: keep && ad, date: a.itemDate, owner: a.anyAccount(), shown: a.shown}, ad || keep && a.scope.kind == config.DebridRealDebrid
+}
+
+// errRemovalTouched is a trial that somebody else may use by now, or whose date
+// was never read, so that this is not known.
+var errRemovalTouched = fmt.Errorf("the item was uploaded again, or may have been: %w", errRemovalKept)
+
+// stops is the rule for what the look found: the item goes only while it is the
+// one added and not ready. An answer that names no such item keeps it too.
+func (l removalLook) stops(hash, date string, unready bool) error {
+	switch {
+	case !unready || !strings.EqualFold(hash, l.hash):
+		return errRemovalKept
+	case l.byDate && date != l.date:
+		return errRemovalTouched
+	}
+	return nil
+}
+
+// stopsOwner is that rule for the owner's removal: the item goes only while it is the
+// one that was shown, and finished.
+func (l removalLook) stopsOwner(hash string, state ObservedState, added ObservedDisplay) error {
+	if strings.EqualFold(hash, l.hash) && state == ObservedFinished && (l.shown == nil || added.sameAdded(l.shown.display)) {
+		return nil
+	}
+	if l.shown != nil {
+		l.shown.changed.Store(true)
+	}
+	return errRemovalKept
+}
+
+// unread is a look that got no answer about the item: a trial's is asked for
+// again, any other keeps the item.
+func (l removalLook) unread(err error) error {
+	if l.shown != nil {
+		l.shown.failed = err
+	}
+	if l.trial && !keepDefinite(err) {
+		return err
+	}
+	return errors.Join(errRemovalKept, err)
+}
+
+// trialRetry is the first wait before a request of a trial that said nothing, or
+// was held back, is made again; it doubles up to trialRetryMost.
+const (
+	trialRetry     = 100 * time.Millisecond
+	trialRetryMost = 2 * time.Second
+)
+
+var trialWait = sleep // changed only by tests
+
+// errTrialUnread: nothing was said about a trial's item while its polls had time.
+// What held them up is named only: the item is followed like any that is pending.
+var errTrialUnread = errors.New("debrid: no answer about the item")
+
+// pollTrial is one poll of a trial's item by read. An answer that says nothing
+// about the item is none: it is asked for again until polling ends, and then the
+// look before the delete tells (errTrialUnread).
+func pollTrial[T any](ctx, polling context.Context, wait time.Duration, read func(context.Context) (T, error)) (T, error) {
+	for ; ; wait = min(2*wait, trialRetryMost) {
+		got, err := read(polling)
+		switch {
+		case err == nil || keepDefinite(err):
+			return got, err
+		case ctx.Err() == nil && trialWait(polling, wait) == nil:
+		case ctx.Err() != nil:
+			return got, ctx.Err()
+		default:
+			return got, fmt.Errorf("%w (%v)", errTrialUnread, err)
+		}
+	}
+}
+
+// trialPolling bounds a trial's polls from its answer on: the removal has its
+// own time within the window that it is allowed in. The choice of the files can
+// have used some of it up: they share the rest then.
+func trialPolling(ctx context.Context, acked, now time.Time) (context.Context, context.CancelFunc) {
+	left := acked.Add(claimCleanupWindow).Sub(now)
+	return context.WithTimeout(ctx, max(left-removalTimeout, left/2))
+}
+
+// trialMoment passes before a trial goes as not cached, unless one passed since the
+// first poll that called it so. A cached item may take it to get ready, whatever that
+// poll said and also if nobody waits for it any more. The look before the delete is
+// the reading that decides, if there is time for one.
+func trialMoment(ctx context.Context, wait time.Duration) {
+	_ = trialWait(context.WithoutCancel(ctx), wait)
+}
+
+type removalLeftKey struct{}
+
+// noteRemovalLeft records, where a delete leaves, that it did.
+func noteRemovalLeft(ctx context.Context) {
+	if left, _ := ctx.Value(removalLeftKey{}).(*bool); left != nil {
+		*left = true
+	}
+}
+
+// sendRemoval sends the delete through the last check. A Keep trial's is not
+// given up because something held it back, a Play on the account or its own
+// pace, or the provider refused it for too many requests: while no delete can
+// have been made it is asked for again, with recheck's reads, until ctx ends
+// (removalTimeout). left says that one may have been.
+func (a *claimAttempt) sendRemoval(ctx context.Context, reason claimReason, id string, mayRemove func(context.Context, string) bool, send func(context.Context) error) (left bool, err error) {
+	wire := a.lastCheck(ctx, reason, id)
+	if !a.ofKeep(ctx) || a.itemKind == itemPlugin { // no telling what a plugin sent
+		return true, send(wire)
+	}
+	wire = context.WithValue(wire, removalLeftKey{}, &left)
+	for wait := trialRetry; ; wait = min(2*wait, trialRetryMost) {
+		err = send(wire)
+		if errors.Is(err, ErrRateLimited) {
+			left = false // refused: nothing was deleted
+		}
+		if err == nil || left || errors.Is(err, errRemovalKept) || errors.Is(err, ErrGone) || a.closing() || trialWait(ctx, wait) != nil {
+			return left, err
+		}
+		if a.isTaken() || !a.recheck(ctx, id, mayRemove) {
+			return false, errRemovalKept
+		}
+	}
+}
+
+// isOwned reports that this decision committed the item's removing record.
+func (a *claimAttempt) isOwned() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.owns
+}
+
+// stillDue ends a decision whose delete never left: its record is due again
+// and not removing, so the next start takes it up while the removal rule
+// allows it, and the log names the item.
+func (a *claimAttempt) stillDue(err error) {
+	if !a.isOwned() {
+		return
+	}
+	a.mu.Lock()
+	a.owns, a.due = false, true
+	due := a.ackedAt.Add(claimCleanupWindow).UnixMilli()
+	a.mu.Unlock()
+	a.write("due", `UPDATE debrid_claims SET remove_state=?, cleanup_due=?, revision=revision+1 WHERE claim_id=? AND removed_at=0 AND remove_state=?`,
+		nil, removeDue, due, a.id, removeStarting)
+	a.logStays(err)
+}
+
+// logStays names an uncached item of Keep's that was not removed.
+func (a *claimAttempt) logStays(err error) {
+	if s := a.scope.svc; s != nil && s.log != nil {
+		s.log.Warn("debrid: an uncached item of Keep's stays on the account", "provider", a.scope.providerID, "item", a.itemID, "err", err)
+	}
+}
+
+// leavesDue reports an acquisition that left an item for the next start to
+// remove (AcquireRequest.left).
+func (s *claimScope) leavesDue() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.ContainsFunc(s.attempts, func(a *claimAttempt) bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.due
+	})
 }
 
 // removeGuardKey carries the removal rule's last check to the shared
@@ -648,8 +918,8 @@ func (a *claimAttempt) lastCheck(ctx context.Context, reason claimReason, id str
 		}
 		return true
 	}})
-	if a.scope.kind == config.DebridAllDebrid {
-		wire = context.WithValue(wire, adRemovalKey{}, adRemoval{a.scope.hash, a.scope.purpose == string(reasonOwnerConfirmed), a.shown})
+	if look, ok := a.lookFor(ctx); ok {
+		wire = context.WithValue(wire, removalLookKey{}, look)
 	}
 	return wire
 }
@@ -683,6 +953,12 @@ func (a *claimAttempt) auditRemoval(ctx context.Context, reason claimReason) {
 	if s.entry != nil {
 		cfg := s.entry.config()
 		account = cleanProviderDiagnostic(ctx, displayName(cfg), cfg.APIKey)
+	}
+	if reason == reasonOwnerConfirmed {
+		// Whoever may read this log may not be the owner. What it was is in the
+		// audit log, for the owner alone.
+		s.svc.log.InfoContext(ctx, "debrid: provider item removed by the owner", "service", s.kind, "provider", s.providerID)
+		return
 	}
 	s.svc.log.InfoContext(ctx, "debrid: automatic provider item removed",
 		"service", s.kind, "account", account, "infoHash", hash, "reason", string(reason))
@@ -842,7 +1118,7 @@ func (s *Service) closing() bool {
 func (s *Service) finishClaimCleanup(ctx context.Context, c claimCleanup) {
 	now := c.now()
 	// Oldest first, so the order rows are worked in is fixed.
-	rows, err := c.db.QueryContext(ctx, `SELECT claim_id, provider_id, provider_kind, account_fp, info_hash, item_id, item_kind, origin, proof, acked_at, baseline_at, baseline_complete FROM debrid_claims
+	rows, err := c.db.QueryContext(ctx, `SELECT claim_id, provider_id, provider_kind, account_fp, info_hash, item_id, item_kind, origin, proof, acked_at, baseline_at, baseline_complete, lane, evidence FROM debrid_claims
 WHERE remove_state=? AND removed_at=0 AND state=? AND outcome='not-cached' AND purpose=? AND cached_only=1 AND install_id=? AND node_id=? AND sent_at<? AND cleanup_due>=?
 ORDER BY sent_at, claim_id`,
 		removeDue, claimAcked, purposeTrial, c.install, c.nodeID, c.start.UnixMilli(), now.UnixMilli())
@@ -854,11 +1130,12 @@ ORDER BY sent_at, claim_id`,
 		claimID, provider, kind, account, hash, item, itemKind, origin, proof string
 		ackedAt, baselineAt                                                   int64
 		baselineComplete                                                      int
+		lane, evidence                                                        string
 	}
 	var all []due
 	for rows.Next() {
 		var d due
-		if err := rows.Scan(&d.claimID, &d.provider, &d.kind, &d.account, &d.hash, &d.item, &d.itemKind, &d.origin, &d.proof, &d.ackedAt, &d.baselineAt, &d.baselineComplete); err != nil {
+		if err := rows.Scan(&d.claimID, &d.provider, &d.kind, &d.account, &d.hash, &d.item, &d.itemKind, &d.origin, &d.proof, &d.ackedAt, &d.baselineAt, &d.baselineComplete, &d.lane, &d.evidence); err != nil {
 			break
 		}
 		all = append(all, d)
@@ -885,6 +1162,9 @@ ORDER BY sent_at, claim_id`,
 			installID: c.install, purpose: purposeTrial, cachedOnly: true, pacer: e.api}
 		a := &claimAttempt{scope: scope, id: d.claimID, sent: true, answered: true, state: claimAcked, itemID: d.item, itemKind: d.itemKind,
 			origin: d.origin, proof: d.proof, ackedAt: time.UnixMilli(d.ackedAt), ackCommitted: true, trial: reasonUncachedTrial, deferred: true}
+		if d.lane == lane.KeepAdd.String() || d.lane == lane.KeptPutBack.String() {
+			a.armed, a.itemDate = true, decodeEvidence(d.evidence)[evidenceDate]
+		}
 		a.saved.Store(true)
 		jobs = append(jobs, job{d, e, a, a.pend(d.item)})
 	}
@@ -907,14 +1187,18 @@ ORDER BY sent_at, claim_id`,
 			a.mu.Lock()
 			issued := a.issued
 			a.mu.Unlock()
-			// AllDebrid checks id, hash and uncached status after pacing.
-			if issued && d.kind != config.DebridAllDebrid && !sameItem(ctx, e.p, id, d.hash) {
+			// The look before the delete checks id, hash and status after pacing.
+			if _, looks := a.lookFor(ctx); issued && !looks && !a.sameItem(ctx, e.p, id, d.hash) {
 				return false
 			}
 			lease := s.mayRemove(d.provider)
 			return lease == nil || lease(ctx, id)
 		}
-		rctx, cancel := context.WithTimeout(ctx, removalTimeout)
+		work := ctx
+		if a.armed { // Keep's: it is no Play, and is paced and confirmed as the rest of Keep's
+			work = core.WithKeptBackground(ctx)
+		}
+		rctx, cancel := context.WithTimeout(work, removalTimeout)
 		snap, err := removeProviderItem(rctx, a, reasonUncachedTrial, d.item, s.Config().RemoveUncached, inUse, e.p.Remove)
 		cancel()
 		j.done()

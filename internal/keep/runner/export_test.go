@@ -17,11 +17,46 @@ func TurnOnce(ctx context.Context, r Runner, node string) error { return Term(r,
 
 // Term returns the turns of one term.
 func Term(r Runner, node string) func(context.Context) error {
-	w := worker{store: r.Store.AsLeader(node, 0), node: node, rec: r.Reconcile, rs: &reconState{}, catalogue: r.Catalogue,
-		repairs: r.Repairs, repairState: &repairState{}, addsOn: r.AddsOn}
+	turn := TermNext(r, node)
+	return func(ctx context.Context) error { _, err := turn(ctx); return err }
+}
+
+// Jitters has the waits go by of, for one test.
+func Jitters(t *testing.T, of func() float64) {
+	was := jitter
+	jitter = of
+	t.Cleanup(func() { jitter = was })
+}
+
+// LedTerm is Term with what the leader keeps between its turns: the bound on the searches of a
+// title, the line of the titles that wait for an account, the lists, and the titles that somebody
+// has searched for at once.
+func LedTerm(r Runner, node string) func(context.Context) error {
+	w := worker{store: r.Store.AsLeader(node, 0), node: node, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, vain: &Vain{}, owed: &owedWake{}, catalogue: r.Catalogue,
+		repairs: r.Repairs, repairState: &repairState{}, addsOn: r.AddsOn, versions: r.Versions}
+	if r.Lists != nil {
+		w.lists = r.Lists(w.store)
+	}
+	if r.Walks != nil {
+		w.walks = r.Walks(w.store)
+	}
 	started := false
 	return func(ctx context.Context) error {
 		return w.turn(ctx, &started, func() Step { return r.NewPass(w.store) }).err
+	}
+}
+
+// TermNext is Term with when the leader has something to do again, zero until it is woken.
+func TermNext(r Runner, node string) func(context.Context) (time.Time, error) {
+	w := worker{store: r.Store.AsLeader(node, 0), node: node, rec: r.Reconcile, rs: &reconState{}, catalogue: r.Catalogue,
+		repairs: r.Repairs, repairState: &repairState{}, addsOn: r.AddsOn}
+	started := false
+	return func(ctx context.Context) (time.Time, error) {
+		v := w.turn(ctx, &started, func() Step { return r.NewPass(w.store) })
+		if v.again || v.left {
+			return v.d.Now, v.err
+		}
+		return v.d.Next, v.err
 	}
 }
 

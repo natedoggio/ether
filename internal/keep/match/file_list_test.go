@@ -354,7 +354,7 @@ func TestUnlistedItemIsFollowed(t *testing.T) {
 			o.advance(t)
 		}
 		if picked {
-			o.s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
+			o.s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return nil, nil }
 		}
 		o.step(t, false)
 		if open := o.open(t); len(open) != 1 || open[0].State != keep.DispatchUnlisted || len(items.hashes) != 1 || picked && o.j.Outcome != keep.JobDownloading {

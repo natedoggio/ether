@@ -163,7 +163,7 @@ func calendarWord(state State, idle bool) (word CalendarWord, known bool) {
 			return CalendarComing, true
 		case LookingAnother, Downloading, Waiting, Unconfirmed:
 			return CalendarComing, true
-		case NoRelease, AddsOff:
+		case NoRelease, AddsOff, Refused:
 			return CalendarMissing, true
 		case NotReleased:
 			return CalendarUnreleased, true
@@ -218,7 +218,7 @@ var seasonStands = map[string]bool{
 	SeasonWaitsRelease: true, SeasonWaitsNothing: true, SeasonWaitsAddsOff: true, SeasonWaitsPin: true,
 
 	"": false, SeasonWaitsLead: false, SeasonWaitsSearch: false, SeasonWaitsAdd: false, SeasonWaitsDue: false, SeasonWaitsPerson: false,
-	SeasonWaitsHeld: false, SeasonWaitsAccount: false, SeasonWaitsNoSource: false, SeasonWaitsSends: false, SeasonWaitsRetry: false,
+	SeasonWaitsHeld: false, SeasonWaitsAccount: false, SeasonWaitsIndexer: false, SeasonWaitsNoSource: false, SeasonWaitsSends: false, SeasonWaitsRetry: false,
 }
 
 // unsearched: nothing is ever searched for the season by itself.
@@ -281,6 +281,10 @@ func (s *Store) calendarWords(ctx context.Context, out map[core.RatingKey]Calend
 		k := calendarKeep(c, sh, parts, byKey[c.Key], byID[c.who(sh).id()])
 		switch own := k != nil && Listed(k.Reasons) && !k.Left; {
 		case k != nil && (own || wanted):
+			if slices.ContainsFunc(k.Rows, TitleRow.Plays) { // one is enough
+				out[c.Key] = CalendarHere
+				continue
+			}
 			row := k.Lead()
 			if word, _ := calendarWord(row.State, sh.idle(own, row, r.season)); word != "" {
 				out[c.Key] = word

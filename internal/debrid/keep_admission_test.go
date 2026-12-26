@@ -190,7 +190,7 @@ func TestKeepRefusalsLeavePlayAlone(t *testing.T) {
 }
 
 func TestKeepAdmissionTable(t *testing.T) {
-	if keep.MaxAdds != keepSendCap {
+	if keep.MostTries != keepSendCap {
 		t.Fatal("Keep send caps disagree")
 	}
 	rel := core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}
@@ -215,7 +215,7 @@ func TestKeepAdmissionTable(t *testing.T) {
 				want error
 			}{
 				{"bad purpose", KeepAdd{Purpose: "play", Release: rel}, nil},
-				{"cap", KeepAdd{Purpose: KeepPurposeRestore, Release: rel, Sends: keep.MaxAdds}, ErrKeepSendCap},
+				{"cap", KeepAdd{Purpose: KeepPurposeRestore, Release: rel, Sends: keep.MostTries}, ErrKeepSendCap},
 				{"backup with the setting off", KeepAdd{Purpose: KeepPurposeNew, Release: rel, Backup: true, Hinted: true}, ErrKeepBackupRefused},
 				{"vetoed", KeepAdd{Purpose: KeepPurposeNew, Release: rel, Recheck: func(context.Context) error { return core.ErrNotAvailable }}, core.ErrNotAvailable},
 			} {

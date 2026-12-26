@@ -131,9 +131,11 @@ type harness struct {
 	timer    chan time.Time
 	armed    *sleep
 	step     func(context.Context, keep.Job) Result
-	off      atomic.Bool // Keep is switched off
+	join     func(keep.Job, *Round) Result // the turn in the round of another version
+	off      atomic.Bool                   // Keep is switched off
 	begin    func(context.Context) error
 	profiles func() []keep.ProfileMove
+	versions func() []keep.Version
 	rec      *Reconcile  // the runner's reconciliation, when set
 	addsOn   func() bool // the runner's AddsOn, when set
 	titles   *keep.Catalogue
@@ -144,6 +146,7 @@ type harness struct {
 	due      chan time.Time     // ends that sleep; nil: only a wake does
 	lists    func(*keep.Store) *keep.Lists
 	imports  *Imports
+	walks    func(*keep.Store) *keep.Walks
 	visits   map[int64]int
 	onIdle   func()
 	onRead   func(n int)   // called with the count after each named call
@@ -367,14 +370,14 @@ func (h *harness) start() {
 	if h.cl != nil {
 		c = h.cl
 	}
-	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Begin: h.begin, Catalogue: h.titles, Shows: h.shows, Seasons: h.seasons, Alerts: h.alerts, Lists: h.lists, Imports: h.imports, Profiles: h.profiles, NewPass: func(*keep.Store) Step {
-		return stepFunc(func(ctx context.Context, j keep.Job) Result {
+	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Begin: h.begin, Catalogue: h.titles, Shows: h.shows, Seasons: h.seasons, Alerts: h.alerts, Lists: h.lists, Imports: h.imports, Walks: h.walks, Profiles: h.profiles, Versions: h.versions, NewPass: func(*keep.Store) Step {
+		return joiningStep{stepFunc(func(ctx context.Context, j keep.Job) Result {
 			h.mu.Lock()
 			h.visits[j.ID]++
 			step := h.step
 			h.mu.Unlock()
 			return step(ctx, j)
-		})
+		}), h.join}
 	}}
 	r.seams = &seams{
 		now: h.clock.now,
@@ -1503,9 +1506,9 @@ func TestUnclaimableJobClosed(t *testing.T) {
 	h := newHarness(t)
 	ctx := t.Context()
 	k := must(h.s.Add(ctx, keep.Keep{TitleKey: core.MovieKey(1)}, reason))
-	late := must(h.s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd, Adds: keep.MaxAdds - 1}))
+	late := must(h.s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd, Adds: keep.MostTries - 1}))
 	j := late
-	j.Adds = keep.MaxAdds
+	j.Adds = keep.MostTries
 	must(h.s.UpdateJob(ctx, j))
 	hold := keep.Hold{ReleaseID: "late", Protocol: "torrent", ContentKey: "abc"}
 	route := keep.Route{ProviderID: "p", AccountFP: "a", ItemID: "1", Origin: keep.OriginAdded, Status: keep.RoutePresent}
@@ -1516,7 +1519,7 @@ func TestUnclaimableJobClosed(t *testing.T) {
 	s := h.idle()
 	got := must(h.view.Job(ctx, late.ID))
 	if got.Status != keep.JobFailed || got.Reason != keep.ReasonInvalidJob || got.Outcome != keep.JobExhausted ||
-		got.Adds != keep.MaxAdds+1 || len(got.Attempts) != 1 || h.dueAt(late.ID).Valid || h.visited(late.ID) != 0 {
+		got.Adds != keep.MostTries+1 || len(got.Attempts) != 1 || h.dueAt(late.ID).Valid || h.visited(late.ID) != 0 {
 		t.Fatalf("overspent job %+v due %v", got, h.dueAt(late.ID))
 	}
 	h.quiet(s)

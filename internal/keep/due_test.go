@@ -196,7 +196,7 @@ func TestDueAtBackfill(t *testing.T) {
 		episodeJob(t, s, 7, i+1, j)
 	}
 	for _, q := range []string{
-		`DROP INDEX keep_jobs_due_at`, `DROP INDEX keep_jobs_rank`, `DROP INDEX keep_jobs_lease`, `DROP INDEX keep_jobs_owner`, `DROP INDEX keep_jobs_parked`,
+		`DROP INDEX keep_jobs_due_at`, `DROP INDEX keep_jobs_rank`, `DROP INDEX keep_jobs_lease`, `DROP INDEX keep_jobs_owner`, `DROP INDEX keep_jobs_parked`, `DROP INDEX keep_jobs_walk`, `DROP INDEX keep_jobs_line`,
 		`ALTER TABLE keep_jobs DROP COLUMN due_at`, `ALTER TABLE keep_jobs DROP COLUMN park`,
 		`CREATE INDEX keep_jobs_due ON keep_jobs(status,retry_at,wait_until,id) WHERE status IN ('queued','waiting')`,
 		`DELETE FROM schema_migrations WHERE component='keep' AND version=3`,
@@ -635,14 +635,24 @@ func testDuePlans(t *testing.T, backlog bool) {
 	if pg && !backlog {
 		byRank, timed = byRank+"|"+timed, timed+"|"+byRank
 	}
+	pressedBy := byRank // the few that are due at once have the same place in both
+	if pg {
+		pressedBy = "keep_jobs_rank|keep_jobs_due_at"
+	}
 	plans := []planRow{
 		{"due page, first", "keep_jobs_due_at", dueFirstSQL("") + limit(64), []any{1 << 40}},
 		{"due jobs", "keep_jobs_due_at", dueJobsSQL + limit(64), nil},
 		{"due for people", byRank, duePeopleSQL + limit(65), nil},
+		{"what was pressed for", pressedBy, pressedSQL(store.DialectOf(db)), []any{5}},
 		{"due page of a rank, first", byRank, dueFirstSQL(rankPeople) + limit(64), []any{1 << 40}},
 		{"wait providers", "keep_jobs_wait_account", nextWaitingProvider, []any{""}},
 		{"reset account", "keep_jobs_wait_account", resetWaitsSQL, []any{nowMS, "p", "user"}},
 		{"who waits for an account", "keep_jobs_wait_account", waitForAccountSQL + order, nil},
+		{"first in line", "keep_jobs_line", firstInLineSQL(store.DialectOf(db)), []any{0, NeedAdd}},
+		{"first past others", "keep_jobs_line", nextInLineSQL(store.DialectOf(db)), []any{0, NeedAdd, "a"}},
+		{"behind one of the line", "keep_jobs_line", behindInLineSQL(store.DialectOf(db)), []any{0, NeedAdd, "a", 5, 6}},
+		{"a list's in line", "keep_jobs_line", `SELECT title_key FROM ` + listLineSQL + ` LIMIT ` + strconv.Itoa(listRows), nil},
+		{"all in line", "keep_jobs_line|keep_jobs_wait_account", `SELECT title_key FROM ` + ofAnyRank(listLineSQL) + ` LIMIT ` + strconv.Itoa(listRows), nil},
 		{"earliest flag", "keep_jobs_flag", earliestFlagSQL, nil},
 		{"due flags", "keep_jobs_flag", dueFlagsSQL, []any{nowMS}},
 		{"earliest due", "keep_jobs_due_at", earliestDueSQL, nil},
@@ -656,11 +666,11 @@ func testDuePlans(t *testing.T, backlog bool) {
 		// Several parks are locked in ID order (lockIDs): a sort of the
 		// locked set alone, read from its partial index.
 		{"lock at start", "keep_jobs_parked", parkedSQL + order, nil},
-		{"lock by keep", "keep_jobs_parked", parkedSQL + " AND " + releaseKeep + order, []any{many.ID}},
 		{"title park", "keep_jobs_parked", titleParkSQL + order, []any{many.ID, parked[1].TitleKey}},
 		{"parked by hold", "keep_bindings_hold", parkedSQL + " AND " + releaseHold + order, []any{h.ID}},
 		// The updates then change the locked IDs only.
 		{"release locked", "PRIMARY KEY|keep_jobs_pkey", releaseSQL + " IN (?,?,?)", []any{nowMS, parked[1].ID, parked[2].ID, parked[3].ID}},
+		{"look after an edit", "PRIMARY KEY|keep_jobs_pkey", dueAfterEdit + " IN (?,?,?)", []any{nowMS, parked[1].ID, parked[2].ID, parked[3].ID}},
 		{"release one", "PRIMARY KEY|keep_jobs_pkey", releaseRekey + " IN (?)", []any{nowMS, parked[1].ID}},
 		{"cancel one", "PRIMARY KEY|keep_jobs_pkey", cancelSQL + " IN (?)", []any{nowMS, parked[1].ID}},
 		// The lease recoveries lock the running jobs they return in ID

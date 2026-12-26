@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -54,6 +55,21 @@ func profileUseText(u keep.ProfileUse) string {
 	return strings.Join(out, ", ")
 }
 
+// versionInUse refuses a save that takes away versions that titles are kept in.
+type versionInUse struct {
+	uses  []keep.VersionUse
+	names map[string]string
+}
+
+func (e *versionInUse) Error() string {
+	parts := make([]string, len(e.uses))
+	for i, u := range e.uses {
+		what := profileUseText(keep.ProfileUse{Titles: u.Films + u.Episodes, Shows: u.Shows})
+		parts[i] = fmt.Sprintf("%q (%s)", e.names[u.ID], cmp.Or(what, "episodes of shows"))
+	}
+	return "Titles are still kept in versions that would be gone: " + strings.Join(parts, ", ") + ". Nothing was saved. Take the version from them first. If this page does not show it, reload it."
+}
+
 // ProfileMoves is what kept titles with a former profile's name get in its place.
 func ProfileMoves(c config.Config) (out []keep.ProfileMove) {
 	for _, f := range c.Quality.Leading() {
@@ -82,6 +98,9 @@ type ProfileCounts struct {
 	asked bool
 	moves []keep.ProfileMove
 	uses  map[string]keep.ProfileUse
+	// versions is what is kept in each further version, asked for only where one goes.
+	versions map[string]keep.VersionUse
+	gone     bool
 }
 
 // Save runs try, which edits the settings and calls Settle in that same write. When
@@ -117,6 +136,14 @@ func (n ProfileNames) count(c *ProfileCounts) error {
 	for _, u := range uses {
 		c.uses[u.Name] = u
 	}
+	if err != nil || !c.gone {
+		return err
+	}
+	c.versions = map[string]keep.VersionUse{}
+	versions, err := n.Store.VersionUses(ctx)
+	for _, u := range versions {
+		c.versions[u.ID] = u
+	}
 	return err
 }
 
@@ -132,12 +159,23 @@ func (c *ProfileCounts) Settle(next *config.Config, prev config.Config) ([]Field
 	} else if err != nil {
 		return nil, err
 	}
-	if len(lost)+len(back) == 0 {
+	gone := goneVersions(prev.Keep, next.Keep)
+	if len(lost)+len(back)+len(gone) == 0 {
 		return nil, nil
 	}
-	if moves := ProfileMoves(prev); !c.asked || !slices.Equal(moves, c.moves) {
-		c.moves = moves
+	if moves := ProfileMoves(prev); !c.asked || !slices.Equal(moves, c.moves) || len(gone) > 0 && !c.gone {
+		c.moves, c.gone = moves, len(gone) > 0
 		return nil, errProfileUse
+	}
+	if refused := (&versionInUse{names: prev.Keep.VersionNames()}); len(gone) > 0 {
+		for _, id := range gone {
+			if u, ok := c.versions[id]; ok {
+				refused.uses = append(refused.uses, u)
+			}
+		}
+		if len(refused.uses) > 0 {
+			return nil, refused
+		}
 	}
 	var refused profileInUse
 	for _, name := range lost {
@@ -156,14 +194,27 @@ func (c *ProfileCounts) Settle(next *config.Config, prev config.Config) ([]Field
 	return nil, nil
 }
 
-const profileUnreadText = "Ether cannot tell just now what is kept with a quality profile whose name goes or comes back. Nothing was saved. Try again shortly."
+// goneVersions are the ids of the further versions that prev has and next has not.
+func goneVersions(prev, next config.Keep) (ids []string) {
+	for _, v := range prev.Further() {
+		if !slices.ContainsFunc(next.Versions, func(n config.KeepVersion) bool { return n.ID == v.ID }) {
+			ids = append(ids, v.ID)
+		}
+	}
+	return ids
+}
+
+const profileUnreadText = "Ether cannot tell just now what is kept with a quality profile or in a version that goes or comes back. Nothing was saved. Try again shortly."
 
 // ProfileRefusal is the words of a save that the names refuse, or empty.
 func ProfileRefusal(err error) string {
 	var used *profileInUse
+	var kept *versionInUse
 	switch {
 	case errors.As(err, &used):
 		return used.Error()
+	case errors.As(err, &kept):
+		return kept.Error()
 	case errors.Is(err, errProfileUnread):
 		return profileUnreadText
 	}
@@ -193,7 +244,15 @@ func (h *Handler) moveProfiles() (later bool) {
 // writeProfileError answers a save that the names refuse, and reports whether it was one.
 func writeProfileError(w http.ResponseWriter, err error) bool {
 	var used *profileInUse
+	var kept *versionInUse
 	switch {
+	case errors.As(err, &kept):
+		versions := make([]map[string]any, len(kept.uses))
+		for i, u := range kept.uses {
+			versions[i] = keptUse(u)
+			versions[i]["id"], versions[i]["name"] = u.ID, kept.names[u.ID]
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": "version_in_use", "message": kept.Error(), "versions": versions}})
 	case errors.As(err, &used):
 		profiles := make([]map[string]any, len(used.uses))
 		for i, u := range used.uses {
@@ -212,16 +271,25 @@ func profileUseJSON(u keep.ProfileUse) map[string]any {
 	return map[string]any{"name": u.Name, "titles": u.Titles, "shows": u.Shows, "imports": u.Imports}
 }
 
-// keptProfiles lists what is kept with each profile (GET /api/kept/profiles).
+// keptProfiles lists what is kept with each profile (GET /api/kept/profiles), and the ids of the
+// further versions that something is kept in, if there are any.
 func (h *Handler) keptProfiles(r *http.Request, p keep.Principal) (any, error) {
 	if len(r.URL.Query()) != 0 {
 		return nil, errKeptInput
 	}
 	uses, err := h.deps.Kept.ProfileUses(r.Context(), p)
-	out := make([]map[string]any, len(uses))
-	for i, u := range uses {
-		out[i] = profileUseJSON(u)
-		out[i]["gone"] = u.Gone
+	if err != nil {
+		return nil, err
 	}
-	return map[string]any{"profiles": out}, err
+	profiles := make([]map[string]any, len(uses))
+	for i, u := range uses {
+		profiles[i] = profileUseJSON(u)
+		profiles[i]["gone"] = u.Gone
+	}
+	out := map[string]any{"profiles": profiles}
+	versions, err := h.deps.Kept.Store.VersionsInUse(r.Context())
+	if len(versions) > 0 {
+		out["versions"] = versions
+	}
+	return out, err
 }

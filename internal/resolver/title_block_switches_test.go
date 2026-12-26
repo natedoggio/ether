@@ -40,7 +40,7 @@ func TestConsoleTitleBlockQueuesScopedSwitches(t *testing.T) {
 	}
 
 	put(`{"releaseId":"shared","blocked":true}`)
-	if wakes != 1 || !s.titleReleaseBlocked(title.Key, "shared") {
+	if wakes != 1 || !s.titleReleaseBlocked(title.Key, core.Release{ID: "shared"}) {
 		t.Fatalf("block did not persist and wake the worker: wakes=%d", wakes)
 	}
 	if local := take("local"); len(local) != 1 || local[0] != (TitleBlockSwitch{TitleKey: title.Key, ReleaseID: "shared"}) {
@@ -51,7 +51,7 @@ func TestConsoleTitleBlockQueuesScopedSwitches(t *testing.T) {
 	}
 
 	put(`{"releaseId":"shared","blocked":false}`)
-	if wakes != 1 || s.titleReleaseBlocked(title.Key, "shared") {
+	if wakes != 1 || s.titleReleaseBlocked(title.Key, core.Release{ID: "shared"}) {
 		t.Fatalf("unblock changed worker wakes or left the block in place: wakes=%d", wakes)
 	}
 	if peer := take("peer"); len(peer) != 0 {

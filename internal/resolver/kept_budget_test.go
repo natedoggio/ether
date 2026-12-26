@@ -24,7 +24,7 @@ func TestKeptOpenBudget(t *testing.T) {
 		{name: "already past", ctx: core.WithDebridPlaybackDeadline(context.Background(), now.Add(-time.Second)), want: 0},
 	}
 	for _, row := range rows {
-		if got := keptOpenBudget(row.ctx, now); got != row.want {
+		if got := keptOpenBudget(row.ctx, now, keptOpenCap); got != row.want {
 			t.Errorf("%s: %v, want %v", row.name, got, row.want)
 		}
 	}

@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -37,24 +38,54 @@ func newTestStore(t *testing.T) (*Store, *sql.DB, *testClock) {
 
 // keptEpisode keeps an episode of the first season of a show.
 // openOlder opens a database whose Keep stopped at a version. Only the columns that tell
-// a title's versions apart are there already: whatever asks who wants a title reads them.
+// a title's versions apart are there already, and what a job needs: whatever asks who wants a
+// title or reads a job reads them.
 func openOlder(ctx context.Context, version int) (*sql.DB, error) {
 	db, err := store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": version}))
+	if err != nil {
+		return nil, err
+	}
+	if version >= 26 {
+		err = addSteps(ctx, db, version, historyVersionStep)
+	}
+	return db, cmp.Or(err, addSteps(ctx, db, version, versionStep), addNeed(ctx, db))
+}
+
+// addNeed gives an older Keep the columns of what a job needs and waits for, with all else of
+// their step that is for a table it has. Once the others are there it adds the rest.
+func addNeed(ctx context.Context, db *sql.DB) error {
+	return addSteps(ctx, db, searchesStep-1, searchesStep)
+}
+
+// addSteps runs a step of Keep that comes after the version.
+func addSteps(ctx context.Context, db *sql.DB, version, step int) error {
+	reads := func(what, table string) bool {
+		_, err := db.ExecContext(ctx, `SELECT `+what+` FROM `+table+` WHERE 1=0`)
+		return err == nil
+	}
+	var again bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE component='keep' AND version=?)`, step).Scan(&again); err != nil {
+		return err
+	}
 	for _, m := range store.MigrationScripts(map[string]int{"keep": version}) {
-		if m.Component != "keep" || m.Version != versionStep && (m.Version != historyVersionStep || version < 26) {
+		if m.Component != "keep" || m.Version != step {
 			continue
 		}
 		statements := m.Statements
-		if err == nil && store.DialectOf(db) == store.Postgres {
+		if store.DialectOf(db) == store.Postgres {
 			statements = m.Postgres
 		}
-		for _, statement := range append(statements, fmt.Sprintf(`INSERT INTO schema_migrations(component,version) VALUES('keep',%d)`, m.Version)) {
-			if err == nil {
-				_, err = db.ExecContext(ctx, statement)
+		for _, statement := range append(slices.Clone(statements), fmt.Sprintf(`INSERT INTO schema_migrations(component,version) VALUES('keep',%d) ON CONFLICT DO NOTHING`, step)) {
+			// ALTER TABLE name ADD COLUMN name
+			if of := strings.Fields(statement); of[0] == "ALTER" && (!reads("1", of[2]) || reads(of[5], of[2])) || of[0] == "CREATE" && again {
+				continue
+			}
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				return err
 			}
 		}
 	}
-	return db, err
+	return nil
 }
 
 func keptEpisode(t *testing.T, s *Store, show int64, episode int) Keep {

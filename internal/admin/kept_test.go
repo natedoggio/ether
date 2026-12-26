@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -127,6 +128,10 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 	})
 	f.svc, f.cfg = svc, cfg
 	f.h = admin.NewHandler(admin.Deps{Config: cfg, Kept: svc, Admins: roles, IdentityGrants: grants,
+		KeptUnsaved: func(ctx context.Context, cfg config.Indexer) keep.OneSource {
+			s := newznab.UnsavedSource(ctx, cfg)
+			return keep.OneSource{On: s.On, Torrents: s.Torrents, NZBs: s.NZBs, Limited: s.Limit, Day: s.Day, MayAsk: func(core.KeepAsker) bool { return true }}
+		},
 		ResolveOwnerToken: func(_ context.Context, s string) (*core.User, error) {
 			return &core.User{ID: 44, IsOwner: s == "owner"}, nil
 		}})
@@ -329,7 +334,7 @@ func TestKeptDetailsAndPrivateFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	asked := ""
-	f.svc.NoSources = func(profile string) bool { asked = profile; return true }
+	f.svc.NoSources = func(as core.KeepAsker) bool { asked = as.Profile; return true }
 	titleOf := func(key core.RatingKey) map[string]any {
 		return f.call("owner", "GET", "/"+key.String(), 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
 	}
@@ -433,8 +438,8 @@ func TestKeptSearchForABetterCopy(t *testing.T) {
 	// Nothing is at work while Keep is off, whatever waits.
 	exec(`UPDATE keep_jobs SET status='queued' WHERE kind='upgrade'`)
 	f.off = true
-	if got := row(); got != was {
-		t.Errorf("with Keep off %s, want %s", got, was)
+	if got, want := row(), strings.Replace(was, `"enabled":true`, `"enabled":false`, 1); got != want {
+		t.Errorf("with Keep off %s, want %s", got, want)
 	}
 	f.off = false
 	if got := row(); got != searching {

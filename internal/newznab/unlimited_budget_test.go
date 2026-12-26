@@ -30,13 +30,13 @@ func TestUnlimitedDailyLimitBypassesAssumedBudgetAndSpeculativeShare(t *testing.
 		t.Fatalf("DailyAPILimit() = %d, want 0", got)
 	}
 	feeds := m.FeedSources()
-	if len(feeds) != 1 || !feeds[0].UnlimitedDailyLimit || feeds[0].DailyFeedLimit != 0 || feeds[0].DailyLimit != 0 {
+	if len(feeds) != 1 || !feeds[0].UnlimitedDailyLimit || feeds[0].DailyLimit != 0 {
 		t.Fatalf("FeedSources() = %+v", feeds)
 	}
 
 	// Spend past AssumedDailyLimit (1000) in availability and background feed
 	// contexts: an explicitly unlimited indexer must not be throttled by
-	// AssumedDailyLimit, maxDailyFeedHits, or ErrSpeculativeShare.
+	// AssumedDailyLimit or ErrSpeculativeShare.
 	availabilityCtx := core.WithIndexerPurpose(context.Background(), core.IndexerPurposeAvailability)
 	feedCtx := core.WithUnattendedSearch(core.WithIndexerPurpose(context.Background(), core.IndexerPurposeFeed))
 

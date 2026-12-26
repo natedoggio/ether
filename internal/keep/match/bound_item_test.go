@@ -63,7 +63,7 @@ func TestMatchAsksForItemsKeepHasBound(t *testing.T) {
 				h := must(s.Store.PutHold(ctx, keep.Hold{Protocol: core.ProtocolTorrent, ContentKey: hash, ReleaseID: "earlier"}))
 				check(t, s.Store.PutRoute(ctx, keep.Route{HoldID: h.ID, ProviderID: "one", AccountFP: tc.account, ItemID: "item", Origin: keep.OriginAdded, Status: keep.RoutePresent,
 					Selection: keep.Selection{Paths: []string{"another.mkv"}}}))
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 				asked := 0
 				a := s.Inventories(ctx)[0]
 				a.NoAdds = tc.noAdds

@@ -37,6 +37,7 @@ type sourceHouse struct {
 	slow           string // one that never answers
 	later          string // one that says to come back in an hour
 	requests       int
+	during         func() // while an indexer is asked
 }
 
 type houseTransport func(*http.Request) (*http.Response, error)
@@ -103,6 +104,9 @@ func newSourceHouse(t *testing.T, change func(*config.Config)) *sourceHouse {
 				body = houseCaps
 			} else {
 				h.note(id)
+				if h.during != nil {
+					h.during()
+				}
 				if h.down == id {
 					return &http.Response{StatusCode: 500, Header: http.Header{}, Request: r, Body: http.NoBody}, nil
 				}
@@ -184,8 +188,12 @@ func TestSearchesAskWhoMayServe(t *testing.T) {
 		{"the console's search", true, func(ctx context.Context, h *sourceHouse) {
 			_, _ = h.SearchReleases(core.WithIndexerPurpose(ctx, core.IndexerPurposeConsole), matrixTitle(), SearchOptions{Fresh: true})
 		}},
-		{"Keep's search", false, func(ctx context.Context, h *sourceHouse) { _, _ = h.SearchForKeep(ctx, matrixTitle(), "1080p") }},
-		{"Keep's review", false, func(ctx context.Context, h *sourceHouse) { _, _ = h.ReviewForKeep(ctx, matrixTitle(), "1080p") }},
+		{"Keep's search", false, func(ctx context.Context, h *sourceHouse) {
+			_, _ = h.SearchForKeep(ctx, matrixTitle(), core.KeepAsker{Profile: "1080p"})
+		}},
+		{"Keep's review", false, func(ctx context.Context, h *sourceHouse) {
+			_, _ = h.ReviewForKeep(ctx, matrixTitle(), core.KeepAsker{Profile: "1080p"})
+		}},
 		{"Keep's season search", false, func(ctx context.Context, h *sourceHouse) {
 			_, _ = reviewSeason(ctx, h, []core.KeepSeasonEpisode{{Title: lanternEpisode(1, 2), Profile: "1080p"}})
 		}},
@@ -734,22 +742,22 @@ func TestKeepNobodyServes(t *testing.T) {
 			}
 		})
 		h.keepUsenet = func() bool { return !tc.noUsenet }
-		if got := h.KeepNobodyServes("1080p"); got != tc.want {
+		if got := h.KeepNobodyServes(core.KeepAsker{Profile: "1080p"}); got != tc.want {
 			t.Errorf("%s: nobody is left: %v", tc.name, got)
 		}
-		if has, known := h.KeepSeasonSources("1080p"); has == tc.noSeason || !known {
+		if has, known := h.KeepSeasonSources(core.KeepAsker{Profile: "1080p"}); has == tc.noSeason || !known {
 			t.Errorf("%s: a source for a season: %v, %v", tc.name, has, known)
 		}
-		if has, known := h.KeepSeasonSources("4K"); has == (tc.noSeason && tc.profile == nil) || !known {
+		if has, known := h.KeepSeasonSources(core.KeepAsker{Profile: "4K"}); has == (tc.noSeason && tc.profile == nil) || !known {
 			t.Errorf("%s: a source for a season of another profile: %v, %v", tc.name, has, known)
 		}
-		if _, known := h.KeepSeasonSources("a profile that is gone"); known {
+		if _, known := h.KeepSeasonSources(core.KeepAsker{Profile: "a profile that is gone"}); known {
 			t.Errorf("%s: it knows a profile that is gone", tc.name)
 		}
-		if got := h.KeepTakesNZBs("1080p"); got == tc.noNZBs {
+		if got := h.KeepTakesNZBs(core.KeepAsker{Profile: "1080p"}); got == tc.noNZBs {
 			t.Errorf("%s: it may take NZBs: %v", tc.name, got)
 		}
-		if h.KeepNobodyServes("a profile that is gone") {
+		if h.KeepNobodyServes(core.KeepAsker{Profile: "a profile that is gone"}) {
 			t.Errorf("%s: an unknown profile is nobody's fault", tc.name)
 		}
 	}
@@ -814,7 +822,7 @@ func TestSeasonSourcesAreReadOnce(t *testing.T) {
 		}
 	}
 	h := newSourceHouse(t, nil)
-	if p := h.keepSourcesNow()("a profile that is gone"); p.MayAsk(core.IndexerSource{ID: "tor", Protocol: core.ProtocolTorrent}) {
+	if p := h.keepSourcesNow()(core.KeepAsker{Profile: "a profile that is gone"}); p.MayAsk(core.IndexerSource{ID: "tor", Protocol: core.ProtocolTorrent}) {
 		t.Error("a name that is no profile may ask")
 	}
 }
@@ -847,7 +855,7 @@ func TestKeepSourcesBeyondSearches(t *testing.T) {
 		t.Errorf("of a torrent in two feeds Keep took %q", got)
 	}
 	within := func(protocol string) bool {
-		ok, err := h.KeepWithinLimits(matrixTitle(), "1080p", core.Release{Name: "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP", Protocol: protocol})
+		ok, err := h.KeepWithinLimits(matrixTitle(), core.KeepAsker{Profile: "1080p"}, core.Release{Name: "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP", Protocol: protocol})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -855,7 +863,7 @@ func TestKeepSourcesBeyondSearches(t *testing.T) {
 	}
 	held := func() int {
 		t.Helper()
-		rows, err := h.RankHeldForKeep(t.Context(), matrixTitle(), "1080p", []core.Release{fed("vip")})
+		rows, err := h.RankHeldForKeep(t.Context(), matrixTitle(), core.KeepAsker{Profile: "1080p"}, []core.Release{fed("vip")})
 		if err != nil {
 			t.Fatal(err)
 		}

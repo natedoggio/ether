@@ -69,7 +69,7 @@ func (s *Service) KeepAccountNames(ctx context.Context) []KeepNames {
 		n := KeepNames{ProviderID: cfg.ID, Kind: cfg.Kind, Hashes: map[string][]string{}, Listed: map[string]string{}}
 		seen := map[[2]string]bool{}
 		echoed := false
-		n.Err = s.readForKeep(ctx, e, func() bool { return s.entryByID(cfg.ID) == e }, func(ctx context.Context) error {
+		n.Err = s.readWithin(ctx, e, keepWalkTimeout, func() bool { return s.entryByID(cfg.ID) == e }, func(ctx context.Context) error {
 			err := listKeepNames(ctx, e.p, func(hash, name string) {
 				echoed = echoed || providerCredentialEcho(cfg.APIKey, hash) || providerCredentialEcho(cfg.APIKey, name)
 				hash, key := normalizeBareHash(hash), KeepNameKey(name)

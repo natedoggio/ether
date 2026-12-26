@@ -101,7 +101,7 @@ func tbWalkCases() []tbWalkCase {
 			}
 			return 0, "", false
 		}, lists: 3, cover: CoveragePartial, rows: 1950, failed: true, present: []int{3000, 1051}, absent: []int{1050}},
-		{name: "page cap", n: 20000, lists: rdListMaxRows/950 + 1, cover: CoveragePartial, rows: rdListMaxRows, incomplete: true},
+		{name: "page cap", n: keepListMaxRows + 4000, lists: keepListMaxRows/950 + 1, cover: CoveragePartial, rows: keepListMaxRows, incomplete: true},
 		// The walk does not check the order of ids: an ascending list that
 		// holds still reads as complete, as today.
 		{name: "ids not strictly descending", n: 2500, ascending: true, lists: 3, cover: CoverageComplete, rows: 2500, present: []int{1, 2500}},

@@ -31,8 +31,8 @@ const reconcileReadings = 16
 
 var errLookupBudget = errors.New("keep: the account's lookups for this pass are spent")
 
-// reconcileFresh is how long after its send an add is looked for in a new
-// reading of the whole account at every check that needs one. Later
+// reconcileFresh is how long after its send an add without a known item is looked for in
+// a new reading of the whole account at every check that needs one. Later
 // ReconcileSources.Last says when it has another.
 const reconcileFresh = time.Hour
 
@@ -42,12 +42,15 @@ var unnamed = debrid.IsKeepUnnamed
 // ObserveKeepAccount (one account's scheduled reading, which tracks
 // incomplete HTTP successes), LookupKeepItem, ReadKeepClaim,
 // KeepAccountConfigured, KeepResumeStop and the database clock
-// (keep.Store.DatabaseTime). Last is LastKeepReading; without it every reading
-// is a new one. Download says whether the server starts
+// (keep.Store.DatabaseTime). Last is LastKeepReading, with no add for whatever was
+// read last; without it every reading is a new one. Download says whether the server starts
 // downloads; without it, it does.
 type ReconcileSources struct {
 	ResumeStop func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) string
 	Download   func() bool
+	// Takers are the credentials of the accounts that Keep's adds can go to
+	// (debrid.Service.KeepTakers). Without it there is one.
+	Takers     func() []string
 	Content    func(ctx context.Context, hash, releaseID string) (debrid.KeepContent, error) // the vault's (Content)
 	Configured func(providerID, kind, credentialFP string) bool
 	Observe    func(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) debrid.Observation
@@ -79,12 +82,17 @@ func accountOf(d keep.Dispatch) account { return account{d.ProviderID, d.Credent
 
 // reading is the pass's reading of d's provider account, read on first
 // need; the zero Observation (no authority) past the pass's bound. Whether
-// it is d's account (credential, Keep account) is own's test.
-func (a *Accounts) reading(ctx context.Context, d keep.Dispatch) debrid.Observation {
+// it is d's account (credential, Keep account) is own's test. there: its item was asked
+// for by its id and is there, so that no list is read for it if there was one before.
+func (a *Accounts) reading(ctx context.Context, d keep.Dispatch, there bool) debrid.Observation {
 	if o, ok := a.readings[d.ProviderID]; ok {
 		return o
 	}
-	if a.src.Last != nil {
+	if a.src.Last != nil && there {
+		if o, ok := a.src.Last(d.ProviderID, ""); ok {
+			return o
+		}
+	} else if a.src.Last != nil {
 		if now, err := a.src.Clock(ctx); err == nil && !now.Before(d.AuthorizedAt.Add(reconcileFresh)) {
 			// One begun before this check was due shows its item, whose files
 			// can be asked for, and decides nothing else (keep.SettleDispatch).
@@ -160,7 +168,7 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 	// A by-id answer that would close (gone, failed) also looks at the
 	// reading when the pass already holds one (no request is made for it).
 	if f.verdict == readNeeded || f.verdict == present && f.finished || closes(f) && a.read(d) {
-		ev.Reading = a.reading(ctx, d)
+		ev.Reading = a.reading(ctx, d, f.verdict == present && f.finished)
 		// Whether the account is still the one read, as of now: Reduce reads
 		// no live state.
 		current := ev.Reading.Current != nil && ev.Reading.Current()
@@ -195,6 +203,10 @@ func (s ReconcileSources) Pass() func(context.Context, keep.Dispatch) (keep.Sett
 		ev := a.Evidence(ctx, d)
 		in := Reduce(d, ev)
 		in.CachedOnly = s.Download != nil && !s.Download()
+		if in.Claim.Held && in.No == "" && d.Purpose != debrid.KeepPurposeRestore && s.Takers != nil &&
+			slices.ContainsFunc(s.Takers(), func(fp string) bool { return fp != d.CredentialFP }) {
+			in.No = keep.NoThere // as at the add's own answer (saidNo): another account may take it
+		}
 		if in.Reading.Item == keep.ItemSelect && d.ProviderKind == config.DebridRealDebrid && ev.ClaimFound && s.ResumeStop != nil {
 			known := ev.Content
 			known.Private = known.Private || d.Private
@@ -293,6 +305,7 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	if ev.ClaimFound {
 		in.Claim = claimEvidence(ev.Claim)
 	}
+	in.ByID = ev.Asked && ev.Reading.ProviderID == ""
 	f := find(d, ev)
 	if f.verdict == present && !f.stranger && ev.Content.Dead {
 		// Whatever its state, the add's item can never be bound.
@@ -316,6 +329,9 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	case f.at.IsZero():
 	case f.verdict == present:
 		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: f.item, ItemID: f.id, QueueID: f.queue, Motion: f.motion}
+		if f.tooLarge && f.item == keep.ItemFailed {
+			in.No = keep.NoTooLarge // as at the add's own answer (saidNo)
+		}
 	case f.verdict == missing:
 		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: keep.ItemAbsent, Proven: f.proven}
 	case f.verdict == unseen:
@@ -343,6 +359,7 @@ type found struct {
 	motion    keep.Motion // of an item in transfer, asked for by its id
 	stranger  bool        // another add's item (keep.Dispatch.Owns)
 	blocked   bool        // a row of a state Ether does not know carries the hash
+	tooLarge  bool        // it failed because the account takes none so large
 	// skip: a readNeeded whose recorded id now names other content; the
 	// reading decides without that id's row.
 	skip bool
@@ -412,16 +429,16 @@ func byID(d keep.Dispatch, ev Evidence) found {
 	kind, id := recorded(d)
 	l := ev.Lookup
 	switch {
-	case l.Answer == debrid.KeepPresent && l.Hash != "" && !sameHash(l.Hash, d):
+	case l.Answer == debrid.KeepPresent && !l.Names(d.ContentKey):
 		return found{verdict: readNeeded, skip: true}
 	case l.Answer == debrid.KeepUnsupported, l.Answer == debrid.KeepUnknown && unnamed(l.Err):
 		return found{verdict: readNeeded}
 	case l.Answer == debrid.KeepGone && kind == debrid.ObservedTorrent:
 		return found{verdict: missing, at: ev.LookupAt}
-	case l.Answer != debrid.KeepPresent || !sameHash(l.Hash, d):
+	case l.Answer != debrid.KeepPresent:
 		return found{}
 	}
-	f := row(debrid.ObservedItem{Kind: kind, ID: id, Hash: l.Hash, State: l.State})
+	f := row(debrid.ObservedItem{Kind: kind, ID: id, Hash: d.ContentKey, State: l.State})
 	if f.verdict == present {
 		f.at = ev.LookupAt
 	}
@@ -454,7 +471,7 @@ func row(r debrid.ObservedItem) found {
 	case debrid.ObservedFailed:
 		f.item = keep.ItemFailed
 	case debrid.ObservedTooLarge:
-		f.item = keep.ItemUnusable // that refuses the torrent
+		f.item, f.tooLarge = keep.ItemFailed, true
 	case debrid.ObservedTransfer:
 		f.item = keep.ItemTransfer
 	case debrid.ObservedAwaitSelection:

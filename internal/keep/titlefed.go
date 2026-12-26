@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -50,6 +49,7 @@ type fedOffer struct {
 	Outcome  JobOutcome `json:"outcome,omitempty"`
 	Coverage string     `json:"coverage,omitempty"`
 	Found    bool       `json:"found,omitempty"`
+	List     bool       `json:"list,omitempty"` // they were found for a list of titles
 }
 
 func (o fedOffer) encode() (string, error) {
@@ -74,6 +74,15 @@ func (j Job) Fed() (picks []Pick, ok bool) {
 		return o.Picks, true
 	}
 	return nil, false
+}
+
+// Tries are the releases that the job tries without a search: those of the feeds (Fed), or
+// a season's NZBs. ok is false for a job that searches or has one release.
+func (j Job) Tries() (picks []Pick, ok bool) {
+	if picks = j.NZBs(); len(picks) > 0 {
+		return picks, true
+	}
+	return j.Fed()
 }
 
 // openTo reports whether the job may still be offered p, and from when: nothing was
@@ -119,14 +128,23 @@ func (j *Job) WaitOn() {
 // those of the index keep_jobs_active, by which a part of
 // the waiting jobs or those of a title are found; the plus keeps SQLite from walking
 // through all deadlines instead (TestWaitingPlans).
-var waitsSQL = jobWaitsSQL + ` AND EXISTS(SELECT 1 FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE b.keep_id=j.keep_id AND b.title_key=j.title_key AND k.scope='title'
-  AND (j.kind<>'put-back' AND (b.hold_id IS NULL OR EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'back')) OR j.kind='put-back' AND ` + anotherSQL + `)
-  AND k.revision=j.keep_revision AND b.revision=j.binding_revision)
+var waitsSQL = jobWaitsSQL + ` AND ` + stillMissingSQL
+
+// stillMissingSQL is what the title of the job j says of that, and that no add of it is open.
+var stillMissingSQL = lacksCopySQL(`
+  AND k.revision=j.keep_revision AND b.revision=j.binding_revision`)
+
+// lacksCopySQL is whether the title of the job j has no copy or has lost it, with what else is asked
+// of its row k and its choice b, and that no add of it is open.
+func lacksCopySQL(and string) string {
+	return `EXISTS(SELECT 1 FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE b.keep_id=j.keep_id AND b.title_key=j.title_key AND k.scope='title'
+  AND (j.kind<>'put-back' AND (b.hold_id IS NULL OR EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'back')) OR j.kind='put-back' AND ` + anotherSQL + `)` + and + `)
  AND NOT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=j.keep_id)`
+}
 
 // jobWaitsSQL is what the job's own row says of that.
 var jobWaitsSQL = `j.status='waiting' AND j.status IN ('queued','running','waiting') AND +j.due_at>? AND j.kind IN ('add','retry','put-back') AND j.reason='' AND j.outcome IN ('no-release','exhausted','waiting','unreleased')
- AND j.park='' AND j.selection_stop='' AND j.wait_account_fp='' AND j.adds<` + strconv.Itoa(MaxAdds)
+ AND j.park='' AND j.selection_stop='' AND j.wait_account_fp=''`
 
 var (
 	waitingTitlesSQL = `SELECT j.keep_id,j.title_key FROM keep_jobs j WHERE ` + waitsSQL + ` AND j.keep_id>? ORDER BY j.keep_id,j.title_key`
@@ -140,6 +158,9 @@ var (
 
 // titleRankSQL is the rank of titles that are kept by themselves (rankSQL).
 var titleRankSQL = `SELECT title_key,` + rankSQL("keep_titles.id") + ` FROM keep_titles WHERE scope='title' AND slot='` + AutoSlot + `' AND title_key`
+
+// keptShowRankSQL is that of shows.
+var keptShowRankSQL = `SELECT title_key,` + rankSQL("keep_titles.id") + ` FROM keep_titles WHERE scope='show' AND slot='` + AutoSlot + `' AND title_key`
 
 // mayWait are the titles by their keeps that such a job may wait for.
 func (s *Store) mayWait(ctx context.Context, now time.Time) (map[int64]core.RatingKey, error) {
@@ -188,8 +209,8 @@ func (s *Store) waitingTitles(ctx context.Context, after int64, n int, now time.
 // waitingJob is such a job, and what its title is kept as.
 type waitingJob struct {
 	Job
-	profile string
-	about   Story
+	as    core.KeepAsker
+	about Story
 }
 
 func (s *Store) waitingJobs(ctx context.Context, key core.RatingKey, now time.Time) (out []waitingJob, _ error) {
@@ -210,6 +231,9 @@ func (s *Store) waitingJobs(ctx context.Context, key core.RatingKey, now time.Ti
 		if err != nil {
 			return nil, err
 		}
+		if !j.TriesLeft(0) {
+			continue
+		}
 		k, err := s.Get(ctx, j.KeepID)
 		if errors.Is(err, ErrNotFound) {
 			continue
@@ -221,15 +245,15 @@ func (s *Store) waitingJobs(ctx context.Context, key core.RatingKey, now time.Ti
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, waitingJob{j, k.Profile, about})
+		out = append(out, waitingJob{j, k.Asker(), about})
 	}
 	return out, nil
 }
 
-// offerFed has a job that waits run now, to try these releases (Job.Fed). false:
-// it is not as it was read any more.
-func (s *Store) offerFed(ctx context.Context, j Job, picks []Pick) (bool, error) {
-	record, err := fedOffer{Picks: picks, Was: j.ResumeRelease, Wait: ms(j.WaitUntil), Retry: ms(j.RetryAt), Since: ms(j.WaitingSince), Outcome: j.Outcome, Coverage: j.Coverage, Found: j.Found}.encode()
+// offerFed has a job that waits run now, to try these releases (Job.Fed), which were found
+// for a list of titles if list is set. false: it is not as it was read any more.
+func (s *Store) offerFed(ctx context.Context, j Job, picks []Pick, list bool) (bool, error) {
+	record, err := fedOffer{List: list, Picks: picks, Was: j.ResumeRelease, Wait: ms(j.WaitUntil), Retry: ms(j.RetryAt), Since: ms(j.WaitingSince), Outcome: j.Outcome, Coverage: j.Coverage, Found: j.Found}.encode()
 	if err != nil {
 		return false, err
 	}
@@ -246,24 +270,28 @@ func (s *Store) offerFed(ctx context.Context, j Job, picks []Pick) (bool, error)
 	return n > 0, err
 }
 
-// hurryOffers is hurrySQL for those of the jobs that try what the feeds brought: the
-// wait it ends is the one that the offer has put aside. The try goes on.
-func (s *Store) hurryOffers(ctx context.Context, ids []int64) error {
-	jobs, err := s.jobs(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE resume_release LIKE '{"fed":%' AND id IN (`+marks(len(ids))+`) ORDER BY id`, anys(ids)...)
+// hurryOffers is for those of the jobs that try what the feeds brought or a list of titles
+// found, once somebody waits for them. The try goes on, and is that person's from now on. It is
+// hurrySQL for them too: the wait which that ends is the one that the offer has put aside.
+// where selects among the jobs that are not over.
+func (s *Store) hurryOffers(ctx context.Context, where string, args ...any) error {
+	jobs, err := s.jobs(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE resume_release LIKE '{"fed":%' AND status IN ('queued','running','waiting') AND `+where+` ORDER BY id`, args...)
 	if err != nil {
 		return err
 	}
 	for _, j := range jobs {
 		o := j.fedOffer()
-		if o == nil || o.Outcome != JobNoRelease {
+		if o == nil || o.Outcome != JobNoRelease && !o.List {
 			continue
 		}
-		o.Wait, o.Since = 0, 0
-		record, err := o.encode()
+		if o.List = false; o.Outcome == JobNoRelease {
+			o.Wait, o.Since = 0, 0
+		}
+		b, err := json.Marshal(o)
 		if err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET resume_release=? WHERE id=?`, record, j.ID); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET resume_release=? WHERE id=?`, withField(j.ResumeRelease, "fed", b), j.ID); err != nil {
 			return err
 		}
 	}
@@ -289,11 +317,14 @@ func (t *Seasons) lookAtTitle(ctx context.Context, key core.RatingKey, now time.
 		}
 	}
 	jobs = slices.DeleteFunc(jobs, func(j waitingJob) bool { return title == nil || title.Key != key || j.about.Other(StoryOf(title)) })
+	round := t.hints.rounds[key]
+	jobs = slices.DeleteFunc(jobs, func(j waitingJob) bool { return round != nil && round.had[j.KeepID] })
 	if len(jobs) == 0 {
 		delete(t.hints.due, hint) // nobody waits, or its key is another's now
+		t.hints.ends(key)
 		return nil
 	}
-	loading, err := t.offerTitle(ctx, feeds, title, jobs, now)
+	loading, had, err := t.offerTitle(ctx, feeds, title, jobs, now)
 	if errors.Is(err, core.ErrSourceUnavailable) || errors.Is(err, core.ErrNotFound) {
 		err = nil // nobody can tell, and the next look asks again
 	}
@@ -303,29 +334,56 @@ func (t *Seasons) lookAtTitle(ctx context.Context, key core.RatingKey, now time.
 	if t.hints.looks(hint, now); loading {
 		t.hints.loads(hint, now)
 	}
+	if had == 0 || len(jobs) == 1 {
+		t.hints.ends(key)
+		return nil
+	}
+	if round == nil {
+		round = &fedRound{had: map[int64]bool{}}
+		if t.hints.rounds == nil {
+			t.hints.rounds = map[core.RatingKey]*fedRound{}
+		}
+		t.hints.rounds[key] = round
+	}
+	round.had[had], t.hints.due[hint] = true, now // the others, once that add is open (tries)
 	return nil
 }
 
+// ends ends the round of a title, if there is one.
+func (h *seasonHints) ends(title core.RatingKey) {
+	if r := h.rounds[title]; r != nil {
+		if delete(h.rounds, title); !r.again.IsZero() {
+			h.hint(seasonKey{title, aTitle}, r.again)
+		}
+	}
+}
+
 // offerTitle offers the first of the jobs for a title that there is something for
-// what there is. loading says that something of an anime is not known yet.
-func (t *Seasons) offerTitle(ctx context.Context, feeds *Feeds, title *core.Title, jobs []waitingJob, now time.Time) (loading bool, err error) {
+// what there is. loading says that something of an anime is not known yet, and had is the
+// keep that was offered something, 0 for none. What another version has an open add of is
+// offered as any other: the job waits for that then (OthersUntil).
+func (t *Seasons) offerTitle(ctx context.Context, feeds *Feeds, title *core.Title, jobs []waitingJob, now time.Time) (loading bool, had int64, err error) {
 	giveWay := func() bool { return ctx.Err() != nil }
 	since, takes := time.Time{}, func(core.Release) bool { return true }
 	if feeds.When != nil {
 		if since, takes, err = feeds.When(ctx, title); err != nil || takes == nil {
-			return false, err
+			return false, 0, err
 		}
 	}
 	rows, err := feeds.find(ctx, feedRoot(title), now, giveWay)
 	if err != nil || rows == nil {
-		return errors.Is(err, errLoading), err
+		return errors.Is(err, errLoading), 0, err
 	}
 	if rows.offered = slices.DeleteFunc(rows.offered, func(r core.Release) bool { return !takes(r) }); len(rows.offered) == 0 {
-		return false, nil
+		return false, 0, nil
 	}
 	var asks []core.KeepSeasonEpisode
 	for _, j := range jobs {
-		asks = append(asks, core.KeepSeasonEpisode{Title: title, Profile: j.profile, HomeSince: since})
+		asks = append(asks, core.KeepSeasonEpisode{Title: title, KeepAsker: j.as, HomeSince: since})
+	}
+	refusals, err := t.Store.Refusals(ctx, title.Key)
+	if err != nil {
+		return false, 0, err
 	}
 	found := feeds.rank(ctx, asks, rows, giveWay)
 	gaps := feeds.gaps(ctx, asks, found)
@@ -338,26 +396,33 @@ func (t *Seasons) offerTitle(ctx context.Context, feeds *Feeds, title *core.Titl
 		for _, rel := range r.Eligible {
 			p := fedPick(rel, StoryOf(title))
 			p.Private = p.Private || rows.private[p.Content]
-			if from, ok := jobs[i].openTo(p, now); !ok || !from.IsZero() || !p.usable() || slices.Contains(gaps[i], p.Content) ||
+			if from, ok := jobs[i].openTo(p, now); !ok || !from.IsZero() || !p.usable() || slices.Contains(gaps[i], p.Content) || refusals.Covers(jobs[i].KeepID, title.Key, rel, time.Time{}) ||
 				slices.ContainsFunc(picks, func(o Pick) bool { return o.Content == p.Content }) {
 				continue
 			}
-			if picks = append(picks, p); len(picks) == MaxAdds {
+			if picks = append(picks, p); len(picks) == askedTorrents {
 				break
 			}
 		}
 		if len(picks) == 0 {
 			continue
 		}
-		switch ok, err := t.Store.offerFed(ctx, jobs[i].Job, picks); {
+		switch ok, err := t.Store.offerFed(ctx, jobs[i].Job, picks, false); {
 		case err != nil:
-			return loading, err
+			return loading, 0, err
 		case ok:
 			t.hints.tries = append(slices.DeleteFunc(t.hints.tries, func(o fedTry) bool { return o.job == jobs[i].ID }), fedTry{job: jobs[i].ID, picks: picks, since: now})
-			return loading, nil
+			return loading, jobs[i].KeepID, nil
 		}
 	}
-	return loading, nil
+	return loading, 0, nil
+}
+
+// fedRound is one turn of each of the versions of a title: one that came to nothing has its
+// next only once the others have had theirs.
+type fedRound struct {
+	had   map[int64]bool // the keeps that had it
+	again time.Time      // when to look at the title once more after the round, zero for never
 }
 
 // fedTry is an offer that a job was made in this term, until its try is over.
@@ -370,14 +435,15 @@ type fedTry struct {
 
 // tries follows the tries of the offers. next is when to look at them again, and on
 // says that the others wait for one. One at a time is, in a leader's term: the first
-// add shows whether there is room at all. They wait no longer once it has an add open,
-// and seasonRetry after the offer in any case.
+// add shows whether there is room at all. They wait no longer once it has an add open or
+// waits for that of another version (Job.AtWork), and seasonRetry after the offer in any case.
 //
 // This is the rule for how a try ends. What was said of a release, by the job or by an
 // account, is in the job's history, and it is not offered that again (Job.openTo). If
 // nothing was said of one, because somebody plays, for want of room or time or because
 // an account cannot be read, the title is hinted at again: once there is room, or
-// seasonRetry later. The others have their turn before that.
+// seasonRetry later. The others have their turn before that, and so have the other versions
+// of the title (fedRound).
 func (t *Seasons) tries(ctx context.Context, room bool, now time.Time) (on bool, next time.Time, err error) {
 	h := &t.hints
 	var left []fedTry
@@ -400,7 +466,7 @@ func (t *Seasons) tries(ctx context.Context, room bool, now time.Time) (on bool,
 			if err != nil {
 				return false, next, err
 			}
-			if now.Before(try.since.Add(seasonRetry)) && !slices.ContainsFunc(open, func(d Dispatch) bool { return d.JobID == j.ID }) {
+			if now.Before(try.since.Add(seasonRetry)) && j.AtWork() && !slices.ContainsFunc(open, func(d Dispatch) bool { return d.JobID == j.ID }) {
 				on, next = true, earliest(next, now.Add(time.Minute)) // its end wakes sooner
 			} else {
 				try.next = now.Add(seasonRetry)

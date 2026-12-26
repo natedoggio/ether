@@ -145,8 +145,9 @@ func TestRemovalCrashRows(t *testing.T) {
 		{name: "answer, no record", drops: []string{"ack", "settle"}},
 		{name: "answer, no record, deferred", deferred: true, drops: []string{"ack", "settle"}},
 		// Record committed inline, delete sent, crash before the
-		// settlement: nothing armed, nothing sent again.
-		{name: "delete, no settlement", drops: []string{"settle", "removed"}, before: 1},
+		// settlement: armed since the selection, the start looks at the item,
+		// which is gone, and sends nothing again.
+		{name: "delete, no settlement", drops: []string{"settle", "removed"}, before: 1, row: removeDue},
 		// Record committed after the decision, settlement armed the
 		// cleanup, crash before the delete's own record: the start sends
 		// the one delete the crash left out.
@@ -166,6 +167,9 @@ func TestRemovalCrashRows(t *testing.T) {
 			}
 			if r := readCrashRow(t, db); r.removeState != tc.row {
 				t.Fatalf("after the crash %+v, want remove_state %q", r, tc.row)
+			}
+			if tc.before > 0 {
+				f.infoStatus = http.StatusNotFound
 			}
 			// Two starts, one after the other: at most one delete in all.
 			for range 2 {

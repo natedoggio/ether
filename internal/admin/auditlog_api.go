@@ -99,12 +99,14 @@ func (h *Handler) handleAuditLog(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
 	limit, _ := strconv.Atoi(q.Get("limit"))
+	_, notOwner := backupOwner(r.Context())
 	page, err := h.deps.AuditLog.List(r.Context(), auditlog.Query{
 		Q:          q.Get("q"),
 		Categories: auditCategories(q["category"]),
 		Cursor:     q.Get("cursor"),
 		Before:     before,
 		Limit:      limit,
+		Owner:      notOwner == nil,
 	})
 	if err != nil {
 		h.log.WarnContext(r.Context(), "auditlog: list", "err", err)

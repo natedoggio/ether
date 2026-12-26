@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/watchlist"
 )
@@ -304,7 +305,8 @@ func TestWatchlistAsksAndTheViewerHears(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	feeder := a.keptLists(a.keepRunner.Store, func() bool { return true })
+	feeder := a.keptLists(a.keepRunner.Store, match.Sources{})
+	feeder.AddsOn = func() bool { return true }
 	turn := func() {
 		t.Helper()
 		for range 100 {

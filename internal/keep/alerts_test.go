@@ -113,7 +113,7 @@ func (o *ownerOf) ends(out JobOutcome, keeps ...Keep) {
 		}
 		j := jobs[0]
 		j.Status, j.Outcome, j.WaitUntil = JobParked, out, o.clock.db.Add(48*time.Hour)
-		j.SetAccountWait("", "", o.clock.db, time.Time{})
+		j.SetAccountWait("", "", "", o.clock.db, time.Time{})
 		if out == JobNone {
 			j.Status, j.WaitUntil = JobDone, time.Time{}
 		}
@@ -127,8 +127,8 @@ func (o *ownerOf) waits(fp string, keeps ...Keep) {
 	for _, k := range keeps {
 		o.ends(JobWaiting, k)
 		j := activeJobs(o.T, o.s, k)[0]
-		j.SetAccountWait("p", fp, o.clock.db.Add(-48*time.Hour), time.Time{})
-		j.SetAccountWait("p", fp, o.clock.db, time.Time{})
+		j.WaitingSince = o.clock.db.Add(-48 * time.Hour)
+		j.SetAccountWait("p", fp, NeedAdd, o.clock.db, time.Time{})
 		must(o.s.UpdateJob(o.Context(), j))
 	}
 }

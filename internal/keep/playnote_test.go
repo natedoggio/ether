@@ -26,7 +26,7 @@ func (w *readyWorld) pickedFilm(n int, provider, fp string) (Keep, Hold) {
 	b := must(w.s.Bindings(ctx, k.ID))[0]
 	var crc int64
 	check(w.t, w.db.QueryRowContext(ctx, `SELECT crc FROM vault_releases WHERE key=?`, h.VaultKey).Scan(&crc))
-	b.KeepRevision, b.BoundBy, b.proof = k.Revision, BoundByPick, &frameProof{key: h.VaultKey, path: "movie", size: 1024, crc: crc}
+	b.KeepRevision, b.BoundBy, b.ChosenAt, b.proof = k.Revision, BoundByPick, w.clock.t, &frameProof{key: h.VaultKey, path: "movie", size: 1024, crc: crc}
 	check(w.t, w.s.Bind(ctx, b))
 	return must(w.s.Get(ctx, k.ID)), h
 }

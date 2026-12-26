@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +46,7 @@ func TestKeepSwitchPlay(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); a.keptRecord()(runCtx) }()
 	defer func() { stop(); <-done }()
-	kept := func() bool { _, ok := a.keptCopy(film); return ok }
+	kept := func() bool { return len(a.keptCopies(film, nil)) > 0 }
 	for deadline := time.Now().Add(30 * time.Second); !kept(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no kept copy while on: %+v", a.keepMirror.Status())
@@ -57,11 +58,11 @@ func TestKeepSwitchPlay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if a.keptContent(film) != hash {
-		t.Errorf("the torrent of the kept copy: %q", a.keptContent(film))
+	if got := a.keptContents(film); !slices.Equal(got, []string{hash}) {
+		t.Errorf("the torrent of the kept copy: %q", got)
 	}
 	set(false)
-	if kept() || a.keptContent(film) != "" {
+	if kept() || a.keptContents(film) != nil {
 		t.Error("Play gets the kept copy while Keep is off")
 	}
 	held, err := false, context.DeadlineExceeded

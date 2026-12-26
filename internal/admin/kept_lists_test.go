@@ -16,6 +16,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/admins"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
@@ -45,9 +46,21 @@ func TestKeptListsAPI(t *testing.T) {
 	again := func(list map[string]any, more string) string {
 		return fmt.Sprintf(`{"source":"collection:1","seen":3,"revision":%.0f%s}`, list["revision"], more)
 	}
+	if got := f.lists("owner", "POST", "/preview", choice, 200); got["versions"] != nil {
+		t.Errorf("in one version alone: %v", got["versions"])
+	}
+	if err := f.cfg.Update(func(c *config.Config) error {
+		c.Keep.Versions = []config.KeepVersion{{ID: "v_1", Name: "Phones", Profile: "SD", For: config.KeepForMovies}, {ID: "v_2", Name: "Shows", Profile: "SD", For: config.KeepForShows}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	got := f.lists("owner", "POST", "/preview", choice, 200)
+	if fmt.Sprint(got["versions"]) != "[map[for:movie name:Phones]]" {
+		t.Errorf("films are kept in %v as well", got["versions"])
+	}
 	films := got["films"].(map[string]any)
-	if got["titles"] != 3.0 || got["counts"] != 2.0 || films["counts"] != 2.0 || films["kept"] != 1.0 || films["held"] != 1.0 || got["days"] != 0.0 {
+	if got["titles"] != 3.0 || got["counts"] != 2.0 || films["counts"] != 2.0 || films["kept"] != 1.0 || films["held"] != 1.0 {
 		t.Fatalf("preview %v", got)
 	}
 	if got := f.lists("owner", "GET", "", "", 200); got["ready"] != false || len(got["missing"].([]any)) != 1 || len(got["lists"].([]any)) != 0 {

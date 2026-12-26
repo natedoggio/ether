@@ -324,9 +324,9 @@ func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Ser
 		case share && indexerShare:
 			y, m, d := now.UTC().Date()
 			next = time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)
-		case share:
+		case share, kind == "whole-allowance": // it says when
 			next = now.Add(time.Hour)
-		case kind == "outage", kind == "whole-allowance", kind == core.KeepCoverageSignedOut+"+outage": // nobody answered
+		case kind == "outage", kind == core.KeepCoverageSignedOut+"+outage": // nobody answered
 			next = now.Add(30 * time.Minute)
 		default:
 			again = false

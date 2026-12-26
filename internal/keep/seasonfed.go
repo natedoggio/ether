@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -76,6 +77,7 @@ type seasonHints struct {
 	loading map[seasonKey]time.Time // when something of one was not loaded
 	turn    bool                    // the last turn was a hint's, not a search's
 
+	rounds  map[core.RatingKey]*fedRound // of titles in several versions, while some have still to have their turn
 	tries   []fedTry
 	sweepAt time.Time // when the titles that wait are gone through next, or on
 	swept   int64     // the keep of the last of them
@@ -107,12 +109,15 @@ func (t *Seasons) feeds() *Feeds {
 	return t.Feeds()
 }
 
-// withFed joins what feeds brought to the lists of the episodes that a lead could
-// be for, and decides anew. asked says that the feeds were asked. An error is told
+// withFed joins what feeds brought, and what was found at one source (AtOne), to the lists of
+// the episodes that a lead could be for, and decides anew. asked says that there were such. An error is told
 // of; the season goes on without them, until its next look.
 func (t *Seasons) withFed(ctx context.Context, st seasonState, show showRow, f *seasonFacts, step seasonMove) (_ seasonMove, asked bool, err error) {
-	feeds, h := t.feeds(), &t.hints
-	if len(step.open) == 0 || !show.policy.Feeds || feeds == nil {
+	feeds, h, found := t.feeds(), &t.hints, len(t.One.foundFor(st.seasonKey, f.now)) > 0
+	if !show.policy.Feeds {
+		feeds = nil
+	}
+	if len(step.open) == 0 || feeds == nil && !found {
 		return step, false, nil
 	}
 	var at []int
@@ -122,6 +127,12 @@ func (t *Seasons) withFed(ctx context.Context, st seasonState, show showRow, f *
 		}
 	}
 	h.looks(st.seasonKey, f.now)
+	if t.One.joinTo(f, st.seasonKey, at) {
+		step = nextStep(*f)
+	}
+	if feeds == nil {
+		return step, true, nil
+	}
 	loading, err := feeds.joinTo(ctx, f, st.show, at)
 	if loading {
 		h.loads(st.seasonKey, f.now)
@@ -145,6 +156,10 @@ func (f *Feeds) joinTo(ctx context.Context, facts *seasonFacts, show core.Rating
 		return errors.Is(err, errLoading), err
 	}
 	facts.knowPrivate(rows.private)
+	if facts.nzbs {
+		both := *rows
+		both.offered, rows = slices.Concat(rows.offered, rows.nzbs), &both
+	}
 	for part := range slices.Chunk(at, fedPart) {
 		if giveWay() {
 			return loading, ctx.Err()
@@ -174,7 +189,7 @@ func (f *Feeds) forMissing(ctx context.Context, facts *seasonFacts, show core.Ra
 		case err != nil:
 			return nil, err
 		default:
-			asks, places = append(asks, core.KeepSeasonEpisode{Title: t, Profile: v.Profile}), append(places, n)
+			asks, places = append(asks, core.KeepSeasonEpisode{Title: t, KeepAsker: v.KeepAsker}), append(places, n)
 		}
 	}
 	if len(asks) == 0 {
@@ -195,7 +210,7 @@ func (f *Feeds) forMissing(ctx context.Context, facts *seasonFacts, show core.Ra
 }
 
 // gaps are, for each of asks, the packs found for it that do not have it, as far
-// as their files are known.
+// as their files are known. A pack is asked for a title once, whatever versions it is for.
 func (f *Feeds) gaps(ctx context.Context, asks []core.KeepSeasonEpisode, found []core.KeepSeasonReview) map[int][]string {
 	if f.PackEpisodes == nil {
 		return nil
@@ -203,7 +218,7 @@ func (f *Feeds) gaps(ctx context.Context, asks []core.KeepSeasonEpisode, found [
 	type offered struct {
 		rows   []core.Release
 		titles []*core.Title
-		asks   []int
+		asks   [][]int // of each title
 	}
 	packs := map[string]*offered{}
 	for i, r := range found {
@@ -217,7 +232,11 @@ func (f *Feeds) gaps(ctx context.Context, asks []core.KeepSeasonEpisode, found [
 				p = &offered{}
 				packs[rel.TorrentInfoHash()] = p
 			}
-			p.rows, p.titles, p.asks = append(p.rows, rel), append(p.titles, asks[i].Title), append(p.asks, i)
+			if n := slices.IndexFunc(p.titles, func(t *core.Title) bool { return t.Key == asks[i].Title.Key }); n >= 0 && !slices.Contains(p.asks[n], i) {
+				p.asks[n] = append(p.asks[n], i)
+				continue
+			}
+			p.rows, p.titles, p.asks = append(p.rows, rel), append(p.titles, asks[i].Title), append(p.asks, []int{i})
 		}
 	}
 	gaps := map[int][]string{}
@@ -227,8 +246,11 @@ func (f *Feeds) gaps(ctx context.Context, asks []core.KeepSeasonEpisode, found [
 			continue
 		}
 		for i, yes := range has {
-			if !yes {
-				gaps[p.asks[i]] = append(gaps[p.asks[i]], hash)
+			if yes {
+				continue
+			}
+			for _, ask := range p.asks[i] {
+				gaps[ask] = append(gaps[ask], hash)
 			}
 		}
 	}
@@ -244,7 +266,8 @@ func (f *seasonFacts) knowPrivate(private map[string]bool) {
 }
 
 // join joins what feeds brought, for the missing episodes at these places, to the
-// lists of the last search. A torrent is there once for an episode, with all that
+// lists of the last search. It is the one way in for what the season did not search for
+// itself. NZBs come as Service.Later gives them. A release is there once for an episode, with all that
 // either knows: private if one of them says so, not for an episode that its files
 // are known not to have, and of the better step. Of two torrents that are as good
 // the one that the search listed comes first.
@@ -257,24 +280,25 @@ func (f *seasonFacts) join(at []int, found []core.KeepSeasonReview) {
 		for _, out := range r.RuledOut {
 			f.private[out.Release.TorrentInfoHash()] = f.private[out.Release.TorrentInfoHash()] || out.Release.Private
 		}
+		delete(f.private, "") // each NZB says that for itself
 	}
 	for n, i := range at {
 		e, r := &f.missing[i], found[n].KeepReview
-		e.offers = slices.DeleteFunc(e.offers, func(o seasonOffered) bool { return e.lacking[o.pick.Content] })
+		e.offers = slices.DeleteFunc(e.offers, func(o seasonOffered) bool { return e.lacking[o.key()] })
 		if found[n].Err != nil {
 			continue
 		}
 		stored := map[string]seasonOffered{}
 		for _, o := range e.offers {
-			if had, ok := stored[o.pick.Content]; !ok || o.step > had.step {
-				stored[o.pick.Content] = o
+			if had, ok := stored[o.key()]; !ok || o.step > had.step {
+				stored[o.key()] = o
 			}
 		}
 		listed, fed := slices.Clone(e.offers), []seasonOffered(nil)
 		for k, rel := range r.Eligible {
 			o := seasonOffered{pick: fedPick(rel, e.About), pack: SeveralEpisodes(rel.Name), onAccount: f.onAccount[rel.TorrentInfoHash()]}
-			content := o.pick.Content
-			if k >= len(r.Steps) || !o.pick.usable() || e.lacking[content] || slices.ContainsFunc(fed, func(o seasonOffered) bool { return o.pick.Content == content }) {
+			content := o.key()
+			if k >= len(r.Steps) || !o.pick.usable() || o.nzb() && (o.pick.GUID == "" || o.pick.Link == "") || e.lacking[content] || slices.ContainsFunc(fed, func(o seasonOffered) bool { return o.key() == content }) {
 				continue
 			}
 			o.step = r.Steps[k]
@@ -282,7 +306,7 @@ func (f *seasonFacts) join(at []int, found []core.KeepSeasonReview) {
 				if had.step >= o.step {
 					continue
 				}
-				listed = slices.DeleteFunc(listed, func(o seasonOffered) bool { return o.pick.Content == content })
+				listed = slices.DeleteFunc(listed, func(o seasonOffered) bool { return o.key() == content })
 				o.pack, o.onAccount = o.pack || had.pack, o.onAccount || had.onAccount
 			}
 			fed = append(fed, o)
@@ -310,13 +334,14 @@ func fedPick(rel core.Release, about Story) Pick {
 	return p
 }
 
-// FoundPick is a torrent that a search or a feed found, as a job that ranks it without its
-// source keeps it: with all that this said of it.
+// FoundPick is a release that a search or a feed found, as a job that ranks it without its
+// source keeps it: with all that this said of it. An NZB comes as Service.Later gives it.
 func FoundPick(rel core.Release) Pick {
 	p := Pick{Version: 1, Source: rel.IndexerID, Release: rel.ID, Content: rel.TorrentInfoHash(), Name: rel.Name, Size: rel.Size, Private: rel.Private,
-		Language: rel.SourceLanguage, Posted: ms(rel.PubDate)}
-	named := releaseparse.Parse(rel.Name).Languages
-	p.Audio = strings.Join(slices.DeleteFunc(slices.Clone(rel.Info.Languages), func(l string) bool { return slices.Contains(named, l) }), ",")
+		Language: rel.SourceLanguage, Audio: statedAudio(rel), Posted: ms(rel.PubDate)}
+	if rel.Protocol == core.ProtocolUsenet {
+		p.Protocol, p.GUID, p.Link = UsenetProtocol, rel.GUID, rel.NZBURL
+	}
 	target := core.ReleaseTarget{}
 	if rel.Target != nil {
 		target = *rel.Target
@@ -333,8 +358,80 @@ func FoundPick(rel core.Release) Pick {
 	return p
 }
 
+// statedAudio are the languages of a release that its source says and its name does not
+// (Pick.Audio).
+func statedAudio(rel core.Release) string {
+	named := releaseparse.Parse(rel.Name).Languages
+	return strings.Join(slices.DeleteFunc(slices.Clone(rel.Info.Languages), func(l string) bool { return slices.Contains(named, l) }), ",")
+}
+
+// How much is written down of a search: the first torrents and the first NZBs. What is tried of
+// them is another number (Job.TriesLeft).
+const (
+	askedTorrents = 10
+	AskedNZBs     = 10
+)
+
+// FoundPicks are the releases that are written down of what a search found for a title,
+// best first. later gives an NZB with its GUID and link as they are written down, false for
+// one that could not be asked for later; nil: NZBs are not kept.
+func FoundPicks(rows []core.Release, later func(core.Release) (core.Release, bool)) (found []Pick) {
+	torrents, nzbs := 0, 0
+	for _, r := range rows {
+		if r.Target != nil { // what its source said; the rest is the title's
+			r.Target = &core.ReleaseTarget{PackID: r.Target.PackID, FileName: r.Target.FileName, ReportedIDs: r.Target.ReportedIDs}
+		}
+		switch {
+		case r.Protocol == core.ProtocolTorrent && TorrentHash(r.TorrentInfoHash()) && torrents < askedTorrents:
+			torrents++
+		case r.Protocol == core.ProtocolUsenet && nzbs < AskedNZBs && later != nil:
+			var ok bool
+			if r, ok = later(r); !ok {
+				continue
+			}
+			nzbs++
+		default:
+			continue
+		}
+		found = append(found, FoundPick(r))
+	}
+	return found
+}
+
+// offeredOf are the releases that a search found for an episode as its season is offered them
+// (seasonFacts.join), with their steps: of each kind as many as FoundPicks writes down.
+func offeredOf(r core.KeepReview, later func(core.Release) (core.Release, bool)) (of core.KeepReview) {
+	torrents, nzbs := 0, 0
+	for i, rel := range r.Eligible[:min(len(r.Eligible), len(r.Steps))] {
+		if rel.Protocol == core.ProtocolUsenet {
+			ok := later != nil && nzbs < AskedNZBs
+			if ok {
+				rel, ok = later(rel)
+			}
+			if !ok {
+				continue
+			}
+			nzbs++
+		} else if torrents++; torrents > askedTorrents {
+			continue
+		}
+		of.Eligible, of.Steps = append(of.Eligible, rel), append(of.Steps, r.Steps[i])
+	}
+	return of
+}
+
+// TorrentHash reports whether hash is one that a torrent can be added by.
+func TorrentHash(hash string) bool {
+	_, err := hex.DecodeString(hash)
+	return len(hash) == 40 && err == nil
+}
+
 // hint has a season looked at out of its turn, from at on.
 func (h *seasonHints) hint(season seasonKey, at time.Time) {
+	if r := h.rounds[season.show]; r != nil && season.season == aTitle {
+		r.again = earliest(r.again, at) // the rest of this one is due already
+		return
+	}
 	if next := h.looked[season].Add(hintEvery); at.Before(next) {
 		at = next
 	}

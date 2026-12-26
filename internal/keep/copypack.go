@@ -49,12 +49,12 @@ type packTurns struct {
 	due       []packTurn
 }
 
-// packTurn is one of them for one show, whose episodes up to after were seen to. With
+// packTurn is one of them for one show, whose copies up to after were seen to. With
 // only it is for these keeps, which wait from from on.
 type packTurn struct {
 	show          int64
 	content, name string
-	after         core.RatingKey
+	after         HeldCopy // in the order of inTitles
 	since, next   time.Time
 	only          []int64
 	from          time.Time
@@ -249,30 +249,30 @@ func (p *packTurns) read(ctx context.Context, s *Store, now time.Time) (did bool
 // the holds, which are few.
 var packShowsSQL = `SELECT DISTINCT b.hold_id,r.source FROM keep_bindings b CROSS JOIN keep_reasons r WHERE r.keep_id=` + titleSQL("b.keep_id") + ` AND r.reason='monitor' AND b.bound_by<>'` + string(BoundByPick) + `' AND b.hold_id IN`
 
-// packCopies are the next episodes of the show that have a copy and that the torrent can
-// have by the numbers in its name (mayHave), BindMost at most, in the order of their
-// keys, and the last of them.
-func (s *Store) packCopies(ctx context.Context, d packTurn, others func(context.Context, core.RatingKey) bool) (keeps []int64, last core.RatingKey, err error) {
+// packCopies are the next copies of the show's episodes, in all of their versions, that the
+// torrent can have the episode of by the numbers in its name (mayHave), BindMost at most, in
+// the order of inTitles, and the last of them.
+func (s *Store) packCopies(ctx context.Context, d packTurn, others func(context.Context, core.RatingKey) bool) (keeps []int64, last HeldCopy, err error) {
 	sh, err := s.readShow(ctx, d.show)
 	if err != nil || !sh.policy.Auto || !sh.kept {
-		return nil, 0, err
+		return nil, last, err
 	}
-	all, err := s.heldCopies(ctx, showEpisodesSQL, showReason(d.show).Source)
+	all, err := s.heldCopies(ctx, showRowsSQL, showReason(d.show).Source)
 	if err != nil {
-		return nil, 0, err
+		return nil, last, err
 	}
 	name, other := core.Release{Info: releaseparse.Parse(d.name)}, others(ctx, sh.key)
 	all = slices.DeleteFunc(all, func(c HeldCopy) bool {
-		return c.TitleKey <= d.after || d.only != nil && !slices.Contains(d.only, c.KeepID) || c.Content == d.content || !mayHave(name, c.TitleKey, other, true)
+		return inTitles(c, d.after) <= 0 || d.only != nil && !slices.Contains(d.only, c.KeepID) || c.Content == d.content || !mayHave(name, c.TitleKey, other, true)
 	})
 	its, err := s.filledCopies(ctx, sh, all)
 	if err != nil {
-		return nil, 0, err
+		return nil, last, err
 	}
 	all = slices.DeleteFunc(all, func(c HeldCopy) bool { return !its[c.KeepID] })
-	slices.SortFunc(all, func(a, b HeldCopy) int { return int(a.TitleKey - b.TitleKey) })
+	slices.SortFunc(all, inTitles)
 	for _, c := range all[:min(len(all), BindMost)] {
-		keeps, last = append(keeps, c.KeepID), c.TitleKey
+		keeps, last = append(keeps, c.KeepID), c
 	}
 	return keeps, last, nil
 }

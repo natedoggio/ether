@@ -15,9 +15,11 @@ import {
   Upload,
   Users,
 } from "lucide-react";
+import { useAppOptional } from "../../../app-context";
 import { Artwork } from "../../../components/Artwork";
 import { Drawer } from "../../../components/Drawer";
 import { BetterCopy } from "../../../components/kept/BetterCopy";
+import { TitleVersions } from "../../../components/kept/TitleVersions";
 import { ErrorPanel } from "../../../components/feedback";
 import { getLocale, t, tn } from "../../../i18n";
 import { api, apiFetch, errorMessage } from "../../../lib/api";
@@ -749,6 +751,7 @@ function Overview({
   onClose: () => void;
 }) {
   const isShow = title.type === "show";
+  const keepVersions = useAppOptional()?.boot.keepVersions;
   const [posterCredit, setPosterCredit] = useState<string>();
   return (
     <>
@@ -802,6 +805,8 @@ function Overview({
         <LibraryStatusSection titleKey={title.key} status={library} onChanged={onLibraryReload} />
         {title.type === "movie" || title.type === "episode" ? (
           <BetterCopy titleKey={title.key} />
+        ) : isShow && keepVersions ? (
+          <TitleVersions titleKey={title.key} show />
         ) : null}
         <ArrTitleFacts arr={arr} />
         {isShow ? (

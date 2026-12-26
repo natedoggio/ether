@@ -1,0 +1,44 @@
+{
+  "better": [
+    {
+      "key": "1000000000000005",
+      "state": "ready",
+      "status": "ready",
+      "upgrade": {
+        "searching": true,
+        "state": "below",
+        "why": "quality"
+      },
+      "working": false
+    },
+    {
+      "follows": true,
+      "key": "1000000000000005",
+      "state": "ready",
+      "status": "ready",
+      "upgrade": {
+        "searching": true,
+        "state": "below",
+        "why": "quality"
+      },
+      "version": "v_1",
+      "working": false
+    }
+  ],
+  "missing": [
+    {
+      "key": "1000000000000006",
+      "state": "not-held/downloading",
+      "status": "downloading",
+      "working": false
+    },
+    {
+      "follows": true,
+      "key": "1000000000000006",
+      "state": "not-held/downloading",
+      "status": "downloading",
+      "version": "v_1",
+      "working": false
+    }
+  ]
+}

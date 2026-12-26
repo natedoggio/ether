@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,6 +65,10 @@ func newTurning(t *testing.T, episodes, files int) *turning {
 		}
 		return nil
 	}}
+	service.Later = func(r core.Release) (core.Release, bool) {
+		r.NZBURL, _, _ = strings.Cut(r.NZBURL, "?") // the key
+		return r, strings.HasPrefix(r.NZBURL, "https://news.invalid/")
+	}
 	w.seasons = &keep.Seasons{Store: w.Store, Search: service.SearchSeasonAuto, AddsOn: func() bool { return true },
 		Bind: func(ctx context.Context, show int64, seen keep.SeasonSeen, content string, keeps []int64) (map[int64]keep.Filled, error) {
 			return w.BindEpisodes(ctx, show, seen, content, keeps)
@@ -138,7 +143,7 @@ func TestSeasonTurnPackLacksOne(t *testing.T) {
 		}
 		return []core.Release{r}, []int{1}
 	}
-	w.Offered = func(_ context.Context, title *core.Title, _ string, rel core.Release) ([]core.Release, error) {
+	w.Offered = func(_ context.Context, title *core.Title, _ core.KeepAsker, rel core.Release) ([]core.Release, error) {
 		rel.Target = &core.ReleaseTarget{Season: 1, Episode: title.Episode}
 		if rel.TorrentInfoHash() == packed {
 			rel.Target.PackID = "parent"
@@ -164,6 +169,76 @@ func TestSeasonTurnPackLacksOne(t *testing.T) {
 	w.turns()
 	if got := w.holding(); !slices.Equal(got, []int{2, 3, 4, 5, 6}) || w.searches != 1 || !slices.Equal(w.sent, []string{packed, single}) {
 		t.Errorf("holds %v after %d searches, sent %v", got, w.searches, w.sent)
+	}
+}
+
+// The block of an episode's copy is lifted while the pack that was sent for it is on its way.
+// The pack arrives for nobody, and the other episodes, which miss a copy, get it at once with
+// no other add.
+func TestSeasonTurnAfterALiftedBlock(t *testing.T) {
+	w := newTurning(t, 3, 3)
+	ctx := t.Context()
+	packed, single := rankedHash(1), rankedHash(2)
+	pack := w.found
+	w.found = func(ep int) ([]core.Release, []int) {
+		if ep > 1 {
+			return nil, nil
+		}
+		one := packFor(ep, single)
+		one.ID, one.Name, one.Target = "single", "Signal.S01E01.1080p.WEB-DL.H264-GRP", &core.ReleaseTarget{Season: 1, Episode: ep}
+		one.Info = core.ReleaseInfo{Seasons: []int{1}, Episodes: []int{1}}
+		return []core.Release{one}, []int{1}
+	}
+	w.Offered = func(_ context.Context, title *core.Title, _ core.KeepAsker, rel core.Release) ([]core.Release, error) {
+		if rel.Target = (&core.ReleaseTarget{Season: 1, Episode: title.Episode}); rel.TorrentInfoHash() == packed {
+			rel.Target.PackID = "parent"
+		}
+		return []core.Release{rel}, nil
+	}
+	all := w.account.Files
+	w.account.Files = func(ctx context.Context, hash, id string) ([]debrid.KeepFile, error) {
+		if hash == single {
+			return w.files[:1], nil
+		}
+		return all(ctx, hash, id)
+	}
+	w.turns()
+	if got := w.holding(); !slices.Equal(got, []int{1}) {
+		t.Fatalf("holds %v", got)
+	}
+	at := executionTime.AddDate(0, 1, 0)
+	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return at, nil })
+	blocked := true
+	w.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool {
+		return blocked && r.TorrentInfoHash() == single
+	}})
+	compare := func() {
+		t.Helper()
+		if _, more, err := w.Store.CompareRefused(ctx, 0); err != nil || more {
+			t.Fatal(more, err)
+		}
+	}
+	compare()
+	must(dbOf(w.Store).ExecContext(ctx, `UPDATE keep_losses SET why='another'`)) // its season is asked
+	check(t, w.Store.AskShow(ctx, w.of(1).ID))
+	w.found, w.sent = pack, nil
+	w.answer = func(string) (debrid.KeepOutcome, error) { return debrid.KeepPending, nil }
+	w.turns()
+	jobs := must(w.Store.Jobs(ctx, w.of(1).ID))
+	j := jobs[len(jobs)-1]
+	if !slices.Equal(w.sent, []string{packed}) || j.Kind != keep.JobSeason {
+		t.Fatalf("sent %v, for a job of the kind %q", w.sent, j.Kind)
+	}
+	blocked = false
+	compare()
+	at = at.Add(time.Hour)
+	if j = w.arrivesAt(j, packed, at); j.Status != keep.JobCancelled {
+		t.Fatalf("its job is %s", j.Status)
+	}
+	check(t, w.Store.AskShow(ctx, w.of(1).ID))
+	w.turns()
+	if got := w.holding(); !slices.Equal(got, []int{1, 2, 3}) || !slices.Equal(w.sent, []string{packed}) {
+		t.Errorf("holds %v, sent %v", got, w.sent)
 	}
 }
 
@@ -232,7 +307,7 @@ func TestSeasonTurnWithoutAPlace(t *testing.T) {
 		r.Info = core.ReleaseInfo{Seasons: []int{1}, Episodes: []int{ep}}
 		return []core.Release{r}, []int{1}
 	}
-	w.Offered = func(_ context.Context, title *core.Title, _ string, rel core.Release) ([]core.Release, error) {
+	w.Offered = func(_ context.Context, title *core.Title, _ core.KeepAsker, rel core.Release) ([]core.Release, error) {
 		rel.Target = &core.ReleaseTarget{Season: 1, Episode: title.Episode}
 		return []core.Release{rel}, nil
 	}

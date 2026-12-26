@@ -121,7 +121,7 @@ const (
 	// stays: that is counted (stallsSQL), whatever becomes of it later.
 	excludeSQL = `INSERT INTO keep_exclusions(account_fp,content_key,reason,stalled_at,until) VALUES(?,?,?,?,?)
 ON CONFLICT(account_fp,content_key) DO UPDATE SET stalled_at=COALESCE(excluded.stalled_at,keep_exclusions.stalled_at),
- reason=CASE WHEN keep_exclusions.until>excluded.until OR keep_exclusions.reason='stalled' AND excluded.reason IN ('declined','not-cached') THEN keep_exclusions.reason ELSE excluded.reason END,
+ reason=CASE WHEN keep_exclusions.until>excluded.until OR keep_exclusions.reason='stalled' AND excluded.reason IN ('declined','not-cached','too-large') THEN keep_exclusions.reason ELSE excluded.reason END,
  until=CASE WHEN keep_exclusions.until>excluded.until THEN keep_exclusions.until ELSE excluded.until END`
 	excludedSQL   = `SELECT until,reason FROM keep_exclusions WHERE account_fp=? AND content_key=? AND until>?`
 	stallsSQL     = `SELECT COUNT(*) FROM keep_exclusions WHERE account_fp=? AND stalled_at>?`
@@ -161,12 +161,15 @@ func (s *Store) stalledAdd(ctx context.Context, d Dispatch, r Reading, at time.T
 	return attemptStalled, nil
 }
 
-// What an account said to an add that was sent, while a full one was not asked
-// for the torrent (Settlement.No). Either counts for HeldFor.
+// What an account said to an add that was sent, when that is about the account
+// alone (Settlement.No). The job does not ask it again (Job.SaidNo). For others
+// NoDeclined and NoUncached count for HeldFor, and the rest for ExcludedFor.
 const (
 	NoDeclined = "declined"
-	NoUncached = "not-cached" // it says nothing to an add that may download
+	NoUncached = "not-cached" // it says nothing to an add of another job that may download
 	NoBlocked  = attemptFailed
+	NoTooLarge = "too-large"
+	NoThere    = "there" // it has the torrent, under an item that is not Keep's: only this job asks it for HeldFor no more
 )
 
 // exclude leaves account out for the torrent content. The caller holds the
@@ -221,7 +224,7 @@ func (dec DispatchDecision) made(in Settlement) bool {
 // to.
 type Exclusion struct {
 	Until  time.Time // zero: not again for this job
-	Reason string    // the outcome of an attempt that met it, or NoDeclined, NoUncached
+	Reason string    // the outcome of an attempt that met it, or NoDeclined, NoUncached, NoTooLarge
 	// Over: that time has ended, but the torrent stalled there and has neither
 	// arrived nor got a new item since. It may be sent. The item that stood still
 	// can be there still, so nobody waits for an unfinished one.
@@ -233,7 +236,9 @@ type Exclusion struct {
 
 // SendOnly reports that x is a no to an add and says nothing of an item: one that
 // is there, finished or under way, counts as any other.
-func (x Exclusion) SendOnly() bool { return x.Reason == NoDeclined || x.Reason == NoUncached }
+func (x Exclusion) SendOnly() bool {
+	return x.Reason == NoDeclined || x.Reason == NoUncached || x.Reason == NoTooLarge
+}
 
 func exclusionsSQL(contents int) string {
 	return `SELECT content_key,until,reason FROM keep_exclusions WHERE account_fp=? AND content_key IN (` + marks(contents) + `)`
@@ -272,7 +277,7 @@ func (s *Store) Exclusions(ctx context.Context, j Job, accounts, contents []stri
 	}
 	if j.Reason == ReasonPicked {
 		for _, a := range j.Attempts {
-			if a.Account != "" {
+			if a.there() && a.No != NoThere {
 				on := OpenContent{ContentKey: a.Content, AccountFP: a.Account}
 				out[on] = Exclusion{Reason: cmp.Or(said[on], a.Outcome)}
 			}
@@ -295,10 +300,16 @@ func (e *ExcludedError) Error() string {
 }
 
 // excluded is the one question before an add leaves: may job j send d's content
-// to its account. A pick by hand passes what other jobs met, and is refused only
-// by an attempt of its own.
+// to its account. None sends it where it was told no (Job.SaidNo). A pick by hand
+// passes what other jobs met, and is refused only by an attempt of its own.
 func (s *Store) excluded(ctx context.Context, j Job, d Dispatch, at time.Time) error {
 	account, release, content := d.AccountFP, d.ReleaseID, d.ContentKey
+	if j.SaidNo(release, content, d.ReleaseSize, account) {
+		return &ExcludedError{}
+	}
+	if until := j.There(release, content, account); until.After(at) {
+		return &ExcludedError{Until: until}
+	}
 	if j.Reason == ReasonPicked {
 		if failedOn(j.Attempts, release, content, account) {
 			return &ExcludedError{}
@@ -323,7 +334,7 @@ func (s *Store) excluded(ctx context.Context, j Job, d Dispatch, at time.Time) e
 // because account did not get it done.
 func failedOn(attempts []Attempt, id, hash, account string) bool {
 	for _, a := range attempts {
-		if a.Account == account && account != "" && a.about(id, hash) {
+		if a.there() && a.Account == account && a.No != NoThere && a.about(id, hash) {
 			return true
 		}
 	}

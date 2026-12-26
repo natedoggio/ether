@@ -59,7 +59,7 @@ func newTurnWorld(t *testing.T, seasons ...int) *turnWorld {
 
 func (w *turnWorld) look(season int) (seasonState, seasonFacts) {
 	w.t.Helper()
-	st, f, _, err := w.s.lookAtSeason(w.t.Context(), seasonKey{w.show.TitleKey, season}, true, nil)
+	st, f, _, err := w.s.lookAtSeason(w.t.Context(), seasonKey{w.show.TitleKey, season}, seasonMeans{adds: true})
 	check(w.t, err)
 	return st, f
 }
@@ -69,7 +69,7 @@ func (w *turnWorld) search(season int) {
 	st, f := w.look(season)
 	var missing []MissingEpisode
 	for _, e := range f.missing {
-		missing = append(missing, MissingEpisode{e.TitleKey, e.wait.Out, e.wait.Kept})
+		missing = append(missing, MissingEpisode{e.KeepID, e.TitleKey, e.wait.Out, e.wait.Kept})
 	}
 	must(w.svc.SearchSeasonAuto(w.t.Context(), w.show.TitleKey, season, st.marks, missing))
 }
@@ -187,8 +187,8 @@ func TestSeasonOffers(t *testing.T) {
 		t.Errorf("later: %v", got)
 	}
 	w.clock.db = made.Add(listFor)
-	if got := offers(); !slices.Equal(got, []int{0, 0, 0}) {
-		t.Errorf("too late: %v", got)
+	if _, f := w.look(1); len(f.missing[1].offers) != 2 || !f.missing[1].offers[0].old || !f.missing[1].offers[1].old || f.missing[1].offers[1].onAccount {
+		t.Errorf("too late: %+v", f.missing[1].offers)
 	}
 	w.clock.db = made
 	// A list from before says no step of what the profile does not order: that is the lowest.

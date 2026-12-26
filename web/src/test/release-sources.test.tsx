@@ -90,6 +90,21 @@ describe("where Keep takes copies from", () => {
     await waitFor(() => expect(sent()).toEqual([debrid, { versions: [] }]), WAIT);
   });
 
+  it("leaves the other versions as they are, and the first one its name", async () => {
+    const first = { id: "household", name: "Living room" };
+    const phones = { id: "v_1", name: "Phones", profile: "1080p" };
+    const fake = open(PROFILES, {
+      keep: { enabled: true, versions: [{ ...first, sources: { from: "debrid" } }, phones] },
+    });
+    await pick(KEEP, "As the profile");
+    // One that somebody else adds before this is saved stays too.
+    const tv = { id: "v_2", name: "TV", profile: "1080p" };
+    fake.state.config.keep = { enabled: true, versions: [first, phones, tv] };
+    fireEvent.click(await screen.findByRole("button", SAVE, WAIT));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/keep")).toHaveLength(1), WAIT);
+    expect(fake.state.config.keep?.versions).toEqual([first, phones, tv]);
+  });
+
   it("keeps an indexer that is gone until somebody takes it out", async () => {
     open(PROFILES, {
       keep: { enabled: true, versions: [{ id: "household", sources: { indexers: ["old"] } }] },

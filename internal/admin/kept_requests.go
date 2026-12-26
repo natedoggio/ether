@@ -130,7 +130,11 @@ func (h *Handler) keptRequestsRead(r *http.Request, p keep.Principal) (any, erro
 	}
 	rows := make([]map[string]any, 0, len(page))
 	for _, q := range page {
-		rows = append(rows, keptRequestRow(q, names))
+		row := keptRequestRow(q, names)
+		if also := h.keptAlsoIn(q.Title.Kind() == core.KindMovie, q.Title.Kind() != core.KindMovie); open && len(also) > 0 {
+			row["versions"] = also
+		}
+		rows = append(rows, row)
 	}
 	out := map[string]any{"requests": rows, "open": waiting}
 	if !s.On() {

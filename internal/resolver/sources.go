@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -18,17 +19,17 @@ const ReasonSourceNotAllowed = "its source is left out by the settings for where
 
 // sourceSettings is what the configuration says of who may serve.
 type sourceSettings struct {
-	keep       *core.ReleaseSources
+	keep       config.Keep
 	onlyChosen map[string]bool // the ids of the indexers that serve only where they are named
 	limited    bool            // some profile in use leaves a source out
 	household  *core.SourcePolicy
 	feeds      *core.SourcePolicy
-	keeping    map[string]*core.SourcePolicy // by the profile's name
-	playing    *sync.Map                     // by the profile's selection key, *core.SourcePolicy
+	keeping    map[core.KeepAsker]*core.SourcePolicy
+	playing    *sync.Map // by the profile's selection key, *core.SourcePolicy
 }
 
 func readSourceSettings(cfg config.Config) sourceSettings {
-	out := sourceSettings{keep: cfg.Keep.Sources(), onlyChosen: map[string]bool{}, keeping: map[string]*core.SourcePolicy{}, playing: &sync.Map{}}
+	out := sourceSettings{keep: cfg.Keep, onlyChosen: map[string]bool{}, keeping: map[core.KeepAsker]*core.SourcePolicy{}, playing: &sync.Map{}}
 	for _, ix := range cfg.Indexers {
 		if ix.OnlyWhereChosen {
 			out.onlyChosen[ix.Source().ID] = true
@@ -40,12 +41,22 @@ func readSourceSettings(cfg config.Config) sourceSettings {
 	}
 	out.household = core.OneOfSourcePolicies(play...)
 	out.feeds = out.household
-	// A kept title can have any profile, also one that plays nothing.
+	// A kept title can have any profile, also one that plays nothing, and in a further
+	// version it has the one of that.
 	feeds := slices.Clone(play)
+	keeps := func(p core.QualityProfile, version string) {
+		policy := releasepolicy.Sources(p, cfg.Keep.SourcesFor(version))
+		out.keeping[core.KeepAsker{Version: version, Profile: p.Name}] = policy
+		feeds = append(feeds, policy)
+	}
 	for _, p := range cfg.Quality.Profiles {
 		out.limited = out.limited || releasepolicy.Sources(p) != nil
-		out.keeping[p.Name] = releasepolicy.Sources(p, out.keep)
-		feeds = append(feeds, out.keeping[p.Name])
+		keeps(p, "")
+	}
+	for _, v := range cfg.Keep.Further() {
+		if p, ok := core.FindProfile(cfg.Quality.Profiles, v.Profile); ok {
+			keeps(p, v.ID)
+		}
 	}
 	if cfg.Keep.Enabled {
 		out.feeds = core.OneOfSourcePolicies(feeds...)
@@ -93,35 +104,57 @@ func (s *Service) ProfileSources(name string) *core.SourcePolicy {
 	return s.playSources(p)
 }
 
-// keepSources is who may serve the copies that Keep takes under the stored profile p.
-func (s *Service) keepSources(p core.QualityProfile) *core.SourcePolicy {
-	return s.sourceCfg().keepFor(p)
+// keepSources is who may serve the copies that Keep takes for a version with the stored
+// profile p.
+func (s *Service) keepSources(p core.QualityProfile, version string) *core.SourcePolicy {
+	return s.sourceCfg().keepFor(p, version)
 }
 
-func (c sourceSettings) keepFor(p core.QualityProfile) *core.SourcePolicy {
-	if policy, ok := c.keeping[p.Name]; ok {
+func (c sourceSettings) keepFor(p core.QualityProfile, version string) *core.SourcePolicy {
+	if policy, ok := c.keeping[core.KeepAsker{Version: version, Profile: p.Name}]; ok {
 		return policy
 	}
-	return releasepolicy.Sources(p, c.keep)
+	return releasepolicy.Sources(p, c.keep.SourcesFor(version)) // it is gone, or has this profile no more
 }
 
-// keepSourcesNow gives who may serve one search for titles with some stored profiles, by
-// the settings as they are now: what becomes of them during the search does not change
+// keepSourcesNow gives who may serve one search for some versions of titles, by the
+// settings as they are now: what becomes of them during the search does not change
 // whom it may ask. A name that is no profile adds nobody.
-func (s *Service) keepSourcesNow() func(profiles ...string) *core.SourcePolicy {
-	stored, c := s.qualityCfg().Profiles, s.sourceCfg()
-	return func(profiles ...string) *core.SourcePolicy {
-		var each []*core.SourcePolicy
-		for _, name := range profiles {
-			if p, ok := core.FindProfile(stored, name); ok {
-				each = append(each, c.keepFor(p))
-			}
+func (s *Service) keepSourcesNow() func(of ...core.KeepAsker) *core.SourcePolicy {
+	return s.keepSourcingNow().sources
+}
+
+// keepSourcing are the settings of who may serve Keep, as they were at one time.
+type keepSourcing struct {
+	profiles []core.QualityProfile
+	sourceSettings
+}
+
+func (s *Service) keepSourcingNow() keepSourcing {
+	return keepSourcing{s.qualityCfg().Profiles, s.sourceCfg()}
+}
+
+func (k keepSourcing) sources(of ...core.KeepAsker) *core.SourcePolicy {
+	var each []*core.SourcePolicy
+	for _, a := range of {
+		if p, ok := core.FindProfile(k.profiles, a.Profile); ok {
+			each = append(each, k.keepFor(p, a.Version))
 		}
-		if len(each) == 0 {
-			return core.NewSourcePolicy(func(core.IndexerSource) bool { return true }, "nobody")
-		}
-		return core.OneOfSourcePolicies(each...)
 	}
+	if len(each) == 0 {
+		return core.NewSourcePolicy(func(core.IndexerSource) bool { return true }, "nobody")
+	}
+	return core.OneOfSourcePolicies(each...)
+}
+
+// rule is keepRule by these settings. That of a name that is no profile takes nothing.
+func (k keepSourcing) rule(as core.KeepAsker) sourceRule {
+	return sourceRule{k.sources(as), k.onlyChosen, true}
+}
+
+// same reports whether the version has the same sources by now.
+func (k keepSourcing) same(as core.KeepAsker, now keepSourcing) bool {
+	return k.sources(as).Key() == now.sources(as).Key() && maps.Equal(k.onlyChosen, now.onlyChosen)
 }
 
 // sourcesFor is who may serve req, by the profile it plays with.
@@ -153,13 +186,16 @@ type sourceRule struct {
 	keep       bool
 }
 
-// sourceRule is that of what is played with profile p, or of what Keep takes under it.
-func (s *Service) sourceRule(p core.QualityProfile, keep bool) sourceRule {
+// playRule is that of what is played with profile p.
+func (s *Service) playRule(p core.QualityProfile) sourceRule {
 	c := s.sourceCfg()
-	if keep {
-		return sourceRule{c.keepFor(p), c.onlyChosen, true}
-	}
 	return sourceRule{c.play(p), c.onlyChosen, false}
+}
+
+// keepRule is that of what Keep takes for a version with the stored profile p.
+func (s *Service) keepRule(p core.QualityProfile, version string) sourceRule {
+	c := s.sourceCfg()
+	return sourceRule{c.keepFor(p, version), c.onlyChosen, true}
 }
 
 // limits reports whether the rule can leave anything out.
@@ -204,42 +240,62 @@ func (s *Service) nobodyServes(p *core.SourcePolicy) bool {
 	return !anyone
 }
 
-// keepServes reports whether the settings leave Keep anybody to ask for a title with the
-// stored profile, and anybody who can have torrents. known is false if no profile has that
-// name.
-func (s *Service) keepServes(profile string) (anyone, torrents, known bool) {
-	p, known := core.FindProfile(s.qualityCfg().Profiles, profile)
+// keepServes reports whether the settings leave Keep anybody to ask for a title in the
+// version, and anybody who can have torrents. known is false if no profile has that name.
+func (s *Service) keepServes(as core.KeepAsker) (anyone, torrents, known bool) {
+	p, known := core.FindProfile(s.qualityCfg().Profiles, as.Profile)
 	if l, lists := s.indexer.(sourceLister); lists && known {
-		anyone, torrents = l.Serves(s.keepSources(p))
+		anyone, torrents = l.Serves(s.keepSources(p, as.Version))
 		return anyone, torrents, true
 	}
 	return true, true, known
 }
 
-// KeepNobodyServes reports whether the settings leave Keep nobody to ask for a title
-// with the stored profile.
-func (s *Service) KeepNobodyServes(profile string) bool {
-	anyone, torrents, _ := s.keepServes(profile)
+// KeepNobodyServes reports whether the settings leave Keep nobody to ask for a title in the
+// version.
+func (s *Service) KeepNobodyServes(as core.KeepAsker) bool {
+	anyone, torrents, _ := s.keepServes(as)
 	return !torrents && !(anyone && s.keepsNZBs())
 }
 
-// KeepSeasonSources reports whether the settings leave the stored profile a source that
-// Keep can search a season at: one that can have torrents, for a season gets nothing else.
-// known is false if no profile has that name.
-func (s *Service) KeepSeasonSources(profile string) (has, known bool) {
-	_, has, known = s.keepServes(profile)
+// KeepSeasonSources reports whether the settings leave the version a source that can have
+// torrents. known is false if no profile has that name.
+func (s *Service) KeepSeasonSources(as core.KeepAsker) (has, known bool) {
+	_, has, known = s.keepServes(as)
 	return has, known
 }
 
-// KeepTakesNZBs reports whether the settings leave the stored profile an indexer whose NZBs
-// Keep can save. For a name that is no profile it says yes, as it is not known.
-func (s *Service) KeepTakesNZBs(profile string) bool {
-	p, known := core.FindProfile(s.qualityCfg().Profiles, profile)
+// KeepCovers reports whether a search for the versions of asked asks all the sources that
+// may serve as, so that this one lacks none of its own with what that finds.
+func (s *Service) KeepCovers(asked []core.KeepAsker, as core.KeepAsker) bool {
+	_, known := core.FindProfile(s.qualityCfg().Profiles, as.Profile)
+	sources := s.keepSourcesNow()
+	return known && sources(asked...).AsksAllOf(sources(as))
+}
+
+// KeepSeasonTurns is when the sources that Keep can search a season at for the version can be
+// asked by its next search, for torrents, for NZBs or both. known is false if that cannot be
+// told.
+func (s *Service) KeepSeasonTurns(ctx context.Context, as core.KeepAsker, torrents, nzbs bool) (turns []core.SourceTurn, known bool) {
+	p, known := core.FindProfile(s.qualityCfg().Profiles, as.Profile)
+	l, ok := s.indexer.(interface {
+		SeasonTurns(ctx context.Context, p *core.SourcePolicy, torrents, nzbs bool) []core.SourceTurn
+	})
+	if !known || !ok {
+		return nil, false
+	}
+	return l.SeasonTurns(ctx, s.keepSources(p, as.Version), torrents, nzbs), true
+}
+
+// KeepTakesNZBs reports whether the settings leave the version an indexer whose NZBs Keep
+// can save. For a name that is no profile it says yes, as it is not known.
+func (s *Service) KeepTakesNZBs(as core.KeepAsker) bool {
+	p, known := core.FindProfile(s.qualityCfg().Profiles, as.Profile)
 	l, lists := s.indexer.(sourceLister)
 	if !known || !lists {
 		return true
 	}
-	anyone, _ := l.Serves(releasepolicy.Sources(p, s.sourceCfg().keep, &core.ReleaseSources{From: core.SourcesUsenet}))
+	anyone, _ := l.Serves(releasepolicy.Sources(p, s.sourceCfg().keep.SourcesFor(as.Version), &core.ReleaseSources{From: core.SourcesUsenet}))
 	return anyone && s.keepsNZBs()
 }
 

@@ -15,60 +15,60 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// CleanupReason names why an account item may not go. Every reason keeps
-// the item.
+// CleanupReason names why an account item may not go, as a code. Every reason
+// keeps the item, but for CleanupUsedBefore where the owner set it aside.
 type CleanupReason string
 
 const (
-	CleanupPlaying     CleanupReason = "playing"
-	CleanupLeased      CleanupReason = "streaming lease"
-	CleanupAcquiring   CleanupReason = "acquiring"
-	CleanupPending     CleanupReason = "pending download"
-	CleanupOpenClaim   CleanupReason = "open claim"
-	CleanupUnclearSend CleanupReason = "unclear send"
-	CleanupRemoving    CleanupReason = "removal under way"
+	CleanupPlaying     CleanupReason = "open"
+	CleanupLeased      CleanupReason = "lease"
+	CleanupAcquiring   CleanupReason = "being_added"
+	CleanupPending     CleanupReason = "download_pending"
+	CleanupOpenClaim   CleanupReason = "not_settled"
+	CleanupUnclearSend CleanupReason = "unclear_send"
+	CleanupRemoving    CleanupReason = "being_removed"
 	CleanupKept        CleanupReason = "kept"
 	CleanupPinned      CleanupReason = "pinned"
-	CleanupChosen      CleanupReason = "owner choice"
-	CleanupImport      CleanupReason = "pending import"
+	CleanupChosen      CleanupReason = "chosen"
+	CleanupImport      CleanupReason = "import_pending"
 	// CleanupWanted: Keep is about to take it for a title.
-	CleanupWanted CleanupReason = "chosen for a kept title"
+	CleanupWanted CleanupReason = "wanted"
 	// CleanupSeen: a search of a job that is still open looked at it and could not use it. By
 	// its record it may be of the title in a way that no name tells.
-	CleanupSeen CleanupReason = "a search that still goes on looked at it"
+	CleanupSeen CleanupReason = "seen_by_search"
 	// CleanupLooking: by its name it may be of a title that Keep has no ready copy of.
-	CleanupLooking CleanupReason = "Keep is still looking for its title"
+	CleanupLooking CleanupReason = "looked_for"
 	// CleanupUnread: any item may be of a title whose names are being loaded.
-	CleanupUnread CleanupReason = "the names of an anime that Keep still looks for are not loaded yet"
+	CleanupUnread CleanupReason = "names_unread"
 	// CleanupPrivate: its hash alone would not bring it back.
 	CleanupPrivate CleanupReason = "private"
-	CleanupRecent  CleanupReason = "recently added"
-	CleanupUndated CleanupReason = "unknown add time"
-	CleanupState   CleanupReason = "not a finished item"
-	// CleanupFiles: found by ReadFiles or by the removal itself, never by
-	// the listing. A previewed row without it has not been checked for it
-	// yet, and a page that shows the row should say so.
-	CleanupFiles CleanupReason = "files cannot be read"
+	CleanupRecent  CleanupReason = "too_new"
+	CleanupUndated CleanupReason = "no_add_time"
+	CleanupState   CleanupReason = "not_finished"
+	// CleanupFiles: found by the removal, never by the listing. A previewed
+	// row has not been checked for it.
+	CleanupFiles CleanupReason = "files_unreadable"
 	// CleanupStays: found by RemoveDuplicate only: no other copy makes up
 	// for this one.
-	CleanupStays CleanupReason = "the copy that stays"
+	CleanupStays CleanupReason = "copy_that_stays"
 	// CleanupKeptCopy: Keep holds this hash as another item, which is there and
 	// finished as well. Without that one this is what the title has: CleanupKept.
-	CleanupKeptCopy CleanupReason = "copy of a kept item"
+	CleanupKeptCopy CleanupReason = "copy_of_kept"
 	// CleanupKeptUnread: as CleanupKeptCopy, by a listing of an account whose items can
 	// have a part of their torrent's files each. This one may have files that the kept one
 	// lacks, and nobody has read them, so it stays.
-	CleanupKeptUnread CleanupReason = "copy of a kept item, and may have other files"
+	CleanupKeptUnread CleanupReason = "copy_of_kept_unread"
 	// CleanupUsedBefore: Ether added or opened the item once and nothing of
-	// that is still open.
-	CleanupUsedBefore CleanupReason = "used before"
+	// that is still open. Where nothing else keeps an item, the owner can set
+	// this aside for it (CleanupChoice.Used).
+	CleanupUsedBefore CleanupReason = "used_before"
 	// CleanupKeptBefore: a kept title had it once and none has it now. It may
-	// go back to it.
-	CleanupKeptBefore CleanupReason = "kept before"
+	// go back to it. The owner sets it aside in the same way.
+	CleanupKeptBefore CleanupReason = "kept_before"
 )
 
-// Liftable reports a reason the owner may be offered to set aside. It
-// changes nothing here: an item with one may not go. All others are final.
+// Liftable reports a reason that is looked for only where no other keeps the
+// item. All others are final.
 func (r CleanupReason) Liftable() bool {
 	return r == CleanupKeptCopy || r == CleanupUsedBefore || r == CleanupKeptBefore
 }
@@ -96,6 +96,11 @@ func (u CleanupUse) passes() bool {
 		}
 	}
 	return under
+}
+
+// OnlyUsed reports an item that nothing keeps but that it was used or kept before.
+func (u CleanupUse) OnlyUsed() bool {
+	return u.Protected() && !slices.ContainsFunc(u.Reasons, func(r CleanupReason) bool { return r != CleanupUsedBefore && r != CleanupKeptBefore })
 }
 
 func (u *CleanupUse) add(why CleanupReason) {
@@ -154,7 +159,10 @@ type CleanupImportError struct{ Imports []ImportUnderWay }
 // "reading", "ready" (for a person's confirmation), "running" or "ending" (it was stopped).
 type ImportUnderWay struct{ Connection, Name, State string }
 
-func (e *CleanupImportError) Error() string {
+func (e *CleanupImportError) Error() string { return ErrCleanupImport.Error() + ": " + e.Words() }
+
+// Words says of each import where it stands and what ends it.
+func (e *CleanupImportError) Words() string {
 	var each []string
 	for _, i := range e.Imports {
 		what := map[string]string{
@@ -163,9 +171,9 @@ func (e *CleanupImportError) Error() string {
 			"running": "looks for its titles' copies and can be stopped",
 			"ending":  "was stopped and binds what it has kept, which needs Keep switched on",
 		}[i.State]
-		each = append(each, fmt.Sprintf("the one from %q %s", cmp.Or(i.Name, i.Connection), cmp.Or(what, "is under way")))
+		each = append(each, fmt.Sprintf("The one from %q %s.", cmp.Or(i.Name, i.Connection), cmp.Or(what, "is under way")))
 	}
-	return ErrCleanupImport.Error() + ": " + strings.Join(each, "; ")
+	return strings.Join(each, " ")
 }
 
 func (e *CleanupImportError) Unwrap() error { return ErrCleanupImport }
@@ -218,12 +226,23 @@ type KeptNames struct {
 	Left    map[string]bool // by hash: left by the last title that had it
 	Looking []bool          // by place: named as a title that has no ready copy
 	Unread  bool            // not all names of those titles are known yet
+	Unnamed CleanupUnnamed
+}
+
+// CleanupUnnamed counts the titles that Keep still looks for and that their names do not
+// protect in full: what belongs to one under a name nobody here knows is found by its hash
+// alone.
+type CleanupUnnamed struct {
+	Nameless    int // of these no name is known
+	PartlyNamed int // these may have more than are known
 }
 
 var (
 	ErrCleanupUnavailable = errors.New("debrid: account clean-up unavailable")
 	// ErrCleanupCluster: a node sees only its own open files.
 	ErrCleanupCluster = fmt.Errorf("%w: not available in a cluster, where another node may be using an item", ErrCleanupUnavailable)
+	// ErrCleanupOff: the owner has not turned the clean-up on, or turned it off.
+	ErrCleanupOff = fmt.Errorf("%w: it is switched off", ErrCleanupUnavailable)
 	// ErrCleanupNotReady: an index the checks read is still being built.
 	ErrCleanupNotReady = fmt.Errorf("%w: the database upgrade is not finished", ErrCleanupUnavailable)
 	// ErrCleanupNoKeep: nothing can say what Keep holds.
@@ -238,9 +257,18 @@ var (
 	// errCleanupBusy: a lock the checks take was not free, or another
 	// clean-up or a restore runs. It passes by itself.
 	errCleanupBusy = fmt.Errorf("%w: in use at the moment: %w", ErrCleanupUnavailable, core.ErrWaitingForSlot)
+	// ErrCleanupUnsupported: no clean-up can be made of this service's accounts.
+	ErrCleanupUnsupported = fmt.Errorf("debrid: no account clean-up for this service: %w", ErrUnsupported)
 	// ErrCleanupUnknownPin: a pin or choice names no torrent that can be compared.
 	ErrCleanupUnknownPin = fmt.Errorf("%w: a pinned release names no torrent hash", ErrCleanupUnavailable)
 )
+
+// CleanupPinError names the release behind ErrCleanupUnknownPin.
+type CleanupPinError struct{ Name string }
+
+func (e *CleanupPinError) Error() string { return ErrCleanupUnknownPin.Error() + ": " + e.Name }
+
+func (e *CleanupPinError) Unwrap() error { return ErrCleanupUnknownPin }
 
 const (
 	// Until an add settles, the listing can disagree with the requested
@@ -251,8 +279,34 @@ const (
 	cleanupClockMargin = 5 * time.Minute
 )
 
-// cleanupReady refuses a clean-up that could not see every use.
+// CanCleanup says why no clean-up of an account can be made now, nil when one
+// can. Without an account it says why none can be made at all.
+func (s *Service) CanCleanup(ctx context.Context, providerID string) error {
+	if err := s.cleanupReady(ctx); err != nil || providerID == "" {
+		return err
+	}
+	_, err := s.cleanupAccount(providerID)
+	return err
+}
+
+// cleanupAccount is the only account in use with this id, if its items can be
+// removed.
+func (s *Service) cleanupAccount(providerID string) (*entry, error) {
+	e, err := s.oneAccount(providerID)
+	if err == nil && !cleanupRemoves(e.config().Kind) {
+		err = ErrCleanupUnsupported
+	}
+	return e, err
+}
+
+// cleanupReady refuses a clean-up the owner did not turn on, and one that
+// could not see every use. The preview asks it, and every removal before each
+// of its checks. Whether it is still the same switching on, a preview knows
+// (CleanupPreview.turn) and the last step before a delete asks (ownerSends).
 func (s *Service) cleanupReady(ctx context.Context) error {
+	if s.cleanupTurn.Load()%2 == 0 {
+		return ErrCleanupOff
+	}
 	if s.clusterNode() != nil {
 		return ErrCleanupCluster
 	}
@@ -287,24 +341,31 @@ func (s *Service) cleanupReady(ctx context.Context) error {
 // batches, by hash or id. A removal asks twice: after its record committed
 // and where the delete leaves.
 //
-// A pin or an owner choice written in the moment between the last of these
-// reads and the delete is not locked out.
-func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []ObservedItem, src CleanupSources, claim string, reading cleanupReading) ([]CleanupUse, error) {
+// used is the owner's word, from the confirmation of this very row, that it may
+// go although it was used or kept before (CleanupUse.OnlyUsed). It sets nothing else
+// aside.
+//
+// What Keep has, the pins and the choices are read last. One written between that
+// read and the delete is not locked out.
+func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []ObservedItem, src CleanupSources, claim string, used bool, reading cleanupReading) (uses []CleanupUse, unnamed CleanupUnnamed, err error) {
 	if err := s.cleanupReady(ctx); err != nil {
-		return nil, err
+		return nil, unnamed, err
 	}
-	e := s.entryByID(o.ProviderID)
-	if o.Err != nil || o.Coverage != CoverageComplete || !o.CanShowPresence() || o.whole == nil || !o.whole.complete() ||
-		e == nil || e.accountFP() != o.CredentialFP || e.config().Kind != o.Kind || claim == "" ||
-		src.DatabaseTime == nil || src.Choices == nil || src.Kept == nil || src.Held == nil || len(o.Rows) > rdListMaxRows {
-		return nil, ErrCleanupUnavailable
+	e, err := s.cleanupAccount(o.ProviderID)
+	if errors.Is(err, ErrAccountAmbiguous) {
+		return nil, unnamed, err
+	}
+	if err != nil || o.Err != nil || o.Coverage != CoverageComplete || !o.CanShowPresence() || o.whole == nil || !o.whole.complete() ||
+		e.accountFP() != o.CredentialFP || e.config().Kind != o.Kind || claim == "" ||
+		src.DatabaseTime == nil || src.Choices == nil || src.Kept == nil || src.Held == nil || len(o.Rows) > keepListMaxRows {
+		return nil, unnamed, ErrCleanupUnavailable
 	}
 	at, err := src.DatabaseTime(ctx)
 	if err != nil {
-		return nil, err
+		return nil, unnamed, err
 	}
 	if at.IsZero() {
-		return nil, ErrCleanupUnavailable
+		return nil, unnamed, ErrCleanupUnavailable
 	}
 	// The earlier clock, less a margin: a use ends late, an add ages late.
 	if local := s.now(); local.Before(at) {
@@ -316,15 +377,28 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	for i, r := range o.Rows {
 		hashes[i], items[i] = r.Hash, KeptItem{r.Hash, o.Display[r].Name, reading.files, reading.goes}
 	}
-	if err := x.choices(ctx, src, hashes); err != nil {
-		return nil, err
+	if err := s.cleanupPacers(x, at); err != nil {
+		return nil, unnamed, err
+	}
+	if err := s.cleanupStored(ctx, o.Rows, x, at, claim); err != nil {
+		return nil, unnamed, err
+	}
+	private, err := s.PrivateHashes(ctx, hashes)
+	if err != nil {
+		return nil, unnamed, err
+	}
+	for hash := range private {
+		x.add("", hash, CleanupPrivate)
+	}
+	if !s.cleanupLocal(x) {
+		return nil, unnamed, errCleanupBusy
 	}
 	known, err := src.Kept(ctx, reading.number, items)
 	if err != nil {
-		return nil, err
+		return nil, unnamed, err
 	}
 	if len(known.Looking) != len(items) {
-		return nil, ErrCleanupUnavailable
+		return nil, unnamed, ErrCleanupUnavailable
 	}
 	for hash := range known.Wanted {
 		x.add("", hash, CleanupWanted)
@@ -332,33 +406,22 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	for hash := range known.Seen {
 		x.add("", hash, CleanupSeen)
 	}
-	if err := s.cleanupPacers(x, at); err != nil {
-		return nil, err
-	}
-	if err := s.cleanupStored(ctx, o.Rows, x, at, claim); err != nil {
-		return nil, err
-	}
-	private, err := s.PrivateHashes(ctx, hashes)
-	if err != nil {
-		return nil, err
-	}
-	for hash := range private {
-		x.add("", hash, CleanupPrivate)
-	}
-	if !s.cleanupLocal(x) {
-		return nil, errCleanupBusy
-	}
 	past := newCleanupIndex(o.Rows)
-	for hash := range known.Left {
-		past.add("", hash, CleanupKeptBefore)
-	}
-	if err := s.cleanupPast(ctx, o, past); err != nil {
-		return nil, err
+	if !used {
+		for hash := range known.Left {
+			past.add("", hash, CleanupKeptBefore)
+		}
+		if err := s.cleanupPast(ctx, o, past); err != nil {
+			return nil, unnamed, err
+		}
 	}
 	there := slices.Concat(o.Rows, beside)
 	kept, err := s.cleanupKept(ctx, e, there, src, claim)
 	if err != nil {
-		return nil, err
+		return nil, unnamed, err
+	}
+	if err := x.choices(ctx, src, hashes); err != nil {
+		return nil, unnamed, err
 	}
 	// What another item is beside the kept one, if that is there and finished. Where an
 	// item can have a part of the files only a removal has read both (beside).
@@ -404,9 +467,9 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 		}
 	}
 	if !o.Current() || ctx.Err() != nil {
-		return nil, ErrCleanupUnavailable
+		return nil, unnamed, ErrCleanupUnavailable
 	}
-	return out, nil
+	return out, known.Unnamed, nil
 }
 
 // cleanupPast finds what Ether once added, opened or remembered: every
@@ -517,9 +580,6 @@ func (x cleanupIndex) choices(ctx context.Context, src CleanupSources, hashes []
 	if err != nil {
 		return err
 	}
-	if len(pins)+len(choices) > rdListMaxRows {
-		return ErrCleanupUnavailable
-	}
 	for _, group := range []struct {
 		releases []core.Release
 		why      CleanupReason
@@ -533,7 +593,7 @@ func (x cleanupIndex) choices(ctx context.Context, src CleanupSources, hashes []
 			case isInfoHashV1(hash):
 				x.add("", hash, group.why)
 			case rel.PlaybackSourceKind() != core.PlaybackSourceUsenet:
-				return ErrCleanupUnknownPin
+				return &CleanupPinError{rel.Name}
 			}
 		}
 	}
@@ -552,7 +612,7 @@ func (s *Service) cleanupPacers(x cleanupIndex, at time.Time) error {
 		if !p.mu.TryLock() {
 			return errCleanupBusy
 		}
-		if len(p.accounts) > rdListMaxRows {
+		if len(p.accounts) > keepListMaxRows {
 			p.mu.Unlock()
 			return ErrCleanupUnavailable
 		}

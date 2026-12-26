@@ -709,10 +709,10 @@ func TestOpenForADay(t *testing.T) {
 			t.Errorf("%s: the lost copy is replaced: %+v", name, lost)
 		}
 		// What the season misses: an open copy is one, a marked one is none.
-		st := seasonState{seasonKey: seasonKey{w.show.TitleKey, 1}, known: []int64{int64(k.TitleKey), int64(sxe(1, 3))}, misses: 1}
+		st := seasonState{seasonKey: seasonKey{w.show.TitleKey, 1}, counts: []leadCount{{Known: []int64{int64(k.TitleKey), int64(sxe(1, 3))}, Misses: 1}}}
 		f := seasonFacts{now: w.clock.db}
 		check(t, w.s.readMissing(ctx, &st, must(w.s.readShow(ctx, w.show.ID)), &f))
-		if held := st.misses == 0; held == marked {
+		if held := countOf(st.counts, "").Misses == 0; held == marked {
 			t.Errorf("%s: the season has a copy of it: %t", name, held)
 		}
 	}

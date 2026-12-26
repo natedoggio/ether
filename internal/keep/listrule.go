@@ -29,7 +29,8 @@ const (
 	listGrowthPart = 4
 	// A title is gone from its list after so many new readings without it in a row,
 	// the last of them so long after the first. No source can prove that a reading
-	// has all there is; and any reading that has the title brings it back.
+	// has all there is; and any reading that has the title brings it back. It is another
+	// thing with a list that is only here (ListReading.Exact).
 	listGoneReadings = 3
 	listWasGone      = listGoneReadings + 1 // instead of a count: it was gone
 	listGoneAfter    = 72 * time.Hour
@@ -154,6 +155,14 @@ func (m missing) after(news listNews, now time.Time) missing {
 // long reports whether the title is gone, at a new reading: time alone lets nothing go.
 func (m missing) long(now time.Time) bool {
 	return m.times >= listGoneReadings && now.Sub(fromMS(m.since)) >= listGoneAfter
+}
+
+// gone reports whether a title that the reading does not have is believed to be gone from
+// the list, at a new reading alone. was is what was known of it before, and is what is now.
+// Of an exact list one reading says so, if the last one of the same sources still had it:
+// what went with a source, as an account that was disconnected, can be back with it.
+func (in ListReading) gone(key core.RatingKey, was, is missing, news listNews, at time.Time) bool {
+	return news == listAnew && (is.long(at) || in.Exact && was.times == 0 && !slices.Contains(in.Titles, key) && !slices.Contains(in.Hidden, key))
 }
 
 // grewSuddenly reports whether so many new titles wait for a yes, on a list that

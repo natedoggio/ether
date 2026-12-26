@@ -242,8 +242,6 @@ type ReleaseFeed struct {
 	// SinglePage marks a feed that lists only its latest page (a built-in
 	// site's latest releases); it cannot page back to close a gap.
 	SinglePage bool `json:"singlePage,omitempty"`
-	// DailyFeedLimit bounds the shared quota for query-less pages.
-	DailyFeedLimit int `json:"-"`
 	// Source is what the rule on who may serve reads of the indexer.
 	Source    IndexerSource `json:"-"`
 	AnimeOnly bool          `json:"-"`

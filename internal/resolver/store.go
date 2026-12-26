@@ -48,18 +48,19 @@ func (s *Service) loadPersisted(ctx context.Context) {
 	}
 	// Owner blocks (manual) never expire; automatic marks are loaded only
 	// while inside badRetention of when they were last marked.
-	rows, err := s.db.QueryContext(ctx, `SELECT release_id, reason, updated_at, manual FROM resolver_bad WHERE manual=1 OR updated_at>=?`, s.now().Add(-badRetention).Unix())
+	rows, err := s.db.QueryContext(ctx, `SELECT release_id, content_id, reason, updated_at, manual, blocked_at FROM resolver_bad WHERE manual=1 OR updated_at>=?`, s.now().Add(-badRetention).Unix())
 	if err == nil {
 		defer rows.Close()
 		s.mu.Lock()
 		for rows.Next() {
-			var id, reason string
-			var at int64
+			var id, content, reason string
+			var at, blocked int64
 			var manual int
-			if rows.Scan(&id, &reason, &at, &manual) == nil {
-				s.bad[id] = badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1}
+			if rows.Scan(&id, &content, &reason, &at, &manual, &blocked) == nil {
+				s.setBadLocked(id, badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1, blocked: blockedAt(blocked), torrent: storedTorrent(content)})
 			}
 		}
+		s.markTorrentsLocked("")
 		s.mu.Unlock()
 		rows.Close()
 	}
@@ -95,7 +96,7 @@ func (s *Service) persistBad(ctx context.Context, e BlockEntry) error {
 		s.persistWrite(ctx, func(ctx context.Context) error { return s.persistBad(ctx, e) })
 		return nil
 	}
-	err := writeBad(ctx, s.db, e, s.now().Unix())
+	err := writeBad(ctx, s.db, e, s.now())
 	if err == nil {
 		s.notify("bad:" + e.ReleaseID)
 	}
@@ -104,10 +105,14 @@ func (s *Service) persistBad(ctx context.Context, e BlockEntry) error {
 
 func writeBad(ctx context.Context, db interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, e BlockEntry, now int64) error {
+}, e BlockEntry, at time.Time) error {
+	now, blocked := at.Unix(), int64(0)
+	if e.Manual {
+		blocked = at.UnixMilli()
+	}
 	_, err := db.ExecContext(ctx,
-		`INSERT INTO resolver_bad(release_id, content_id, reason, created_at, name, indexer, rating_key, title_name, source, manual, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?)
+		`INSERT INTO resolver_bad(release_id, content_id, reason, created_at, name, indexer, rating_key, title_name, source, manual, updated_at, blocked_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(release_id) DO UPDATE SET
 		   content_id=CASE WHEN excluded.content_id<>'' THEN excluded.content_id ELSE resolver_bad.content_id END,
 		   reason=CASE WHEN resolver_bad.manual=1 AND excluded.manual=0 THEN resolver_bad.reason ELSE excluded.reason END,
@@ -117,8 +122,9 @@ func writeBad(ctx context.Context, db interface {
 		   title_name=CASE WHEN excluded.title_name<>'' THEN excluded.title_name ELSE resolver_bad.title_name END,
 		   source=CASE WHEN excluded.manual=1 THEN excluded.source ELSE resolver_bad.source END,
 		   manual=CASE WHEN excluded.manual=1 THEN 1 ELSE resolver_bad.manual END,
+		   blocked_at=CASE WHEN excluded.manual=1 THEN excluded.blocked_at ELSE resolver_bad.blocked_at END,
 		   updated_at=excluded.updated_at`,
-		e.ReleaseID, e.ContentID, e.Reason, now, e.Name, e.Indexer, int64(e.TitleKey), e.TitleName, e.Source, store.BoolInt(e.Manual), now)
+		e.ReleaseID, e.ContentID, e.Reason, now, e.Name, e.Indexer, int64(e.TitleKey), e.TitleName, e.Source, store.BoolInt(e.Manual), now, blocked)
 	return err
 }
 

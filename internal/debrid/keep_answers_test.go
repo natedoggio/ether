@@ -266,21 +266,34 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 
 	case config.DebridOffcloud:
 		const video = `{"id":"1","path":"Film.mkv","size":2000000000,"url":"https://cdn.example/film"}`
+		link := func(of string) string { return `"originalLink":"magnet:?dn=x&xt=urn:btih:` + of + `"` }
+		mine := link(testHash)
 		step = stepUpload
-		add("whole", `{"requestId":"77"}`, KeepReady)
-		add("whole, with a status it does not know", `{"requestId":"77","status":"new"}`, KeepReady)
+		add("whole", `{"requestId":"77",`+mine+`}`, KeepReady)
+		add("whole, the hash in upper case", `{"requestId":"77",`+link(strings.ToUpper(testHash))+`}`, KeepReady)
+		add("whole, with a status it does not know", `{"requestId":"77","status":"new",`+mine+`}`, KeepReady)
 		// A final state in the answer itself is the add's end: it is not asked
 		// for again (the item below says "downloaded").
 		for _, state := range []string{"error", "failed", "canceled"} {
-			add("failed: "+state, `{"requestId":"77","status":"`+state+`"}`, KeepFailed)
+			add("failed: "+state, `{"requestId":"77","status":"`+state+`",`+mine+`}`, KeepFailed)
+			add("failed, another torrent: "+state, `{"requestId":"77","status":"`+state+`",`+link(strings.Repeat("cd", 20))+`}`, KeepUncertain)
 		}
-		add("stalled", `{"requestId":"77","status":"stalled"}`, KeepReady) // no end: read again
+		add("stalled", `{"requestId":"77","status":"stalled",`+mine+`}`, KeepReady) // no end: read again
+		// Only this answer and the history name the item's torrent.
+		add("another torrent", `{"requestId":"77",`+link(strings.Repeat("cd", 20))+`}`, KeepUncertain)
+		add("no torrent", `{"requestId":"77"}`, KeepUncertain)
+		add("a link without one", `{"requestId":"77","originalLink":"https://offcloud.example/x"}`, KeepUncertain)
 		add("null", "null", KeepUncertain)
-		add("no id", `{}`, KeepUncertain)
-		add("an id of another type", `{"requestId":7}`, KeepUncertain)
-		with(206, "in part", `{"requestId":"77"}`, KeepUncertain)
+		add("no id", `{`+mine+`}`, KeepUncertain)
+		add("an id of another type", `{"requestId":7,`+mine+`}`, KeepUncertain)
+		with(206, "in part", `{"requestId":"77",`+mine+`}`, KeepUncertain)
 		with(404, "bare not found", "", KeepRejected)
 		add("refused", `{"error":"blocked (dmca)"}`, KeepRejected)
+		for _, words := range []string{"File size exceeds the maximum", "Your cloud storage is full", "You have reached the limit of active downloads", "Invalid magnet link"} {
+			add("refused: "+words, `{"error":"`+words+`"}`, KeepRejected)
+		}
+		add("words it does not know", `{"error":"Something went wrong"}`, KeepUncertain)
+		with(500, "words it knows on a server error", `{"error":"Your cloud storage is full"}`, KeepUncertain)
 
 		step = stepItem
 		add("whole", `{"status":"downloaded"}`, KeepReady)
@@ -310,6 +323,7 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		each("files", video, func(files string) string { return files }, KeepPending, KeepPending)
 		each("wrapped files", video, func(files string) string { return `{"files":` + files + `}` }, KeepPending, KeepPending)
 		add("no link", `[{"path":"Film.mkv","size":2000000000}]`, KeepPending)
+		add("links alone", `["https://cdn.example/film/Film.mkv"]`, KeepPending) // the list's plain form: no paths, no sizes
 		with(206, "in part", "["+video+"]", KeepUncertain)
 		with(404, "bare not found", "", KeepUncertain)
 		with(404, "the words for no such item", own.body, KeepUncertain) // its status was read before
@@ -340,12 +354,19 @@ func TestKeepAnswers(t *testing.T) {
 				}
 				t.Run(fmt.Sprintf("%s/%s/%s/download=%t", kind, tc.step, tc.name, download), func(t *testing.T) {
 					keepWaitForClaims(t)
+					trialWaits(t, nil)
 					f := newLifecycle(t, kind, "cleanup") // RemoveUncached
 					s := keepAll(f.service(store.OpenTest(t), nil))
 					f.state.Store("ready")
 					f.cached.Store(true)
 					path := keepAnswerPaths[kind][tc.step]
 					f.magnets.Store(path, tc.answer)
+					if kind == config.DebridOffcloud && tc.step == stepItem {
+						f.magnets.Store("/cloud/explore/77", lookupAnswer{404, `{"error":"Transfer not found"}`}) // when it says so of the item
+						if tc.want == KeepReady {
+							f.magnets.Delete("/cloud/explore/77")
+						}
+					}
 					r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: download}))
 					flushClaims(t, s.claims)
 					s.cleanups.Wait()
@@ -500,11 +521,13 @@ func TestKeepAddsAnItemThatIsGone(t *testing.T) {
 					if own {
 						answer = noSuchItem[kind]
 					}
-					status := keepAnswerPaths[kind][stepItem]
+					status, files := keepAnswerPaths[kind][stepItem], keepAnswerPaths[kind][stepFiles]
 					f.magnets.Store(status, answer)
+					f.magnets.Store(files, answer)
 					back := func() {
 						if f.adds.Load() > 1 {
 							f.magnets.Delete(status) // the item of the second add
+							f.magnets.Delete(files)
 						}
 					}
 					f.hold.Store(&back)

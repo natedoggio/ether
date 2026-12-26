@@ -63,7 +63,10 @@ type Entry struct {
 	Warnings int
 	Sum      *ShowSum // of a show on the searched list
 	seasons  map[int]SeasonProgress
-	here     bool // of a show of which Sum has no episode: there is a copy of one all the same
+	// InVersions is of a show how many of its episodes there are in each version, by its
+	// id; nil for a show in one.
+	InVersions map[string]SeasonProgress
+	here       bool // of a show of which Sum has no episode: there is a copy of one all the same
 	// Left: only lists keep it, or its show, that want it no more. What is held of
 	// it stays, nothing more is done for it, and it warns of nothing.
 	Left bool
@@ -97,9 +100,12 @@ type TitleRow struct {
 	// (Service.Act). AddSentAt is when Active's own was sent.
 	AddOpen   bool
 	AddSentAt time.Time
-	State     State
-	Pin       Pin  // the title's pin, read with Evidence.Configured
-	PinMet    bool // a strict pin names this binding's release
+	// ForVersion: its job, also an upgrade, waits for the add of another version of the
+	// title (Job.WaitsForVersion).
+	ForVersion bool
+	State      State
+	Pin        Pin  // the title's pin, read with Evidence.Configured
+	PinMet     bool // a strict pin names this binding's release
 	// ReviewedAt is the title's last candidate review, read with
 	// Evidence.Reviewed.
 	ReviewedAt time.Time
@@ -139,7 +145,7 @@ type TitleRow struct {
 
 // TitleLoss is a title's lost copy that nothing has replaced yet.
 type TitleLoss struct {
-	Cause string // gone, failed, or of an NZB articles
+	Cause string // gone, failed, of an NZB articles, or refused: a person blocked it
 	At    time.Time
 	Times int    // which loss of the title it was within LossWindow
 	Waits string // why it is not put back now; empty while its own job does, or it is about to be
@@ -157,11 +163,11 @@ func (l *TitleLoss) repair() Repair {
 		return RepairAnother
 	case l.Waits == lossNoAccount:
 		return RepairLost
-	case l.Waits == lossAddsOff && l.Cause == lossGone:
+	case l.Waits == lossAddsOff && (l.Cause == lossGone || l.Cause == lossRefused):
 		return RepairAddsOff
 	case l.Waits == "" && l.Cause != lossGone: // nothing is decided for it yet
 		return RepairNone
-	case slices.Contains([]string{"", lossAllowance, lossDaily, lossWait, lossWithPack, lossSearch}, l.Waits):
+	case slices.Contains([]string{"", lossDaily, lossWait, lossWithPack, lossSearch}, l.Waits):
 		return RepairQueued
 	}
 	return RepairNone
@@ -170,17 +176,28 @@ func (l *TitleLoss) repair() Repair {
 // titleLosses reads the open losses of the bindings where (on keep_bindings b)
 // selects, by keep.
 func (s *Store) titleLosses(ctx context.Context, where string, now time.Time, args ...any) (map[int64]*TitleLoss, error) {
-	out, turns, working := map[int64]*TitleLoss{}, map[*TitleLoss]string{}, map[int64]LostTorrent{}
+	out, working := map[int64]*TitleLoss{}, map[int64]LostTorrent{}
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
 		return out, err
 	}
-	if err := s.each(ctx, `SELECT l.keep_id,l.cause,l.at,l.times,COALESCE(l.due,-1),l.why,l.account_fp,l.hold_id,`+lossNeedSQL+` FROM keep_bindings b JOIN keep_losses l ON l.keep_id=b.keep_id AND l.ended IS NULL`+where, func(rows *sql.Rows) error {
-		var keep, at, due, hold int64
+	if err := s.each(ctx, `SELECT l.keep_id,l.cause,l.at,l.times,COALESCE(l.due,-1),l.why,l.account_fp,l.hold_id,COALESCE(b.hold_id,0),`+lossNeedSQL+` FROM keep_bindings b JOIN keep_losses l ON l.keep_id=b.keep_id AND l.ended IS NULL`+where, func(rows *sql.Rows) error {
+		var keep, at, due, hold, bound int64
 		var account string
 		l := &TitleLoss{}
-		err := rows.Scan(&keep, &l.Cause, &at, &l.Times, &due, &l.Waits, &account, &hold, &l.need)
-		if l.At = fromMS(at); l.Waits == lossWaitLong {
+		err := rows.Scan(&keep, &l.Cause, &at, &l.Times, &due, &l.Waits, &account, &hold, &bound, &l.need)
+		switch l.At = fromMS(at); l.Waits {
+		case lossWaitLong:
 			l.Waits = lossWait
+		case lossItsTurn:
+			l.Waits = ""
+		}
+		if l.Cause == lossRefused {
+			if hold != bound {
+				return err // it has another copy
+			}
+			if l.Waits == lossBack {
+				l.Waits = "" // an older server's word
+			}
 		}
 		switch {
 		case due == -1:
@@ -189,24 +206,13 @@ func (s *Store) titleLosses(ctx context.Context, where string, now time.Time, ar
 			}
 		case due > ms(now):
 			l.Next = fromMS(due)
-		case l.Waits == "" || l.Waits == lossAllowance:
-			turns[l] = account
 		}
 		out[keep] = l
 		return err
 	}, args...); err != nil {
 		return out, err
 	}
-	if err := s.waitingLosses(ctx, out, working, now); err != nil || len(turns) == 0 {
-		return out, err
-	}
-	places, err := s.places(ctx, now)
-	for l, account := range turns {
-		if free, full := places[account]; full {
-			l.Waits, l.Next = lossAllowance, free
-		}
-	}
-	return out, err
+	return out, s.waitingLosses(ctx, out, working, now)
 }
 
 // lossJobsSQL selects the jobs at work for titles whose loss waits for one.
@@ -351,6 +357,8 @@ func jobOutcome(j *Job, revision int64) (active *Job, out JobOutcome) {
 		return nil, JobNone
 	case j.active() && j.Kind == JobSeason && j.Outcome != JobDownloading:
 		return j, JobLooking
+	case j.OfList() && j.Status != JobParked && j.Outcome == JobNoRelease:
+		return j, JobLooking // it carries what its title waited for before
 	case j.active():
 		return j, cmp.Or(j.Outcome, JobLooking)
 	case j.Status == JobFailed && j.Kind == JobSeason:
@@ -412,6 +420,11 @@ func (s *Store) pageReady(ctx context.Context) error {
 	}
 	return err
 }
+
+// describedSQL is whether the vault record v describes the file of the binding b in the hold
+// h, so that Play can go by it. It takes vault.HealthDead.
+const describedSQL = `v.key=h.vault_key AND v.kind=h.protocol AND v.dead=0 AND (h.protocol='usenet' OR v.health<>?)
+  AND (h.protocol<>'usenet' AND v.crc=b.payload_crc OR h.protocol='usenet' AND EXISTS(SELECT 1 FROM vault_members m WHERE m.key=v.key AND m.file_sum=b.payload_crc))`
 
 func (s *Store) readPage(ctx context.Context, p *Page, after int64, n int, e Evidence) error {
 	if err := s.pageReady(ctx); err != nil {
@@ -596,8 +609,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		e.Pins = make(map[core.RatingKey]Pin)
 		err = each(`SELECT b.keep_id,b.title_key,p.release_id,p.last_status,v.key,b.payload_crc
  FROM keep_bindings b LEFT JOIN keep_holds h ON h.id=b.hold_id
- LEFT JOIN vault_releases v ON v.key=h.vault_key AND v.kind=h.protocol AND v.dead=0 AND (h.protocol='usenet' OR v.health<>?)
-  AND (h.protocol<>'usenet' AND v.crc=b.payload_crc OR h.protocol='usenet' AND EXISTS(SELECT 1 FROM vault_members m WHERE m.key=v.key AND m.file_sum=b.payload_crc))
+ LEFT JOIN vault_releases v ON `+describedSQL+`
  LEFT JOIN resolver_pins p ON p.rating_key=b.title_key AND p.fallback=0`+where, func(rows *sql.Rows) error {
 			var k key
 			var pin, status, frame sql.NullString
@@ -606,7 +618,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 				return err
 			}
 			crcs[k] = crc.Int64
-			if pin.Valid {
+			if pin.Valid && !s.pinBlocked(k.title) {
 				e.Pins[k.title] = PinHeld
 				switch status.String {
 				case "unhealthy", "unavailable", "rejected":
@@ -709,6 +721,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		row.OpenFailed, row.OpenFailedAt = note.reason, note.at
 		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey], Rests: t.rests}
 		loss := losses[b.KeepID]
+		in.Refused = loss != nil && loss.Cause == lossRefused
 		if in.Rests {
 			loss = nil // nothing comes of it
 		}
@@ -756,6 +769,9 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		adds := sent[key{b.KeepID, b.TitleKey}]
 		if row.AddOpen = len(adds) > 0; row.Active != nil {
 			row.AddSentAt = adds[row.Active.ID]
+		}
+		if j := latest[key{b.KeepID, b.TitleKey}]; j != nil && !row.AddOpen {
+			row.ForVersion = j.WaitsForVersion(now)
 		}
 		out = append(out, row)
 	}

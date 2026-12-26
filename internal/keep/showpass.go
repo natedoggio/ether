@@ -146,6 +146,7 @@ type showKeep struct {
 	working bool  // a job is active, for any version
 	further []Version
 	none    bool // it does not stand for its profile's version
+	chosen  bool // a person chose its versions, read only if some episode lacks one
 }
 
 // foreignTo is whether what is kept at a key has the id of another provider than the one
@@ -166,6 +167,12 @@ func (k showKeep) follows(sh showRow) bool {
 	return k.none == sh.none && (k.none || k.profile == sh.profile) && sameVersions(k.further, sh.further)
 }
 
+// lacks reports whether an episode that somebody else keeps too has to get versions of the
+// show. The show takes none from it, and changes no profile of it.
+func (k showKeep) lacks(sh showRow) bool {
+	return !k.chosen && (k.none && !sh.none || slices.ContainsFunc(sh.further, func(v Version) bool { return !hasVersion(k.further, v.ID) }))
+}
+
 // showPlan is what a pass has to change.
 type showPlan struct {
 	by        core.MetadataSourceID // whose ids the list has
@@ -177,6 +184,7 @@ type showPlan struct {
 	end       []int64               // the show is no reason any more
 	endUnheld []int64               // nor for these, if there still never was a copy
 	profile   []int64               // to get the show's versions, with their profiles
+	give      []int64               // to get those of them that they lack
 	next      time.Time             // the next episode wanted airs
 }
 
@@ -244,6 +252,8 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 		case there && e.wants(policy, r):
 			if !k.listed && !k.follows(sh) {
 				p.profile = append(p.profile, k.id)
+			} else if k.listed && k.lacks(sh) {
+				p.give = append(p.give, k.id)
 			}
 		case sh.anew, !sh.left && certain && sh.narrowed != nil && e.wants(*sh.narrowed, r):
 			p.end = append(p.end, k.id)
@@ -469,7 +479,7 @@ func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisod
 }
 
 // comparison compares what is kept of a show with the catalogue (Follower.follow).
-type comparison func(ctx context.Context, show core.RatingKey) (compared, error)
+type comparison func(ctx context.Context, show core.RatingKey) (followed, error)
 
 func (s *Store) reconcile(ctx context.Context, id int64, episodes ShowEpisodes, compare comparison, pages int) (used int, done bool, err error) {
 	sh := showRow{looks: math.MaxInt64} // whatever they are, if it cannot be read
@@ -520,7 +530,7 @@ func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]me
 // than was compared, or has an episode that something was said of where the comparison did
 // not find it: what was said would not be heard then. The catalogue was written in between.
 // It does not last: both are read from the same rows, and the list leaves some of them out.
-func (c compared) differs(list *core.EpisodeList, choices map[string]saying) bool {
+func (c followed) differs(list *core.EpisodeList, choices map[string]saying) bool {
 	if by := list.Order.Normalized().Source; c.layout.By != by {
 		return c.layout.By != ""
 	}
@@ -543,7 +553,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 	var rows []keptRow
 	var now time.Time
 	var list *core.EpisodeList
-	var last compared
+	var last followed
 	differs := false
 	for asked := 0; ; asked++ {
 		stored, choices, list = map[core.RatingKey]memberRow{}, map[string]saying{}, nil
@@ -609,19 +619,6 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 	}
 	p := planShow(sh, list, stored, choices, keeps, now)
 	// A page reports whether it changed anything: only then it is progress.
-	var work []func(*Store) (bool, error)
-	for part := range slices.Chunk(p.end, showPage) {
-		work = append(work, func(st *Store) (bool, error) { return true, st.letGo(ctx, sh, part, false) })
-	}
-	for part := range slices.Chunk(p.endUnheld, showPage) {
-		work = append(work, func(st *Store) (bool, error) { return true, st.letGo(ctx, sh, part, true) })
-	}
-	for part := range slices.Chunk(p.profile, showPage) {
-		work = append(work, func(st *Store) (bool, error) { return true, st.takeProfile(ctx, sh, part) })
-	}
-	for part := range slices.Chunk(p.attach, showPage) {
-		work = append(work, func(st *Store) (bool, error) { return st.keepForShow(ctx, sh, part) })
-	}
 	run := func(change func(*Store) (bool, error)) error {
 		did := false
 		err := s.showTx(ctx, sh, func(st *Store) (err error) {
@@ -632,6 +629,39 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			used++
 		}
 		return err
+	}
+	var work []func() error
+	page := func(change func(*Store) (bool, error)) {
+		work = append(work, func() error { return run(change) })
+	}
+	for part := range slices.Chunk(p.end, showPage) {
+		page(func(st *Store) (bool, error) { return true, st.letGo(ctx, sh, part, false) })
+	}
+	for part := range slices.Chunk(p.endUnheld, showPage) {
+		page(func(st *Store) (bool, error) { return true, st.letGo(ctx, sh, part, true) })
+	}
+	again := !sh.none && slices.ContainsFunc(keeps, func(k showKeep) bool { return k.none }) // some first versions stand again
+	for _, of := range []struct {
+		keeps []int64
+		give  func(*Store, context.Context, showRow, []int64) error
+	}{{p.profile, (*Store).takeProfile}, {p.give, (*Store).giveLacking}} {
+		for part := range slices.Chunk(of.keeps, showPage) {
+			work = append(work, func() (err error) {
+				var removals map[accountItem]removal
+				if again {
+					if removals, err = s.lookForRemovals(ctx, part); err != nil {
+						return err
+					}
+				}
+				return run(func(st *Store) (bool, error) {
+					st.removals = removals
+					return true, of.give(st, ctx, sh, part)
+				})
+			})
+		}
+	}
+	for part := range slices.Chunk(p.attach, showPage) {
+		page(func(st *Store) (bool, error) { return st.keepForShow(ctx, sh, part) })
 	}
 	if p.lists(sh) {
 		if err := run(func(st *Store) (bool, error) {
@@ -649,7 +679,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		if used == pages {
 			return used, false, nil
 		}
-		if err := run(change); err != nil {
+		if err := change(); err != nil {
 			return used, false, err
 		}
 	}
@@ -786,19 +816,20 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRo
 		keys[i], who[r.key], stories[i] = r.key, r.about(), r.about()
 	}
 	type keep struct {
-		id  int64
-		key core.RatingKey
+		id    int64
+		key   core.RatingKey
+		first bool // it is kept in the version of its profile
 	}
 	var all, made []keep
 	into := func(out *[]keep) func(*sql.Rows) error {
 		return func(rows *sql.Rows) error {
 			var k keep
-			err := rows.Scan(&k.id, &k.key)
+			err := rows.Scan(&k.id, &k.key, &k.first)
 			*out = append(*out, k)
 			return err
 		}
 	}
-	if err := s.each(ctx, `SELECT id,title_key FROM keep_titles WHERE scope='title' AND slot=? AND title_key IN (`+marks(len(keys))+`) ORDER BY id`+store.ForUpdate(store.DialectOf(s.pool)), into(&all), append([]any{sh.slot}, anys(keys)...)...); err != nil {
+	if err := s.each(ctx, `SELECT id,title_key,has_version FROM keep_titles WHERE scope='title' AND slot=? AND title_key IN (`+marks(len(keys))+`) ORDER BY id`+store.ForUpdate(store.DialectOf(s.pool)), into(&all), append([]any{sh.slot}, anys(keys)...)...); err != nil {
 		return false, err
 	}
 	away := map[core.RatingKey]bool{}
@@ -824,9 +855,9 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRo
 		return false, nil
 	}
 	var evidence []string
-	there := map[core.RatingKey]bool{}
+	there, lack := map[core.RatingKey]bool{}, false
 	for _, k := range all {
-		there[k.key] = true
+		there[k.key], lack = true, lack || sh.several || !k.first
 		evidence = append(evidence, EvidenceKeep(k.id)) // its entry of the Ready record gets a show
 	}
 	now := ms(s.now())
@@ -838,7 +869,7 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRo
 	}
 	if len(args) > 0 {
 		if err := s.each(ctx, `INSERT INTO keep_titles(title_key,scope,slot,profile,created_at,updated_at) VALUES `+values(len(args)/6, 6)+`
- ON CONFLICT(title_key,scope,slot) DO NOTHING RETURNING id,title_key`, into(&made), args...); err != nil {
+ ON CONFLICT(title_key,scope,slot) DO NOTHING RETURNING id,title_key,has_version`, into(&made), args...); err != nil {
 			return false, err
 		}
 	}
@@ -852,7 +883,7 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRo
 		}
 		if versions, err := s.versions(ctx, sh.id); err != nil {
 			return false, err
-		} else if len(versions) != 1 || versions[0].ID != AutoSlot {
+		} else if !justFirst(versions) {
 			ids := make([]int64, len(made))
 			for i, k := range made {
 				ids[i] = k.id
@@ -862,7 +893,8 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRo
 			}
 		}
 	}
-	if all = append(all, made...); len(all) < len(keys) {
+	// Those that somebody keeps already get the versions they lack in the next pass (lacks).
+	if all = append(all, made...); len(all) < len(keys) || lack {
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET looks=looks+1 WHERE id=?`, sh.id); err != nil || len(all) == 0 {
 			return err == nil, err
 		}
@@ -1025,6 +1057,36 @@ func (s *Store) takeProfile(ctx context.Context, sh showRow, ids []int64) error 
 	} else if versions, err := s.versions(ctx, sh.id); err != nil {
 		return err
 	} else if _, err := s.setVersions(ctx, given, versions); err != nil {
+		return err
+	}
+	return s.evidence(ctx, s.db, EvidenceShow(sh.id))
+}
+
+// giveLacking gives episodes that somebody else keeps too the versions of the show that they
+// lack. One whose versions somebody chose meanwhile stays as it is.
+func (s *Store) giveLacking(ctx context.Context, sh showRow, ids []int64) error {
+	if err := s.lockKeeps(ctx, ids); err != nil {
+		return err
+	}
+	given, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE id IN (`+marks(len(ids))+`) AND versions_set=0 AND `+titleListedSQL("keep_titles.id")+` ORDER BY id`, anys(ids)...)
+	if err != nil || len(given) == 0 {
+		return err
+	}
+	of, err := s.versions(ctx, sh.id)
+	if err != nil {
+		return err
+	}
+	if _, err := s.changeVersions(ctx, given, func(now []Version) []Version {
+		for _, v := range of {
+			if hasVersion(now, v.ID) {
+				continue
+			} else if v.ID == AutoSlot {
+				v.Profile = "" // its own
+			}
+			now = append(now, v)
+		}
+		return now
+	}); err != nil {
 		return err
 	}
 	return s.evidence(ctx, s.db, EvidenceShow(sh.id))

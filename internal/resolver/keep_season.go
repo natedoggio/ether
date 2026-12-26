@@ -46,19 +46,19 @@ func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepS
 	if len(episodes) == 0 {
 		return core.ErrNotFound
 	}
-	profiles := make([]string, len(episodes))
+	of := make([]core.KeepAsker, len(episodes))
 	for i, e := range episodes {
-		profiles[i] = e.Profile
+		of[i] = e.KeepAsker
 	}
 	var ended error
-	err := s.seasonForKeep(ctx, episodes[0].Title, profiles, func(ctx context.Context, rank seasonRank) {
+	err := s.seasonForKeep(ctx, episodes[0].Title, of, func(ctx context.Context, rank seasonRank) {
 		left := playsFirstFor
 		for _, e := range episodes {
-			if core.FewRequests(ctx) {
+			if core.FewRequests(ctx) || core.ListSearch(ctx) {
 				s.playsFirst(ctx, &left)
 			}
 			var r core.KeepSeasonReview
-			r.Eligible, r.Err = rank(ctx, e.Title, e.Profile, &r.KeepReview)
+			r.Eligible, r.Err = rank(ctx, e.Title, e.KeepAsker, &r.KeepReview)
 			if ended = use(r); ended != nil {
 				return
 			}
@@ -89,27 +89,30 @@ func (s *Service) playsFirst(ctx context.Context, left *time.Duration) {
 // source's release, so no other could answer it. One that is switched off or
 // gone answers with nothing; one that refuses Keep has not answered. A season that can no longer be asked for, as when
 // the show turned out to go by date, is searched by episode.
-func (s *Service) SearchSeasonForKeep(ctx context.Context, t *core.Title, profile, source string) (rows []core.Release, err error) {
+func (s *Service) SearchSeasonForKeep(ctx context.Context, t *core.Title, as core.KeepAsker, source string) (rows []core.Release, err error) {
 	ctx = core.WithOnlyIndexer(ctx, source)
 	if _, ok := s.KeepSeason(t); !ok {
-		return s.SearchForKeep(ctx, t, profile)
+		return s.SearchForKeep(ctx, t, as)
 	}
-	failed := s.seasonForKeep(ctx, t, []string{profile}, func(ctx context.Context, rank seasonRank) {
-		rows, err = rank(ctx, t, profile, nil)
+	failed := s.seasonForKeep(ctx, t, []core.KeepAsker{as}, func(ctx context.Context, rank seasonRank) {
+		rows, err = rank(ctx, t, as, nil)
 	})
 	return rows, cmp.Or(failed, err)
 }
 
-// seasonRank ranks a season search's rows for one of its episodes.
-type seasonRank func(context.Context, *core.Title, string, *core.KeepReview) ([]core.Release, error)
+var errSourcesChanged = errors.New("resolver: the sources of the version were changed during the search")
+
+// seasonRank ranks a season search's rows for one of its episodes, in one version.
+type seasonRank func(context.Context, *core.Title, core.KeepAsker, *core.KeepReview) ([]core.Release, error)
 
 // seasonForKeep sends the season search for t's season and hands use a
 // function that ranks its rows. The search has keepSearchTime; ranking has
 // the caller's time, so a slow source does not cost the last episodes theirs. One
-// answer serves episodes of several profiles, so it asks all that one of these may
-// use, and each episode takes what its own may. One that its own may not is not missing
-// for it.
-func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []string, use func(context.Context, seasonRank)) error {
+// answer serves episodes of several versions and profiles, so it asks all that one of these may
+// use. Each episode is judged on the rows of its own sources alone, before anything is ranked
+// or counted, and what the others found or missed is nothing to it. Whose sources are is read
+// once, when the question goes out: a version whose own are others by the end has no answer.
+func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, of []core.KeepAsker, use func(context.Context, seasonRank)) error {
 	if core.ExplicitPlay(ctx) {
 		return core.ErrNotFound
 	}
@@ -123,8 +126,9 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []s
 	ctx, _ = core.WithPrivateHashes(ctx)
 	var rows []core.Release
 	var answers *core.SourceAnswers
-	var incomplete error
-	asked, sources := false, s.keepSourcesNow()
+	var coverage *core.SearchCoverage
+	var failed error
+	asked, rules := false, s.keepSourcingNow()
 	// The sources are asked once, by the first episode whose own release has
 	// to be searched for: a season whose episodes are all pinned asks nobody.
 	ask := func() {
@@ -132,31 +136,44 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []s
 			return
 		}
 		asked = true
-		search, coverage := core.WithSearchCoverage(ctx)
+		var search context.Context
+		search, coverage = core.WithSearchCoverage(ctx)
 		if s.indexer != nil {
 			req := seasonRequest(t)
-			req.Sources = sources(profiles...)
-			rows, answers, incomplete = s.askInTime(search, req)
+			req.Sources = rules.sources(of...)
+			rows, answers, failed = s.askInTime(search, req)
 		}
-		incomplete = s.keepVerdict(coverage, gather, answers, incomplete)
 		rows = seasonRows(rows)
 	}
-	use(ctx, func(ctx context.Context, e *core.Title, profile string, review *core.KeepReview) ([]core.Release, error) {
+	use(ctx, func(ctx context.Context, e *core.Title, as core.KeepAsker, review *core.KeepReview) ([]core.Release, error) {
 		if n, ok := s.KeepSeason(e); !ok || n != season {
 			return nil, core.ErrNotFound
 		}
-		return s.rankSeasonRows(ctx, e, profile, review, normalizedRows, nil, func() ([]core.Release, error) {
+		found, err := s.rankSeasonRows(ctx, e, as, review, normalizedRows, nil, func() ([]core.Release, error) {
 			ask()
-			own := sources(profile)
-			if review != nil && answers != nil {
-				review.Answers = answers.For(own)
-				review.Silent = answers.Noted() && !review.Answers.Answered()
+			mine := rows
+			if len(of) > 1 {
+				rule := rules.rule(as)
+				mine = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return !rule.takes(r) })
 			}
-			if answers != nil && !answers.MissingFor(own) {
-				return rows, nil
+			if answers == nil {
+				return mine, s.keepVerdict(coverage, gather, nil, failed)
 			}
-			return rows, incomplete
+			policy := rules.sources(as)
+			own := answers.For(policy)
+			if review != nil {
+				review.Answers, review.Silent = own, answers.Noted() && !own.Answered()
+			}
+			if !answers.MissingFor(policy) {
+				return mine, nil
+			}
+			return mine, s.keepVerdict(coverage, gather, own, failed)
 		})
+		if asked && review != nil && (len(of) > 1 || as.Version != "") && !rules.same(as, s.keepSourcingNow()) {
+			*review = core.KeepReview{Strict: review.Strict, Silent: true}
+			return nil, errSourcesChanged
+		}
+		return found, err
 	})
 	return nil
 }
@@ -179,11 +196,11 @@ func seasonRows(rows []core.Release) []core.Release {
 
 // rankSeasonRows ranks what found gives, a season's rows (seasonRows) and why they
 // are not all, for one episode of it. normalize and said are as in rankForKeep.
-func (s *Service) rankSeasonRows(ctx context.Context, e *core.Title, profile string, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, said map[string]core.Release, found func() ([]core.Release, error)) ([]core.Release, error) {
+func (s *Service) rankSeasonRows(ctx context.Context, e *core.Title, as core.KeepAsker, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, said map[string]core.Release, found func() ([]core.Release, error)) ([]core.Release, error) {
 	// The episode's own record: what is not known of one episode says nothing
 	// about the next.
 	ctx, own := core.WithSearchCoverage(ctx)
-	return s.rankForKeep(ctx, e, profile, review, normalize, said, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+	return s.rankForKeep(ctx, e, as, review, normalize, said, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		rows, incomplete := found()
 		return normalizedRows(search, rows), func() error {
 			return errors.Join(incomplete, s.keepVerdict(own, core.SearchGatherFrom(ctx), nil, nil))

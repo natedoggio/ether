@@ -540,6 +540,9 @@ func (s *source) playAheadBytes() int64 {
 	return want
 }
 
+// Playing reports whether a play reads from the Usenet providers here, or did a moment ago.
+func (e *Engine) Playing() bool { return e.activePlayers() > 0 }
+
 // activePlayers counts the sources sharing the read-ahead allowance: those
 // with a demand read within playIdle. A paused viewer's source keeps its loop
 // (and its session) but stops shrinking the depth of viewers still playing,

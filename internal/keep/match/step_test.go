@@ -103,7 +103,9 @@ func fixture(t *testing.T) (Sources, keep.Job) {
 	k := must(s.Add(ctx, keep.Keep{TitleKey: episode.Key, Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"}))
 	j := must(s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}))
 	return Sources{RemovalStarted: noRemoval, Store: s, Vault: v, Title: func(context.Context, core.RatingKey) (*core.Title, error) { return &episode, nil },
-		Search:      func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{pack}, nil },
+		Search: func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+			return []core.Release{pack}, nil
+		},
 		Inventories: func(context.Context) []debrid.KeepInventory { return nil }}, j
 }
 
@@ -129,11 +131,11 @@ func TestOverlap(t *testing.T) {
 			t.Error("wrong lane")
 		}
 	}
-	s.Search = func(ctx context.Context, _ *core.Title, profile string) ([]core.Release, error) {
+	s.Search = func(ctx context.Context, _ *core.Title, as core.KeepAsker) ([]core.Release, error) {
 		checkLane(ctx)
 		searches++
-		if profile != "HD" {
-			t.Error(profile)
+		if as.Profile != "HD" {
+			t.Error(as)
 		}
 		return []core.Release{pack}, nil
 	}
@@ -205,7 +207,7 @@ func TestNegativeEvidence(t *testing.T) {
 		future.Released = time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC)
 		return &future, nil
 	}
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { panic("future search") }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { panic("future search") }
 	if r := s.NewPass().Run(ctx, j); r.Verdict != runner.Unreleased || r.ReleaseDate.Year() != 2200 {
 		t.Fatal(r)
 	}
@@ -285,7 +287,9 @@ func TestVaultEvictionAndRecovery(t *testing.T) {
 	if _, err := s.Vault.Get(ctx, key); !errors.Is(err, vault.ErrNotFound) {
 		t.Fatalf("unbound hold retained %v", err)
 	}
-	recovered := step.Run(ctx, j) // the same pass writes it again
+	// The same pass writes it again, for a job of the title as it is now.
+	must(dbOf(s.Store).ExecContext(ctx, `UPDATE keep_jobs SET binding_revision=(SELECT revision FROM keep_bindings WHERE keep_id=keep_jobs.keep_id) WHERE id=?`, j.ID))
+	recovered := step.Run(ctx, must(s.Store.Job(ctx, j.ID)))
 	if recovered.Verdict != runner.Matched {
 		t.Fatal(recovered)
 	}
@@ -299,8 +303,8 @@ func TestProfileAndAccountIsolation(t *testing.T) {
 	j = leaseJob(t, s, j)
 	second := must(s.Store.Add(ctx, keep.Keep{TitleKey: j.TitleKey, Slot: "second", Profile: "4K"}, keep.Reason{Reason: "owner"}))
 	other := must(s.Store.AddJob(ctx, keep.Job{KeepID: second.ID, Kind: keep.JobAdd}))
-	s.Search = func(_ context.Context, _ *core.Title, profile string) ([]core.Release, error) {
-		if profile == "HD" {
+	s.Search = func(_ context.Context, _ *core.Title, as core.KeepAsker) ([]core.Release, error) {
+		if as.Profile == "HD" {
 			return []core.Release{pack}, nil
 		}
 		return nil, nil
@@ -345,7 +349,7 @@ func TestCandidateContinuation(t *testing.T) {
 		r.InfoHash = fmt.Sprintf("%040x", i+1)
 		releases[i] = r
 	}
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return releases, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return releases, nil }
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
 		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{releases[maxCandidates].InfoHash: {{ID: "last", State: debrid.ObservedFinished}}},
 			Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
@@ -428,7 +432,7 @@ func TestDescriptorRequiresReadback(t *testing.T) {
 func TestSearchErrorCannotClearResume(t *testing.T) {
 	s, j := fixture(t)
 	j.ResumeRelease = Resume{Version: 1, Source: "idx", Release: "previous"}.encode()
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		return []core.Release{pack}, core.ErrKeepUnranked
 	}
 	r := s.NewPass().Run(t.Context(), j)
@@ -501,7 +505,7 @@ func TestHeldBackNZBChangesNoVerdict(t *testing.T) {
 				searchErr = core.ErrSourceUnavailable
 			}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{inv} }
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, searchErr }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, searchErr }
 			got := s.NewPass().Run(ctx, j)
 			if got.Verdict != tc.want || slices.ContainsFunc(got.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == nzb.ID }) {
 				t.Fatalf("got %v want %v: %v", got.Verdict, tc.want, got.Attempts)

@@ -123,7 +123,7 @@ func TestGoesOnAsAfterAWholeSearch(t *testing.T) {
 				j = must(s.Store.UpdateJob(t.Context(), got))
 			}
 			for pass := range 4 {
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 					if tc.changes && pass > 0 {
 						return tc.rows[1:], gap
 					}

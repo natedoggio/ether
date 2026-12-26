@@ -112,6 +112,9 @@ func (a *listedAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 	case strings.HasPrefix(path, torrinJobsPath+"/"):
 		id = strings.TrimPrefix(path, torrinJobsPath+"/")
 	case strings.HasPrefix(path, "/cloud/explore/"):
+		if id = strings.TrimPrefix(path, "/cloud/explore/"); !slices.ContainsFunc(a.rows, func(r findRow) bool { return r.id == id }) {
+			break
+		}
 		fmt.Fprint(w, `[{"id":"1","path":"Film.mkv","size":2000000000,"url":"https://cdn.example/film"}]`)
 		return true
 	case path == "/cloud/status":
@@ -500,7 +503,7 @@ func TestKeepKnownItemIsAskedByID(t *testing.T) {
 					if want == ObservedFailed && kind == config.DebridDebridLink {
 						want = ObservedUnknown
 					}
-					if got, err := stateNow(t, inv, testHash, "88"); got != want || (err != nil) != (kind == config.DebridDebridLink && state == "") {
+					if got, err := stateNow(t, inv, testHash, "88"); got != want || (err != nil) != (kind == config.DebridDebridLink && state == "" || kind == config.DebridOffcloud && state == "new") {
 						t.Errorf("question %d: %v, want %v: %v", i, got, want, err)
 					}
 				}

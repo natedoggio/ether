@@ -2,11 +2,21 @@ import { t } from "../i18n";
 import { ApiError, apiFetch, errorMessage } from "./api";
 import { relativeTime } from "./format";
 import { keptListRefusal } from "./keptLists";
+import type { VersionsOfTitle } from "./keptVersions";
 
 /** A kept film or episode as `GET /kept/{key}` gives it, as far as a better copy goes. */
 export interface KeptCopyTitle {
   key: string;
   state: string;
+  /** A further version; the first one has none. */
+  version?: string;
+  /** The word of the kept list for the state, and whether something is done for it now. */
+  status?: string;
+  working?: boolean;
+  /** It waits for what another version downloads. A search need not wait for that. */
+  follows?: boolean;
+  /** The settings leave nobody to ask for it. */
+  noSources?: boolean;
   /** Where the copy is with what the profile upgrades to; there with a copy only. */
   upgrade?: { state: string; why?: string; searching?: boolean };
   /** A release that a person picked and that is not there yet, or could not be had. */
@@ -28,17 +38,22 @@ export interface KeptCopyKeep {
 export interface KeptCopyAnswer {
   keeps: KeptCopyKeep[];
   /** With details only, the newest first. */
-  history?: { event: string; at?: string; result?: string }[];
+  history?: { event: string; at?: string; result?: string; version?: string }[];
+  /** There if the household or the title has several. */
+  versions?: VersionsOfTitle;
 }
 
 const path = (key: string) => `/kept/${encodeURIComponent(key)}`;
 
+const of = (version?: string) => (version ? `?version=${encodeURIComponent(version)}` : "");
+
 export const keptCopyApi = {
   read: (key: string, details: boolean, signal?: AbortSignal) =>
     apiFetch<KeptCopyAnswer>(path(key) + (details ? "?details=1" : ""), { signal }),
-  search: (key: string) => apiFetch<{ batch: string }>(`${path(key)}/search`, { method: "POST" }),
-  clearPick: (key: string) =>
-    apiFetch<{ cleared: boolean }>(`${path(key)}/pick`, { method: "DELETE" }),
+  search: (key: string, version?: string) =>
+    apiFetch<{ batch: string }>(`${path(key)}/search${of(version)}`, { method: "POST" }),
+  clearPick: (key: string, version?: string) =>
+    apiFetch<{ cleared: boolean }>(`${path(key)}/pick${of(version)}`, { method: "DELETE" }),
 };
 
 /** Something to say of a kept copy, and what a person can do about it. */

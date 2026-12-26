@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -53,9 +54,17 @@ type GrabReceipt struct {
 type Grab struct {
 	ID    string
 	store *Store
-	job   Job // the claimed job it is for; none in tests
+	job   Job  // the claimed job it is for; none in tests
+	alone bool // nobody waits for it (Unattended), as its departure finds
 	used  atomic.Bool
 	last  bool // it left after a GrabWaits: there is no other
+	// Known, if it is there, reports whether every server that is up knows what the download
+	// is for. It is asked at the departure, which returns ErrOlderServer without that.
+	Known func(context.Context) (bool, error)
+
+	// May is asked last before the download leaves, in the transaction it leaves with (in),
+	// so after any wait for another download of the release. An error keeps it here.
+	May func(ctx context.Context, in *Store) error
 }
 
 var errGrabUsed = errors.New("keep: a permission is for one download")
@@ -68,12 +77,16 @@ func (s *Store) NewGrab() *Grab { return &Grab{ID: rand.Text(), store: s} }
 
 // NewGrabFor is NewGrab for the job j as it was claimed. The download leaves
 // only while j still runs under that claim, with the settings and the choice
-// it had then; else Depart returns ErrStale.
-func (s *Store) NewGrabFor(j Job) *Grab {
+// it had then, and is still permitted; else Depart returns ErrStale. unattended is what
+// Store.Unattended said of j, and holds until Depart reads it again.
+func (s *Store) NewGrabFor(j Job, unattended bool) *Grab {
 	g := s.NewGrab()
-	g.job = j
+	g.job, g.alone = j, unattended
 	return g
 }
+
+// Unattended implements core.KeepGrab.
+func (g *Grab) Unattended() bool { return g.alone }
 
 // Depart implements core.KeepGrab. Like any add it is fenced by its job and
 // by the leadership, and it waits for another download of the same release
@@ -85,6 +98,11 @@ func (g *Grab) Depart(ctx context.Context, tx *sql.Tx, indexerID string, release
 	names := grabNames(releaseIDs)
 	if indexerID == "" || len(names) == 0 {
 		return errors.New("keep: a download needs a release")
+	}
+	if g.Known != nil {
+		if knows, err := g.Known(ctx); err != nil || !knows {
+			return cmp.Or(err, ErrOlderServer)
+		}
 	}
 	st := g.store.WithTx(tx)
 	// The title's rows first, as every writer of Keep locks them.
@@ -126,7 +144,21 @@ func (g *Grab) Depart(ctx context.Context, tx *sql.Tx, indexerID string, release
 			return core.ErrKeepGrabbed
 		}
 	}
-	return dispatchLeader(ctx, tx, g.store.pool, g.store.leader, g.store.epoch)
+	if err := dispatchLeader(ctx, tx, g.store.pool, g.store.leader, g.store.epoch); err != nil || g.job.ID == 0 {
+		return err
+	}
+	// Asked last, as for an add (BeginDispatch): a show can have been stopped or edited
+	// meanwhile, and nothing here locks it. Who wants the title can be another by now too, and
+	// that says on whose share of the day it leaves.
+	stands, nobody, err := st.Stands(ctx, g.job)
+	if err != nil || !stands {
+		return cmp.Or(err, ErrStale)
+	}
+	g.alone = nobody
+	if g.May != nil {
+		return g.May(ctx, st)
+	}
+	return nil
 }
 
 // Return implements core.KeepGrab.
@@ -171,7 +203,7 @@ func (s *Store) lockClaimed(ctx context.Context, tx *sql.Tx, j Job) error {
 	err := tx.QueryRowContext(ctx, `SELECT revision FROM keep_titles WHERE id=?`+lock, j.KeepID).Scan(&settings)
 	var now Job
 	if err == nil {
-		now, err = scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, j.ID))
+		now, err = s.scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, j.ID))
 	}
 	if err == nil {
 		err = tx.QueryRowContext(ctx, `SELECT revision FROM keep_bindings WHERE keep_id=? AND title_key=?`+lock, j.KeepID, j.TitleKey).Scan(&binding)

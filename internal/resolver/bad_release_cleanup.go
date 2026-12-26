@@ -33,7 +33,7 @@ func (s *Service) persistBlockWithCleanup(ctx context.Context, entry BlockEntry,
 	}
 	defer tx.Rollback()
 	now := s.now()
-	if err := writeBad(ctx, tx, entry, now.Unix()); err != nil {
+	if err := writeBad(ctx, tx, entry, now); err != nil {
 		return err
 	}
 	generation := rand.Text()

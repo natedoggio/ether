@@ -31,8 +31,8 @@ type upgrading struct {
 	lost bool
 	film Film         // of a film
 	why  core.KeepWhy // of the last file that was better, for its binding
-	// over: its day is over, and it goes on only for an open add. If nothing can be
-	// compared by now, what that brings is not better.
+	// over: its time is over, and it goes on only for an open add of its own. If nothing can
+	// be compared by now, what that brings is not better.
 	over bool
 }
 
@@ -48,7 +48,7 @@ func (p *pass) readUpgrade(ctx context.Context, j keep.Job, profile string) (*up
 	if err != nil {
 		return nil, err
 	}
-	up := upgrading{profile: profile, over: !now.Before(j.CreatedAt.Add(keep.SeasonJobWait))}
+	up := upgrading{profile: profile, over: !now.Before(j.UpgradeUntil())}
 	if up.lost, err = p.Store.HasNoCopy(ctx, j.KeepID, j.TitleKey); err != nil || up.lost {
 		return &up, err
 	}
@@ -130,7 +130,7 @@ func (p *pass) betterOnes(t *core.Title, rows []core.Release) (out []core.Releas
 func (p *pass) lookBetter(j keep.Job, l look) look {
 	p.up.film = l.film
 	found, answered := j.Answer()
-	if !answered {
+	if !answered && !j.Automatic() {
 		l.search = p.asked(j)
 		return l
 	}
@@ -138,8 +138,8 @@ func (p *pass) lookBetter(j keep.Job, l look) look {
 	if j.Automatic() {
 		again = l.film.takes(again)
 	}
-	l.told, l.search = true, func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
-		rows, err := again(ctx, t, profile)
+	l.told, l.search = true, func(ctx context.Context, t *core.Title, as core.KeepAsker) ([]core.Release, error) {
+		rows, err := again(ctx, t, as)
 		if err != nil {
 			return nil, err
 		}
@@ -148,8 +148,7 @@ func (p *pass) lookBetter(j keep.Job, l look) look {
 	return l
 }
 
-// barsUpgrade reports whether a block or a pin keeps what an upgrade brings from its
-// title now.
+// barsUpgrade reports whether the title cannot have what an upgrade brings now (Bars).
 func (p *pass) barsUpgrade(key core.RatingKey, r core.Release) bool {
 	return p.up != nil && p.Bars != nil && p.Bars(key, r)
 }

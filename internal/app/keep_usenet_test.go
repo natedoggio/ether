@@ -209,10 +209,10 @@ func TestKeepUsenet(t *testing.T) {
 				}
 				a.keepMirror.MarkAll()
 				for limit := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-					if h, ok := a.keptCopy(title.Key); ok && h.FilePath == next+".mkv" && len(h.Routes) == 1 && h.Routes[0].CredentialFP == a.fetcher.ProviderSet() {
+					if of := a.keptCopies(title.Key, nil); len(of) == 1 && of[0].FilePath == next+".mkv" && len(of[0].Routes) == 1 && of[0].Routes[0].CredentialFP == a.fetcher.ProviderSet() {
 						break
 					} else if time.Now().After(limit) {
-						t.Fatalf("play %d: not in the record: %+v, %+v", i+1, h, row())
+						t.Fatalf("play %d: not in the record: %+v, %+v", i+1, of, row())
 					}
 				}
 				res, err := a.resolver.Resolve(core.WithExplicitPlay(ctx), core.ResolveRequest{Title: &title, Client: core.ClientCaps{Product: "Plex Web", VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac", "eac3", "ac3"}, Containers: []string{"mkv", "mp4"}, MaxHeight: 2160}})
@@ -379,7 +379,7 @@ func TestControlAsksEveryProvider(t *testing.T) {
 	}
 	rec.Layout = &vault.Layout{Container: "raw", Members: []vault.Member{{Name: "Film.mkv", Size: 12_004, Stored: true, Extents: []vault.Extent{{Size: 12_004}}}}}
 	for _, ask := range []match.NZBAsk{{Few: true}, {Whole: true}} {
-		ask.Member, ask.Yield = rec.Layout.Members[0], a.somebodyPlays
+		ask.Member, ask.Yield = rec.Layout.Members[0], a.usenetPlays
 		if got, err := a.keepLook(t.Context(), rec, ask); err != nil || got.Verdict != core.CopyOK {
 			t.Errorf("few %v: %+v, %v", ask.Few, got, err)
 		}
@@ -415,7 +415,7 @@ func keepFromPost(t *testing.T, a *App, name string, doc []byte, films []core.Ti
 		ok(err)
 		layout = &vault.Layout{}
 		for _, member := range members {
-			l, _, err := a.keepLayout(ctx, rec, core.Release{}, member, a.somebodyPlays)
+			l, _, err := a.keepLayout(ctx, rec, core.Release{}, member, a.usenetPlays)
 			ok(err)
 			layout.Container, layout.Volumes, layout.Members = l.Container, append(layout.Volumes, l.Volumes...), append(layout.Members, l.Members...)
 		}
@@ -457,7 +457,7 @@ func waitKept(t *testing.T, a *App, key core.RatingKey) {
 	t.Helper()
 	reloads, since := uint64(0), time.Now()
 	for limit := since.Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		_, ok := a.keptCopy(key)
+		ok := len(a.keptCopies(key, nil)) > 0
 		switch now := a.keepMirror.Status(); {
 		case time.Now().After(limit):
 			t.Fatal("not in the record")
@@ -671,6 +671,74 @@ func TestKeptEpisodesOfOnePost(t *testing.T) {
 		}
 		if info, _ := a.playback.CachedReleaseProbe(played[1]); len(info.Streams) != 2 {
 			t.Errorf("%s: the second one has %+v", name, info.Streams)
+		}
+	}
+}
+
+// A play keeps Keep from the Usenet providers only if it reads from them.
+func TestUsenetPlays(t *testing.T) {
+	a := usenetApp(t)
+	of := func(id, protocol string) *core.PlaySession {
+		return &core.PlaySession{ID: id, Liveness: core.SessionLivenessPlaying, Resolution: &core.Resolution{Release: core.Release{Protocol: protocol}}}
+	}
+	with := func(s *core.PlaySession, change func(*core.PlaySession)) *core.PlaySession { change(s); return s }
+	for _, tc := range []struct {
+		name string
+		on   []*core.PlaySession
+		want bool
+	}{
+		{"nobody", nil, false},
+		{"a debrid account", []*core.PlaySession{of("a", core.ProtocolTorrent)}, false},
+		{"a local file", []*core.PlaySession{of("a", "local")}, false},
+		{"live TV", []*core.PlaySession{{ID: "a", Liveness: core.SessionLivenessPlaying, LiveChannel: &core.LiveChannel{}}}, false},
+		{"Usenet", []*core.PlaySession{of("a", core.ProtocolUsenet)}, true},
+		{"Usenet, paused", []*core.PlaySession{with(of("a", core.ProtocolUsenet), func(s *core.PlaySession) { s.Liveness = core.SessionLivenessPaused })}, false},
+		{"both", []*core.PlaySession{of("a", core.ProtocolTorrent), of("b", core.ProtocolUsenet)}, true},
+		{"both, and neither has an id", []*core.PlaySession{of("", core.ProtocolUsenet), of("", core.ProtocolTorrent)}, true},
+		{"nobody knows what", []*core.PlaySession{{ID: "a", Liveness: core.SessionLivenessPlaying}}, true},
+	} {
+		p := &activityPlayback{entries: map[string]*core.PlaySession{}}
+		for i, s := range tc.on {
+			p.entries[fmt.Sprint(i)] = s
+		}
+		if a.brokerPlayback = p; a.usenetPlays() != tc.want {
+			t.Errorf("%s: %v", tc.name, !tc.want)
+		}
+	}
+}
+
+// A home with Usenet alone can keep things: its lists and imports are not held up for want
+// of a debrid account, and its seasons get NZBs.
+func TestCanKeepFromUsenetAlone(t *testing.T) {
+	srv := nntptest.Start(t, nntptest.Options{})
+	for _, usenet := range []bool{false, true} {
+		for _, account := range []bool{false, true} {
+			var providers []config.UsenetProvider
+			if usenet {
+				providers = append(providers, srv.Provider("p", 4))
+			}
+			a := usenetApp(t, providers...)
+			if account {
+				a.debrid.SetKeepAdds(true, config.DebridTorBox)
+				a.debrid.UpdateConfig(config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridTorBox, APIKey: "test-key", Enabled: true}}})
+			}
+			seasons := a.keepRunner.Seasons.Term(a.keepRunner.Store)
+			imports := a.keepRunner.Imports.Term(a.keepRunner.Store)
+			lists := a.keepRunner.Lists(a.keepRunner.Store)
+			needs, err := a.keptListNeeds(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			can := usenet || account
+			if lists.AddsOn() != can || imports.AddsOn() != can || a.keepRunner.AddsOn() != can || slices.Contains(needs, keep.ListNeedAccount) == can || seasons.AddsOn() != account {
+				t.Errorf("Usenet %v, an account %v: lists %v, imports %v, the runner %v, seasons %v, missing %v", usenet, account, lists.AddsOn(), imports.AddsOn(), a.keepRunner.AddsOn(), seasons.AddsOn(), needs)
+			}
+			if (seasons.NZBs() != "") != usenet || seasons.Unread() {
+				t.Errorf("Usenet %v, an account %v: seasons get NZBs %v", usenet, account, !usenet)
+			}
+			if !slices.Contains(needs, keep.ListNeedFeed) {
+				t.Errorf("a list without a feed: %v", needs)
+			}
 		}
 	}
 }

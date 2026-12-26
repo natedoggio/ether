@@ -27,8 +27,6 @@ const (
 // indexerBucket is the availability_budget resource for one indexer.
 func indexerBucket(id string) string { return "indexer:" + id }
 
-func feedPagesBucket(id string) string { return "indexer-feed-pages:" + id }
-
 func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.Context {
 	cfg := s.cfg().Availability
 	feed := kind != verifyCheck
@@ -117,11 +115,6 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 			if err := s.chargeRequest(ctx, &pending, indexerBucket(f.ID), n, max(0, limit-headRoom)); err != nil {
 				return err
 			}
-			if f.DailyFeedLimit > 0 && core.IndexerPurpose(ctx) == core.IndexerPurposeFeed {
-				if err := s.chargeRequest(ctx, &pending, feedPagesBucket(f.ID), n, max(0, int64(f.DailyFeedLimit)-headRoom)); err != nil {
-					return err
-				}
-			}
 			if err := s.spendTotal(ctx, &pending, kind, budgets, sources, n); err != nil {
 				return err
 			}
@@ -159,6 +152,7 @@ func (s *Service) headPollsLeft(ctx context.Context, budgets config.Availability
 	now := s.now().UTC()
 	midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
 	var left int64
+	feeds := s.polledFeeds(budgets)
 	for _, f := range sources {
 		if !polled(budgets, f) {
 			continue
@@ -168,7 +162,7 @@ func (s *Service) headPollsLeft(ctx context.Context, budgets config.Availability
 			return 0, err
 		}
 		at := st.polled
-		interval := headPollInterval(f, budgets, st, now)
+		interval := headPollInterval(f, budgets, feeds, st, now)
 		next := time.Unix(at, 0).Add(interval)
 		if at == 0 || next.Before(now) {
 			next = now
@@ -181,17 +175,21 @@ func (s *Service) headPollsLeft(ctx context.Context, budgets config.Availability
 }
 
 // pollInterval is how often a feed's head is read: the owner's interval,
-// stretched so head polls take at most half of the indexer's allowance.
-func pollInterval(f core.ReleaseFeed, budgets config.Availability) time.Duration {
+// stretched so head polls take at most half of the indexer's allowance. The other
+// half is for pages of a gap after downtime, and for searches. A total that the owner chose
+// for the day is shared among the feeds polled, so that the last hours of the day have
+// their polls too; pages and searches get what these leave.
+func pollInterval(f core.ReleaseFeed, budgets config.Availability, feeds int) time.Duration {
 	interval := time.Duration(max(5, budgets.PollMinutes)) * time.Minute
-	if f.UnlimitedDailyLimit {
-		return interval
-	}
 	polls := budgets.IndexerAllowance(f.DailyLimit) / 2
-	if f.DailyFeedLimit > 0 {
-		// Head polls use at most half the feed quota, leaving pages for
-		// a gap after downtime or a quota pause.
-		polls = min(f.DailyFeedLimit/2, polls)
+	if budgets.CustomBudgets() {
+		all := budgets.FeedRequests / max(1, feeds)
+		if f.UnlimitedDailyLimit {
+			polls = all
+		}
+		polls = min(polls, all)
+	} else if f.UnlimitedDailyLimit {
+		return interval
 	}
 	if polls > 0 {
 		interval = max(interval, (24*time.Hour+time.Duration(polls)-1)/time.Duration(polls))
@@ -201,9 +199,19 @@ func pollInterval(f core.ReleaseFeed, budgets config.Availability) time.Duration
 	return interval
 }
 
-func headPollInterval(f core.ReleaseFeed, budgets config.Availability, st feedState, now time.Time) time.Duration {
-	interval := pollInterval(f, budgets)
-	if f.DailyFeedLimit > 0 && (st.lastNew == 0 || now.Sub(time.Unix(st.lastNew, 0)) >= 2*time.Hour) {
+// polledFeeds is how many feeds are polled.
+func (s *Service) polledFeeds(budgets config.Availability) (n int) {
+	for _, f := range s.feedSources() {
+		if polled(budgets, f) {
+			n++
+		}
+	}
+	return n
+}
+
+func headPollInterval(f core.ReleaseFeed, budgets config.Availability, feeds int, st feedState, now time.Time) time.Duration {
+	interval := pollInterval(f, budgets, feeds)
+	if !f.UnlimitedDailyLimit && (st.lastNew == 0 || now.Sub(time.Unix(st.lastNew, 0)) >= 2*time.Hour) {
 		interval = max(interval, time.Hour)
 	}
 	return interval
@@ -236,9 +244,6 @@ func (s *Service) pageRoom(ctx context.Context, f core.ReleaseFeed, budgets conf
 			return false, err
 		}
 		if s.used(ctx, indexerBucket(f.ID))+own >= int64(budgets.IndexerAllowance(f.DailyLimit)) {
-			return false, nil
-		}
-		if f.DailyFeedLimit > 0 && s.used(ctx, feedPagesBucket(f.ID))+own >= int64(f.DailyFeedLimit) {
 			return false, nil
 		}
 	}

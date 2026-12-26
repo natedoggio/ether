@@ -28,9 +28,11 @@ type fedHousehold struct {
 	// What the ranking says of all, and what is known of an anime.
 	refuses error
 	cold    bool
+	anime   bool                                       // the shows are one, and all of it is loaded
 	bad     core.RatingKey                             // it cannot be read
 	hidden  bool                                       // the catalogue leaves the shows out
 	gaps    func(what string, e *core.Title) (no bool) // of the stored file list of a pack
+	leaves  func(profile, what string) bool            // the profile takes no such release
 	parts   []int                                      // of how many episodes each judgement was
 	reads   struct{ rows, titles, since, loads, hidden int }
 }
@@ -73,7 +75,7 @@ func newFedHousehold(t *testing.T) *fedHousehold {
 				t := core.Title{Key: key, Type: core.TypeShow, Title: fmt.Sprintf("Series Number%d", key.TMDB()), Year: 2020, IDs: core.IDs{TMDB: key.TMDB()}}
 				if key.Kind() == core.KindMovie {
 					t = fedFilm(key)
-				} else if w.cold {
+				} else if w.cold || w.anime {
 					t.Language, t.Genres, t.Keywords = "ja", []string{"Animation"}, []string{"anime"}
 				}
 				if w.hidden {
@@ -113,6 +115,9 @@ func newFedHousehold(t *testing.T) *fedHousehold {
 				for _, rel := range rows {
 					in := rel.Info
 					if t.Title.Type == core.TypeEpisode && !slices.Contains(in.Seasons, t.Title.Season) || len(in.Episodes) > 0 && !slices.Contains(in.Episodes, t.Title.Episode) {
+						continue
+					}
+					if w.leaves != nil && w.leaves(t.Profile, w.names[rel.InfoHash]) {
 						continue
 					}
 					for _, have := range w.rows {
@@ -179,7 +184,7 @@ func (w *fedHousehold) settles() {
 			w.reads.rows = 0
 			return
 		}
-		w.later(seasonPace)
+		w.later(time.Minute)
 	}
 	w.t.Fatal("seasons still wait for their search")
 }
@@ -615,7 +620,7 @@ func TestFedHintStays(t *testing.T) {
 	w := newFedHousehold(t)
 	w.keep(1, 2)
 	w.settles()
-	must(w.db.ExecContext(t.Context(), `UPDATE keep_seasons SET rests_until=?`, w.clock.db.Add(3*time.Hour).UnixMilli()))
+	must(w.db.ExecContext(t.Context(), `UPDATE keep_seasons SET misses=?,rests_until=?`, FirstTries, w.clock.db.Add(3*time.Hour).UnixMilli()))
 	w.brings("pack", "one", fedPack, 2)
 	if w.told(); w.reads.rows != 0 || len(w.sent) != 0 {
 		t.Fatalf("%d looks while it rests, sent %v", w.reads.rows, w.sent)
@@ -671,8 +676,8 @@ func TestFedHintStays(t *testing.T) {
 		}
 		// An add that was refused for room is no send: the release goes again, and
 		// the season has not missed one more.
-		if st := must(w.s.readSeason(t.Context(), seasonKey{core.ShowKey(1), 1})); st.misses != 0 {
-			t.Errorf("%s: %d misses", how, st.misses)
+		if st := must(w.s.readSeason(t.Context(), seasonKey{core.ShowKey(1), 1})); countOf(st.counts, "").Misses != 0 {
+			t.Errorf("%s: %d misses", how, countOf(st.counts, "").Misses)
 		}
 		switch full = false; how {
 		case "in time":

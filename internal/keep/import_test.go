@@ -247,6 +247,16 @@ func TestImportGivesMissingTitlesTime(t *testing.T) {
 		t.Errorf("%+v, not %d first", due, pressed.ID)
 	} else if due[0].Imported() || !due[1].Imported() {
 		t.Errorf("of an import: %t and %t", due[0].Imported(), due[1].Imported())
+	} else {
+		ours := due[1]
+		if rank, _ := s.rankNow(t, ours); rank != 1 || !must(s.Unattended(ctx, ours)) {
+			t.Errorf("one of an import has rank %d", rank)
+		}
+		must(svc.Keep(ctx, keeper, ours.TitleKey))
+		now := must(s.Job(ctx, ours.ID))
+		if rank, _ := s.rankNow(t, now); rank != 0 || must(s.Unattended(ctx, now)) || now.Imported() {
+			t.Errorf("pressed for, it has rank %d: %+v", rank, now)
+		}
 	}
 	for range 10 {
 		must(turn.Store.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL WHERE status<>'done'`))
@@ -511,5 +521,38 @@ func TestImportNamesTheFirstLost(t *testing.T) {
 	title.cutLost()
 	if len(title.Episodes) != importLost+10 || len(title.Copies) != importLost+10 || title.Episodes[importLost+9].Episode != importLost+10 {
 		t.Errorf("%d episodes, %d files", len(title.Episodes), len(title.Copies))
+	}
+}
+
+// What an import waits for is the work of everybody: also a person's show that no pass has
+// seen yet, or whose season is in line, which are none of a list's.
+func TestAllWorkIsEverybodys(t *testing.T) {
+	for _, tc := range []struct {
+		name, set   string
+		list, whole int
+	}{
+		{"nothing to do", ``, 0, 0},
+		{"a show to be looked at", `UPDATE keep_titles SET look_at=0 WHERE scope='show'`, 0, 1},
+		{"a season to be looked at", `UPDATE keep_seasons SET look_at=1,waits=''`, 0, 1},
+		{"a season with a release", `UPDATE keep_seasons SET look_at=NULL,waits='lead'`, 0, 1},
+		{"a season to be searched", `UPDATE keep_seasons SET look_at=NULL,waits='search'`, 0, 1},
+		{"a list's", `UPDATE keep_reasons SET reason='list',source='1' WHERE reason='owner'`, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHousehold(t)
+			h.keep(1, 1)
+			must(h.db.ExecContext(t.Context(), `UPDATE keep_titles SET look_at=NULL`))
+			must(h.db.ExecContext(t.Context(), `UPDATE keep_seasons SET look_at=NULL,waits='release'`))
+			if tc.set != "" {
+				must(h.db.ExecContext(t.Context(), tc.set))
+			}
+			if tc.list > 0 {
+				must(h.db.ExecContext(t.Context(), `UPDATE keep_titles SET look_at=0 WHERE scope='show'`))
+			}
+			list, whole := must(h.s.listWork(t.Context(), true, h.clock.db)), must(h.s.allWork(t.Context(), true, h.clock.db))
+			if list != tc.list || whole != tc.whole {
+				t.Errorf("a list's %d, all %d, want %d and %d", list, whole, tc.list, tc.whole)
+			}
+		})
 	}
 }

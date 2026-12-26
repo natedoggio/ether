@@ -116,7 +116,7 @@ func listStatus(state State, working bool) (status ListStatus, known bool) {
 			return StatusLooking, true
 		case Downloading:
 			return StatusDownloading, true
-		case Waiting, NotReleased, NoRelease, AddsOff, LeftList, Unconfirmed:
+		case Waiting, NotReleased, NoRelease, AddsOff, LeftList, Unconfirmed, Refused:
 			return StatusWaiting, true
 		}
 	}

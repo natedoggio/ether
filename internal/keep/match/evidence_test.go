@@ -88,7 +88,7 @@ func TestEarlierInventoryChanged(t *testing.T) {
 			first := pack
 			first.ID = "first"
 			first.InfoHash = "1111111111111111111111111111111111111111"
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return []core.Release{first, pack}, nil
 			}
 			inv := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{}, Files: func(ctx context.Context, h, id string) ([]debrid.KeepFile, error) {
@@ -152,7 +152,7 @@ func TestRotatedEarlierPage(t *testing.T) {
 		rows[i].ID = fmt.Sprint(i)
 		rows[i].InfoHash = fmt.Sprintf("%040x", i+1)
 	}
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 	inv := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "old", Items: map[string][]debrid.KeepItem{}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 		return []debrid.KeepFile{file(member)}, nil
 	}}
@@ -177,7 +177,7 @@ func TestRotatedEarlierPage(t *testing.T) {
 
 func TestNoListedAccountsWaitsForAdd(t *testing.T) {
 	s, j := fixture(t)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		rows := make([]core.Release, 81)
 		for i := range rows {
 			rows[i] = pack
@@ -271,7 +271,9 @@ func TestRecordNamesWhatWaits(t *testing.T) {
 			s, j := fixture(t)
 			j.ResumeRelease = tc.before
 			j = leaseJob(t, s, j)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows(tc.rows), tc.search }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return rows(tc.rows), tc.search
+			}
 			inv := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{}, Files: func(ctx context.Context, _, _ string) ([]debrid.KeepFile, error) {
 				if err := debrid.SpendKeepRequest(ctx); err != nil {
 					return nil, err

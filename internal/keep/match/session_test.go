@@ -135,7 +135,7 @@ search:
 				t.Fatalf("Play sign-in: rows=%d err=%v", len(rows), err)
 			}
 			// Verify the newly visible release really outranks the alternative.
-			ranked, err := s.Search(ctx, title, k.Profile)
+			ranked, err := s.Search(ctx, title, core.KeepAsker{Profile: k.Profile})
 			if err != nil || len(ranked) == 0 || ranked[0].TorrentInfoHash() != signedInHash {
 				t.Fatalf("rank after login: rows=%v err=%v", ranked, err)
 			}
@@ -168,7 +168,7 @@ search:
 // is asked: the job waits, and neither an attempt nor an add counts against it.
 func TestUnknownProfileCostsNothing(t *testing.T) {
 	s, j := fixture(t)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		return nil, resolver.ErrUnknownProfile
 	}
 	r := s.NewPass().Run(t.Context(), j)

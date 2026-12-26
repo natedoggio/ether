@@ -1,12 +1,15 @@
 package keep
 
-import "slices"
+import (
+	"slices"
+	"time"
+)
 
 // What became of an NZB, in a job's attempts and in the title's history. Each
 // one spends the release for this title, and for no other: another episode may
-// find its file in the same NZB. An NZB takes none of a job's MaxAdds.
+// find its file in the same NZB. One that was downloaded takes a try of its job (Job.countsNZB).
 const (
-	NZBRefused    = "no-nzb"           // the indexer would not hand it over
+	NZBRefused    = "no-nzb"           // the indexer would not hand it over, or has not after some rounds
 	NZBIncomplete = "articles-missing" // articles of the title's file are gone
 	NZBWrongFile  = WrongFile          // it does not have the title's file
 	NZBNotMedia   = "not-media"        // encrypted, a disc, or no video at all
@@ -15,13 +18,14 @@ const (
 
 // NZBUnproven notes, in a job's attempts only, an NZB that is put behind all
 // others, also those of a lesser quality: its provider denies articles it
-// serves, so no check can prove it, or several rounds said nothing of it.
+// serves, so no check can prove it, or it was handed over and several rounds said
+// nothing of it.
 // Nothing waits for it.
 const NZBUnproven = "unproven"
 
-// NZBFlag is how many NZBs a job tries in vain before its title asks for the
-// owner. The job goes on: its bound is the indexers' daily share.
-const NZBFlag = 10
+// NZBAgain is how long an NZB waits after a round that said nothing of it, the first time.
+// Each next wait is twice as long, up to a day.
+const NZBAgain = 30 * time.Minute
 
 var nzbResults = []string{NZBRefused, NZBIncomplete, NZBWrongFile, NZBNotMedia, NZBUnclear}
 

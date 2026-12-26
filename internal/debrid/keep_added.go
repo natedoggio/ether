@@ -2,8 +2,11 @@ package debrid
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -139,10 +142,18 @@ func (p *allDebrid) addedStatus(ctx context.Context, id, hash string) (st *adMag
 		if r.State == ObservedUnknown || !strings.EqualFold(r.Row.Hash, hash) {
 			return errKeepLookupAnswer
 		}
-		st = &adMagnet{ID: r.Row.ID, Hash: r.Row.Hash, StatusCode: *r.Row.StatusCode}
+		st = &adMagnet{ID: r.Row.ID, Hash: r.Row.Hash, StatusCode: *r.Row.StatusCode, UploadDate: adDate(r.Row.UploadDate)}
 		return nil
 	})
 	return st, err
+}
+
+// adDate is an item's date as it came, "" for none.
+func adDate(raw json.RawMessage) string {
+	if s := strings.TrimSpace(string(raw)); s != "null" {
+		return s
+	}
+	return ""
 }
 
 // addedFiles lists that magnet's files, in the form of files.
@@ -256,6 +267,71 @@ func keepUploaded(ctx context.Context, ms []adMagnet, err error) error {
 		return fmt.Errorf("alldebrid: unreadable upload answer: %w", ErrTransport)
 	}
 	return nil
+}
+
+// keepCloudNames reports whether link, Offcloud's in its answer to an add,
+// names the torrent of the Keep add in ctx. No later answer about the item
+// does, so one without it leaves the add open until the history shows the
+// torrent. A Play goes on with any item.
+func keepCloudNames(ctx context.Context, link string) bool {
+	if !keepSent(ctx) {
+		return true
+	}
+	hash, _ := keepCloudHash(link)
+	return strings.EqualFold(hash, keepTicketOf(ctx).hash)
+}
+
+// keepCloudRefusal is what Offcloud's refusal of a Keep add says of its
+// account and the torrent; err where it says neither. The words are not
+// documented, so they go by what they are about, and the refused torrent is
+// left out on this account alone. A Play's add keeps err.
+func keepCloudRefusal(status int, e ocError, err error) error {
+	lower := strings.ToLower(e.Error)
+	says := func(words ...string) bool {
+		return slices.ContainsFunc(words, func(w string) bool { return strings.Contains(lower, w) })
+	}
+	if status < http.StatusInternalServerError && !errors.Is(err, ErrAuth) && says("too many") && !says("request") && says("active", "download", "transfer") {
+		return fmt.Errorf("offcloud: %s: %w", e.Error, ErrDownloadLimit) // not too many requests
+	}
+	if status >= http.StatusInternalServerError || errors.Is(err, ErrAuth) || errors.Is(err, ErrRateLimited) || errors.Is(err, ErrBlocked) {
+		return err
+	}
+	for _, r := range []struct {
+		is    error
+		words []string
+	}{
+		{ErrTooLarge, []string{"too large", "too big", "file size", "torrent size", "size limit", "maximum size"}},
+		{ErrStoredLimit, []string{"storage", "disk space", "space left", "enough space", "quota", "is full"}},
+		{ErrDownloadLimit, []string{"limit", "maximum number", "simultaneous", "concurrent"}},
+		{ErrAddRefused, []string{"invalid", "malformed", "unsupported", "not supported", "refused", "rejected", "not allowed", "could not", "unable to"}},
+	} {
+		if says(r.words...) {
+			return fmt.Errorf("offcloud: %s: %w", e.Error, r.is)
+		}
+	}
+	return err
+}
+
+// keepRemoved is what came of Keep's removal of an item, answered with err.
+// Offcloud documents no removal and no answer to one, so the item is gone only
+// when its own id says so (keepNoSuchItem).
+func (p *offcloud) keepRemoved(ctx context.Context, id string, err error) error {
+	if err != nil && !errors.Is(err, ErrGone) && !errors.Is(err, ErrTransport) {
+		return err
+	}
+	// This read is no delete: the last check of one does not stand before it.
+	status := ""
+	err = keepAdded(context.WithValue(ctx, removeGuardKey{}, nil), p, func(ctx context.Context, reply *apiReply) (err error) {
+		status, err = p.keepStatus(ctx, id, reply)
+		return err
+	})
+	switch {
+	case errors.Is(err, errKeepItemGone):
+		return nil
+	case err == nil:
+		return fmt.Errorf("offcloud: cloud download %s is still there (%s) after its removal: %w", id, status, ErrTransport)
+	}
+	return fmt.Errorf("offcloud: removal not confirmed: %w", err)
 }
 
 // keepCloudState is an Offcloud status in the words of its adapter: "error"

@@ -28,7 +28,7 @@ func TestMarkedTitleTakesTheHeldCopy(t *testing.T) {
 	story := episode
 	story.IDs.TMDB = 5
 	s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { t := story; return &t, nil }
-	s.Search = func(_ context.Context, t *core.Title, _ string) ([]core.Release, error) {
+	s.Search = func(_ context.Context, t *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 		r := pack
 		r.Target = &core.ReleaseTarget{Season: t.Season, Episode: t.Episode, PackID: "parent"}
 		return []core.Release{r}, nil
@@ -93,7 +93,7 @@ func TestJobOfAnotherEpisode(t *testing.T) {
 			now := kept
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { t := now; return &t, nil }
 			searches := 0
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				searches++
 				return []core.Release{pack}, nil
 			}
@@ -202,7 +202,7 @@ func TestMarkedTitleLeavesItsFile(t *testing.T) {
 			story := episode
 			story.IDs.TMDB = 5
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { t := story; return &t, nil }
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return tc.rows, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return tc.rows, nil }
 			var sent []string
 			s.InstallID = "i"
 			s.Claim = func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
@@ -280,7 +280,7 @@ func TestJobReadsItsTitleOnce(t *testing.T) {
 		return &t, nil
 	}
 	var searched []int64
-	s.Search = func(_ context.Context, t *core.Title, _ string) ([]core.Release, error) {
+	s.Search = func(_ context.Context, t *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 		searched = append(searched, t.IDs.TMDB)
 		return nil, nil
 	}
@@ -330,7 +330,7 @@ func TestMarkedTorrentOnTheAccounts(t *testing.T) {
 						return out
 					}
 					s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { t := story; return &t, nil }
-					s.Search = func(_ context.Context, t *core.Title, _ string) ([]core.Release, error) {
+					s.Search = func(_ context.Context, t *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 						rows := []core.Release{pack, next}
 						for i := range rows {
 							rows[i].Target = &core.ReleaseTarget{Season: 1, Episode: t.Episode, PackID: "parent"}

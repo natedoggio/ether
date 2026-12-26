@@ -19,8 +19,11 @@ import (
 var executionTime = time.Unix(1900000000, 0).UTC()
 
 func leaseJob(t *testing.T, s Sources, j keep.Job) keep.Job {
-	j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "node", must(s.Store.DatabaseTime(t.Context())).Add(time.Hour)
-	j.WaitUntil = time.Time{}
+	now := must(s.Store.DatabaseTime(t.Context()))
+	if !j.InLine() || !j.WaitUntil.After(now) { // else the leader takes it before its own time
+		j.WaitUntil = time.Time{}
+	}
+	j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "node", now.Add(time.Hour)
 	return must(s.Store.UpdateJob(t.Context(), j))
 }
 
@@ -28,7 +31,7 @@ func execution(t *testing.T) (Sources, keep.Job) {
 	s, j := fixture(t)
 	s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return executionTime, nil })
 	s.InstallID = "local"
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(3), nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(3), nil }
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
 		return []debrid.KeepInventory{{ProviderID: "one", Kind: "realdebrid", Fingerprint: "account", CredentialFP: "cred", Files: func(_ context.Context, _, id string) ([]debrid.KeepFile, error) {
 			if id != "item" {
@@ -212,10 +215,10 @@ func TestExecuteChoice(t *testing.T) {
 			case "credential":
 				wantErr = keep.ErrStale
 			case "cap without accounts":
-				j.Adds = keep.MaxAdds
+				j.Adds = keep.FirstTries
 				want, verdict = 0, runner.Exhausted
 			case "cap":
-				j.Adds = keep.MaxAdds - 1
+				j.Adds = keep.FirstTries - 1
 				verdict = runner.Exhausted
 			case "spent":
 				verdict = runner.Exhausted
@@ -240,7 +243,7 @@ func TestExecuteChoice(t *testing.T) {
 				a.Err = debrid.ErrListIncomplete
 				want, verdict, wantErr = 0, runner.AccountUnreadable, a.Err
 			case "budget":
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 					return rankedRows(maxCandidates + 1), nil
 				}
 				want = 0
@@ -430,7 +433,7 @@ func TestExecuteSiblings(t *testing.T) {
 				}
 				return &episode, nil
 			}
-			s.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+			s.Search = func(_ context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 				r := pack
 				r.Target = &core.ReleaseTarget{Season: 1, Episode: title.Episode, PackID: "parent"}
 				return []core.Release{r}, nil
@@ -624,7 +627,7 @@ func TestExecuteAdoptionRestoresPersistedPrivacy(t *testing.T) {
 	t.Cleanup(core.ForgetPrivateHashes)
 	core.ForgetPrivateHashes()
 	s, j := execution(t)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		rows := rankedRows(1)
 		rows[0].Private = true
 		return rows, nil
@@ -639,7 +642,7 @@ func TestExecuteAdoptionRestoresPersistedPrivacy(t *testing.T) {
 		t.Fatal("private dispatch was not persisted")
 	}
 	core.ForgetPrivateHashes()
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 	a := s.Inventories(ctx)[0]
 	a.Items = map[string][]debrid.KeepItem{row.ContentKey: {{ID: "item", State: debrid.ObservedFinished}}}
 	s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
@@ -673,12 +676,43 @@ func TestExecuteDownloadRevoked(t *testing.T) {
 	}
 }
 
+// The sources are asked about once more right before a torrent is added: one that the version may
+// not have any more is not sent, and the next search goes by the new choice.
+func TestSourcesChangeBeforeAnAdd(t *testing.T) {
+	ctx := t.Context()
+	s, j := execution(t)
+	changed, allowed := false, rankedHash(0)
+	s.MayCome = func(title core.RatingKey, as core.KeepAsker, rel core.Release) bool {
+		if title != j.TitleKey || as != must(s.Store.Get(ctx, j.KeepID)).Asker() {
+			t.Errorf("asked for %v and %v", title, as)
+		}
+		return !changed || rel.InfoHash != allowed
+	}
+	sent := 0
+	s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		changed = true // while the account is asked
+		if err := authorize(ctx, id, q); err != nil {
+			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, err
+		}
+		sent++
+		return debrid.KeepReceipt{Outcome: debrid.KeepRejected, Sent: true}, errors.New("no")
+	}
+	r := s.NewPass().Run(ctx, j)
+	if rows := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)); sent != 0 || !errors.Is(r.Err, keep.ErrStale) || r.Verdict != runner.Retry || len(rows) != 0 || r.Settle != nil {
+		t.Fatal(sent, r, rows)
+	}
+	allowed = "" // another choice, which this release is part of again
+	if s.NewPass().Run(ctx, j); sent == 0 {
+		t.Error("what the version may have is not added")
+	}
+}
+
 func TestExecuteFreshChoice(t *testing.T) {
 	ctx := t.Context()
 	s, j := execution(t)
 	s.Download = func() bool { return true }
 	calls := 0
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		rows := rankedRows(2)
 		rows[1].Private = true
 		return rows[calls:], nil
@@ -722,7 +756,7 @@ func TestExecuteAdmission(t *testing.T) {
 				}
 				j = must(s.Store.UpdateJob(ctx, j))
 			case "no hash":
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 					rs := rankedRows(1)
 					rs[0].InfoHash = ""
 					return rs, nil
@@ -933,7 +967,7 @@ func TestResumeWait(t *testing.T) {
 				return nil
 			}
 			p.Download = func() bool { return true }
-			r := p.resume(t.Context(), j, d, "HD")
+			r := p.resume(t.Context(), j, d, core.KeepAsker{Profile: "HD"})
 			if !p.loaded || p.reload["other"] || p.reload[a.Fingerprint] != (name == "sent" || name == "refused after send" || name == "permission") {
 				t.Errorf("inventory reset: %v %v", p.loaded, p.reload)
 			}
@@ -977,7 +1011,7 @@ func TestResumeTransportReportedOnEntry(t *testing.T) {
 	j.WaitingSince = executionTime
 	for _, outcome := range []keep.JobOutcome{keep.JobDownloading, keep.JobWaiting} {
 		j.Outcome = outcome
-		if r := p.resume(t.Context(), j, d, "HD"); r.Verdict != runner.Retry || !errors.Is(r.Err, debrid.ErrTransport) {
+		if r := p.resume(t.Context(), j, d, core.KeepAsker{Profile: "HD"}); r.Verdict != runner.Retry || !errors.Is(r.Err, debrid.ErrTransport) {
 			t.Fatal(r)
 		}
 		if bytes.Count(log.Bytes(), []byte("provider transport failure")) != 1 || bytes.Contains(log.Bytes(), []byte("private detail")) {

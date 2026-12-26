@@ -157,6 +157,33 @@ func keepRefusal(mgr *plugins.Manager, rec plugins.Record) string {
 	return ""
 }
 
+// KeepSource is what the manifest of rec, a plugin with a source, says of a list that Keep
+// goes through slowly there (core.WithSlowList): whether it lists torrents, and how many
+// searches such a list may make in a day if it declares a limit. That is 0 if Keep never
+// asks it.
+func KeepSource(ctx context.Context, mgr *plugins.Manager, rec plugins.Record) (torrents bool, day int, limited bool) {
+	src := rec.Manifest.AddonSource()
+	torrents = src == nil || src.Class != "usenet"
+	if keepRefusal(mgr, rec) != "" {
+		return torrents, 0, true
+	}
+	atMost := func(n int) {
+		if !limited || n < day {
+			day, limited = n, true
+		}
+	}
+	lim := parseLimits(rec.Manifest)
+	if lim.DailySearches > 0 {
+		atMost(core.KeepShare(core.WithSlowList(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)), lim.DailySearches/2))
+	}
+	for _, hour := range []int{lim.SearchPerHour, lim.Searches} {
+		if hour > 0 {
+			atMost(24 * (hour / 2)) // spendSearch
+		}
+	}
+	return torrents, day, limited
+}
+
 // skipKeep reports a Keep policy refusal of rec and records its kind.
 func skipKeep(ctx context.Context, mgr *plugins.Manager, rec plugins.Record) bool {
 	kind := keepRefusal(mgr, rec)

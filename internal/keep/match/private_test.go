@@ -127,7 +127,7 @@ func TestPrivateSearchAndPass(t *testing.T) {
 			defer res.Close()
 			s := Sources{RemovalStarted: svc.KeepAdoptionRemovalStarted, Store: st, Vault: v, Title: func(context.Context, core.RatingKey) (*core.Title, error) { return title, nil }, Search: res.SearchForKeep, Inventories: svc.KeepInventories}
 			j = leaseJob(t, s, j)
-			rows, err := s.Search(ctx, title, k.Profile)
+			rows, err := s.Search(ctx, title, core.KeepAsker{Profile: k.Profile})
 			check(t, err)
 			if (len(rows) == 0) != (mode == "hashless") {
 				t.Errorf("ranked %d releases", len(rows))

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -41,7 +42,7 @@ func TestSeasonProgress(t *testing.T) {
 	}
 	for len(must(h.s.DueJobs(t.Context(), 1))) == 0 {
 		if did, _, err := h.seasons.Next(t.Context()); err != nil || !did {
-			h.clock.db = h.clock.db.Add(seasonPace)
+			h.clock.db = h.clock.db.Add(time.Minute)
 		}
 	}
 	if got := told(1); !strings.HasPrefix(got, "1: 0 of 3 adding, 2: 0 of 2") {
@@ -53,7 +54,7 @@ func TestSeasonProgress(t *testing.T) {
 	}
 	must(h.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='queued'`))
 	h.work()
-	h.clock.db = h.clock.db.Add(seasonPace)
+	h.clock.db = h.clock.db.Add(time.Minute)
 	h.work()
 	if got := told(1); !strings.HasPrefix(got, "1: 2 of 3 due 7") || !strings.Contains(got, "2: 0 of 2 due 7") {
 		t.Errorf("done: %s", got)

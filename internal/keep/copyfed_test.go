@@ -2,6 +2,7 @@ package keep
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"regexp"
@@ -25,6 +26,7 @@ type copyHousehold struct {
 	fails    error // of a comparison
 	older    bool  // a server does not know upgrades
 	compared int
+	most     map[string]int // the height that a profile wants no more than
 	binds    func(ctx context.Context, show int64, content string, keeps []int64) (map[int64]Filled, error)
 }
 
@@ -44,7 +46,7 @@ func newCopyHousehold(t *testing.T) *copyHousehold {
 func (w *copyHousehold) term() {
 	w.fedHousehold.term()
 	// Better by the height that the names say, or as a repair of the same group.
-	w.seasons.Better = func(_ *core.Title, _ string, held, c core.KeepCopy) (core.KeepComparison, error) {
+	w.seasons.Better = func(_ *core.Title, profile string, held, c core.KeepCopy) (core.KeepComparison, error) {
 		w.compared++
 		h, r := releaseparse.Parse(held.Name), releaseparse.Parse(c.Name)
 		was, _ := releaseparse.ReleaseCut(held.Name, "", nil)
@@ -58,7 +60,7 @@ func (w *copyHousehold) term() {
 			return core.KeepComparison{Why: core.KeepWhyOtherCut}, nil
 		case r.Height == 0:
 			return core.KeepComparison{Why: core.KeepWhyUnknownCandidate}, nil
-		case r.Height > h.Height:
+		case r.Height > h.Height && (w.most[profile] == 0 || r.Height <= w.most[profile]):
 			return core.KeepComparison{Better: true, Why: core.KeepWhyQuality}, nil
 		case r.Height == h.Height && r.Proper && !h.Proper && r.Group == h.Group:
 			return core.KeepComparison{Better: true, Why: core.KeepWhyRevision}, nil
@@ -86,6 +88,13 @@ func (w *copyHousehold) has(key core.RatingKey, name string) Keep {
 		}
 		k = must(w.s.Add(ctx, Keep{TitleKey: key, Profile: "HD"}, owner))
 	}
+	return w.holds(k, name)
+}
+
+// holds gives the row k of a title such a copy.
+func (w *copyHousehold) holds(k Keep, name string) Keep {
+	w.t.Helper()
+	ctx := w.t.Context()
 	w.copies++
 	h := must(w.s.PutHold(ctx, Hold{ReleaseID: fmt.Sprint("rel", w.copies), Protocol: core.ProtocolTorrent, ContentKey: hashOf(w.copies), VaultKey: w.ready.descriptor(w.copies, int64(w.copies)), Name: name, Size: 9}))
 	check(w.t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "rd", AccountFP: "a", ItemID: fmt.Sprint("item", w.copies), Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: w.clock.db}))
@@ -112,10 +121,10 @@ func (w *copyHousehold) upgrades() (jobs []Job, offers []string) {
 func (w *copyHousehold) ends(set func(*Job)) {
 	w.t.Helper()
 	jobs, _ := w.upgrades()
-	j := jobs[len(jobs)-1]
-	if !j.active() {
+	if len(jobs) == 0 || !jobs[len(jobs)-1].active() {
 		return
 	}
+	j := jobs[len(jobs)-1]
 	if set != nil {
 		set(&j)
 	} else {
@@ -310,48 +319,192 @@ func TestCopyOfAPack(t *testing.T) {
 	}
 }
 
-// One is at work in the household, whatever it waits for, and upgradesADay are begun
-// in a day. Neither forgets anything when another server leads.
-func TestCopiesAreBetteredSlowly(t *testing.T) {
-	for _, anew := range []bool{false, true} {
-		t.Run(fmt.Sprintf("a new leader each time %v", anew), func(t *testing.T) {
-			w := newCopyHousehold(t)
-			const films = upgradesADay + 5
-			for n := int64(1); n <= films; n++ {
-				w.has(core.MovieKey(n), filmName(n))
-				w.brings(fmt.Sprint("x", n), "one", fmt.Sprintf("Film.Number%d.2020.2160p.WEB.H264-GRP", n), 1)
-			}
-			begun := func() int { jobs, _ := w.upgrades(); return len(jobs) }
-			turn := func() time.Duration {
-				if anew {
-					w.term()
+// Upgrades follow each other without a pause and without a number for a day. The next one
+// waits only while the one before runs or is about to, and for nothing that this waits for.
+// That is the same when another server leads.
+func TestCopiesFollowEachOther(t *testing.T) {
+	const films = 30
+	for _, tc := range []struct {
+		name, set string
+		next      bool
+	}{
+		{"not begun", `status='queued'`, false},
+		{"at work", `status='running'`, false},
+		{"waits for something", `status='waiting',outcome='waiting'`, true},
+		{"waits for an account", `status='waiting',outcome='waiting',wait_account_fp='a'`, true},
+		{"downloads", `status='waiting',outcome='downloading'`, true},
+		{"over", `status='failed',outcome='exhausted',due_at=NULL`, true},
+	} {
+		for _, anew := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, a new leader each time %v", tc.name, anew), func(t *testing.T) {
+				w := newCopyHousehold(t)
+				for n := int64(1); n <= films; n++ {
+					w.has(core.MovieKey(n), filmName(n))
+					w.brings(fmt.Sprint("x", n), "one", fmt.Sprintf("Film.Number%d.2020.2160p.WEB.H264-GRP", n), 1)
 				}
-				return w.told()
-			}
-			start := w.clock.db
-			for n := 1; n <= upgradesADay; n++ {
-				if turn(); begun() != n {
-					t.Fatalf("%d were begun after %d ends", begun(), n-1)
-				}
-				if n == 1 { // also after more than a day, with an add that is slow
-					jobs, _ := w.upgrades()
-					w.exec(`UPDATE keep_jobs SET created_at=? WHERE id=?`, ms(start.Add(-2*upgradeDay)), jobs[0].ID)
-					if wait := turn(); begun() != 1 || wait <= 0 {
-						t.Fatalf("%d at work, asked again after %s", begun(), wait)
+				begun, want := 0, 0
+				for range films + 2 {
+					if anew {
+						w.term()
 					}
-					w.exec(`UPDATE keep_jobs SET created_at=? WHERE id=?`, ms(start), jobs[0].ID)
+					if w.told(); want == 0 || tc.next {
+						want = min(want+1, films)
+					}
+					jobs, _ := w.upgrades()
+					if begun = len(jobs); begun != want {
+						t.Fatalf("%d were begun, want %d", begun, want)
+					}
+					w.exec(`UPDATE keep_jobs SET ` + tc.set + ` WHERE kind='upgrade'`)
 				}
-				w.ends(nil)
-				w.later(time.Minute)
+				// None begins while the accounts are full.
+				w.has(core.MovieKey(films+1), filmName(films+1))
+				w.brings("last", "one", fmt.Sprintf("Film.Number%d.2020.2160p.WEB.H264-GRP", films+1), 1)
+				w.exec(`INSERT INTO keep_account_full(credential_fp,until) VALUES('cred',?)`, ms(w.clock.db.Add(time.Hour)))
+				if w.told(); tc.next {
+					if jobs, _ := w.upgrades(); len(jobs) != want {
+						t.Errorf("%d begun without room", len(jobs)-want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The episodes of one show follow each other too, and a missing film comes before them all.
+func TestCopiesOfOneShowFollowEachOther(t *testing.T) {
+	const episodes = 30
+	w := newCopyHousehold(t)
+	w.keep(1, episodes)
+	for e := 1; e <= episodes; e++ {
+		w.has(core.EpisodeKey(1, 1, e), fmt.Sprintf(seriesIn, e, 1080))
+	}
+	w.settles()
+	began := w.clock.db
+	for e := 1; e <= episodes; e++ {
+		w.brings(fmt.Sprint("x", e), "one", fmt.Sprintf(seriesIn, e, 2160), 1)
+	}
+	for n := 1; n <= episodes; n++ {
+		w.told()
+		jobs, _ := w.upgrades()
+		if len(jobs) != n || jobs[n-1].TitleKey.Episode() != episodes+1-n {
+			t.Fatalf("%d were begun after %d ends", len(jobs), n-1)
+		}
+		if n == episodes/2 {
+			missing := must(w.s.AddJob(t.Context(), Job{KeepID: must(w.s.Add(t.Context(), Keep{TitleKey: core.MovieKey(9), Profile: "HD"}, owner)).ID, TitleKey: core.MovieKey(9), Kind: JobAdd}))
+			if due := must(w.s.DueJobs(t.Context(), 1)); len(due) != 1 || due[0].ID != missing.ID {
+				t.Errorf("first due %+v", due)
 			}
-			if wait := turn(); begun() != upgradesADay || wait < 10*time.Minute {
-				t.Fatalf("%d in a day, asked again after %s", begun(), wait)
-			}
-			w.later(start.Add(upgradeDay).Sub(w.clock.db))
-			if turn(); begun() != upgradesADay+1 {
-				t.Errorf("%d after a day", begun())
-			}
-		})
+			w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, missing.ID)
+		}
+		w.ends(nil)
+	}
+	if !w.clock.db.Equal(began) {
+		t.Errorf("it took %s", w.clock.db.Sub(began))
+	}
+}
+
+// One release on its way is one job, however many titles it is better for: the others have
+// it once it is there. Another title's upgrade goes on beside it, and so does an episode's for
+// which something else is better, but not one's that could only have less than what comes.
+func TestCopiesOfAPackOnItsWay(t *testing.T) {
+	const episodes = 20
+	for _, tc := range []struct{ name, set string }{
+		{"downloads", `status='waiting',outcome='downloading',owner_node='',lease_until=0`},
+		{"waits for its account", `status='waiting',outcome='waiting',wait_account_fp='a',owner_node='',lease_until=0`},
+	} {
+		for _, anew := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, a new leader each time %v", tc.name, anew), func(t *testing.T) {
+				w := newCopyHousehold(t)
+				w.keep(1, episodes)
+				for e := 1; e <= episodes; e++ {
+					w.has(core.EpisodeKey(1, 1, e), fmt.Sprintf(seriesIn, e, 1080))
+				}
+				w.has(core.MovieKey(1), filmName(1))
+				feeds := w.feeds()
+				rank := feeds.Rank
+				feeds.Rank = func(ctx context.Context, titles []core.KeepSeasonEpisode, rows []core.Release, giveWay func() bool) []core.KeepSeasonReview {
+					rows = slices.Clone(rows)
+					slices.SortStableFunc(rows, func(a, b core.Release) int { return strings.Compare(w.names[a.InfoHash], w.names[b.InfoHash]) })
+					return rank(ctx, titles, rows, giveWay)
+				}
+				asked := w.packs(nil)
+				w.settles()
+				w.brings("e", "one", fmt.Sprintf(seriesIn, 7, 2160), 1) // ranked before the pack
+				w.brings("p", "one", fourK, 1)
+				w.brings("q", "one", fmt.Sprintf(seriesIn, 8, 2160), 1) // and after it
+				w.told()
+				jobs, offers := w.upgrades()
+				if len(jobs) != 1 || offers[0] != "p" || jobs[0].TitleKey != core.EpisodeKey(1, 1, episodes) {
+					t.Fatalf("offered %q to %+v", offers, jobs)
+				}
+				pack := jobs[0]
+				if j := w.ready.at(pack); strings.HasPrefix(tc.name, "downloads") {
+					must(w.s.BeginDispatch(t.Context(), dispatchFor(j, "a", fedHash("p"))))
+				}
+				w.exec(`UPDATE keep_jobs SET `+tc.set+` WHERE id=?`, pack.ID)
+				w.brings("x", "one", "Film.Number1.2020.2160p.WEB.H264-GRP", 1)
+				w.compared = 0
+				for range 5 {
+					if anew {
+						w.term()
+					}
+					w.told()
+					w.exec(`UPDATE keep_jobs SET `+tc.set+` WHERE kind='upgrade' AND id<>?`, pack.ID)
+					w.later(refusedAgain)
+				}
+				if _, offers = w.upgrades(); len(offers) != 3 || !slices.Contains(offers, "x") || !slices.Contains(offers, "e") {
+					t.Fatalf("offered %q", offers)
+				}
+				if w.compared > 5*4*3 { // the film and the one episode, and none for each of the season
+					t.Errorf("compared %d times", w.compared)
+				}
+				w.exec(`DELETE FROM keep_dispatches`)
+				w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL WHERE kind='upgrade'`)
+				w.ties(core.EpisodeKey(1, 1, episodes), "p", fourK)
+				w.told()
+				if len(*asked) != 1 || !strings.HasPrefix((*asked)[0], "p: ") || len(strings.Fields((*asked)[0])) != 1+episodes-1 {
+					t.Errorf("then the files were compared of %q", *asked)
+				}
+			})
+		}
+	}
+}
+
+// What the feeds bring for an old episode of a long anime is not lost behind the last ones,
+// by either of its numbers. A row that is numbered in a third way is asked about for the last
+// ones alone, so that not every row is compared with every episode.
+func TestCopyOfAnOldEpisode(t *testing.T) {
+	const last = 2*fedPart + 10
+	for _, tc := range []struct {
+		name string
+		info core.ReleaseInfo
+		want bool // of episode 2, the 502nd of the show
+	}{
+		{"its number", core.ReleaseInfo{Episodes: []int{2}}, true},
+		{"its number in the whole show", core.ReleaseInfo{AbsoluteEpisodes: []int{502}}, true},
+		{"one of several", core.ReleaseInfo{Seasons: []int{1}, Episodes: []int{1, 2, 3}}, true},
+		{"a pack without a number", core.ReleaseInfo{Seasons: []int{1}}, true},
+		{"another number", core.ReleaseInfo{Episodes: []int{7}}, false},
+		{"by its date", core.ReleaseInfo{AirDate: "2020-01-01"}, false},
+	} {
+		if got := hasNumber(tc.info, &core.Title{Episode: 2, AbsoluteEpisode: 502}); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+	w := newCopyHousehold(t)
+	w.anime = true
+	w.keep(1, last)
+	for e := 1; e <= last; e++ {
+		w.has(core.EpisodeKey(1, 1, e), fmt.Sprintf(seriesIn, e, 1080))
+	}
+	w.settles()
+	w.brings("x", "one", fmt.Sprintf(seriesIn, 1, 2160), 1)
+	w.told()
+	if jobs, _ := w.upgrades(); len(jobs) != 1 || jobs[0].TitleKey != core.EpisodeKey(1, 1, 1) {
+		t.Errorf("begun %+v", jobs)
+	}
+	if w.compared > fedPart+1 {
+		t.Errorf("compared with %d episodes", w.compared)
 	}
 }
 
@@ -917,16 +1070,14 @@ func TestCopyPlans(t *testing.T) {
 		twenty = append(twenty, 7*20+n)
 	}
 	last := core.EpisodeKey(8, 0, 0)
-	pg := store.DialectOf(w.db) == store.Postgres
-	whole := regexp.MustCompile(`(?m)^SCAN ([kbjhr]|keep_\w+)\b.*|^.*Seq Scan on keep_(titles|bindings|jobs|holds|reasons)\b.*`)
-	for _, q := range []planRow{
+	goByIndexes(t, w.db, []planRow{
 		{"the keeps of a film", "keep_titles_title_key|sqlite_autoindex_keep_titles", ofFilmSQL, []any{int64(core.MovieKey(77))}},
 		{"the keeps of a show", "keep_reasons_show", ofShowIn, []any{fmt.Sprint(films + 7), int64(core.EpisodeKey(7, 0, 0)), int64(last)}},
+		{"the copies of a show, in all versions", "keep_reasons_show", showRowsSQL, []any{fmt.Sprint(films + 7)}},
 		{"the copy of one", "keep_titles_pkey|INTEGER PRIMARY KEY", heldCopySQL + `(?)`, []any{77}},
 		{"the copies of twenty", "keep_titles_pkey|INTEGER PRIMARY KEY", heldCopySQL + `(` + marks(len(twenty)) + `)`, twenty},
 		{"the kept shows", "keep_titles_title_key|sqlite_autoindex_keep_titles", copyShowsSQL, copyShowsArgs},
 		{"the jobs of a title", "keep_jobs_latest", `SELECT ` + jobColumns + ` FROM keep_jobs WHERE keep_id=? AND title_key=? ORDER BY id DESC` + limit(jobsBack), []any{77, int64(core.MovieKey(77))}},
-		{"the last jobs of all", "keep_jobs_pkey|INTEGER PRIMARY KEY", jobsBackSQL, []any{films}},
 		{"whether one is looked for", "keep_jobs_active", looksForBetterSQL, []any{77, int64(core.MovieKey(77)), string(JobUpgrade)}},
 		{"those at work", "keep_jobs_active", atWorkSQL, nil},
 		{"those due", "keep_jobs_rank", dueUpgradesSQL, []any{ms(testEpoch) + 5000}},
@@ -935,10 +1086,17 @@ func TestCopyPlans(t *testing.T) {
 		{"those before", "keep_holds_pkey|INTEGER PRIMARY KEY", packHoldsSQL + `<? ORDER BY id DESC` + limit(packPage), []any{films - 5}},
 		{"the shows of a page", "keep_bindings_hold", packShowsSQL + ` (?,?)`, []any{5, 7}},
 		{"whose the torrents are", "keep_bindings_hold", othersHaveSQL(2), []any{hashA, hashB, hashA, hashB}},
-	} {
-		plans := []string{explain(t, w.db, q.query, q.args)}
+	})
+}
+
+// goByIndexes has every statement go by its index and read no table as a whole.
+func goByIndexes(t *testing.T, db *sql.DB, rows []planRow) {
+	t.Helper()
+	pg, whole := store.DialectOf(db) == store.Postgres, regexp.MustCompile(`(?m)^SCAN (v?[kbjhrtuf]|keep_\w+)\b.*|^.*Seq Scan on keep_(titles|bindings|jobs|holds|reasons)\b.*`)
+	for _, q := range rows {
+		plans := []string{explain(t, db, q.query, q.args)}
 		if pg && q.args != nil {
-			plans = append(plans, genericPlan(t, w.db, q.query))
+			plans = append(plans, genericPlan(t, db, q.query))
 		}
 		for _, plan := range plans {
 			bad := whole.FindString(plan)

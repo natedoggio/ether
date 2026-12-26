@@ -18,15 +18,15 @@ const keepTBPage = 1000
 // Overlap consecutive pages so a moving list cannot silently skip a
 // torrent. Start over when the overlap does not confirm; after three tries
 // the rows the last try confirmed are kept and the listing is incomplete.
-// The pages stop where the earlier cut of the rows at the bound stopped them
-// (17 pages, 16,200 rows), so no account costs more list requests than it
-// did; the caller applies the bound to distinct ids after resolving repeats.
+// The pages stop at the first that reaches the bound of the rows (53 pages, which the
+// 80 requests a minute for this list have room for); the caller applies the bound to
+// distinct ids after resolving repeats.
 //
 // shown is every row of every page as it was read, also of a try that was
 // started over. ended: the pages came to an end.
 func (p *torBox) keepTorrents(ctx context.Context) (rows, shown []keepListed[keepTBTorrent], ended bool, err error) {
 	const size, overlap = keepTBPage, 50
-	const pages = rdListMaxRows/(size-overlap) + 1
+	const pages = keepListMaxRows/(size-overlap) + 1
 	q := url.Values{"bypass_cache": {"true"}, "files": {"false"}, "limit": {strconv.Itoa(size)}}
 	for range 3 {
 		rows = nil

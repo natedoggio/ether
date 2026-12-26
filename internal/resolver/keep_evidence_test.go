@@ -70,7 +70,7 @@ func TestKeepRankingEvidence(t *testing.T) {
 			idx := &keepIndex{t: t, fakeIndexer: &fakeIndexer{releases: []core.Release{good, other}}}
 			s := New(idx, nil, nil, testCfg(), opts)
 			defer s.Close()
-			rows, err := s.SearchForKeep(t.Context(), title, "1080p")
+			rows, err := s.SearchForKeep(t.Context(), title, core.KeepAsker{Profile: "1080p"})
 			// Without a lookup there is nothing to ask: every resolve ranks
 			// as it would without the answer, so the pass is complete.
 			if site == "independent" || strings.HasPrefix(site, "missing ") {

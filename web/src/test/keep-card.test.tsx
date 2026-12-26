@@ -41,6 +41,20 @@ describe("the switch for Keep", () => {
     expect(saved(fake)).toEqual([{ enabled: true }, { enabled: false }]);
   });
 
+  it("saves how many releases are tried for a title, and nothing else", async () => {
+    const fake = open();
+    const input = await screen.findByRole("spinbutton", { name: "Tries for each title" }, WAIT);
+    expect(input).toHaveValue(10);
+    const save = () => screen.findByRole("button", { name: "Save changes" }, WAIT);
+    fireEvent.change(input, { target: { value: "51" } });
+    expect(await save()).toBeDisabled();
+    fireEvent.change(input, { target: { value: "25" } });
+    await waitFor(async () => expect(await save()).toBeEnabled(), WAIT);
+    fireEvent.click(await save());
+    await waitFor(() => expect(saved(fake)).toEqual([{ tries: 25 }]), WAIT);
+    await waitFor(() => expect(input).toHaveValue(25), WAIT);
+  });
+
   it("is not there for an administrator, who may not change it", async () => {
     open(undefined, admins("sources.manage", "server.manage"));
     await screen.findByRole("heading", { name: "Releases" }, WAIT);

@@ -294,23 +294,30 @@ func TestKeepAddThatWouldNotLeaveReadsNothing(t *testing.T) {
 	}
 }
 
-// Only Offcloud's history says which torrent an item is. Its files are those of
-// the wanted one only while the history says so.
-func TestKeepOffcloudFilesAreOfTheTorrent(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		hash string // of the item now
-		want error
-	}{{"guard: the same torrent", testHash, nil}, {"another torrent", keepHash(5), ErrGone}} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, s := newListed(t, config.DebridOffcloud, findRow{"88", testHash, "finished"})
-			inv := readInventories(s, t.Context())[0]
-			a.with(func() { a.rows[0].hash = tc.hash })
-			a.clock.add(keepPageLife)
-			if files, err := inv.Files(t.Context(), testHash, "88"); !errors.Is(err, tc.want) || (err == nil) != (len(files) == 1) {
-				t.Errorf("%v: %v", files, err)
-			}
-		})
+// Offcloud's history forgets old items. What Keep knows of one, its torrent
+// too, is still so: its state and its files come by its id, without the history.
+func TestKeepOffcloudItemOutOfTheHistory(t *testing.T) {
+	a, s := newListed(t, config.DebridOffcloud, findRow{"88", testHash, "finished"})
+	inv := readInventories(s, t.Context())[0]
+	histories := 0
+	intercept(t, a.lifecycleAccount, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/cloud/history" {
+			return a.serve(w, r)
+		}
+		histories++
+		fmt.Fprint(w, "[]")
+		return true
+	})
+	a.clock.add(keepReadingLife)
+	if l := inv.State(t.Context(), testHash, "88"); l.Answer != KeepPresent || l.State != ObservedFinished || l.Ended(testHash) {
+		t.Errorf("%+v", l)
+	}
+	if files, err := inv.Files(t.Context(), testHash, "88"); err != nil || len(files) != 1 || histories != 0 {
+		t.Errorf("%v, %d histories: %v", files, histories, err)
+	}
+	a.with(func() { a.rows = nil })
+	if files, err := inv.Files(t.Context(), testHash, "88"); !errors.Is(err, ErrGone) {
+		t.Errorf("gone: %v: %v", files, err)
 	}
 }
 

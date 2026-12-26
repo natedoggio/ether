@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -25,7 +26,7 @@ func (a *App) keepUsenet() *match.Usenet {
 		return nil
 	}
 	return &match.Usenet{
-		Set: a.keepSet, Known: a.keptNZBsKnown, Playing: a.somebodyPlays,
+		Set: a.keepSet, Known: a.keptNZBsKnown, SeasonsKnown: a.seasonNZBsKnown, Playing: a.usenetPlays,
 		SameQuality: a.resolver.KeepSameQuality,
 		Names:       a.indexers.KeepNames, Stored: a.indexers.StoredNZB, Fetch: a.indexers.FetchForKeep, End: a.indexers.KeepFetchEnd, Later: a.keepLater,
 		Layout: a.keepLayout, Check: a.keepCheck, Look: a.keepLook, Turn: a.keepNZBTurn,
@@ -40,11 +41,19 @@ func (a *App) keepLater(r core.Release) (core.Release, bool) {
 	return a.indexers.KeepLater(r)
 }
 
+// keptLater is keepLater while NZBs are kept, else nil.
+func (a *App) keptLater() func(core.Release) (core.Release, bool) {
+	if a.keepSet() == "" {
+		return nil
+	}
+	return a.keepLater
+}
+
 // keepCheck asks for every article of m. No provider that answers has to be
 // asked for what another on its backbone lacks: this only decides whether the
 // release is taken.
 func (a *App) keepCheck(ctx context.Context, rec *vault.Record, m vault.Member) (core.CopyResult, error) {
-	got, err := a.engine.CheckMember(ctx, rec, stream.MemberCheck{Member: m, Whole: true, Playing: a.somebodyPlays})
+	got, err := a.engine.CheckMember(ctx, rec, stream.MemberCheck{Member: m, Whole: true, Playing: a.usenetPlays})
 	if errors.Is(err, stream.ErrNoSavedLayout) {
 		err = errors.Join(core.ErrNotMediaFile, err)
 	}
@@ -72,9 +81,42 @@ func (a *App) keepLook(ctx context.Context, rec *vault.Record, ask match.NZBAsk)
 // keepSet is the set of providers whose copies Keep looks after, "" for none.
 func (a *App) keepSet() string { return a.fetcher.ProviderSet() }
 
-// somebodyPlays is the one question before each thing Keep asks of Usenet. A play
-// that only starts counts too.
+// somebodyPlays reports whether somebody watches something here, wherever it comes from, or
+// presses Play. No old copy is removed meanwhile.
 func (a *App) somebodyPlays() bool { return a.activeSessionCount() > 0 || a.resolver.PlayStarts() }
+
+// usenetPlays is the one question before each thing Keep asks of the Usenet providers: does
+// somebody watch something here that comes from them, or presses Play. A play from a debrid
+// account, of a local file or of live TV needs none of their connections. One whose source
+// is not known counts, and so does what the engine reads ahead for without a viewer of its
+// own (a channel's film).
+func (a *App) usenetPlays() bool {
+	if a.resolver.PlayStarts() || a.engine != nil && a.engine.Playing() {
+		return true
+	}
+	from := map[string]bool{} // each play, and whether it is from Usenet
+	a.eachActiveStream(func(id string, s *core.PlaySession) {
+		if id == "" {
+			id = fmt.Sprintf("%p", s) // each is a play of its own
+		}
+		switch {
+		case s.LiveChannel != nil:
+			from[id] = false
+		case s.Resolution != nil:
+			from[id] = s.Resolution.Release.Protocol == core.ProtocolUsenet
+		default: // an encoder, whose play says it
+			if _, known := from[id]; !known {
+				from[id] = true
+			}
+		}
+	})
+	for _, usenet := range from {
+		if usenet {
+			return true
+		}
+	}
+	return false
+}
 
 // nzbNotes are the stored NZBs of which this server learned something that may
 // matter to a kept title. Whoever learns it does not wait; a note lost with the server is

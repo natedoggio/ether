@@ -39,13 +39,13 @@ func TestKeepTargetStable(t *testing.T) {
 		}
 		t.Run(tc.name, func(t *testing.T) {
 			s := keepParityService(t, tc)
-			review, err := s.ReviewForKeep(t.Context(), tc.title(), tc.profile)
+			review, err := s.ReviewForKeep(t.Context(), tc.title(), core.KeepAsker{Profile: tc.profile})
 			if err != nil && tc.err == nil {
 				t.Fatal(err)
 			}
 			reviewed := keepTargets(t, review.Eligible)
 			for pass := range 2 {
-				rows, err := s.SearchForKeep(t.Context(), tc.title(), tc.profile)
+				rows, err := s.SearchForKeep(t.Context(), tc.title(), core.KeepAsker{Profile: tc.profile})
 				if err != nil && tc.err == nil {
 					t.Fatal(err)
 				}
@@ -91,13 +91,13 @@ func TestKeepTargetCatalogueChange(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			base := cases[tc.base]
 			s := keepParityService(t, base)
-			review, err := s.ReviewForKeep(t.Context(), base.title(), base.profile)
+			review, err := s.ReviewForKeep(t.Context(), base.title(), core.KeepAsker{Profile: base.profile})
 			if err != nil {
 				t.Fatal(err)
 			}
 			title := base.title()
 			tc.change(title)
-			rows, err := s.SearchForKeep(t.Context(), title, base.profile)
+			rows, err := s.SearchForKeep(t.Context(), title, core.KeepAsker{Profile: base.profile})
 			if err != nil {
 				t.Fatal(err)
 			}

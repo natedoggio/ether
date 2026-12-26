@@ -181,7 +181,7 @@ func TestUnreadableAccountStopsNoOther(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, picked %t", tc.name, picked), func(t *testing.T) {
 				s, j := execution(t)
 				rows := rankedRows(1)
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 				s.Download = func() bool { return true }
 				if picked {
 					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
@@ -214,7 +214,7 @@ func TestUnreadableAccountStopsNoOther(t *testing.T) {
 func TestReleaseWaitsForTheUnreadableAccount(t *testing.T) {
 	s, j := execution(t)
 	rows := rankedRows(1)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 	s.Download = func() bool { return false }
 	now, adds := executionTime, 0
 	svc := accounts(t, s, &now, scriptedProvider(t, s, j, config.DebridOffcloud, "", &adds), func(r *http.Request) (int, string, bool) {
@@ -231,15 +231,14 @@ func TestReleaseWaitsForTheUnreadableAccount(t *testing.T) {
 }
 
 // An account whose list was read whole and has failed since still serves what it
-// had then: the title is bound to its copy, which is asked for by its id. On
-// Offcloud only the list names an item's torrent, so there the title waits.
+// had then: the title is bound to its copy, which is asked for by its id.
 func TestCopyIsFoundWhileTheListFails(t *testing.T) {
 	for _, kind := range measuredKinds {
 		for _, picked := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, picked %t", kind, picked), func(t *testing.T) {
 				s, j := execution(t)
 				rows := rankedRows(1)
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 				if picked {
 					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
 					j = must(s.Store.UpdateJob(t.Context(), j))
@@ -265,11 +264,7 @@ func TestCopyIsFoundWhileTheListFails(t *testing.T) {
 					svc.ObserveKeepAccounts(t.Context(), s.Store.DatabaseTime)
 				}
 				r := s.NewPass().Run(leading(t, s), j)
-				want := runner.Matched
-				if kind == config.DebridOffcloud {
-					want = runner.AccountUnreadable
-				}
-				if r.Verdict != want || adds != 0 {
+				if r.Verdict != runner.Matched || adds != 0 {
 					t.Errorf("%v, %d adds: %v", r.Verdict, adds, r.Err)
 				}
 				if r.Release != nil {
@@ -287,7 +282,7 @@ func TestThrottledAccountIsUnreadable(t *testing.T) {
 	for _, kind := range measuredKinds {
 		t.Run(kind, func(t *testing.T) {
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 			s.Download = func() bool { return true }
 			now, adds := executionTime, 0
 			svc := accounts(t, s, &now, scriptedProvider(t, s, j, kind, "", &adds), func(*http.Request) (int, string, bool) {
@@ -321,7 +316,7 @@ func TestBoundCopyNeedsNoReading(t *testing.T) {
 				s, j := execution(t)
 				rows := rankedRows(2)
 				search := rows[:1]
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return search, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return search, nil }
 				a := &shelf{kind: kind, items: []*shelfItem{{id: "77", hash: rankedHash(0), file: member}, {id: "78", hash: rankedHash(1), file: member}}}
 				now := executionTime
 				start := func() {
@@ -342,9 +337,6 @@ func TestBoundCopyNeedsNoReading(t *testing.T) {
 					t.Fatalf("%v, %+v: %v", r.Verdict, r.Attempts, r.Err)
 				}
 				r.Release()
-				if kind == config.DebridOffcloud {
-					tc.lists = 1 // only its history names an item's torrent
-				}
 				if a.lists != tc.lists {
 					t.Errorf("%d lists, want %d", a.lists, tc.lists)
 				}
@@ -361,7 +353,7 @@ func TestItemIsConfirmedForEachTitle(t *testing.T) {
 		for _, tc := range []struct{ gone, picked bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
 			t.Run(fmt.Sprintf("%s/gone since %t, picked then %t", kind, tc.gone, tc.picked), func(t *testing.T) {
 				s, j := execution(t)
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 				a := &shelf{kind: kind, items: []*shelfItem{{id: "77", hash: rankedHash(0), file: member}}}
 				now := executionTime
 				s.Inventories = accounts(t, s, &now, scriptedProvider(t, s, j, kind, "", new(int)), a.answer, kind).KeepInventories
@@ -393,7 +385,9 @@ func TestRequestsOfOneRun(t *testing.T) {
 	for _, kind := range measuredKinds {
 		t.Run(kind, func(t *testing.T) {
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(items), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return rankedRows(items), nil
+			}
 			a := &shelf{kind: kind}
 			for i := range items {
 				a.items = append(a.items, &shelfItem{id: fmt.Sprint(100 + i), hash: rankedHash(i), file: "Signal.S01E09.mkv"})
@@ -416,6 +410,42 @@ func TestRequestsOfOneRun(t *testing.T) {
 				}
 				j.ResumeRelease = r.ResumeRelease
 				now = now.Add(time.Minute) // for the provider's pace
+			}
+		})
+	}
+}
+
+// With downloads off AllDebrid gets no add whose item could not be told from
+// one already there. The title goes on to the next account at once, and without
+// one it waits.
+func TestGoesPastAnAccountWithoutProof(t *testing.T) {
+	row := `{"id":501,"hash":"` + rankedHash(0) + `","statusCode":7}` // a failed item of the torrent
+	for _, next := range []bool{true, false} {
+		t.Run(fmt.Sprintf("another account %t", next), func(t *testing.T) {
+			s, j := execution(t)
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Download = func() bool { return false }
+			now, adds, uploads := executionTime, 0, 0
+			kinds := []string{config.DebridAllDebrid, config.DebridTorBox}
+			if !next {
+				kinds = kinds[:1]
+			}
+			svc := accounts(t, s, &now, scriptedProvider(t, s, j, config.DebridTorBox, "ready", &adds), func(r *http.Request) (int, string, bool) {
+				switch r.URL.Path {
+				case "/v4/magnet/upload":
+					uploads++
+				case "/v4.1/magnet/status":
+					return 200, `{"status":"success","data":{"magnets":[` + row + `]}}`, true
+				}
+				return 0, "", false
+			}, kinds...)
+			s.Inventories, s.Add = svc.KeepInventories, svc.AcquireForKeep
+			r := s.NewPass().Run(leading(t, s), j)
+			if r.Release != nil {
+				r.Release()
+			}
+			if want := map[bool]int{true: 1}[next]; uploads != 0 || adds != want || (r.Settle != nil) != next {
+				t.Errorf("%d uploads, %d adds: %+v", uploads, adds, r)
 			}
 		})
 	}

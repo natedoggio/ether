@@ -391,7 +391,7 @@ func TestMDBListPaginationAndPartialErrors(t *testing.T) {
 
 	// 5. Exceeding the item cap reports an explicit incomplete warning.
 	overflow := preview("https://mdblist.com/lists/bob/overflow")
-	if !strings.Contains(strings.Join(overflow.Warnings, " "), "exceeds 24 items") {
+	if !strings.Contains(strings.Join(overflow.Warnings, " "), "longer than Ether reads, so only its first 24 titles are used") {
 		t.Fatalf("overflow mdblist should report item cap warning, got %v", overflow.Warnings)
 	}
 

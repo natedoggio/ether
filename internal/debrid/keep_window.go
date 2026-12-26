@@ -20,6 +20,10 @@ type keepReadWindow struct {
 	requests []keepRead
 }
 
+// keepRequestsPerMinute are Keep's requests of all kinds there, its adds too: half of the
+// 250 a minute that reference clients pace at. TorBox allows 300.
+const keepRequestsPerMinute = 125
+
 func (p *accountPacer) separateKeepReads() bool {
 	return p.kind == "torbox" || p.kind == "offcloud"
 }
@@ -59,8 +63,16 @@ func (p *accountPacer) reserveRead(ctx context.Context, path string, replay bool
 		w.requests = w.requests[1:]
 	}
 	var next time.Time
-	if len(w.requests) >= 125 {
-		next = w.requests[0].at.Add(time.Minute)
+	t, limit := keepTicketOf(ctx), keepRequestsPerMinute
+	for other, n := range p.trialRoom { // held for the adds of others
+		if other != t {
+			limit -= n
+		}
+	}
+	if n := len(w.requests); limit <= 0 {
+		next = now.Add(time.Second)
+	} else if n >= limit {
+		next = w.requests[n-limit].at.Add(time.Minute)
 	}
 	if p.kind == "torbox" {
 		count := 0
@@ -81,6 +93,9 @@ func (p *accountPacer) reserveRead(ctx context.Context, path string, replay bool
 		return &core.SourceCooldownError{Account: p.kind, Until: next, Cause: core.ErrWaitingForSlot}
 	}
 	w.requests = append(w.requests, keepRead{now, path})
+	if p.trialRoom[t] > 0 {
+		p.trialRoom[t]--
+	}
 	return nil
 }
 
@@ -93,6 +108,13 @@ func (p *accountPacer) limited(ctx context.Context, r apiRequest, delay time.Dur
 		return err
 	}
 	return fmt.Errorf("%w: %w", p.throttleErrorAt(until), err)
+}
+
+// readsPausedUntil is until when the provider wants no request of Keep's own window.
+func (p *accountPacer) readsPausedUntil() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reads.until
 }
 
 func (p *accountPacer) pauseRead(ctx context.Context, delay time.Duration) time.Time {

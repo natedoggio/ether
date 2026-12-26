@@ -51,6 +51,7 @@ type news struct {
 	playing bool
 	set     string
 	during  func(id string) // while an NZB is downloaded
+	before  func(id string) // while it waits to leave
 }
 
 func usenet(t *testing.T, s *Sources, uploads map[string]upload) *news {
@@ -76,6 +77,9 @@ func usenet(t *testing.T, s *Sources, uploads map[string]upload) *news {
 		Fetch: func(ctx context.Context, r core.Release) (vault.Key, error) {
 			kept(ctx)
 			n.fetched = append(n.fetched, r.ID)
+			if n.before != nil {
+				n.before(r.ID)
+			}
 			up := n.uploads[r.ID]
 			var failed fetchError
 			if refused := errors.As(up.refuse, &failed); !refused || failed.sent {
@@ -167,9 +171,26 @@ func torrentRow(n, height int) core.Release {
 // turn runs one step of j and stores it as the runner does.
 func turn(t *testing.T, s Sources, j keep.Job) (keep.Job, runner.Result) {
 	t.Helper()
-	ctx := t.Context()
-	j = leaseJob(t, s, j)
-	r := s.NewPass().Run(ctx, j)
+	return turnIn(t.Context(), t, s, j, nil, nil)
+}
+
+// turnIn is turn with a context of its own and within the bound of the searches in vain, if
+// there is one. With a round it is j's turn in that.
+func turnIn(ctx context.Context, t *testing.T, s Sources, j keep.Job, vain *runner.Vain, of *runner.Round) (keep.Job, runner.Result) {
+	t.Helper()
+	s = remembers(s)
+	if of != nil { // whatever it waits for
+		j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "node", must(s.Store.DatabaseTime(ctx)).Add(time.Hour)
+		j = must(s.Store.UpdateJob(ctx, j))
+	} else {
+		j = leaseJob(t, s, j)
+	}
+	var r runner.Result
+	if of != nil {
+		r = of.Join(ctx, s.NewPass(), j)
+	} else {
+		r = vain.Run(ctx, s.NewPass(), j, j.PressedAt(must(s.Store.Unattended(ctx, j))), must(s.Store.DatabaseTime(ctx)))
+	}
 	if r.Release != nil {
 		defer r.Release()
 	}
@@ -203,7 +224,7 @@ func follow(t *testing.T, s Sources, j keep.Job) keep.Job {
 	t.Helper()
 	for range 40 {
 		j, _ = turn(t, s, j)
-		if now := must(s.Store.DatabaseTime(t.Context())); j.Status != keep.JobParked || j.WaitUntil.After(now) || j.RetryAt.After(now) {
+		if now := must(s.Store.DatabaseTime(t.Context())); j.Status != keep.JobParked || goesAt(t, s, j).After(now) {
 			return j
 		}
 	}
@@ -271,6 +292,7 @@ func TestNZBWalk(t *testing.T) {
 		{name: "provider locked, a lesser NZB", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 720)}, uploads: map[string]upload{"a": locked}, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
 		{name: "provider locked, a torrent", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 1080)}, uploads: map[string]upload{"a": locked}, add: arrives, fetched: "a", bound: "r000", tried: "a held, r000 arrived"},
 		{name: "asked to wait", asked: [2]int{2, 0}, rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": again(core.KeepFetchLater, true)}, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
+		{name: "asked to wait until then", asked: [2]int{2, 0}, rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": {refuse: fetchError{sent: true, end: core.KeepFetchLater, until: day}}}, fetched: "a", tried: "a held", waits: day},
 		{name: "not sent", asked: [2]int{2, 0}, rows: []core.Release{nzbRow("a", 1080)}, uploads: map[string]upload{"a": again(core.KeepFetchLater, false)}, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
 		{name: "provider locked, a lesser torrent", asked: [2]int{2, 1}, rows: []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, uploads: map[string]upload{"a": locked}, add: arrives, fetched: "a", tried: "a held", waits: executionTime.Add(nzbAgain)},
 		{name: "cannot be proven, another", asked: [2]int{2, 2}, rows: []core.Release{nzbRow("a", 1080), nzbRow("b", 1080), nzbRow("c", 720)}, uploads: map[string]upload{"a": denies}, fetched: "a b", bound: "b", tried: "a unproven, b matched"},
@@ -291,7 +313,7 @@ func TestNZBWalk(t *testing.T) {
 			s, j := execution(t)
 			n := usenet(t, &s, tc.uploads)
 			searches := 0
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				searches++
 				return slices.Clone(tc.rows), nil
 			}
@@ -335,63 +357,68 @@ func TestNZBWalk(t *testing.T) {
 	}
 }
 
-// NZBs have no limit of their own. After ten the title asks for its owner,
-// and the job goes on; debrid's ten adds are counted apart.
-func TestNZBsGoOnAfterTen(t *testing.T) {
-	s, j := execution(t)
-	n := usenet(t, &s, map[string]upload{})
-	rows := []core.Release{torrentRow(0, 1080)}
-	for i := range 13 {
-		id := string(rune('a' + i))
-		rows = append(rows, nzbRow(id, 1080))
-		if i < 12 {
+// An NZB that is no good is a try like an add: after the tenth the job ends, and asks for
+// its owner. One that the indexer does not hand over is none.
+func TestNZBsAreTries(t *testing.T) {
+	for _, tc := range []struct {
+		adds, had int
+		refused   bool
+	}{{adds: 0, had: 10}, {adds: 7, had: 3}, {adds: 7, had: 4, refused: true}} {
+		s, j := execution(t)
+		n := usenet(t, &s, map[string]upload{})
+		var rows []core.Release
+		for i := range 13 {
+			id := string(rune('a' + i))
+			rows = append(rows, nzbRow(id, 1080))
 			n.uploads[id] = upload{verdict: core.CopyMissing}
+			if tc.refused && i == 0 {
+				n.uploads[id] = upload{refuse: fetchError{sent: true, end: core.KeepFetchRefused}}
+			}
 		}
-	}
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
-	j.Adds = keep.MaxAdds
-	for i := range 13 {
-		var r runner.Result
-		j, r = turn(t, s, j)
-		if i == 12 {
-			break
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
+		j.Adds = tc.adds
+		j = must(s.Store.UpdateJob(t.Context(), j))
+		for range 20 {
+			if j, _ = turn(t, s, j); j.Status != keep.JobParked {
+				break
+			}
 		}
 		state := must(s.Store.Page(t.Context(), 0, 1, keep.Evidence{})).Keeps[0].Rows[0].State
-		if asks := i+1 >= keep.NZBFlag; r.Verdict != runner.Refused || (state.Kind == keep.NeedsYou) != asks || j.Status != keep.JobParked || j.WaitUntil.After(executionTime) {
-			t.Fatalf("after %d: %v %+v", i+1, state, j)
+		if j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || j.Adds != keep.FirstTries || len(n.fetched) != tc.had || state.Kind != keep.NeedsYou {
+			t.Errorf("%+v: %d fetched, %v, %+v", tc, len(n.fetched), state, j)
 		}
-	}
-	if bound(t, s, j) != "m" || len(n.fetched) != 13 {
-		t.Fatal(j, n.fetched)
 	}
 }
 
-// The tenth send ends what torrents can do, not the job: the NZB after it is had,
-// also if the account was full.
+// The tenth add ends the job, and no NZB is had after it. An account that was full got none.
 func TestTenthAddAndThenAnNZB(t *testing.T) {
 	for _, tc := range []struct {
 		answer error
 		adds   int
 	}{
-		{debrid.ErrAddRefused, keep.MaxAdds},
-		{core.ErrDownloadLimit, keep.MaxAdds - 1}, // a full account: that was no add
+		{debrid.ErrAddRefused, keep.FirstTries},
+		{core.ErrDownloadLimit, keep.FirstTries - 1},
 	} {
 		s, j := execution(t)
 		n := usenet(t, &s, nil)
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{torrentRow(0, 1080), nzbRow("a", 1080)}, nil
 		}
 		s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 			check(t, authorize(ctx, id, q))
 			return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, tc.answer
 		}
-		j.Adds = keep.MaxAdds - 1
+		j.Adds = keep.FirstTries - 1
 		j, _ = turn(t, s, must(s.Store.UpdateJob(t.Context(), j)))
 		if j.Adds != tc.adds || j.Status != keep.JobParked || len(n.fetched) != 0 {
 			t.Fatal(tc.answer, j)
 		}
-		if j = follow(t, s, j); bound(t, s, j) != "a" {
-			t.Fatal(tc.answer, j)
+		if j = follow(t, s, j); tc.adds < keep.FirstTries {
+			if bound(t, s, j) != "a" {
+				t.Error(tc.answer, j)
+			}
+		} else if j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || len(n.fetched) != 0 {
+			t.Errorf("%v: %+v, %v", tc.answer, j, n.fetched)
 		}
 	}
 }
@@ -405,7 +432,7 @@ func TestNoUsenetWhileHeldBack(t *testing.T) {
 		if !on {
 			s.Usenet = nil
 		}
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080)}, nil
 		}
 		s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
@@ -419,17 +446,34 @@ func TestNoUsenetWhileHeldBack(t *testing.T) {
 	}
 }
 
-// Somebody plays: nothing is downloaded or checked, and nothing is said.
+// Somebody plays from Usenet: the NZB is downloaded, as no play waits for that, once and
+// one alone. Nothing is checked, and nothing is said, until the play is over. The looks
+// for that get fewer.
 func TestNZBWaitsForPlay(t *testing.T) {
 	s, j := execution(t)
 	n := usenet(t, &s, nil)
 	n.playing = true
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		return []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, nil
 	}
 	j = follow(t, s, j)
-	if len(n.fetched)+n.checked+n.learned != 0 || !j.WaitUntil.Equal(executionTime.Add(playAgain)) || tried(j) != "" {
+	if len(n.fetched) != 1 || n.checked+n.learned != 0 || !j.WaitUntil.Equal(executionTime.Add(playAgain)) || tried(j) != "" {
 		t.Fatal(n.fetched, n.checked, j)
+	}
+	now, looks := executionTime, 0
+	s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+	for ; now.Sub(executionTime) < 2*time.Hour; looks++ {
+		now = j.WaitUntil
+		if j = follow(t, s, j); len(n.fetched) != 1 || n.checked+n.learned != 0 || j.WaitUntil.Sub(now) < playAgain || j.WaitUntil.Sub(now) > playLonger {
+			t.Fatal(n.fetched, n.checked, j)
+		}
+	}
+	if looks > 30 {
+		t.Errorf("%d looks in two hours", looks)
+	}
+	n.playing, now = false, j.WaitUntil
+	if j = follow(t, s, j); j.Status != keep.JobDone || len(n.fetched) != 1 {
+		t.Errorf("after the play: %v, %+v", n.fetched, j)
 	}
 }
 
@@ -460,7 +504,7 @@ func TestPlayBeginsMeanwhile(t *testing.T) {
 		s, j := execution(t)
 		n := usenet(t, &s, nil)
 		tc.begins(n)
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, nil
 		}
 		j = follow(t, s, j)
@@ -477,7 +521,7 @@ func TestNoProviderAnswers(t *testing.T) {
 	s.Usenet.Check = func(context.Context, *vault.Record, vault.Member) (core.CopyResult, error) {
 		return core.CopyResult{Why: errors.New("all locked"), Providers: "set"}, nil
 	}
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		return []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, nil
 	}
 	if j = follow(t, s, j); len(n.fetched) != 1 || tried(j) != "" || !j.WaitUntil.Equal(executionTime.Add(nzbAgain)) {
@@ -519,11 +563,13 @@ func TestNZBUndecidedHasAnEnd(t *testing.T) {
 		name string
 		up   upload
 		slow bool
+		had  bool // the NZB was handed over
 	}{
-		{"a provider is locked", upload{why: errors.New("locked")}, false},
-		{"claims could not all be read", upload{why: core.ErrCopyClaimsUnread}, false},
-		{"always asked to wait", upload{refuse: fetchError{sent: true, end: core.KeepFetchLater}}, false},
-		{"out of time", upload{}, true},
+		{"handed over, and then out of time", upload{why: errors.New("locked")}, false, true},
+		{"a provider is locked", upload{why: errors.New("locked")}, false, true},
+		{"claims could not all be read", upload{why: core.ErrCopyClaimsUnread}, false, true},
+		{"always asked to wait", upload{refuse: fetchError{sent: true, end: core.KeepFetchLater}}, false, false},
+		{"out of time", upload{}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.slow {
@@ -532,9 +578,13 @@ func TestNZBUndecidedHasAnEnd(t *testing.T) {
 			}
 			run := func(rows ...core.Release) (keep.Job, []time.Duration, Sources) {
 				s, j := execution(t)
-				usenet(t, &s, map[string]upload{"a": tc.up})
+				n := usenet(t, &s, map[string]upload{"a": tc.up})
+				if strings.HasSuffix(tc.name, "then out of time") {
+					defer func(d time.Duration) { nzbTime = d }(nzbTime)
+					n.during = func(string) { nzbTime = 0 } // from the next round on
+				}
 				s.Add = arrives
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 				j, waited := rounds(t, s, j, 6)
 				return j, waited, s
 			}
@@ -542,8 +592,14 @@ func TestNZBUndecidedHasAnEnd(t *testing.T) {
 			if j.Status != keep.JobDone || bound(t, s, j) != "r000" || fmt.Sprint(waited) != "[30m0s 1h0m0s]" {
 				t.Errorf("a lesser one waits %v: %+v", waited, j)
 			}
-			if _, waited, _ = run(nzbRow("a", 1080)); fmt.Sprint(waited) != "[30m0s 1h0m0s 24h0m0s 24h0m0s 24h0m0s 24h0m0s]" {
+			// What was handed over is looked at again each day, and has taken a try. What was not
+			// is over for the title, and has taken none.
+			j, waited, _ = run(nzbRow("a", 1080))
+			if fmt.Sprint(waited) != "[30m0s 1h0m0s 24h0m0s 24h0m0s 24h0m0s 24h0m0s]" {
 				t.Errorf("alone it waits %v", waited)
+			}
+			if keep.Unproven(j.Attempts, "a") != tc.had || keep.Spent(j.Attempts, "a", "") == tc.had || (j.TriesUsed() == 1) != tc.had || j.TriesUsed() > 1 {
+				t.Errorf("handed over %t: %d tries, %+v", tc.had, j.TriesUsed(), j.Attempts)
 			}
 		})
 	}
@@ -555,7 +611,7 @@ func TestNZBLeavesOnceMore(t *testing.T) {
 	s, j := execution(t)
 	until := executionTime.Add(5 * time.Hour)
 	n := usenet(t, &s, map[string]upload{"a": {refuse: fetchError{sent: true, end: core.KeepFetchOnceMore, until: until}}})
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		return []core.Release{nzbRow("a", 1080)}, nil
 	}
 	j, waited := rounds(t, s, j, 1)
@@ -577,13 +633,170 @@ func TestNZBUnderAnotherName(t *testing.T) {
 	n := usenet(t, &s, nil)
 	s.Usenet.Names = func(r core.Release) (string, []string) { return "news", []string{r.ID, "guid"} }
 	row := nzbRow("a", 1080)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{row}, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return []core.Release{row}, nil
+	}
 	if j = follow(t, s, j); bound(t, s, j) != "a" {
 		t.Fatal(j)
 	}
 	row = nzbRow("renamed", 1080)
 	if k := follow(t, s, sibling(t, &s)); len(n.fetched) != 1 || bound(t, s, k) != "renamed" {
 		t.Fatal(n.fetched, tried(k))
+	}
+}
+
+// What a person refuses is not taken under another name either: once it is known what the
+// NZB holds, the job goes on with the next.
+func TestRefusedNZBUnderAnotherName(t *testing.T) {
+	s, j := execution(t)
+	n := usenet(t, &s, nil)
+	key, stored := n.put(nzbRow("a", 1080)), s.Usenet.Stored
+	s.Usenet.Stored = func(ctx context.Context, r core.Release) (vault.Key, error) {
+		if r.ID == "renamed" {
+			return key, nil
+		}
+		return stored(ctx, r)
+	}
+	s.Store.SetRepairs(keep.RepairEnv{Refused: func(title core.RatingKey, r core.Release, chosen time.Time) bool {
+		return title == j.TitleKey && r.ContentID == string(key) && chosen.IsZero()
+	}})
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return []core.Release{nzbRow("renamed", 1080), nzbRow("b", 1080)}, nil
+	}
+	if j = follow(t, s, j); bound(t, s, j) != "b" || tried(j) != "renamed refused, b matched" {
+		t.Fatalf("bound to %q after %s", bound(t, s, j), tried(j))
+	}
+}
+
+// One that a person blocks after the search is not downloaded any more.
+func TestRefusedNZBIsNotFetched(t *testing.T) {
+	s, j := execution(t)
+	n := usenet(t, &s, nil)
+	asked := 0 // of a: with the list, and right before it is downloaded
+	s.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool {
+		if r.ID == "a" {
+			asked++
+		}
+		return r.ID == "a" && asked > 1
+	}})
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, nil
+	}
+	if j = follow(t, s, j); bound(t, s, j) != "b" || tried(j) != "a refused, b matched" || !slices.Equal(n.fetched, []string{"b"}) {
+		t.Fatalf("bound to %q after %s, downloaded %v", bound(t, s, j), tried(j), n.fetched)
+	}
+}
+
+// Nor is one that the version may not have any more, be it saved already: the next search goes by
+// the new choice, and nothing is noted against the release.
+func TestSourcesChangeBeforeAnNZB(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		s, j := execution(t)
+		n := usenet(t, &s, nil)
+		if saved {
+			n.put(nzbRow("a", 1080))
+		}
+		changed := false
+		s.MayCome = func(_ core.RatingKey, _ core.KeepAsker, r core.Release) bool {
+			changed = changed || r.ID == "a" // since the search
+			return r.ID != "a"
+		}
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+			if changed {
+				return []core.Release{nzbRow("b", 1080)}, nil
+			}
+			return []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, nil
+		}
+		for range 5 {
+			if j = follow(t, s, j); j.Status == keep.JobDone {
+				break
+			}
+			s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return executionTime.Add(time.Hour), nil })
+		}
+		if bound(t, s, j) != "b" || tried(j) != "b matched" || !slices.Equal(n.fetched, []string{"b"}) {
+			t.Errorf("saved %v: bound to %q after %s, downloaded %v", saved, bound(t, s, j), tried(j), n.fetched)
+		}
+	}
+}
+
+// The version is asked where the request leaves: the settings can change while it waits for
+// another download of the release. Nothing left then, and nothing is written of it.
+func TestSourcesChangeWhileAnNZBWaits(t *testing.T) {
+	s, j := execution(t)
+	n := usenet(t, &s, nil)
+	changed := false
+	n.before = func(id string) { changed = changed || id == "a" }
+	s.MayCome = func(_ core.RatingKey, _ core.KeepAsker, r core.Release) bool { return r.ID != "a" || !changed }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		if changed {
+			return []core.Release{nzbRow("b", 1080)}, nil
+		}
+		return []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, nil
+	}
+	for range 5 {
+		if j = follow(t, s, j); j.Status == keep.JobDone {
+			break
+		}
+		s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return executionTime.Add(time.Hour), nil })
+	}
+	var left int
+	if err := dbOf(s.Store).QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_grabs WHERE release_id='a'`).Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d receipts, %v", left, err)
+	}
+	if bound(t, s, j) != "b" || tried(j) != "b matched" {
+		t.Errorf("bound to %q after %s", bound(t, s, j), tried(j))
+	}
+}
+
+// The content of the copy that is refused is not taken again, though the block knows only
+// what that was called.
+func TestRefusedNZBThatNoBlockKnows(t *testing.T) {
+	s, j := execution(t)
+	n := usenet(t, &s, nil)
+	key, stored := n.put(nzbRow("a", 1080)), s.Usenet.Stored
+	s.Usenet.Stored = func(ctx context.Context, r core.Release) (vault.Key, error) {
+		if r.ID == "renamed" {
+			return key, nil
+		}
+		return stored(ctx, r)
+	}
+	h := must(s.Store.PutHold(t.Context(), keep.Hold{ReleaseID: "a", Protocol: core.ProtocolUsenet, ContentKey: string(key), Name: oldName}))
+	must(dbOf(s.Store).ExecContext(t.Context(), `UPDATE keep_bindings SET hold_id=?,release_id='a' WHERE keep_id=?`, h.ID, j.KeepID))
+	s.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool { return r.Name == oldName }})
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return []core.Release{nzbRow("renamed", 1080), nzbRow("b", 1080)}, nil
+	}
+	if j = follow(t, s, j); bound(t, s, j) != "b" || tried(j) != "renamed refused, b matched" {
+		t.Fatalf("bound to %q after %s", bound(t, s, j), tried(j))
+	}
+}
+
+// One that a person picked goes by the later word: when they picked it, not when it was
+// got.
+func TestRefusedNZBThatWasPicked(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		s, j := execution(t)
+		n := usenet(t, &s, nil)
+		n.put(nzbRow("a", 1080))
+		j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(nzbRow("a", 1080)).encode()
+		j = must(s.Store.UpdateJob(t.Context(), j))
+		blocked := j.CreatedAt.Add(-time.Minute)
+		if after {
+			blocked = j.CreatedAt.Add(time.Millisecond)
+		}
+		s.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, _ core.Release, chosen time.Time) bool {
+			return chosen.IsZero() || blocked.After(chosen)
+		}})
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+			return []core.Release{nzbRow("a", 1080)}, nil
+		}
+		want := "a"
+		if after {
+			want = ""
+		}
+		if j = follow(t, s, j); bound(t, s, j) != want {
+			t.Errorf("blocked after the pick %v: bound to %q after %s", after, bound(t, s, j), tried(j))
+		}
 	}
 }
 
@@ -602,7 +815,7 @@ func TestNZBOfAnObsoleteJob(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, j := execution(t)
 			usenet(t, &s, nil)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				change(t, s, j) // after the claim, before the download
 				return []core.Release{nzbRow("a", 1080)}, nil
 			}
@@ -626,26 +839,26 @@ func TestManyNZBsBeforeATorrent(t *testing.T) {
 		rows = append(rows, nzbRow(fmt.Sprint("n", i), 1080))
 	}
 	rows = append(rows, torrentRow(0, 720))
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 	if j, r := turn(t, s, j); r.Verdict != runner.Matched || bound(t, s, j) != "r000" {
 		t.Fatal(r)
 	}
 }
 
 // A job whose history can take nothing more ends; it does not come back to
-// the same release every day.
+// the same release every day. It says so, for there are tries left.
 func TestNZBHistoryFull(t *testing.T) {
 	s, j := execution(t)
 	n := usenet(t, &s, map[string]upload{"a": {verdict: core.CopyMissing}})
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		return []core.Release{nzbRow("a", 1080)}, nil
 	}
 	for i := range 256 {
-		j = keep.NoteAttempts(j, []keep.Attempt{{ReleaseID: fmt.Sprint(i), Outcome: keep.NZBIncomplete}}, executionTime)
+		j = keep.NoteAttempts(j, []keep.Attempt{{ReleaseID: fmt.Sprint(i), Outcome: keep.NZBRefused}}, executionTime)
 	}
 	j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j)))
-	if j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || len(n.fetched) != 1 {
-		t.Fatal(j.Status, j.Outcome, n.fetched)
+	if j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || j.Reason != keep.ReasonFull || len(n.fetched) != 1 {
+		t.Fatal(j.Status, j.Outcome, j.Reason, n.fetched)
 	}
 }
 
@@ -668,7 +881,7 @@ func TestNZBCrash(t *testing.T) {
 			s, j := execution(t)
 			n := usenet(t, &s, nil)
 			rows := []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 			work, crash := context.WithCancel(ctx)
 			n.during = func(id string) {
 				if id == "a" {
@@ -709,7 +922,7 @@ func TestNZBProvidersChange(t *testing.T) {
 	ctx := t.Context()
 	s, j := execution(t)
 	n := usenet(t, &s, nil)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		return []core.Release{nzbRow("a", 1080)}, nil
 	}
 	j = leaseJob(t, s, j)
@@ -735,7 +948,7 @@ func TestNZBPack(t *testing.T) {
 		title := episode
 		title.Key, title.Episode = job.TitleKey, i+2
 		s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &title, nil }
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			r := nzbRow("pack", 1080)
 			r.Info.FullSeason, r.Target = true, &core.ReleaseTarget{Season: 1, Episode: i + 2, PackID: "pack"}
 			return []core.Release{r}, nil
@@ -812,18 +1025,18 @@ func TestPickedNZB(t *testing.T) {
 			s, j := execution(t)
 			usenet(t, &s, map[string]upload{"a": tc.upload})
 			row := nzbRow("a", 1080)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return []core.Release{nzbRow("b", 1080), row, torrentRow(0, 1080)}, nil
 			}
 			pick := pickOf(row)
 			if pick.Season = tc.season; tc.season { // found again as it was found
-				s.SearchSeason = func(_ context.Context, _ *core.Title, _, source string) ([]core.Release, error) {
+				s.SearchSeason = func(_ context.Context, _ *core.Title, _ core.KeepAsker, source string) ([]core.Release, error) {
 					if source != row.IndexerID {
 						t.Errorf("asked %q", source)
 					}
 					return []core.Release{nzbRow("b", 1080), row}, nil
 				}
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 					t.Error("searched for the title alone")
 					return nil, nil
 				}
@@ -851,7 +1064,7 @@ func TestStoredNZB(t *testing.T) {
 	}{{"good", "", "a matched"}, {"dead", "", "a articles-missing"}, {"entry", "Entry", ""}, {"record", "Get", ""}, {"name", "ByAlias", ""}} {
 		s, j := execution(t)
 		n := usenet(t, &s, nil)
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080)}, nil
 		}
 		key := n.put(nzbRow("a", 1080))
@@ -882,7 +1095,9 @@ func TestPickedNZBWaitsLonger(t *testing.T) {
 	s, j := execution(t)
 	usenet(t, &s, map[string]upload{"a": {why: errors.New("locked")}})
 	row := nzbRow("a", 1080)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{row}, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return []core.Release{row}, nil
+	}
 	j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(row).encode()
 	if _, waited := rounds(t, s, must(s.Store.UpdateJob(t.Context(), j)), 4); fmt.Sprint(waited) != "[30m0s 1h0m0s 2h0m0s 4h0m0s]" {
 		t.Fatal(waited)
@@ -916,7 +1131,7 @@ func TestUnprovenIsTold(t *testing.T) {
 	for want, up := range map[string]upload{"": {}, keep.NZBUnproven: {why: core.ErrCopyProviderContradicts}} {
 		s, j := execution(t)
 		usenet(t, &s, map[string]upload{"a": up})
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080)}, nil
 		}
 		j = follow(t, s, j)
@@ -939,7 +1154,7 @@ func TestLostNZBIsNotTakenWithoutProof(t *testing.T) {
 		ctx := t.Context()
 		s, j := execution(t)
 		n := usenet(t, &s, map[string]upload{})
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080)}, nil // there is no other
 		}
 		first := follow(t, s, j)
@@ -986,7 +1201,7 @@ func TestNZBDescribedOtherwiseIsNotTakenWithoutProof(t *testing.T) {
 		ctx := t.Context()
 		s, j := execution(t)
 		n := usenet(t, &s, map[string]upload{})
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080)}, nil // there is no other
 		}
 		first := follow(t, s, j)
@@ -1051,7 +1266,7 @@ func TestBehindBeginsWithTheThirdRound(t *testing.T) {
 		s, j := execution(t)
 		n := usenet(t, &s, map[string]upload{"a": {why: tc.why}})
 		s.Add = arrives
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, nil
 		}
 		if j, _ = rounds(t, s, j, 4); j.Status != keep.JobDone || bound(t, s, j) != tc.want || n.checked != tc.asked {
@@ -1073,7 +1288,7 @@ func TestBehindDoesNotWaitForUsenet(t *testing.T) {
 				}
 			}
 			s.Add = arrives
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, nil
 			}
 			if behind {
@@ -1104,7 +1319,7 @@ func TestBehindIsNotTheReason(t *testing.T) {
 		s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
 			return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
 		}
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080), torrentRow(0, 720)}, nil
 		}
 		if tc.behind {
@@ -1113,7 +1328,7 @@ func TestBehindIsNotTheReason(t *testing.T) {
 		j.Attempts = append(j.Attempts, keep.HeldNote("a", "", executionTime.Add(24*time.Hour)))
 		if tc.unread {
 			unreadable(&s)
-			j.Reason, j.WaitingSince = keep.ReasonAccountUnreadable, executionTime.Add(-unreadHolds)
+			j.Reason, j.WaitingSince = keep.ReasonAccountUnreadable, executionTime.Add(-keep.UnreadHolds)
 		}
 		if j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j))); j.Outcome != tc.outcome || j.Reason != tc.reason {
 			t.Errorf("%+v: %+v", tc, j)
@@ -1134,12 +1349,12 @@ func TestUnreadAccountHoldsNZBsAnHour(t *testing.T) {
 	s, j := execution(t)
 	n := usenet(t, &s, map[string]upload{"a": {verdict: core.CopyMissing}})
 	unreadable(&s)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		return []core.Release{torrentRow(0, 1080), nzbRow("a", 1080), nzbRow("b", 1080)}, nil
 	}
 	now := executionTime
 	s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
-	for now.Sub(executionTime) < unreadHolds {
+	for now.Sub(executionTime) < keep.UnreadHolds {
 		if j = follow(t, s, j); len(n.fetched) != 0 || j.Reason != keep.ReasonAccountUnreadable || !j.WaitUntil.After(now) {
 			t.Fatal(now, n.fetched, j)
 		}
@@ -1171,7 +1386,7 @@ func TestFullAccountHoldsNoNZB(t *testing.T) {
 				check(t, authorize(ctx, id, q))
 				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, core.ErrDownloadLimit
 			}
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return []core.Release{torrentRow(0, 1080), torrentRow(1, 1080), nzbRow("a", 720)}, nil
 			}
 			if j = follow(t, s, j); sent && adds != 1 {
@@ -1191,7 +1406,7 @@ func TestUnlistedPartIsNeverAccepted(t *testing.T) {
 		picked := i%2 == 1
 		s, j := execution(t)
 		usenet(t, &s, map[string]upload{"a": {why: why}})
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080)}, nil
 		}
 		j.Attempts = []keep.Attempt{{ReleaseID: "a", Outcome: keep.NZBUnproven}}
@@ -1204,9 +1419,9 @@ func TestUnlistedPartIsNeverAccepted(t *testing.T) {
 	}
 }
 
-// Only what the account cannot do now lets a lesser NZB go: any other error of
-// an add is met again. An account that refuses the login is one that cannot be
-// read, and holds NZBs for an hour like the others.
+// An account that takes no add now lets a lesser NZB go, whether it is full or gives an
+// answer that says nothing. One that refuses the login is one that cannot be read, and
+// holds NZBs for an hour like the others.
 func TestAddErrorAndNZB(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1214,7 +1429,7 @@ func TestAddErrorAndNZB(t *testing.T) {
 		long bool // the title has waited for the account for an hour
 		goes bool
 	}{
-		{"any error", errors.New("connection reset"), false, false},
+		{"no answer", errors.New("connection reset"), false, true},
 		{"full", core.ErrDownloadLimit, false, true},
 		{"the login is refused", core.ErrDebridAuth, false, false},
 		{"the login is refused for long", core.ErrDebridAuth, true, true},
@@ -1224,11 +1439,11 @@ func TestAddErrorAndNZB(t *testing.T) {
 		s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
 			return debrid.KeepReceipt{}, tc.err
 		}
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{torrentRow(0, 1080), nzbRow("a", 720)}, nil
 		}
 		if tc.long {
-			j.Reason, j.WaitingSince = keep.ReasonAccountUnreadable, executionTime.Add(-unreadHolds)
+			j.Reason, j.WaitingSince = keep.ReasonAccountUnreadable, executionTime.Add(-keep.UnreadHolds)
 			j = must(s.Store.UpdateJob(t.Context(), j))
 		}
 		if j = follow(t, s, j); (len(n.fetched) == 1) != tc.goes || (j.Status == keep.JobDone) != tc.goes {
@@ -1245,7 +1460,7 @@ func TestNoNZBBesideAnOlderServer(t *testing.T) {
 		n := usenet(t, &s, map[string]upload{"a": {}})
 		known := false
 		s.Usenet.Known = func(context.Context) (bool, error) { return known, nil }
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080)}, nil
 		}
 		if picked {

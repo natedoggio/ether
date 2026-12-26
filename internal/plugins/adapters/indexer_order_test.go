@@ -2,6 +2,7 @@ package adapters_test
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"testing"
 
@@ -160,6 +161,31 @@ func TestPluginSourceRowsKnowNZBs(t *testing.T) {
 		s := r.Source()
 		if s.NZBs != (r.Plugin == "n") || !s.AddOn || s.ID != "plugin:"+r.Plugin || s.Protocol != core.ProtocolTorrent {
 			t.Errorf("%s: %+v", r.Plugin, s)
+		}
+	}
+}
+
+// A list of Keep that asks a source slowly has what the plugin's own limits leave of it.
+func TestKeepSource(t *testing.T) {
+	for _, tc := range []struct {
+		class, limits string
+		torrents      bool
+		day           int
+		limited       bool
+	}{
+		{"indexer", ``, true, 0, false},
+		{"debrid", `{"dailySearches":100}`, true, 25, true},
+		{"usenet", `{"dailySearches":20}`, false, 5, true},
+		{"indexer", `{"searchPerHour":3}`, true, 24, true},
+		{"indexer", `{"searches":4,"dailySearches":40}`, true, 10, true},
+		{"indexer", `{"searchPerHour":2,"dailySearches":1000}`, true, 24, true},
+		{"indexer", `{"dailySearches":2}`, true, 0, true},
+		{"indexer", `{"searchPerHour":1}`, true, 0, true},
+	} {
+		rec := plugins.Record{Enabled: true, Manifest: plugins.Manifest{Ether: &plugins.EtherBlock{Kind: plugins.KindSource,
+			Contributes: plugins.Contributes{Source: &plugins.SourceMeta{Class: tc.class, Limits: json.RawMessage(tc.limits)}}}}}
+		if torrents, day, limited := adapters.KeepSource(t.Context(), &plugins.Manager{}, rec); torrents != tc.torrents || day != tc.day || limited != tc.limited {
+			t.Errorf("%s %s: torrents %v, %d a day, limited %v", tc.class, tc.limits, torrents, day, limited)
 		}
 	}
 }

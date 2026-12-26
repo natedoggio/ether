@@ -20,7 +20,7 @@ const (
 	ListNeedServers ListNeed = "servers"  // a live server does not know lists, or does not use feeds for them
 	ListNeedMonitor ListNeed = "monitor"  // the household does not watch its feeds
 	ListNeedFeed    ListNeed = "feed"     // no source gives a feed
-	ListNeedAccount ListNeed = "accounts" // no account takes an add
+	ListNeedAccount ListNeed = "accounts" // no account takes an add, and there is no Usenet
 )
 
 // ErrListsNotReady is returned while something is missing for lists (ListNeeds).
@@ -99,13 +99,6 @@ type ListPreview struct {
 	// stored, and ShowsUncounted are beyond those that were looked at.
 	Seasons, Episodes, Upcoming, Unknown int
 	ShowsUnknown, ShowsUncounted         int
-}
-
-// Days is how long the searches for the seasons take at the least, one after the other.
-// What the feeds bring of a season does not wait for its search.
-func (p ListPreview) Days() int {
-	const day = 24 * time.Hour
-	return int((time.Duration(p.Seasons)*seasonPace + day - 1) / day)
 }
 
 // needLists is nil if a list can be switched on.

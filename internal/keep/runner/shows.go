@@ -117,7 +117,7 @@ func (w worker) showsTurn(ctx context.Context, now time.Time, woken <-chan struc
 		w.seams.note("show")
 		reconcile := w.store.ReconcileShow
 		if w.catalogue != nil {
-			reconcile = w.follower().ReconcileShow
+			reconcile = w.follower(ctx).ReconcileShow
 		}
 		used, done, err := reconcile(ctx, id, w.shows.Episodes, pages)
 		pages, progress = pages-used, progress+used

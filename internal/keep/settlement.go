@@ -13,8 +13,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// DownloadRecheck is the minimum time a download or followed add waits
-// before it is looked at again.
+// DownloadRecheck is the minimum time a download waits before it is looked at again
+// where that may read the whole list of its account, which can be a hundred pages.
 const DownloadRecheck = 5 * time.Minute
 
 // Backoff is the wait after elapsed time in a streak of waits: 30 s,
@@ -32,9 +32,24 @@ func Backoff(elapsed time.Duration, jitter float64) time.Duration {
 	return low + time.Duration(float64(high-low)*jitter)
 }
 
-// FollowDelay backs off observations from the start of a download.
-func FollowDelay(elapsed time.Duration, jitter float64) time.Duration {
-	return max(DownloadRecheck, Backoff(elapsed, jitter))
+// SlotWait is the wait after elapsed time in a streak of waits for a free slot of an
+// account: from 3 s, growing to 15 s. The slot is taken by another request, which has
+// 20 s, and not by an allowance, which names its own time.
+func SlotWait(elapsed time.Duration, jitter float64) time.Duration {
+	most := min(max(elapsed, 4*time.Second), 15*time.Second)
+	return most*3/4 + time.Duration(float64(most/4)*jitter)
+}
+
+// FollowDelay is the wait after elapsed time of a download: 30 s, 1, 2 and 4 minutes, then
+// 8 for as long as it lasts, for most of what a service has already is done within a
+// minute. byID: the look asks for this one item. Any other waits a DownloadRecheck at least.
+// No look is before the time from which what it shows counts (settleRules).
+func FollowDelay(elapsed time.Duration, jitter float64, byID bool) time.Duration {
+	wait := Backoff(min(elapsed, 8*time.Minute), jitter)
+	if !byID {
+		wait = max(wait, DownloadRecheck)
+	}
+	return wait
 }
 
 // Publication is the verified reading of a usable item (its hold, route
@@ -62,8 +77,9 @@ type Settlement struct {
 	// counted, and says nothing of the release.
 	FullUntil time.Time
 	// No, with a rejected or failed add, is what its account said (NoDeclined,
-	// NoUncached, NoBlocked) while a full one was not asked. The torrent is left
-	// out on that account alone, and the release is not spent.
+	// NoUncached, NoBlocked, NoThere, NoTooLarge), at the add or in a later reading. It
+	// is about that account alone, and the release is not spent: the next step sees
+	// what the others can do for it.
 	No string
 	// Held: the account answered that it has the torrent already, under an
 	// item that is not the add's. Nothing was added; the release is passed
@@ -80,6 +96,8 @@ type Settlement struct {
 	Receipt    Receipt
 	Claim      Claim
 	Reading    Reading
+	// ByID: the next look at the add asks for its item alone, and for no list.
+	ByID bool
 	// Publication binds a usable item, for the job's owner inline only:
 	// reconciliation never publishes, and a settlement by the leader that
 	// carries one is refused. Without one, the owner's Bind waits one
@@ -123,12 +141,12 @@ type Settled struct {
 	// Full: it is kept that the account has no room (Settlement.FullUntil). Room:
 	// one that had none has one download less.
 	Full, Room bool
-	// Charged: this settlement counted the send in the job's adds.
+	// Charged: this settlement counted the send, in the job's adds too.
 	Charged bool
 	// Bound: the item became the job's choice.
 	Bound bool
 	// EndedBy is what ended the add, where its attempt does not say it: the
-	// selection stop, or endUnproven.
+	// selection stop, endUnproven, or what its account said (Settlement.No).
 	EndedBy string
 	// Current: the job's settings and binding revisions are current.
 	Current bool
@@ -168,7 +186,6 @@ var errTwoItems = fmt.Errorf("keep: settlement evidence names two items: %w", Er
 // release deletes only a row that shows no sign of a send.
 const (
 	settleRowSQL     = `SELECT ` + dispatchColumns + ` FROM keep_dispatches WHERE dispatch_id=?`
-	settleBindingSQL = `SELECT COALESCE(hold_id,0),revision FROM keep_bindings WHERE keep_id=? AND title_key=?`
 	settleChargeSQL  = `UPDATE keep_dispatches SET charged=1 WHERE dispatch_id=? AND charged=0`
 	settleDeleteSQL  = `DELETE FROM keep_dispatches WHERE dispatch_id=?`
 	settleReleaseSQL = settleDeleteSQL + ` AND state=? AND item_id='' AND queue_id='' AND select_count=0 AND charged=0`
@@ -180,7 +197,7 @@ const (
 
 // SettleDispatch is the one way an open dispatch is settled and the only
 // place a dispatch is charged. In one transaction, with no provider call,
-// it locks the rows (titles, job, binding, then the publication's hold and
+// it locks the rows (titles, job, bindings, then the publication's hold and
 // route, the dispatch, the leadership; the database time after the last
 // wait, which every write then uses), refuses evidence naming two items,
 // decides from the locked row
@@ -228,15 +245,16 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		j, err := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, d.JobID))
+		j, err := s.scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, d.JobID))
 		invalid := errors.Is(err, ErrInvalidJob) && !j.active()
 		if err != nil && !errors.Is(err, ErrNotFound) && !invalid {
 			return err
 		}
-		former, binding := int64(0), int64(-1)
+		former, binding := choice{}, int64(-1)
 		if j.ID != 0 && j.KeepID == k.ID {
-			err = tx.QueryRowContext(ctx, settleBindingSQL+lock, j.KeepID, j.TitleKey).Scan(&former, &binding)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if former, err = st.lockChoices(ctx, j.KeepID, j.TitleKey); err == nil {
+				binding = former.revision
+			} else if !errors.Is(err, ErrStale) { // there is none
 				return err
 			}
 		}
@@ -255,7 +273,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 					return err
 				}
 			}
-			held, err := s.lockContent(ctx, tx, former, core.ProtocolTorrent, d.ContentKey)
+			held, err := s.lockContent(ctx, tx, former.hold, core.ProtocolTorrent, d.ContentKey)
 			if err != nil {
 				return err
 			}
@@ -366,7 +384,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		// there: the account did not get the torrent done, by its own word or
 		// as it stood still. Any other end says nothing about the account.
-		no := closed && ended == "" && in.No != "" && (in.Receipt.Outcome == ReceiptRejected || in.Receipt.Outcome == ReceiptFailed)
+		no := closed && ended == "" && in.No != "" && (in.Receipt.Outcome == ReceiptRejected || outcome == attemptFailed && in.No != NoThere || outcome == attemptHeld && in.No == NoThere)
 		there := no || closed && (ended == attemptStalled || ended == "" && outcome == attemptFailed && failedThere(in))
 		if there {
 			// Without the step nothing keeps the torrent off that account, so
@@ -420,6 +438,10 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			out.EndedBy = why
 		} else if closed && outcome == "not-arrived" && in.Reading.Item == ItemAbsent && !in.Reading.Proven {
 			out.EndedBy = endUnproven
+		} else if no && there {
+			if out.EndedBy = in.No; in.No == NoThere {
+				out.EndedBy = NoDeclined
+			}
 		}
 		live := j.Status == JobRunning && ms(j.LeaseUntil) > ms(at)
 		if inline && (j.ID != by.Owner.ID || j.Revision != by.Owner.Revision || !live || j.OwnerNode != by.Node || !fresh) || !inline && j.Status == JobRunning {
@@ -446,18 +468,23 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		// A charge records the send; a close on a row charged before
 		// records only new information.
 		a := Attempt{ReleaseID: id, Outcome: outcome, Content: d.ContentKey}
-		if there {
-			a.Account = d.AccountFP
+		if there || outcome == unconfirmedMiss || outcome == unselectedMiss {
+			// Another one may have it after that, and is waited for
+			// until then (Job.WaitsForOthers).
+			a.Account, a.Until = d.AccountFP, ms(at.Add(HeldFor))
 		}
 		if no = no && there; no {
 			// The word is one that an older server does not take for the end of
 			// the release either (Attempt.Account).
-			a.Outcome = attemptFailed
+			a.Outcome, a.No = attemptFailed, in.No
 		}
 		if a.Outcome == attemptHeld {
 			a.Until = ms(at.Add(HeldFor))
 		}
-		a.Spends = closed && a.Account == "" && (d.Charged || out.Charged)
+		a.Counted = d.Charged || out.Charged
+		if a.No == NoTooLarge && !d.sizeOfFile() {
+			a.Size = d.ReleaseSize
+		}
 		known, _ := lastAttempt(j.Attempts, id, d.ContentKey)
 		appended := j.ID != 0 && !invalid && !noRoom && (out.Charged || closes && (a.Outcome != known.Outcome || a.Account != known.Account))
 		if out.Charged {
@@ -489,7 +516,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			} else if in.Publication.Hold.VaultKey != "" && !described {
 				return ErrStale // a match needs its live descriptor
 			}
-			h, err := st.publishLocked(ctx, former, in.Publication.Hold, r, claimID, func(Hold) error { return nil })
+			h, err := st.publishLocked(ctx, former.hold, in.Publication.Hold, r, claimID, func(Hold) error { return nil })
 			if err != nil {
 				return err
 			}
@@ -512,6 +539,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			}
 			if err = changed(tx.ExecContext(ctx, settleDeleteSQL, d.ID)); err == nil {
 				switch {
+				case no && in.No == NoThere: // no other job heard it
 				case no:
 					err = st.exclude(ctx, d.AccountFP, d.ContentKey, in.No, at)
 				case there:
@@ -631,6 +659,11 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if _, err := st.updateJob(ctx, n); err != nil {
 				return err
 			}
+			if !current && n.Status == JobCancelled {
+				if err := st.beginAnew(ctx, j, binding); err != nil {
+					return err
+				}
+			}
 		case invalid && out.Charged:
 			if err := changed(tx.ExecContext(ctx, settleChargeOnly, ms(at), j.ID)); err != nil {
 				return err
@@ -712,8 +745,7 @@ func (s *Store) releaseRow(ctx context.Context, id string) error {
 //     Close from it waits until then); a definite receipt, a bind and a
 //     follow are not delayed;
 //   - a dispatch whose selections are spent is never resumed: it is
-//     followed read-only, read again no sooner than DownloadRecheck and the
-//     backoff from authorization;
+//     followed read-only (FollowDelay);
 //   - a wait keeps a deadline still ahead of at; a passed deadline is kept
 //     only for a complete reading with a time (merely early: it waits
 //     exactly until a fresh reading can decide); a wait with any other
@@ -722,7 +754,7 @@ func (s *Store) releaseRow(ctx context.Context, id string) error {
 //     authorization + DispatchReadAfter; without an authorization time,
 //     from the row's updated_at, which such a wait leaves as it is, and
 //     with neither the longest step: never a retry 1 ms after at;
-//   - Follow and Resume back off from authorization with a DownloadRecheck floor;
+//   - Follow and Resume back off from authorization (FollowDelay);
 //   - every transition that leaves the row open (Wait, Follow, Resume) is
 //     due no earlier than the row's read_at, the provider's retry time and
 //     SentBy + DispatchReadAfter, and always after at.
@@ -763,7 +795,7 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 		dec.Action = DispatchFollow
 	}
 	if dec.Action == DispatchFollow || dec.Action == DispatchResume {
-		dec.ReadAt = at.Add(FollowDelay(at.Sub(d.AuthorizedAt), in.Jitter))
+		dec.ReadAt = at.Add(FollowDelay(at.Sub(d.AuthorizedAt), in.Jitter, in.ByID))
 	}
 	none := in.Receipt.Outcome == ReceiptNone && in.Claim.State == ClaimNone && in.Reading.State == ReadNone
 	timed := in.Reading.State == ReadComplete && ms(in.Reading.At) != 0

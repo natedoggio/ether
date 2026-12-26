@@ -54,7 +54,7 @@ func playTakes(t *testing.T, s *Service, film *core.Title, rows ...core.Release)
 
 func offerTakes(t *testing.T, s *Service, film *core.Title, r core.Release) int {
 	t.Helper()
-	rows, err := s.OfferedForKeep(t.Context(), film, "1080p", r)
+	rows, err := s.OfferedForKeep(t.Context(), film, core.KeepAsker{Profile: "1080p"}, r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestKeepAsksTMDBForANamesake(t *testing.T) {
 	silent := func(want int, what string) {
 		t.Helper()
 		before := len(asked)
-		rows, err := s.RankHeldForKeep(t.Context(), the, "1080p", []core.Release{r, own})
+		rows, err := s.RankHeldForKeep(t.Context(), the, core.KeepAsker{Profile: "1080p"}, []core.Release{r, own})
 		if err != nil || len(rows) != want {
 			t.Errorf("%s, of an account: %v, %v", what, names(rows), err)
 		}
@@ -185,11 +185,11 @@ func TestKeepAsksTMDBForANamesake(t *testing.T) {
 	}
 	silent(2, "after a start")
 	answer = core.ErrSourceUnavailable
-	if rows, err := s.OfferedForKeep(t.Context(), the, "1080p", r); err == nil {
+	if rows, err := s.OfferedForKeep(t.Context(), the, core.KeepAsker{Profile: "1080p"}, r); err == nil {
 		t.Errorf("without an answer Keep has %v", names(rows))
 	}
 	s.indexer.(*fakeIndexer).releases = []core.Release{r, own}
-	if rows, err := s.SearchForKeep(t.Context(), the, "1080p"); err != nil || strings.Join(names(rows), " ") != own.Name {
+	if rows, err := s.SearchForKeep(t.Context(), the, core.KeepAsker{Profile: "1080p"}); err != nil || strings.Join(names(rows), " ") != own.Name {
 		t.Errorf("without an answer a search gives %v, %v", names(rows), err)
 	}
 	if playTakes(t, s, the, r) != 1 {
@@ -237,7 +237,7 @@ func TestKeepAsksTMDBWithinLimits(t *testing.T) {
 	search := func(want, questions int) {
 		t.Helper()
 		asked = 0
-		got, err := s.SearchForKeep(t.Context(), the, "1080p")
+		got, err := s.SearchForKeep(t.Context(), the, core.KeepAsker{Profile: "1080p"})
 		if len(got) != want || (err != nil) != (want == 0) || asked != questions {
 			t.Errorf("%v, %v, %d questions", names(got), err, asked)
 		}
@@ -245,7 +245,7 @@ func TestKeepAsksTMDBWithinLimits(t *testing.T) {
 	s.movieNamesakeWait, hang = time.Millisecond, true
 	search(0, 1)
 	// For now nothing was found then, and there is a time to look again.
-	_, err := s.SearchForKeep(t.Context(), the, "1080p")
+	_, err := s.SearchForKeep(t.Context(), the, core.KeepAsker{Profile: "1080p"})
 	var gap *core.KeepGapError
 	if errors.Is(err, core.ErrKeepUnranked) || !errors.As(err, &gap) || gap.Nobody || gap.Near || time.Until(gap.Until) < time.Minute || time.Until(gap.Until) > time.Hour {
 		t.Errorf("nobody can judge them: %v, %+v", err, gap)
@@ -262,11 +262,11 @@ func TestKeptCopyIsNotJudgedByItsNameAgain(t *testing.T) {
 	the, beast := beastFilm(1, "The Beast", 2023), beastFilm(2, "Beast", 2022)
 	r := lanternRow("r", "Beast.2022.1080p.BluRay.x264-GRP", 8000)
 	kept := ""
-	s := beasts(t, Options{KeptContent: func(k core.RatingKey) string {
+	s := beasts(t, Options{KeptContents: func(k core.RatingKey) []string {
 		if k != the.Key {
-			return ""
+			return nil
 		}
-		return kept
+		return []string{kept}
 	}}, the, beast)
 	take := func(want int, what string) {
 		t.Helper()
@@ -295,7 +295,7 @@ func TestKeptCopyIsNotJudgedByItsNameAgain(t *testing.T) {
 func TestFeedVerdictIgnoresOwnCopies(t *testing.T) {
 	the, beast := beastFilm(1, "The Beast", 2023), beastFilm(2, "Beast", 2022)
 	r := lanternRow("r", "Beast.2022.1080p.BluRay.x264-GRP", 8000)
-	s := beasts(t, Options{KeptContent: func(core.RatingKey) string { return r.InfoHash }}, the, beast)
+	s := beasts(t, Options{KeptContents: func(core.RatingKey) []string { return []string{r.InfoHash} }}, the, beast)
 	if _, err := s.PinWithFallback(t.Context(), the.Key, "", r, "", true); err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +311,7 @@ func TestKeptNZBIsNotJudgedByItsNameAgain(t *testing.T) {
 	r := lanternRow("r", "Beast.2022.1080p.BluRay.x264-GRP", 8000)
 	r.Protocol, r.InfoHash, r.MagnetURL, r.ContentID = core.ProtocolUsenet, "", "", "nzb:beast"
 	kept := ""
-	s := beasts(t, Options{KeptContent: func(core.RatingKey) string { return kept }}, the, beast)
+	s := beasts(t, Options{KeptContents: func(core.RatingKey) []string { return []string{kept} }}, the, beast)
 	allowed := func(want bool, what string) {
 		t.Helper()
 		if got := s.RememberedReleaseAllowed(t.Context(), the, r); got != want {

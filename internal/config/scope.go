@@ -255,6 +255,7 @@ var mixedSections = map[string]map[string]Scope{
 		"providers":                   Shared,
 		"cachedOnly":                  Shared,
 		"removeUncached":              Shared,
+		"accountCleanup":              Shared,
 		"realDebridAddSpacingSeconds": Shared,
 		"realDebridSkipAddNames":      Shared,
 		// Range-request tuning follows this node's network.

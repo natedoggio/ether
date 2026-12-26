@@ -724,6 +724,7 @@ func (m *Manager) shareClientSearch(ctx context.Context, cl *Client, req core.Se
 	if core.FewRequests(ctx) {
 		key += fewKey // a full search must not take its answer
 	}
+	key += listKey(ctx)
 	if req.Fresh {
 		key += "|fresh"
 	}

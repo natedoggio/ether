@@ -29,8 +29,10 @@ import (
 const (
 	requestStep      = 55
 	requestIndexStep = 56
-	// AsksOpen is how many titles a person can ask for at a time.
-	AsksOpen = 10
+	// AsksOpen is how many titles a person can ask for at a time: enough for what somebody
+	// picks in one evening, and still a list that can be read through by who answers. One
+	// that waits costs no request.
+	AsksOpen = 50
 	// MaxRequestWord bounds what is said with a no.
 	MaxRequestWord = 280
 )
@@ -356,6 +358,15 @@ func (s Service) Ask(ctx context.Context, viewer int64, key core.RatingKey, how 
 	return s.changeRequests(ctx, func(st *Store) error { return st.ask(ctx, viewer, key, how) })
 }
 
+// storedWish is a wish as keep_request_people has it.
+func storedWish(wish Policy) ([]byte, error) {
+	out, err := wish.stored()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(out)
+}
+
 // ask is Ask for a title that the viewer may see, in a transaction.
 func (s *Store) ask(ctx context.Context, viewer int64, key core.RatingKey, how Asked) error {
 	if kind := key.Kind(); viewer <= 0 || !historyWord.MatchString(how.Via) || kind != core.KindMovie && kind != core.KindShow {
@@ -373,11 +384,7 @@ func (s *Store) ask(ctx context.Context, viewer int64, key core.RatingKey, how A
 		}
 		// What is new counts from here on, however long the answer takes.
 		wish = wish.since(Policy{}, now)
-		out, err := wish.stored()
-		if err == nil {
-			stored, err = json.Marshal(out)
-		}
-		if err != nil {
+		if stored, err = storedWish(wish); err != nil {
 			return err
 		}
 	}
@@ -475,14 +482,15 @@ func (s Service) AnswerRequest(ctx context.Context, p Principal, id int64, a Req
 	if err != nil {
 		return err
 	}
-	var profile string
+	yes := Keep{TitleKey: shown.Title, Scope: scopeOf(shown.Title), Slot: AutoSlot}
 	var lacking error
 	if waits := shown.waiting(); a.Yes && len(waits) > 0 {
-		profile, lacking = s.profile(ctx, Principal{ID: waits[0].Viewer}, shown.Title)
+		yes.Profile, lacking = s.profile(ctx, Principal{ID: waits[0].Viewer}, shown.Title)
 		// A chosen one takes its place, but says nothing of the title in the catalogue.
 		if a.Profile != "" && (lacking == nil || errors.Is(lacking, errNoHomeProfile)) {
-			profile, lacking = a.Profile, nil
+			yes.Profile, lacking = a.Profile, nil
 		}
+		yes = s.inVersions(ctx, yes)
 	}
 	return s.changeRequests(ctx, func(st *Store) error {
 		now, err := st.lockAsks(ctx)
@@ -501,10 +509,18 @@ func (s Service) AnswerRequest(ctx context.Context, p Principal, id int64, a Req
 		if a.Yes {
 			state, st.approves = RequestApproved, p.ID
 			for _, who := range waits {
-				if a.Shows != nil {
+				if a.Shows != nil && q.Title.Kind() == core.KindShow {
+					// What they wait for from now on is what they got (wishHere).
 					who.Wish = a.Shows.since(Policy{}, who.AskedAt)
+					wish, err := storedWish(who.Wish)
+					if err != nil {
+						return err
+					}
+					if _, err := st.db.ExecContext(ctx, `UPDATE keep_request_people SET wish=? WHERE request_id=? AND viewer_id=?`, string(wish), id, who.Viewer); err != nil {
+						return err
+					}
 				}
-				if err := st.keepAsked(ctx, q.Title, who, profile, lacking); err != nil {
+				if err := st.keepAsked(ctx, yes, who, lacking); err != nil {
 					return err
 				}
 			}
@@ -517,10 +533,9 @@ func (s Service) AnswerRequest(ctx context.Context, p Principal, id int64, a Req
 	})
 }
 
-// keepAsked keeps a title for one who asked for it, as a press of theirs would. lacking
+// keepAsked keeps the title k for one who asked for it, as a press of theirs would. lacking
 // is why there is no profile, if there is none: the error of a title that needs one.
-func (s *Store) keepAsked(ctx context.Context, key core.RatingKey, who Asker, profile string, lacking error) error {
-	k := Keep{TitleKey: key, Scope: scopeOf(key), Slot: AutoSlot, Profile: profile}
+func (s *Store) keepAsked(ctx context.Context, k Keep, who Asker, lacking error) error {
 	if k.Scope == ScopeShow {
 		_, err := s.keepShow(ctx, k, ShowPolicy{Policy: who.Wish, Feeds: true, Auto: true}, who.reason(), lacking)
 		return err

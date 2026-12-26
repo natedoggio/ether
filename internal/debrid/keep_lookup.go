@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 // KeepAnswer is what a by-id lookup learned about one item. The zero value
@@ -33,9 +35,10 @@ const (
 type KeepLookup struct {
 	Kind   ItemKind
 	Answer KeepAnswer
-	// Of an item that is there (KeepPresent): its lowercase v1 info hash, its
-	// state, what it does while it is in transfer, and how far its download is
-	// in percent, as exactly as the provider tells it (-1 when it does not).
+	// Of an item that is there (KeepPresent): its lowercase v1 info hash (""
+	// from Offcloud, see Names), its state, what it does while it is in
+	// transfer, and how far its download is in percent, as exactly as the
+	// provider tells it (-1 when it does not).
 	Hash     string
 	State    ObservedState
 	Phase    KeepPhase
@@ -57,15 +60,20 @@ type KeepLookup struct {
 // Whoever records something reads from Answer, State and Hash which of the three
 // it is.
 func (l KeepLookup) Ended(hash string) bool {
-	return l.Answer == KeepGone || l.Answer == KeepPresent && (l.State.Failed() || l.Hash != hash)
+	return l.Answer == KeepGone || l.Answer == KeepPresent && (l.State.Failed() || !l.Names(hash))
 }
+
+// Names reports that an item that is there is one of torrent hash. Offcloud's
+// answer about an item does not say its torrent, and its history forgets old
+// ones. The caller's record does: an id there never names another torrent, and
+// Keep has one of an item only from its own add's answer or from a list, which
+// said the torrent then.
+func (l KeepLookup) Names(hash string) bool { return l.Hash == "" || strings.EqualFold(l.Hash, hash) }
 
 var (
 	errKeepLookupAccount = errors.New("debrid: the account is not configured with these credentials")
 	errKeepLookupID      = errors.New("debrid: the provider cannot address this id")
 	errKeepLookupAnswer  = errors.New("debrid: the answer does not name the item")
-	// errKeepInHistory: only the history names this item's hash (keepNamed).
-	errKeepInHistory = errors.New("debrid: the item's hash is in the history")
 	// errKeepNotQueued: the queue was read whole and does not hold the entry.
 	errKeepNotQueued = fmt.Errorf("debrid: the queue does not hold the entry: %w", errKeepLookupAnswer)
 )
@@ -109,11 +117,16 @@ func (s *Service) KeepAccountConfigured(providerID, kind, credentialFP string) b
 	return false
 }
 
+// KeepAsksOne reports whether LookupKeepItem can ask an account of kind for the item of an
+// add, or for its queue entry.
+func KeepAsksOne(kind, item, queue string) bool {
+	return keepPolicies[kind].gone && (item != "" || queue != "" && kind == config.DebridTorBox)
+}
+
 // LookupKeepItem asks providerID, configured with credentialFP, about item
-// id in namespace kind (a TorBox queue id only in the queue): one request
-// (on Offcloud, whose status names no hash, a status request and then the
-// cloud history, unless it was read in the last minutes), on the kept background
-// lane under a Keep reading's refusals and pacing. It writes nothing Play
+// id in namespace kind (a TorBox queue id only in the queue): one request, two
+// before an Offcloud item is gone, on
+// the kept background lane under a Keep reading's refusals and pacing. It writes nothing Play
 // reads. Gone only on the provider's own answer that the item does not
 // exist; any other answer that does not name the item is Unknown.
 func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP string, kind ItemKind, id string) KeepLookup {
@@ -141,17 +154,7 @@ func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, i
 	current := func() bool { return s.entryByID(e.config().ID) == e && e.knows(k) }
 	if err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
 		at = s.now()
-		out = wholeLookup(ctx, func(ctx context.Context) KeepLookup {
-			got := keepLookup(ctx, e.p, kind, id)
-			if _, oc := e.p.(*offcloud); oc && errors.Is(got.Err, errKeepInHistory) {
-				hash, err := s.keepNamed(ctx, e, k, id)
-				if err != nil {
-					return KeepLookup{Err: err}
-				}
-				got.Answer, got.Hash, got.Err = KeepPresent, hash, nil
-			}
-			return got
-		})
+		out = keepLookupWhole(ctx, e.p, kind, id)
 		return out.Err
 	}); err != nil {
 		return KeepLookup{Kind: kind, At: at, Err: err}
@@ -257,7 +260,10 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			break
 		}
 		row := keepCloudRow{Status: status}
-		return KeepLookup{State: classifyKeepRow(row), Phase: keepPhase(row), Progress: -1, Err: errKeepInHistory}
+		if classifyKeepRow(row) == ObservedUnknown {
+			break // a state that Ether does not know does not say that the item is there
+		}
+		return KeepLookup{Answer: KeepPresent, State: classifyKeepRow(row), Phase: keepPhase(row), Progress: -1}
 	case *debridLink:
 		if t, terr := p.keepTorrent(ctx, id); terr == nil {
 			hash, state, err = t.Row.HashString, t.State, nil
@@ -284,42 +290,6 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 		return res
 	}
 	return KeepLookup{Err: cmp.Or(keepGoneProved(err), errKeepLookupAnswer)}
-}
-
-// named reports that a read of the newest page not older than its time names
-// the item id, and the hash it gives it.
-func (k *keepKnown) named(id string, now time.Time) (hash string, ok bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if !now.Before(k.page.at.Add(keepPageLife)) {
-		return "", false
-	}
-	for _, r := range k.page.rows {
-		if r.ID != id {
-			continue
-		}
-		if ok && r.Hash != hash {
-			return "", false
-		}
-		hash, ok = r.Hash, true
-	}
-	return hash, ok
-}
-
-// keepNamed is the hash of an Offcloud item: only the history names it. The
-// caller holds the account's slot.
-func (s *Service) keepNamed(ctx context.Context, e *entry, k *keepKnown, id string) (string, error) {
-	hash, ok := k.named(id, s.now())
-	if !ok {
-		err := s.readKeepPage(ctx, e, k)
-		if hash, ok = k.named(id, s.now()); !ok {
-			if err == nil { // a history in part, or out of form, is a read that failed
-				err = errKeepLookupAnswer
-			}
-			return "", err
-		}
-	}
-	return hash, nil
 }
 
 // keepPercent is the progress an answer states at path, times what makes it
@@ -381,9 +351,9 @@ func keepADPercent(body []byte) float64 {
 // was, "This magnet ID does not exist or is invalid"; as documented and not
 // measured, Torrin 404 "job not found"; for Offcloud's status request,
 // 404 {"error":"Transfer not found"}. That one is second-hand: Offcloud does
-// not document it and it is not measured. An add of a magnet Offcloud still
-// holds returns the same item. Debrid-Link has no confirmed item-specific
-// absence response.
+// not document it and it is not measured, so any other wording says nothing.
+// An add of a magnet Offcloud still holds returns the same item. Debrid-Link
+// has no confirmed item-specific absence response.
 func keepNoSuchItem(p Provider, reply *apiReply, err error) bool {
 	switch p.(type) {
 	case *realDebrid:

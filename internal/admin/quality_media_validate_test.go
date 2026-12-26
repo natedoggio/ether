@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/keep"
 )
 
 func mediaConfig(t *testing.T) config.Config {
@@ -95,16 +96,23 @@ func TestValidateConfigAfterUpgradingDanglingQualityRules(t *testing.T) {
 	}
 }
 
-// Where releases may come from, at a profile and at Keep. An id that no indexer has
-// stays: the indexer was deleted.
+// Where releases may come from, at a profile and at Keep, and the versions there. An id that
+// no indexer has stays: the indexer was deleted.
 func TestValidateReleaseSources(t *testing.T) {
 	household := func(s *core.ReleaseSources) config.KeepVersion {
 		return config.KeepVersion{ID: config.KeepVersionHousehold, Sources: s}
 	}
+	profile := config.Defaults(t.TempDir()).Quality.Profiles[0].Name
+	further := config.KeepVersion{ID: "v_1", Name: "Phones", Profile: profile}
+	with := func(change func(*config.KeepVersion)) config.KeepVersion {
+		v := further
+		change(&v)
+		return v
+	}
 	for _, tc := range []struct {
 		name    string
 		profile *core.ReleaseSources
-		keep    []config.KeepVersion
+		kept    []config.KeepVersion
 		bad     string
 	}{
 		{"nothing", nil, nil, ""},
@@ -113,11 +121,28 @@ func TestValidateReleaseSources(t *testing.T) {
 		{"another word", &core.ReleaseSources{From: "torrents"}, nil, "quality.profiles[0].sources.from"},
 		{"an empty id", &core.ReleaseSources{Indexers: []string{" "}}, nil, "quality.profiles[0].sources.indexers"},
 		{"another word at Keep", nil, []config.KeepVersion{household(&core.ReleaseSources{From: "nzb"})}, "keep.versions[0].sources.from"},
-		{"another version", nil, []config.KeepVersion{{ID: "4k"}}, "keep.versions[0].id"},
+		{"another version", nil, []config.KeepVersion{further, household(nil)}, ""},
+		{"for films alone", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.For = config.KeepForMovies })}, ""},
+		{"for nothing new", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.For = config.KeepForNone })}, ""},
+		{"for something else", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.For = "episode" })}, "keep.versions[0].for"},
+		{"without a name", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.Name = " " })}, "keep.versions[0].name"},
+		{"a long name", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.Name = strings.Repeat("\u00e4", config.MaxKeepVersionName+1) })}, "keep.versions[0].name"},
+		{"two of one name", nil, []config.KeepVersion{further, with(func(v *config.KeepVersion) { v.ID, v.Name = "v_2", " phones" })}, "keep.versions[1].name"},
+		{"without a profile", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.Profile = "" })}, "keep.versions[0].profile"},
+		{"a profile that is not there", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.Profile = "gone" })}, "keep.versions[0].profile"},
+		{"sources of its own", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.Sources = &core.ReleaseSources{From: "debrid"} })}, ""},
+		{"another version as its profile", nil, []config.KeepVersion{household(&core.ReleaseSources{From: "usenet"}), with(func(v *config.KeepVersion) { v.Sources = &core.ReleaseSources{} })}, ""},
+		{"another word at another version", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.Sources = &core.ReleaseSources{From: "nzb"} })}, "keep.versions[0].sources.from"},
+		{"the first one's name among the rows", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.ID = keep.AutoSlot })}, "keep.versions[0].id"},
+		{"no name for a row", nil, []config.KeepVersion{with(func(v *config.KeepVersion) { v.ID = "a b" })}, "keep.versions[0].id"},
+		{"one id twice", nil, []config.KeepVersion{further, with(func(v *config.KeepVersion) { v.Name = "TV" })}, "keep.versions[1].id"},
+		{"the first one with a name", nil, []config.KeepVersion{{ID: config.KeepVersionHousehold, Name: "Living room"}}, ""},
+		{"the first one with a profile", nil, []config.KeepVersion{{ID: config.KeepVersionHousehold, Profile: profile}}, "keep.versions[0].profile"},
+		{"the first one for films", nil, []config.KeepVersion{{ID: config.KeepVersionHousehold, For: config.KeepForMovies}}, "keep.versions[0].for"},
 		{"the version twice", nil, []config.KeepVersion{household(nil), household(nil)}, "keep.versions[1].id"},
 	} {
 		cfg := config.Defaults(t.TempDir())
-		cfg.Quality.Profiles[0].Sources, cfg.Keep.Versions = tc.profile, tc.keep
+		cfg.Quality.Profiles[0].Sources, cfg.Keep.Versions = tc.profile, tc.kept
 		var got []string
 		for _, e := range ValidateConfig(cfg) {
 			if strings.HasPrefix(e.Field, "quality.") || strings.HasPrefix(e.Field, "keep.") {

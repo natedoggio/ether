@@ -313,6 +313,88 @@ func (m *Manager) TorrentSources(p *core.SourcePolicy) (ids []string) {
 	return ids
 }
 
+// ListShare is how many searches a day a list of titles (core.WithListSearch) may make at
+// an indexer.
+type ListShare struct {
+	Source core.IndexerSource
+	Day    int
+}
+
+// ListShares are those of the enabled indexers with a daily limit: that is set, that the
+// service has said, or that is assumed as neither does. It asks nobody.
+func (m *Manager) ListShares(ctx context.Context) (out []ListShare, err error) {
+	list := core.WithListSearch(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep))
+	for _, cl := range m.Clients() {
+		cfg := cl.Config()
+		if !cfg.Enabled || cfg.OwnLibrary {
+			continue
+		}
+		b, err := cl.budgetSnapshot(ctx, cl.quotaEndpoint(), cl.now())
+		if err != nil {
+			return nil, err
+		}
+		if _, half, limited := keepHalf(cfg, b, "hit"); limited {
+			out = append(out, ListShare{sourceOf(cfg, cl.indexerID()), core.KeepShare(list, half)})
+		}
+	}
+	return out, nil
+}
+
+// AloneSource is an indexer that a list of titles is looked for at alone
+// (core.WithSlowList), with what it can return, and how many searches such a list may make
+// there in a day if it has a limit (ListShares).
+type AloneSource struct {
+	Source                    core.IndexerSource
+	On, Torrents, NZBs, Limit bool
+	Day                       int
+	Anime                     bool // it is asked for nothing else (Client.AnimeOnly)
+}
+
+// AloneSource is the indexer with this id, or core.ErrNotFound: that says only that the
+// manager has none, as one of a plugin that is off. It asks nobody.
+func (m *Manager) AloneSource(ctx context.Context, id string) (AloneSource, error) {
+	for _, cl := range m.Clients() {
+		if cfg := cl.Config(); cl.indexerID() == id && !cfg.OwnLibrary {
+			b, err := cl.budgetSnapshot(ctx, cl.quotaEndpoint(), cl.now())
+			out := aloneSource(ctx, cfg, id, b)
+			out.Anime = out.Anime || cl.AnimeOnly(ctx)
+			return out, err
+		}
+	}
+	return AloneSource{}, core.ErrNotFound
+}
+
+// UnsavedSource is what AloneSource will say of an indexer that is not saved yet, as far as
+// its settings tell.
+func UnsavedSource(ctx context.Context, cfg config.Indexer) AloneSource {
+	return aloneSource(ctx, cfg, cfg.ID, budgetSnapshot{})
+}
+
+func aloneSource(ctx context.Context, cfg config.Indexer, id string, b budgetSnapshot) AloneSource {
+	s := sourceOf(cfg, id)
+	out := AloneSource{Source: s, On: cfg.Enabled, Torrents: cfg.IsTorrent(), NZBs: !cfg.IsTorrent() || s.NZBs, Anime: namedAnimeSource(cfg)}
+	_, half, limited := keepHalf(cfg, b, "hit")
+	out.Limit, out.Day = limited, core.KeepShare(core.WithSlowList(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)), half)
+	return out
+}
+
+// NZBSources are the ids of the enabled indexers whose NZBs Keep can save and may take
+// under p.
+func (m *Manager) NZBSources(p *core.SourcePolicy) (ids []string) {
+	for _, cl := range m.Clients() {
+		cfg := cl.Config()
+		if s := sourceOf(cfg, cl.indexerID()); cfg.Enabled && listsNZBs(cfg) && p.MayServe(s) {
+			ids = append(ids, s.ID)
+		}
+	}
+	return ids
+}
+
+// listsNZBs reports whether Keep can download what the indexer lists (keepGrabSource).
+func listsNZBs(cfg config.Indexer) bool {
+	return !cfg.OwnLibrary && !cfg.IsTorrent() && !cfg.UsesBackend()
+}
+
 // Remaining returns budget state for every indexer.
 func (m *Manager) Remaining(ctx context.Context) ([]Remaining, error) {
 	var out []Remaining
@@ -609,7 +691,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		wg.Add(1)
 		go func(i int, cl *Client, id, name string) {
 			defer wg.Done()
-			ctx, part := ctx, func(error) {}
+			ctx, part := core.PaidFor(ctx, sourceOf(cfg, id)), func(error) {}
 			if keepFlight(ctx) {
 				ctx, part = withSourcePart(ctx, sourceOf(cfg, id))
 			}

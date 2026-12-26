@@ -36,7 +36,7 @@ func keptTitle(ctx context.Context, key core.RatingKey, shown, cached func(conte
 func (a *App) homeRules(ctx context.Context, t *core.Title) (match.HomeRules, error) {
 	out := a.homeSettings()
 	pin, pinned := a.resolver.PinFor(t.Key)
-	out.Pinned = pinned && !pin.Fallback
+	out.Pinned = pinned && !pin.Fallback && !a.resolver.PinBlocked(t.Key) // as the search has it
 	var err error
 	if s := a.availabilityLive.Load(); s != nil {
 		out.Seen, err = s.HomeReleaseSeen(ctx, t.Key)

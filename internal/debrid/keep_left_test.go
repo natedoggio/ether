@@ -36,6 +36,9 @@ func TestKeepAccountIsLeftOut(t *testing.T) {
 					if got := s.KeepTakers(); !slices.Equal(got, want) {
 						t.Errorf("takers %v, left out %t, no adds %t", got, inv.Left, inv.NoAdds)
 					}
+					if got := s.KeepUnread(); got != (inv.Err != nil && len(want) > 0) {
+						t.Errorf("unread %t, left out %t, no adds %t: %v", got, inv.Left, inv.NoAdds, inv.Err)
+					}
 				}
 				takes(readInventories(s, t.Context())[0])
 				after := keepReadingLife

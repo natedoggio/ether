@@ -71,7 +71,7 @@ func TestFeedPageAnswersForASeason(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		asks = append(asks, core.KeepSeasonEpisode{Title: title, Profile: "1080p"})
+		asks = append(asks, core.KeepSeasonEpisode{Title: title, KeepAsker: core.KeepAsker{Profile: "1080p"}})
 	}
 	ask := func() []core.KeepSeasonReview {
 		t.Helper()

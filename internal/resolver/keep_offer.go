@@ -8,22 +8,27 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/animemap"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// OfferedForKeep ranks rel, a torrent or an NZB that an earlier search found, for t by the
-// stored profile, as SearchForKeep and a season search rank what they find: with
+// OfferedForKeep ranks rel, a torrent or an NZB that an earlier search found, for a version of
+// t by the stored profile, as SearchForKeep and a season search rank what they find: with
 // the same gates, blocks, pins and limits. The row for t is among those returned
 // if Keep would take it, by its torrent: a strict pin of the same one gives the
-// pinned row, and the library can give its own, each with what rel says of it. No indexer is asked. rel can come as it was ranked for
+// pinned row, and the library can give its own, each with what rel says of it. One that may
+// not come to the version any more (KeepMayCome) is none. No indexer is asked. rel can come as it was ranked for
 // an episode: it is judged as the whole torrent, with the title IDs its source
 // reported (its target has them), and gets t's own target.
-func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile string, rel core.Release) ([]core.Release, error) {
+func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, as core.KeepAsker, rel core.Release) ([]core.Release, error) {
 	if t == nil || core.ExplicitPlay(ctx) {
 		return nil, core.ErrNotFound
 	}
-	pin, pinned := s.PinFor(t.Key)
-	if pinned = pinned && !pin.Fallback; pinned && !sameOffer(pin.Release, rel) {
+	pin, pinned := s.strictPinFor(t.Key)
+	if pinned && !sameOffer(pin.Release, rel) {
 		return nil, nil // the pin chooses another
+	}
+	if _, known := core.FindProfile(s.qualityCfg().Profiles, as.Profile); known && !s.KeepMayCome(t.Key, as, rel) {
+		return nil, nil
 	}
 	ctx, stop := context.WithTimeout(keepLane(ctx), keepSearchTime)
 	defer stop()
@@ -37,7 +42,7 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 	rel = askedAsPack(rel)
 	core.NotePrivate(ctx, []core.Release{rel})
 	said := map[string]core.Release{rel.TorrentInfoHash(): rel}
-	rows, err := s.rankForKeep(ctx, t, profile, nil, normalizedRows, said, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+	rows, err := s.rankForKeep(ctx, t, as, nil, normalizedRows, said, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		return normalizedRows(search, []core.Release{rel}), func() error { return nil }
 	})
 	if pinned && err == core.ErrKeepUnranked && !core.SearchCoverageFrom(ctx).MissingEvidence() {
@@ -48,14 +53,44 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 
 // indexerName is what the enabled indexer id is called, by which rules know it.
 func (s *Service) indexerName(id string) string {
-	if dir, ok := s.indexer.(core.IndexerDirectory); ok {
-		for _, ix := range dir.EnabledIndexers() {
-			if ix.IndexerID == id {
-				return ix.Indexer
-			}
+	name, _ := s.enabledIndexer(id)
+	return name
+}
+
+// enabledIndexer reports whether the indexer id is there and switched on, and what it is
+// called. Of a list that cannot say so every one is.
+func (s *Service) enabledIndexer(id string) (name string, on bool) {
+	dir, ok := s.indexer.(core.IndexerDirectory)
+	if !ok {
+		return "", true
+	}
+	for _, ix := range dir.EnabledIndexers() {
+		if ix.IndexerID == id {
+			return ix.Indexer, true
 		}
 	}
-	return ""
+	return "", false
+}
+
+// KeepMayCome is the one rule for whether rel may still be got for title key in a version, by
+// the settings as they are now: its kind, and the indexer that listed it, which has to be there
+// and switched on. Of a release without an indexer, and of what the library has, only the kind
+// counts. A strict pin is a person's choice, whatever the sources are. It reads memory only.
+func (s *Service) KeepMayCome(key core.RatingKey, as core.KeepAsker, rel core.Release) bool {
+	if pin, ok := s.strictPinFor(key); ok && sameOffer(pin.Release, rel) {
+		return true
+	}
+	p, ok := core.FindProfile(s.qualityCfg().Profiles, as.Profile)
+	if !ok {
+		return false
+	}
+	rule := s.keepRule(p, as.Version)
+	if rel.IndexerID == "" || rel.IndexerID == vault.IndexerID {
+		return rule.policy.Takes(rel.Protocol)
+	}
+	name, on := s.enabledIndexer(rel.IndexerID)
+	rel.Indexer = cmp.Or(name, rel.Indexer)
+	return on && rule.takes(rel)
 }
 
 // sameOffer reports that two releases are one: the same torrent, or what one indexer
@@ -67,9 +102,9 @@ func sameOffer(a, b core.Release) bool {
 	return a.IndexerID == b.IndexerID && a.GUID != "" && a.GUID == b.GUID
 }
 
-// StoredForKeep ranks what the library has for t by the stored profile, as
+// StoredForKeep ranks what the library has for a version of t by the stored profile, as
 // SearchForKeep ranks it among what it finds. No indexer is asked.
-func (s *Service) StoredForKeep(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
+func (s *Service) StoredForKeep(ctx context.Context, t *core.Title, as core.KeepAsker) ([]core.Release, error) {
 	if t == nil || core.ExplicitPlay(ctx) {
 		return nil, core.ErrNotFound
 	}
@@ -78,19 +113,20 @@ func (s *Service) StoredForKeep(ctx context.Context, t *core.Title, profile stri
 	ctx, _ = core.WithSearchCoverage(ctx)
 	ctx, _, _ = core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
-	return s.rankForKeep(ctx, t, profile, nil, s.normalizeSearchResults, nil, func(context.Context, core.SearchRequest) ([]core.Release, func() error) {
+	return s.rankForKeep(ctx, t, as, nil, s.normalizeSearchResults, nil, func(context.Context, core.SearchRequest) ([]core.Release, func() error) {
 		return nil, func() error { return nil }
 	})
 }
 
-// KeepBars reports whether a rule somebody set for title key keeps rel from it
-// now: a block, or a strict pin of another torrent. It reads memory only.
+// KeepBars reports whether title key cannot have rel now, whoever asks: a strict pin
+// chooses another release, or Ether found rel to be of no use. It says nothing of what
+// persons block: only KeptRefused does, and Keep asks it with what it knows of the copy
+// (keep.Refusals). It reads memory only.
 func (s *Service) KeepBars(key core.RatingKey, rel core.Release) bool {
-	if pin, ok := s.PinFor(key); ok && !pin.Fallback && pin.Release.TorrentInfoHash() != rel.TorrentInfoHash() {
+	if pin, ok := s.strictPinFor(key); ok && !sameOffer(pin.Release, rel) {
 		return true
 	}
-	return s.isBadRelease(rel) || s.titleNameBlocked(key, rel.Name) || s.titleReleaseBlocked(key, rel.ID) ||
-		rel.Target != nil && rel.Target.PackID != "" && s.titleReleaseBlocked(key, rel.Target.PackID)
+	return s.markedByEther(rel)
 }
 
 // RankFedForKeep ranks rows, all that feeds brought and that can be of these
@@ -111,7 +147,7 @@ func (s *Service) RankFedForKeep(ctx context.Context, titles []core.KeepSeasonEp
 	ctx, _, _ = core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
 	core.NotePrivate(ctx, rows)
-	rows = slices.DeleteFunc(seasonRows(rows), func(r core.Release) bool { return r.Protocol != core.ProtocolTorrent }) // an NZB is found by a search
+	rows = seasonRows(rows)
 	var out []core.KeepSeasonReview
 	for i, t := range titles {
 		if ctx.Err() != nil || i > 0 && giveWay() {
@@ -139,11 +175,10 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 	if ok && usesPluginRanking(p) {
 		return nil, errPluginRanking
 	}
-	pin, pinned := s.PinFor(t.Key)
-	pinned = pinned && !pin.Fallback
+	pin, pinned := s.strictPinFor(t.Key)
 	// Two feeds can list one torrent, and one of them may be left out. The pinned
 	// release may come from any.
-	rule := s.sourceRule(p, true)
+	rule := s.keepRule(p, e.Version)
 	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool {
 		return !rule.takes(r) && !(pinned && r.TorrentInfoHash() != "" && r.TorrentInfoHash() == pin.Release.TorrentInfoHash())
 	})
@@ -163,7 +198,7 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 	ctx, stop := context.WithTimeout(ctx, keepSearchTime)
 	defer stop()
 	ctx, coverage := core.WithSearchCoverage(core.WithHomeSince(ctx, e.HomeSince))
-	ranked, err := s.rankSeasonRows(ctx, t, e.Profile, review, nil, brought, func() ([]core.Release, error) { return rows, nil })
+	ranked, err := s.rankSeasonRows(ctx, t, e.KeepAsker, review, nil, brought, func() ([]core.Release, error) { return rows, nil })
 	if review.Strict && err == core.ErrKeepUnranked && !coverage.MissingEvidence() {
 		return nil, nil // the pinned one is among them, and does not fit
 	}
@@ -236,8 +271,8 @@ func (s *Service) AnimeNamesHeld(t *core.Title) (names []string, known bool) {
 
 // KnownForKeep is rel, a torrent that somebody else says is t's, as a row for t: with
 // t's own target, by which its file is chosen, unless its name is another season's. The profile has no say in it: nobody
-// chooses it, it is there. ok is false if a block or a strict pin keeps it from the
-// title now (KeepBars). An error says that it cannot tell the title's numbers yet; what
+// chooses it, it is there. ok is false if the title cannot
+// have it now (KeepBars). An error says that it cannot tell the title's numbers yet; what
 // of an anime is not loaded is loaded in the background then. It asks nobody.
 func (s *Service) KnownForKeep(ctx context.Context, t *core.Title, rel core.Release) (_ core.Release, ok bool, _ error) {
 	if t == nil || core.ExplicitPlay(ctx) || rel.TorrentInfoHash() == "" {

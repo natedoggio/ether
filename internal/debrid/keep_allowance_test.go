@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,11 +26,11 @@ func TestKeepPaceTable(t *testing.T) {
 		want     keepPace
 		measured bool
 	}{
-		{config.DebridRealDebrid, true, keepPace{perMinute: 24, spaced: true}, true},
+		{config.DebridRealDebrid, true, keepPace{perMinute: 24, own: true, spaced: true}, true},
 		{config.DebridRealDebrid, false, keepPace{}, true}, // Play's add ledger: 20 s apart
-		{config.DebridTorBox, false, keepPace{perMinute: 80, uncachedShare: 30, uncachedTotal: 60}, true},
+		{config.DebridTorBox, false, keepPace{perMinute: 80, uncachedShare: 45, uncachedLeast: 30, uncachedTotal: 60}, true},
 		{config.DebridOffcloud, false, keepPace{perMinute: 125}, true},
-		{config.DebridAllDebrid, false, keepPace{}, true}, // Play's pacing; 15 of 30 active
+		{config.DebridAllDebrid, false, keepPace{perMinute: 30, own: true}, true}, // and 15 of 30 active
 		{config.DebridDebridLink, false, keepPace{}, false},
 		{config.DebridPremiumize, false, keepPace{}, false},
 		{config.DebridDebridge, false, keepPace{}, false},
@@ -48,7 +49,7 @@ func TestKeepPaceTable(t *testing.T) {
 			t.Errorf("%s: switching on: %v", tc.kind, err)
 		}
 	}
-	if keepADActiveShare*2 != 30 || keepTorBoxUncachedShare*2 != keepTorBoxUncachedPerHour {
+	if keepADActiveShare*2 != 30 || keepTorBoxUncachedLeast*2 != keepTorBoxUncachedPerHour {
 		t.Error("Keep's shares are half of the provider limits")
 	}
 }
@@ -65,6 +66,7 @@ func TestKeepAllowanceWindows(t *testing.T) {
 	}{
 		{config.DebridTorBox, false, 80, 0},
 		{config.DebridOffcloud, false, 125, 0},
+		{config.DebridAllDebrid, false, 30, 0},
 		// The owner's spacing of 1 s: the 24 a minute binds before it.
 		{config.DebridRealDebrid, true, 24, time.Second},
 	} {
@@ -89,12 +91,12 @@ func TestKeepAllowanceWindows(t *testing.T) {
 				now := f.clock.now()
 				step := max(tc.spacing, time.Millisecond)
 				for i := range tc.limit {
-					if _, err := s.reserveKeepAdd(t.Context(), s.active()[0], pace, false, now.Add(time.Duration(i)*step)); err != nil {
+					if _, _, err := s.reserveKeepAdd(t.Context(), s.active()[0], pace, false, now.Add(time.Duration(i)*step)); err != nil {
 						t.Fatalf("add %d: %v", i, err)
 					}
 				}
 				if tc.spacing > 0 {
-					if _, err := s.reserveKeepAdd(t.Context(), s.active()[0], pace, false, now.Add(time.Duration(tc.limit)*step-time.Millisecond)); !errors.Is(err, errKeepPaced) {
+					if _, _, err := s.reserveKeepAdd(t.Context(), s.active()[0], pace, false, now.Add(time.Duration(tc.limit)*step-time.Millisecond)); !errors.Is(err, errKeepPaced) {
 						t.Fatalf("inside the spacing: %v", err)
 					}
 				}
@@ -102,14 +104,14 @@ func TestKeepAllowanceWindows(t *testing.T) {
 					s = spaced(f.service(db, nil)) // a restart, or another node
 				}
 				last := now.Add(time.Duration(tc.limit) * step)
-				_, err := s.reserveKeepAdd(t.Context(), s.active()[0], pace, false, last)
+				_, _, err := s.reserveKeepAdd(t.Context(), s.active()[0], pace, false, last)
 				if want := now.Add(time.Minute); !errors.Is(err, errKeepPaced) || side == "database" && !core.SourceRetryAt(err).Equal(want) {
 					t.Fatalf("add %d: %v, want a wait until %v", tc.limit+1, err, want)
 				}
 				if side == "memory" {
 					return
 				}
-				if _, err := s.reserveKeepAdd(t.Context(), s.active()[0], pace, false, now.Add(time.Minute)); err != nil {
+				if _, _, err := s.reserveKeepAdd(t.Context(), s.active()[0], pace, false, now.Add(time.Minute)); err != nil {
 					t.Fatalf("after the minute: %v", err)
 				}
 			})
@@ -117,11 +119,11 @@ func TestKeepAllowanceWindows(t *testing.T) {
 	}
 }
 
-// TorBox's 60 uncached adds an hour per key: Keep at most 30, none while
-// Play's and Keep's together reach 60. Play's are read from the claims
-// record and never limited by Keep's.
+// TorBox's 60 uncached adds an hour per key: Keep at most 45 less what plays
+// used, and 30 at the least, none while Play's and Keep's together reach 60.
+// Play's are read from the claims record and never limited by Keep's.
 func TestKeepTorBoxUncached(t *testing.T) {
-	for _, play := range []int{0, 25, 40, 60} {
+	for _, play := range []int{0, 5, 15, 20, 25, 40, 60} {
 		t.Run(fmt.Sprint(play), func(t *testing.T) {
 			db := store.OpenTest(t)
 			f := newLifecycle(t, config.DebridTorBox, "ready")
@@ -158,15 +160,20 @@ func TestKeepTorBoxUncached(t *testing.T) {
 			}
 			pace, _ := keepPaceFor(config.DebridTorBox, false)
 			sent := 0
-			for i := range 40 {
-				if _, err := s.reserveKeepAdd(t.Context(), e, pace, true, now.Add(time.Duration(i)*time.Second)); err == nil {
+			for i := range 50 {
+				if _, _, err := s.reserveKeepAdd(t.Context(), e, pace, true, now.Add(time.Duration(i)*time.Second)); err == nil {
 					sent++
 				} else if !errors.Is(err, errKeepPaced) {
 					t.Fatal(err)
 				}
 			}
-			if want := min(30, 60-counted); sent != want {
+			if want := map[int]int{0: 45, 5: 40, 15: 30, 20: 30, 25: 30, 40: 20, 60: 1}[play]; sent != want {
 				t.Fatalf("with %d uncached Play adds Keep sent %d uncached, want %d", counted, sent, want)
+			}
+			// Where plays took of the share it grows again as theirs leave the hour.
+			_, _, err := s.reserveKeepAdd(t.Context(), e, pace, true, now.Add(50*time.Second))
+			if at := core.SourceRetryAt(err); play == 0 && !at.Equal(now.Add(time.Hour)) || play > 0 && at.After(now.Add(110*time.Second)) {
+				t.Errorf("with %d uncached Play adds Keep looks again at %s", counted, at)
 			}
 		})
 	}
@@ -189,7 +196,7 @@ func TestKeepTorBoxUncached(t *testing.T) {
 	f = newLifecycle(t, config.DebridTorBox, "ready")
 	s := f.service(nil, nil)
 	pace, _ := keepPaceFor(config.DebridTorBox, false)
-	if _, err := s.reserveKeepAdd(t.Context(), s.active()[0], pace, true, f.clock.now()); !errors.Is(err, errKeepPaced) {
+	if _, _, err := s.reserveKeepAdd(t.Context(), s.active()[0], pace, true, f.clock.now()); !errors.Is(err, errKeepPaced) {
 		t.Fatalf("uncached without a database: %v", err)
 	}
 }
@@ -252,6 +259,64 @@ func TestKeepAllDebridActiveShare(t *testing.T) {
 				t.Fatalf("Play with %d downloading: %v, sent %d", downloading, err, f.adds.Load()-adds)
 			}
 		})
+	}
+}
+
+// AllDebrid: Keep's adds and its readings have windows of their own, 30 and 200
+// a minute. Thirty whole adds go out in one minute, the next waits until the
+// first is a minute old, and Play has all of its own afterwards.
+func TestKeepAllDebridOwnWindows(t *testing.T) {
+	f := newLifecycle(t, config.DebridAllDebrid, "ready")
+	s := keepAll(f.service(store.OpenTest(t), nil))
+	p := s.active()[0].api
+	start := f.clock.now()
+	add := func(n int) (KeepReceipt, error) {
+		hash := keepHash(n)
+		f.hash.Store(hash)
+		return s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash, Name: "Film"}, Download: true}))
+	}
+	for i := range 30 {
+		if r, err := add(i); err != nil || !r.Sent {
+			t.Fatalf("add %d: %+v, %v", i+1, r, err)
+		}
+		f.clock.add(time.Second)
+	}
+	if r, err := add(30); r.Sent || !errors.Is(err, errKeepPaced) || !core.SourceRetryAt(err).Equal(start.Add(time.Minute)) {
+		t.Fatalf("the 31st: %+v, %v", r, err)
+	}
+	if len(p.adds) != 0 || len(p.other) != 0 {
+		t.Errorf("in Play's windows: %d adds, %d reads", len(p.adds), len(p.other))
+	}
+	played := core.WithDebridPlaybackDeadline(core.WithExplicitPlay(t.Context()), f.clock.now())
+	for range 12 {
+		_, release, err := p.reserve(played, true)
+		if err != nil {
+			t.Fatalf("Play: %v", err)
+		}
+		release()
+	}
+	reads := len(p.keepReads)
+	for ; ; reads++ {
+		_, release, err := p.reserve(core.WithKeptBackground(t.Context()), false)
+		if err != nil {
+			if until := core.SourceRetryAt(err); !until.Equal(p.keepReads[0].Add(time.Minute)) {
+				t.Errorf("a reading: %v", err)
+			}
+			break
+		}
+		release()
+	}
+	if reads != 200 {
+		t.Errorf("%d readings of Keep's in a minute", reads)
+	}
+	if _, release, err := p.reserve(played, false); err != nil {
+		t.Errorf("Play's reading: %v", err)
+	} else {
+		release()
+	}
+	f.clock.add(time.Minute)
+	if r, err := add(30); err != nil || !r.Sent {
+		t.Errorf("a minute later: %+v, %v", r, err)
 	}
 }
 
@@ -444,12 +509,12 @@ func TestKeepRealDebridLedgers(t *testing.T) {
 }
 
 // Shared per-minute add windows (Real-Debrid without a hint; the generic
-// window of AllDebrid, Debrid-Link and Torrin) model the provider's own
+// window of Debrid-Link and Torrin) model the provider's own
 // rate, so Keep's adds count in them. Keep may fill at most half of one
 // (its background share is a third: 4 of 12); Play then sends its burst
 // of the other half at once, as it would without Keep.
 func TestKeepShareOfSharedWindows(t *testing.T) {
-	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridDebridLink, config.DebridTorrin} {
+	for _, kind := range []string{config.DebridRealDebrid, config.DebridDebridLink, config.DebridTorrin} {
 		t.Run(kind, func(t *testing.T) {
 			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 			p := &accountPacer{kind: kind, now: func() time.Time { return now }}
@@ -630,7 +695,7 @@ func TestKeepAllowanceRefund(t *testing.T) {
 			e := s.active()[0]
 			pace, _ := keepPaceFor(r.kind, r.hinted)
 			now := f.clock.now()
-			at, err := s.reserveKeepAdd(t.Context(), e, pace, r.download, now)
+			at, _, err := s.reserveKeepAdd(t.Context(), e, pace, r.download, now)
 			if err != nil || at.IsZero() {
 				t.Fatalf("reserve: %v at %v", err, at)
 			}
@@ -655,7 +720,7 @@ func TestKeepAllowanceRefund(t *testing.T) {
 				}
 			}
 			// One that left its window: nothing to give back, nothing written.
-			if at, err = s.reserveKeepAdd(t.Context(), e, pace, r.download, now); err != nil {
+			if at, _, err = s.reserveKeepAdd(t.Context(), e, pace, r.download, now); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.updateKeepState(t.Context(), e, func(st *keepAdmissionState) bool {
@@ -739,5 +804,138 @@ func TestKeepVetoRefundFailure(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// What Keep sent on an account is written by the database's clock: a server whose own clock is
+// an hour ahead finds the hour as full as the one that filled it, and says by its own clock when
+// it has room.
+func TestKeepHourGoesByTheDatabase(t *testing.T) {
+	db := store.OpenTest(t)
+	f := newLifecycle(t, config.DebridTorBox, "ready")
+	s := f.service(db, nil)
+	s.clocked = false
+	e := s.active()[0]
+	pace, _ := keepPaceFor(config.DebridTorBox, false)
+	for range keepTorBoxUncachedShare {
+		if _, _, err := s.reserveKeepAdd(t.Context(), e, pace, true, f.clock.now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, off := range []time.Duration{0, 61 * time.Minute, -122 * time.Minute} {
+		f.clock.add(off)
+		now := f.clock.now()
+		_, _, err := s.reserveKeepAdd(t.Context(), e, pace, true, now)
+		in := s.KeepAddIn(t.Context(), e.config().ID, KeepNeed{Download: true})
+		if at := core.SourceRetryAt(err); at.Sub(now) > time.Hour || at.Sub(now) < 58*time.Minute || in > time.Hour || in < 58*time.Minute {
+			t.Errorf("off by %s: room at %s, in %s", off, at.Sub(now), in)
+		}
+	}
+}
+
+// One download of the hour is left by what nobody waits for: a person's add has it.
+func TestKeepHourLeavesOneForAPerson(t *testing.T) {
+	for _, played := range []int{0, 20, 30} {
+		db := store.OpenTest(t)
+		f := newLifecycle(t, config.DebridTorBox, "ready")
+		s := f.service(db, nil)
+		e, now := s.active()[0], f.clock.now()
+		for i := range played {
+			if _, err := db.ExecContext(t.Context(), claimInsert, fmt.Sprintf("p-%d", i), "account", "torbox", e.accountFP(), keepHash(i), "", "", "play", "acquire", "download", 0, "acked", now.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pace, _ := keepPaceFor(config.DebridTorBox, false)
+		sent := 0
+		for ; sent < 60; sent++ {
+			if _, _, err := s.reserveKeepAdd(t.Context(), e, pace.unattended(), true, now); err != nil {
+				break
+			}
+		}
+		if want := max(45-played, 30) - 1; sent != want {
+			t.Errorf("%d played: %d were sent, want %d", played, sent, want)
+		}
+		lists, person := s.KeepAddIn(t.Context(), e.config().ID, KeepNeed{Download: true, Unattended: true}), s.KeepAddIn(t.Context(), e.config().ID, KeepNeed{Download: true})
+		if lists == 0 || person != 0 {
+			t.Errorf("%d played: a list's in %s, a person's in %s", played, lists, person)
+		}
+		if _, _, err := s.reserveKeepAdd(t.Context(), e, pace, true, now); err != nil {
+			t.Errorf("%d played: %v", played, err)
+		}
+	}
+}
+
+// The adds count in their order, whatever order an older server left them in.
+func TestKeepHourIsInOrder(t *testing.T) {
+	now := time.UnixMilli(1_900_000_000_000)
+	ago := func(m int) time.Time { return now.Add(-time.Duration(m) * time.Minute) }
+	got := keepWindow([]time.Time{ago(5), ago(59), ago(61), ago(20), now.Add(2 * time.Hour)}, now, time.Hour)
+	if want := []time.Time{ago(59), ago(20), ago(5)}; !slices.EqualFunc(got, want, time.Time.Equal) {
+		t.Errorf("%v, want %v", got, want)
+	}
+}
+
+// What nobody waits for is refused the last download of the hour by the add itself, and a
+// person's add has it.
+func TestKeepAddLeavesTheLastDownload(t *testing.T) {
+	db := store.OpenTest(t)
+	f := newLifecycle(t, config.DebridTorBox, "ready")
+	s := keepAll(f.service(db, nil))
+	setRemoval(s, true)
+	f.state.Store("downloading")
+	e, now := s.active()[0], f.clock.now()
+	pace, _ := keepPaceFor(config.DebridTorBox, false)
+	for range keepTorBoxUncachedShare - 1 {
+		if _, _, err := s.reserveKeepAdd(t.Context(), e, pace, true, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.clock.add(2 * time.Minute)
+	for i, list := range []bool{true, false} {
+		hash := fmt.Sprintf("%040x", i+1)
+		f.hash.Store(hash)
+		r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash, Name: "Film"}, Download: true, Unattended: list}))
+		if r.Sent == list || list && !KeepNeedsDownload(err) {
+			t.Errorf("of a list %t: %+v, %v", list, r, err)
+		}
+	}
+}
+
+// An account that took nothing, for a reason that nothing else knows, is not asked again for a
+// minute, and longer each time, up to ten. An add that left and an edit of the accounts end that.
+// A word about one release says nothing of the account, and one about downloads nothing of
+// what it holds cached.
+func TestKeepAccountThatTurnedOneAway(t *testing.T) {
+	f := newLifecycle(t, config.DebridTorBox, "ready")
+	s := keepAll(f.service(store.OpenTest(t), nil))
+	turn := func(err error) {
+		s.noteTurned(t.Context(), "account", KeepAdd{}, KeepReceipt{Outcome: KeepUnsent}, err)
+	}
+	in := func(download bool) time.Duration {
+		return s.KeepAddIn(t.Context(), "account", KeepNeed{Download: download}).Round(time.Second)
+	}
+	for _, err := range []error{core.ErrWaitingForSlot, errors.New("nobody knows this one"), ErrListIncomplete} {
+		for _, want := range []time.Duration{1, 2, 4, 8, 10, 10} {
+			if turn(err); in(false) != want*time.Minute {
+				t.Errorf("%v: in %s, want %d minutes", err, in(false), want)
+			}
+			f.clock.add(want * time.Minute)
+			if in(false) != 0 {
+				t.Errorf("%v: %s are left", err, in(false))
+			}
+		}
+		s.noteTurned(t.Context(), "account", KeepAdd{}, KeepReceipt{Sent: true}, nil)
+		if turn(err); in(false) != time.Minute {
+			t.Errorf("%v: after one that left in %s", err, in(false))
+		}
+		if s.UpdateConfig(s.Config()); in(false) != 0 {
+			t.Errorf("%v: after an edit in %s", err, in(false))
+		}
+	}
+	if turn(core.ErrNotCached); in(false) != 0 {
+		t.Errorf("after a no to one release in %s", in(false))
+	}
+	if turn(keepDownloadUntil(config.DebridTorBox, f.clock.now())); in(false) != 0 || in(true) != time.Minute {
+		t.Errorf("after a download that had no place in %s, a download in %s", in(false), in(true))
 	}
 }

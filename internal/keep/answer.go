@@ -11,38 +11,102 @@ import (
 // source has answered it, the job's resume record has what it found under
 // "answer", best first, and the job goes on with that instead of a search of its
 // own. The matcher's own record beside it changes with every step.
+//
+// Any other job has one only while it waits for another version (OthersUntil): "answer_lent"
+// says so. It lasts as long as what the job waits for is on its way, by an open add or because
+// an account still loads it: any other end of a step takes it away (DropLent). A job without a
+// try left, which searches no more, has it to its end: for that, and for an NZB that nobody could prove. A title that gets
+// another profile has another job.
+
+// record is what the resume record says beside what is the matcher's own.
+type record struct {
+	Answer json.RawMessage `json:"answer"`
+	Lent   bool            `json:"answer_lent"`
+	Spared json.RawMessage `json:"spared"` // sparedField
+}
+
+func readRecord(of string) (r record) {
+	if of == "" || json.Unmarshal([]byte(of), &r) != nil {
+		return record{}
+	}
+	return r
+}
 
 // Answer is what the search a person asked for found; ok is false while no
 // source has answered it.
 func (j Job) Answer() (found []Pick, ok bool) {
-	var r struct {
-		Answer *[]Pick `json:"answer"`
-	}
-	if j.ResumeRelease == "" || json.Unmarshal([]byte(j.ResumeRelease), &r) != nil || r.Answer == nil {
+	r := readRecord(j.ResumeRelease)
+	if r.Answer == nil || json.Unmarshal(r.Answer, &found) != nil {
 		return nil, false
 	}
-	return *r.Answer, true
+	return found, true
 }
 
+// Lent reports whether the job has its answer only for a time, as said above.
+func (j Job) Lent() bool { return readRecord(j.ResumeRelease).Lent }
+
 // NoteAnswer writes down, before anything is done with it, what the search j's
-// person asked for found. The job's worker goes on with its revision.
-func (s *Store) NoteAnswer(ctx context.Context, j Job, found []Pick) error {
-	b, err := json.Marshal(append([]Pick{}, found...))
+// person asked for found. The job's worker goes on with its revision, and one that the job was
+// taken from meanwhile writes nothing. spared: it was a list's, and a source was left out of it
+// to spare it for people.
+func (s *Store) NoteAnswer(ctx context.Context, j Job, found []Pick, spared bool) error {
+	record := WithAnswer(j.ResumeRelease, found, false)
+	if spared {
+		record = WithSpared(record)
+	}
+	return changed(s.db.ExecContext(ctx, `UPDATE keep_jobs SET resume_release=? WHERE id=? AND status='running' AND owner_node=?`, record, j.ID, j.OwnerNode))
+}
+
+// sparedField is there beside an answer that a list had without one of the sources.
+const sparedField = "spared"
+
+// dropSpared takes such an answer from these jobs, which are looked at now: whoever a person
+// waits for asks anew.
+func (s *Store) dropSpared(ctx context.Context, jobs []int64) error {
+	had, err := s.jobs(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE resume_release LIKE '%"`+sparedField+`":1%' AND id IN (`+marks(len(jobs))+`)`, anys(jobs)...)
 	if err != nil {
 		return err
 	}
-	return changed(s.db.ExecContext(ctx, `UPDATE keep_jobs SET resume_release=? WHERE id=? AND status='running' AND owner_node=?`, withAnswer(j.ResumeRelease, b), j.ID, j.OwnerNode))
+	for _, j := range had {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET resume_release=?,due_at=CASE WHEN status='waiting' AND park='' THEN retry_at ELSE due_at END,wait_until=CASE WHEN status='waiting' AND park='' THEN 0 ELSE wait_until END WHERE id=?`, record{}.answers(j.ResumeRelease), j.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// KeepAnswer is the resume record next with the answer that old has.
+// KeepAnswer is the resume record next with the answer that old has, and what that went without.
 func KeepAnswer(old, next string) string {
-	var r struct {
-		Answer json.RawMessage `json:"answer"`
-	}
-	if old == next || old == "" || json.Unmarshal([]byte(old), &r) != nil || r.Answer == nil {
+	r := readRecord(old)
+	if old == next || r.Answer == nil {
 		return next
 	}
-	return withAnswer(next, r.Answer)
+	return r.answers(next)
+}
+
+// WithAnswer is the resume record with that answer in place of any.
+func WithAnswer(of string, found []Pick, lent bool) string {
+	b, _ := json.Marshal(append([]Pick{}, found...))
+	return record{Answer: b, Lent: lent}.answers(of)
+}
+
+// WithSpared is the record whose answer went without a source, to spare it for people (NoteAnswer).
+func WithSpared(of string) string { return withField(of, sparedField, json.RawMessage("1")) }
+
+// DropLent is the record without an answer that was only lent.
+func DropLent(of string) string {
+	if readRecord(of).Lent {
+		return record{}.answers(of)
+	}
+	return of
+}
+
+func (r record) answers(of string) string {
+	var lent json.RawMessage
+	if r.Lent {
+		lent = json.RawMessage("true")
+	}
+	return withField(withField(withField(of, "answer_lent", lent), sparedField, r.Spared), "answer", r.Answer)
 }
 
 // A search that comes to nothing while a source is missing is repeated once, when that
@@ -86,7 +150,7 @@ func (j Job) MayLook(at, next, now time.Time) bool {
 // has its day.
 func (j Job) NextSearch(listOnly, nobody bool, now time.Time) (since, next time.Time) {
 	if j.Kind == JobUpgrade {
-		return now, j.CreatedAt.Add(SeasonJobWait)
+		return now, j.UpgradeUntil()
 	}
 	if since = j.WaitingSince; since.IsZero() || j.Outcome != JobNoRelease || !nobody && unanswered(j.ResumeRelease) {
 		since = now // or it was counted from another kind of wait
@@ -121,30 +185,19 @@ func (j Job) LooksAgain() bool {
 	return j.Status == JobParked && !at.IsZero() && at.UnixMilli() == j.WaitUntil.UnixMilli()
 }
 
-// A title that waits for a download place is searched for once a day. When a source last
-// answered a search of its job is in the job's resume record under "searched": each version
-// of a title has a job of its own, and what the history shows decides nothing.
-
-// SearchedAt is that time, zero without one, and WithSearchedAt is the record with it.
-func SearchedAt(record string) time.Time {
+// OnlyWaits is record without what a search found, "" if it waits for nothing: it names the
+// torrents that an account has and the job may still bind (match.Resume.Waits).
+func OnlyWaits(record string) string {
 	var r struct {
-		Searched int64 `json:"searched"`
+		Version int    `json:"v"`
+		Waits   string `json:"waits"`
 	}
-	if record == "" || json.Unmarshal([]byte(record), &r) != nil {
-		return time.Time{}
+	if record == "" || json.Unmarshal([]byte(record), &r) != nil || r.Waits == "" {
+		return ""
 	}
-	return fromMS(r.Searched)
-}
-
-func WithSearchedAt(record string, at time.Time) string {
-	if at.IsZero() || at.Equal(SearchedAt(record)) {
-		return record
-	}
-	return withField(record, "searched", json.RawMessage(strconv.FormatInt(at.UnixMilli(), 10)))
-}
-
-func withAnswer(record string, answer json.RawMessage) string {
-	return withField(record, "answer", answer)
+	r.Version = 1
+	b, _ := json.Marshal(r)
+	return string(b)
 }
 
 func withField(record, name string, value json.RawMessage) string {

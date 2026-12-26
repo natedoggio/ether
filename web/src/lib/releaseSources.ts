@@ -1,4 +1,4 @@
-import { t } from "../i18n";
+import { t, tn } from "../i18n";
 import type { Indexer, PluginIndexerRow, ReleaseSources } from "./types";
 
 /** An indexer, add-on or plugin that releases can come from. */
@@ -61,6 +61,33 @@ export function maySearch(row: SourceRow, ...limits: (ReleaseSources | null | un
 /** Only certain indexers were asked for, and none is chosen yet: nothing to save. */
 export const sourcesIncomplete = (s: ReleaseSources | null | undefined) =>
   !!s?.indexers && s.indexers.length === 0;
+
+/**
+ * Whether what is kept with a profile that has these sources has nobody to ask with Keep's own
+ * ones, though the profile alone leaves somebody. Where the choice of those is on the page it
+ * says itself that it leaves nobody (nobodyLeft): then only what the profile adds to that counts.
+ * A further version says it too when its profile alone leaves nobody, as nothing else here does.
+ */
+export function keepLeavesNobody(
+  rows: SourceRow[],
+  profile: ReleaseSources | null | undefined,
+  own: ReleaseSources | null | undefined,
+  { chosenHere = true, further = false } = {},
+): boolean {
+  const asks = (...limits: (ReleaseSources | null | undefined)[]) =>
+    rows.some((row) => row.enabled && maySearch(row, ...limits));
+  if (sourcesIncomplete(own) || (chosenHere && nobodyLeft(rows, own))) return false;
+  return (further ? rows.some((row) => row.enabled) : asks(profile)) && !asks(profile, own);
+}
+
+/** A version's own choice in one line. */
+export function sourcesLine(own: ReleaseSources): string {
+  const parts = [
+    own.from === "debrid" ? t("Only debrid") : own.from === "usenet" ? t("Only Usenet") : "",
+    own.indexers?.length ? tn(own.indexers.length, "{count} indexer", "{count} indexers") : "",
+  ].filter(Boolean);
+  return t("Copies from: {sources}", { sources: parts.join(" · ") || t("As the profile") });
+}
 
 /** Why nobody is left to ask, or null while somebody is. */
 export function nobodyLeft(

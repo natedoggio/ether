@@ -106,14 +106,14 @@ func TestKeepAbsenceNeedsAWholeList(t *testing.T) {
 func TestKeepReadingTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, _ := obsService(t, []string{config.DebridTorrin}, func(string, *http.Request) (int, string) {
-			time.Sleep(keepReadTimeout / 2)
+			time.Sleep(keepWalkTimeout / 2)
 			return 200, wholeList(config.DebridTorrin, "["+wholeRow(config.DebridTorrin)+"]")
 		})
 		o := s.ObserveKeepAccount(keepReadContext(t.Context()), "id-"+config.DebridTorrin, obsClock)
 		if !o.Answered() || o.Over() {
 			t.Fatalf("answered %v, over %v after half the time", o.Answered(), o.Over())
 		}
-		time.Sleep(keepReadTimeout / 2)
+		time.Sleep(keepWalkTimeout / 2)
 		if !o.Over() {
 			t.Error("not over when the time is up")
 		}

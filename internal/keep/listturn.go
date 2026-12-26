@@ -1,11 +1,13 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,9 +28,13 @@ type Lists struct {
 	Read func(ctx context.Context, source string) (ListReading, error)
 	// Profile is Service.ProfileFor.
 	Profile ProfileFor
-	// AddsOn reports whether some account takes an add. While none does, nothing
+	// InVersions is Service.InVersions; optional.
+	InVersions func(context.Context, Keep) Keep
+	// AddsOn reports whether some account takes an add, or there is Usenet. While none does, nothing
 	// new is kept: it would only be searched for.
 	AddsOn func() bool
+	// Takes is WhoTakes for the next title, nil for nobody knows.
+	Takes WhoTakes
 	// Known reports whether every live server knows ShowStep. While one does not,
 	// nothing is done.
 	Known func(context.Context) (bool, error)
@@ -47,11 +53,14 @@ type Lists struct {
 
 const (
 	// listAhead is how much work for lists is made at most, and listMostlyDone how
-	// little of it is left when more is. A film is one, a show not looked at yet
-	// as much as the seasons it can have.
+	// little of it is left when more is, so that a list of any length does not fill the
+	// table of jobs. A film is one and a show is one, whatever number of its seasons wait:
+	// they take turns with those of the others (inLine).
 	listAhead      = 20
 	listMostlyDone = 5
-	listShowWork   = 5
+	// listRows is how many jobs are read for that at first: a title has one for each of its
+	// versions, and there may be any number of these (openWork).
+	listRows = 8 * listAhead
 	// listTitleRetry is when a title is tried again that the catalogue does not
 	// know, listProfileRetry when a list goes on for which there is no profile, and
 	// listErrorRetry when one, or a title, that could not be read or written.
@@ -139,13 +148,18 @@ func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duratio
 	case piece.state == ListLeaving:
 		err = s.listLeaves(ctx, *piece)
 	default:
-		var profile string
-		if profile, err = (Service{ProfileFor: l.Profile}).profile(ctx, Principal{ID: piece.list.By}, piece.title); err == nil {
+		k := Keep{TitleKey: piece.title, Scope: scopeOf(piece.title), Slot: AutoSlot}
+		if k.Profile, err = (Service{ProfileFor: l.Profile}).profile(ctx, Principal{ID: piece.list.By}, piece.title); err == nil {
+			if l.InVersions != nil {
+				k = l.InVersions(ctx, k)
+			}
 			var viewer int64
 			if l.ViewerOf != nil {
 				viewer = l.ViewerOf(piece.list.Source)
 			}
-			err = s.keepListed(ctx, *piece, profile, viewer)
+			if err = s.keepListed(ctx, *piece, k, viewer); errors.Is(err, ErrOlderServer) {
+				return false, listErrorRetry, nil // the list waits with it
+			}
 		}
 	}
 	switch {
@@ -208,13 +222,14 @@ func (s *Store) Departures(ctx context.Context) (due bool, err error) {
 // nextListPiece is the next piece of work, or when there is one again. room is
 // asked only for a title that waits. Without all it is a title that is leaving, or
 // nothing.
-func (s *Store) nextListPiece(ctx context.Context, now time.Time, room func(context.Context, time.Time) (bool, error), all bool) (*listPiece, time.Time, error) {
+func (s *Store) nextListPiece(ctx context.Context, now time.Time, room func(context.Context, time.Time) (bool, time.Time, error), all bool) (*listPiece, time.Time, error) {
 	of := func(id int64, title core.RatingKey, state ListState) (*listPiece, time.Time, error) {
 		l, err := scanList(s.db.QueryRowContext(ctx, `SELECT `+listColumns+` FROM keep_lists WHERE id=?`, id))
 		return &listPiece{list: l, title: title, state: state}, time.Time{}, err
 	}
 	var id int64
 	var title core.RatingKey
+	var next time.Time
 	err := s.db.QueryRowContext(ctx, leavingTitleSQL, ms(now)).Scan(&id, &title)
 	if err == nil {
 		return of(id, title, ListLeaving)
@@ -229,17 +244,18 @@ func (s *Store) nextListPiece(ctx context.Context, now time.Time, room func(cont
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		if err = s.db.QueryRowContext(ctx, waitingTitleSQL, ms(now), ms(now)).Scan(&id, &title); err == nil {
-			if ok, err := room(ctx, now); err != nil {
+			ok, from, err := room(ctx, now)
+			if err != nil {
 				return nil, time.Time{}, err
 			} else if ok {
 				return of(id, title, ListWaiting)
 			}
+			next = from
 		}
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, time.Time{}, err
 	}
-	var next time.Time
 	if err := s.each(ctx, nextListSQL, func(rows *sql.Rows) error {
 		var look sql.NullInt64
 		var rest int64
@@ -260,13 +276,32 @@ func (s *Store) nextListPiece(ctx context.Context, now time.Time, room func(cont
 	return nil, earliest(next, fromMS(after)), nil
 }
 
-// room reports whether another title may be kept now.
-func (l *Lists) room(ctx context.Context, now time.Time) (bool, error) {
-	if l.AddsOn != nil && !l.AddsOn() {
-		return false, nil
+// room reports whether another title may be kept now, and from when if no account takes one.
+func (l *Lists) room(ctx context.Context, now time.Time) (bool, time.Time, error) {
+	return roomFor(ctx, l.AddsOn, l.Takes, &l.filling, l.Store.listWork, now)
+}
+
+// WhoTakes is until when no account takes an add of a title that was not searched for yet, zero
+// if one does now, and whether Usenet may have the title anyway (match.Sources.Takes).
+type WhoTakes func(ctx context.Context, now time.Time) (until time.Time, usenet bool, err error)
+
+func roomFor(ctx context.Context, on func() bool, takes WhoTakes, f *filling, count func(context.Context, bool, time.Time) (int, error), now time.Time) (bool, time.Time, error) {
+	if on != nil && !on() {
+		return false, time.Time{}, nil
 	}
-	work, err := l.Store.listWork(ctx, now)
-	return err == nil && l.filling.room(work), err
+	var until time.Time
+	if takes != nil {
+		var usenet bool
+		var err error
+		if until, usenet, err = takes(ctx, now); err != nil || !until.IsZero() && !usenet {
+			return false, until, err
+		}
+	}
+	work, err := count(ctx, until.IsZero(), now)
+	if err == nil && f.room(work) {
+		return true, time.Time{}, nil
+	}
+	return false, until, err
 }
 
 // filling reports that the work before was mostly done: more is added up to listAhead.
@@ -284,66 +319,131 @@ func (f *filling) room(work int) bool {
 
 // The work that is under way for lists, each count up to a limit: jobs that are
 // due, or tried again within the hour because something failed or was in the way,
-// those that wait for room on an account, shows that are to be looked at, and seasons
-// of shows only lists want that wait for their turn to be searched or to get a
-// release (inLine), or are to be looked at: that is what a show's pass leaves them
-// with. A title that is not out, has no release or is downloading is not work, nor is
-// a season that waits for anything else or that could not be looked at (putOff).
-const (
-	listJobsDueSQL  = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_jobs WHERE ` + rankLists + `due_at IS NOT NULL AND due_at<=? AND (due_at<=? OR outcome IN ('waiting','waited-too-long')) LIMIT ?) AS due`
-	listShowsDueSQL = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_titles WHERE look_at IS NOT NULL AND look_at<=? LIMIT ?) AS shows`
-)
+// those that wait for an account while none takes anything (listJobsWaitSQL), and shows
+// only lists want: those that are to be looked at, or have seasons that wait for their turn
+// to be searched or to get a release (inLine), or are to be looked at, as a show's pass
+// leaves them. A title that is not out, has no release or is downloading is not work, nor
+// is a season that waits for anything else or that could not be looked at (putOff).
+const listJobsDueSQL = `keep_jobs j WHERE ` + rankLists + `due_at IS NOT NULL AND due_at<=? AND (due_at<=? OR outcome IN ('waiting','waited-too-long'))`
 
-// listSeasonsSQL are the counts of seasons, each of its own index. One that is in
-// line has no time.
-var listSeasonsSQL = func() (counts [3]string) {
+// listShowsSQL are the shows at work: those to be looked at, and those with seasons that
+// are, or are in line, each of its own index. A season in line has no time.
+var listShowsSQL = func() (shows [3]string) {
 	for i, which := range []string{`look_at IS NOT NULL AND look_at<=?`, `waits='` + SeasonWaitsLead + `'`, `waits='` + SeasonWaitsSearch + `'`} {
-		counts[i] = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_seasons WHERE ` + which + ` AND ` + seasonRankSQL + `=1 LIMIT ?) AS seasons`
+		shows[i] = `SELECT DISTINCT show_key FROM keep_seasons WHERE ` + which + ` AND ` + seasonRankSQL + `=1 LIMIT ?`
 	}
-	return counts
+	return shows
 }()
 
-func listJobsFullSQL(d store.Dialect) string {
-	from := `keep_jobs`
+var (
+	showRankSQL     = rankSQL("keep_titles.id")
+	listShowsDueSQL = `SELECT title_key FROM keep_titles WHERE look_at IS NOT NULL AND look_at<=? AND ` + showRankSQL + `=1 LIMIT ?`
+)
+
+func listJobsWaitSQL(d store.Dialect) string {
+	from := `keep_jobs j`
 	if d == store.SQLite { // its statistics favour the jobs of the rank
 		from += ` INDEXED BY keep_jobs_wait_account`
 	}
-	return `SELECT COUNT(*) FROM (SELECT 1 AS n FROM ` + from + ` WHERE wait_account_fp<>'' AND status='waiting' AND rank=1 AND due_at>? LIMIT ?) AS waiting`
+	return from + ` WHERE ` + rankLists + `wait_account_fp<>'' AND status='waiting' AND due_at>?`
 }
 
-func (s *Store) listWork(ctx context.Context, now time.Time) (work int, err error) {
-	return s.openWork(ctx, now, func(count string) string { return count })
+// While an account takes a new title (takes), what waits for one is no work, but for the titles
+// in line that need an add as it does: those are before it (listLineSQL). A download, or an add of
+// what another account said no to, does not hold it up.
+const (
+	aheadSQL    = ` AND NOT (j.wait_account_fp<>'' AND j.outcome IN ('waiting','waited-too-long') AND j.due_at>?)`
+	listLineSQL = `keep_jobs WHERE rank=1 AND ` + lineSQL + ` AND wait_need='` + NeedAdd + `' AND wait_skip=''`
+)
+
+// showsInto adds to titles the shows of episodes whose keys do not say it, as the catalogue has
+// them. One that it does not know stands for itself.
+func (s *Store) showsInto(ctx context.Context, episodes []core.RatingKey, titles map[core.RatingKey]bool) error {
+	for part := range store.Chunks(episodes, 200) {
+		shows := map[core.RatingKey]core.RatingKey{}
+		if err := s.each(ctx, `SELECT key,show_key FROM catalog_titles WHERE key IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+			var key, show core.RatingKey
+			err := rows.Scan(&key, &show)
+			shows[key] = show
+			return err
+		}, anys(part)...); err != nil {
+			return err
+		}
+		for _, key := range part {
+			titles[cmp.Or(shows[key], key)] = true
+		}
+	}
+	return nil
+}
+
+func (s *Store) listWork(ctx context.Context, takes bool, now time.Time) (work int, err error) {
+	return s.openWork(ctx, takes, now, func(count string) string { return count })
 }
 
 // allWork is listWork for whoever wants the titles.
-func (s *Store) allWork(ctx context.Context, now time.Time) (int, error) {
-	return s.openWork(ctx, now, strings.NewReplacer(`rank=1 AND `, ``, ` AND rank=1`, ``, ` AND `+seasonRankSQL+`=1`, ``).Replace)
+func (s *Store) allWork(ctx context.Context, takes bool, now time.Time) (int, error) {
+	return s.openWork(ctx, takes, now, ofAnyRank)
 }
 
-func (s *Store) openWork(ctx context.Context, now time.Time, of func(count string) string) (work int, err error) {
-	var due, full, shows int
-	if err := s.db.QueryRowContext(ctx, of(listJobsDueSQL), ms(now.Add(time.Hour)), ms(now), listAhead).Scan(&due); err != nil {
-		return 0, err
-	}
-	if err := s.db.QueryRowContext(ctx, of(listJobsFullSQL(store.DialectOf(s.pool))), ms(now.Add(time.Hour)), listAhead).Scan(&full); err != nil {
-		return 0, err
-	}
-	if err := s.db.QueryRowContext(ctx, listShowsDueSQL, ms(now), listAhead).Scan(&shows); err != nil {
-		return 0, err
-	}
-	work = due + full + listShowWork*shows
-	for i, count := range listSeasonsSQL {
-		args := []any{listAhead}
-		if i == 0 {
-			args = []any{ms(now), listAhead}
+// ofAnyRank is a count of openWork for whoever wants the titles. Those in line keep a condition
+// on the rank, for it is what their index begins with.
+var ofAnyRank = strings.NewReplacer(`rank=1 AND `+lineSQL, `rank IN (0,1) AND `+lineSQL, `rank=1 AND `, ``, ` AND rank=1`, ``, ` AND `+seasonRankSQL+`=1`, ``, ` AND `+showRankSQL+`=1`, ``).Replace
+
+// openWork counts the titles, each once in however many versions it waits, also if one is due and
+// another waits for an account, and a show once with all of its seasons and episodes. Which show
+// an episode is of is in the catalogue: the key says it only of one that TMDB has there. More rows
+// are read while those that were are of too few titles.
+func (s *Store) openWork(ctx context.Context, takes bool, now time.Time, of func(count string) string) (_ int, err error) {
+	hence := ms(now.Add(time.Hour))
+	titles := map[core.RatingKey]bool{}
+	count := func(jobs string, args ...any) error {
+		for limit := listRows; ; limit *= 8 {
+			n, unsaid := 0, []core.RatingKey(nil)
+			err := s.each(ctx, `SELECT title_key FROM `+of(jobs)+` LIMIT `+strconv.Itoa(limit), func(rows *sql.Rows) error {
+				var title core.RatingKey
+				err := rows.Scan(&title)
+				if n++; title.Kind() == core.KindEpisode { // as its seasons count below
+					if title.Allocated() {
+						unsaid = append(unsaid, title)
+						return err
+					}
+					title = core.ShowKey(title.TMDB())
+				}
+				titles[title] = true
+				return err
+			}, args...)
+			if err == nil {
+				err = s.showsInto(ctx, unsaid, titles)
+			}
+			if err != nil || n < limit || len(titles) >= listAhead {
+				return err
+			}
 		}
-		var seasons int
-		if err := s.db.QueryRowContext(ctx, of(count), args...).Scan(&seasons); err != nil {
+	}
+	if takes {
+		if err = count(listJobsDueSQL+aheadSQL, hence, ms(now), ms(now)); err == nil {
+			err = count(listLineSQL)
+		}
+	} else if err = count(listJobsDueSQL, hence, ms(now)); err == nil {
+		err = count(listJobsWaitSQL(store.DialectOf(s.pool)), hence)
+	}
+	if err != nil {
+		return 0, err
+	}
+	for _, q := range []struct {
+		query string
+		args  []any
+	}{{listShowsDueSQL, []any{ms(now), listAhead}}, {listShowsSQL[0], []any{ms(now), listAhead}}, {listShowsSQL[1], []any{listAhead}}, {listShowsSQL[2], []any{listAhead}}} {
+		if err := s.each(ctx, of(q.query), func(rows *sql.Rows) error {
+			var show core.RatingKey
+			err := rows.Scan(&show)
+			titles[show] = true
+			return err
+		}, q.args...); err != nil {
 			return 0, err
 		}
-		work += seasons
 	}
-	return work, nil
+	return len(titles), nil
 }
 
 // listTitle has do work on the title of a piece, with its list locked, in a
@@ -376,12 +476,12 @@ func (s *Store) listTitle(ctx context.Context, p listPiece, do func(st *Store, l
 	})
 }
 
-// keepListed keeps a title that waits. One that somebody wants already gets the list
+// keepListed keeps the title k, which waits. One that somebody wants already gets the list
 // as another reason and keeps its profile. Of a show that a person wants no more is
 // kept for it, and one that only lists want has what any of them does (together). One
 // that rested goes on as if it were new. viewer is whose own list it is, 0 for none: what
 // they asked for has its yes with it.
-func (s *Store) keepListed(ctx context.Context, p listPiece, profile string, viewer int64) error {
+func (s *Store) keepListed(ctx context.Context, p listPiece, k Keep, viewer int64) error {
 	return s.listTitle(ctx, p, func(st *Store, l List, _ titleOnList) (ListState, error) {
 		if l.Trouble == ListNoProfile {
 			if _, err := st.db.ExecContext(ctx, `UPDATE keep_lists SET trouble='' WHERE id=?`, l.ID); err != nil {
@@ -393,7 +493,6 @@ func (s *Store) keepListed(ctx context.Context, p listPiece, profile string, vie
 				return "", err
 			}
 		}
-		k := Keep{TitleKey: p.title, Scope: scopeOf(p.title), Slot: AutoSlot, Profile: profile}
 		if k.Scope == ScopeShow {
 			_, err := st.keepShow(ctx, k, ShowPolicy{Policy: l.Shows, Feeds: true, Auto: true}, l.reason(), nil)
 			return ListKept, err

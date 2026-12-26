@@ -18,11 +18,12 @@ func TestAccountFullRetry(t *testing.T) {
 		name           string
 		age, threshold time.Duration
 		err            error
+		again          time.Duration
 	}{
-		{"storage", 0, 24 * time.Hour, debrid.ErrStoredLimit},
-		{"recent", time.Hour, 6 * time.Hour, debrid.ErrDownloadLimit},
-		{"boundary", 14 * 24 * time.Hour, 6 * time.Hour, core.ErrDownloadLimit},
-		{"older", 14*24*time.Hour + time.Millisecond, 24 * time.Hour, core.ErrDownloadLimit},
+		{"storage", 0, 24 * time.Hour, debrid.ErrStoredLimit, fullFor},
+		{"recent", time.Hour, 6 * time.Hour, debrid.ErrDownloadLimit, activeFullFor},
+		{"boundary", 14 * 24 * time.Hour, 6 * time.Hour, core.ErrDownloadLimit, activeFullFor},
+		{"older", 14*24*time.Hour + time.Millisecond, 24 * time.Hour, core.ErrDownloadLimit, activeFullFor},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -34,25 +35,25 @@ func TestAccountFullRetry(t *testing.T) {
 				title.Released = now.Add(-tc.age)
 			}
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &title, nil }
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 			sent, last := 0, time.Time{}
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				check(t, authorize(ctx, id, q))
-				if sent > 0 && now.Before(last.Add(6*time.Hour)) {
+				if sent > 0 && now.Before(last.Add(tc.again)) {
 					t.Errorf("sent again after %s", now.Sub(last))
 				}
 				sent, last = sent+1, now
 				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, tc.err
 			}
 			// It is looked at early too: nothing is sent then.
-			for _, elapsed := range []time.Duration{0, time.Hour, tc.threshold - time.Millisecond, tc.threshold} {
+			for _, elapsed := range []time.Duration{0, tc.again / 6, tc.threshold - time.Millisecond, tc.threshold} {
 				now = executionTime.Add(elapsed)
 				j, _ = turn(t, s, j)
 				want := keep.JobWaiting
 				if elapsed >= tc.threshold {
 					want = keep.JobWaitedTooLong
 				}
-				if j.Adds != 0 || keep.Spent(j.Attempts, "r000", rankedHash(0)) || j.Outcome != want || j.Status != keep.JobParked || !j.WaitUntil.Equal(last.Add(6*time.Hour)) || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 0 {
+				if j.Adds != 0 || keep.Spent(j.Attempts, "r000", rankedHash(0)) || j.Outcome != want || j.Status != keep.JobParked || !goesAt(t, s, j).Equal(sooner(last.Add(tc.again), j.WaitUntil)) || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 0 {
 					t.Fatalf("after %v: %+v", elapsed, j)
 				}
 			}
@@ -77,14 +78,14 @@ func TestSearchState(t *testing.T) {
 			case "no accounts":
 				s.Inventories = func(context.Context) []debrid.KeepInventory { return nil }
 			case "empty":
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return nil, nil }
 			case "incomplete":
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 					return nil, core.ErrSourceUnavailable
 				}
 			case "spent":
 				j.Attempts = []keep.Attempt{{ReleaseID: "r000", Outcome: "refused"}}
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 			}
 			r := s.NewPass().Run(ctx, j)
 			if tc.name == "stopped" || tc.name == "bad target" || tc.name == "transport" {
@@ -99,7 +100,7 @@ func TestSearchState(t *testing.T) {
 					return debrid.ErrBlockedFile
 				}
 				s.Download = func() bool { return true }
-				r = s.newPass().resume(ctx, j, d, "HD")
+				r = s.newPass().resume(ctx, j, d, core.KeepAsker{Profile: "HD"})
 			}
 			got := must(runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, executionTime))
 			got.OwnerNode = j.OwnerNode
@@ -118,7 +119,7 @@ func TestSearchState(t *testing.T) {
 func TestAccountFullCap(t *testing.T) {
 	ctx := t.Context()
 	s, j := execution(t)
-	j.Adds = keep.MaxAdds - 1
+	j.Adds = keep.FirstTries - 1
 	j = must(s.Store.UpdateJob(ctx, j))
 	s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 		check(t, authorize(ctx, id, q))
@@ -126,7 +127,7 @@ func TestAccountFullCap(t *testing.T) {
 	}
 	j = settle(t, s, j, s.NewPass().Run(ctx, j))
 	// It is none of the ten.
-	if j.Adds != keep.MaxAdds-1 || j.Status != keep.JobParked || j.Outcome != keep.JobWaiting || j.FlagAt.IsZero() || keep.Spent(j.Attempts, "r000", rankedHash(0)) {
+	if j.Adds != keep.FirstTries-1 || j.Status != keep.JobParked || j.Outcome != keep.JobWaiting || j.FlagAt.IsZero() || keep.Spent(j.Attempts, "r000", rankedHash(0)) {
 		t.Fatal(j)
 	}
 }
@@ -155,16 +156,16 @@ func TestAccountWaitIdentity(t *testing.T) {
 			j = settle(t, s, j, s.NewPass().Run(ctx, j))
 			delay := 48 * time.Hour
 			if tc.name == "rotate at floor" {
-				delay = 6 * time.Hour
+				delay = activeFullFor
 			}
-			if j.FlagAt.IsZero() || !j.WaitUntil.Equal(executionTime.Add(delay)) {
+			if j.FlagAt.IsZero() || !goesAt(t, s, j).Equal(executionTime.Add(min(delay, 24*time.Hour))) {
 				t.Fatal(j)
 			}
 			if tc.flagged {
 				s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return j.FlagAt, nil })
 				must(s.Store.FlagAccountWaits(ctx, j.FlagAt))
 			} else {
-				s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return executionTime.Add(time.Hour), nil })
+				s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return executionTime.Add(delay / 6), nil })
 			}
 			before := must(s.Store.Job(ctx, j.ID))
 			check(t, s.Store.PrepareAccountReads(ctx, map[string]string{"one": "rotated"}))
@@ -177,10 +178,10 @@ func TestAccountWaitIdentity(t *testing.T) {
 				check(t, s.Store.RememberAccount(ctx, tc.provider, "rotated", tc.user, current))
 			}
 			due := false
-			_, err := s.Store.WalkDueJobs(ctx, 1, func(keep.Job) (bool, error) { due = true; return true, nil })
+			_, err := s.Store.WalkDueJobs(ctx, 1, keep.Between{}, func(keep.Job) (bool, error) { due = true; return true, nil })
 			check(t, err)
 			got := must(s.Store.Job(ctx, j.ID))
-			if due != tc.clear || got.Adds != 0 || got.ResumeRelease != j.ResumeRelease {
+			if due != (tc.clear || tc.flagged && !j.WaitUntil.After(j.FlagAt)) || got.Adds != 0 || got.ResumeRelease != j.ResumeRelease {
 				t.Fatal("unexpected retry or charge", got)
 			}
 			if !tc.clear {
@@ -224,8 +225,8 @@ func TestFoundAfterSettlement(t *testing.T) {
 		{"paused", func(t *testing.T, s *Sources, j *keep.Job) { s.Add = unsent(core.ErrDownloadPaused) }, true, "waiting waiting"},
 		{"paced", func(t *testing.T, s *Sources, j *keep.Job) {
 			s.Add = unsent(&core.SourceCooldownError{Until: executionTime.Add(time.Hour), Cause: fmt.Errorf("paced: %w", core.ErrWaitingForSlot)})
-		}, true, "waiting waiting waiting for a free slot"},
-		{"waiting for slot", func(t *testing.T, s *Sources, j *keep.Job) { s.Add = unsent(core.ErrWaitingForSlot) }, true, "waiting waiting waiting for a free slot"},
+		}, true, "waiting waiting"},
+		{"waiting for slot", func(t *testing.T, s *Sources, j *keep.Job) { s.Add = unsent(core.ErrWaitingForSlot) }, true, "waiting waiting"},
 		{"rate limited", func(t *testing.T, s *Sources, j *keep.Job) { s.Add = unsent(debrid.ErrRateLimited) }, true, "waiting waiting"},
 		{"transport error", func(t *testing.T, s *Sources, j *keep.Job) { s.Add = unsent(debrid.ErrTransport) }, true, "waiting waiting"},
 		{"rejected, refused", func(t *testing.T, s *Sources, j *keep.Job) {
@@ -248,10 +249,10 @@ func TestFoundAfterSettlement(t *testing.T) {
 			}
 		}, false, "waiting waiting"},
 		{"empty search", func(t *testing.T, s *Sources, j *keep.Job) {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return nil, nil }
 		}, false, "waiting no-release"},
 		{"search error", func(t *testing.T, s *Sources, j *keep.Job) {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return nil, core.ErrSourceUnavailable // nobody knows until when: lost for this round
 			}
 		}, false, "waiting no-release"},
@@ -261,7 +262,7 @@ func TestFoundAfterSettlement(t *testing.T) {
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 		}, false, "waiting waiting account-unreadable"},
 		{"permanent park", func(t *testing.T, s *Sources, j *keep.Job) {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 				return nil, runner.Permanent(core.ErrSourceUnavailable)
 			}
 		}, false, "waiting waiting permanent"},
@@ -276,7 +277,7 @@ func TestFoundAfterSettlement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 			s.Add = unsent(debrid.ErrKeepAddsOff)
 			tc.setup(t, &s, &j)
 			if r := s.NewPass().Run(ctx, j); r.Settle != nil {

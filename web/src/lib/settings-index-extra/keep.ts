@@ -8,5 +8,6 @@ export function rows(): SettingHit[] {
   return [
     { key: "keep-enabled", title: t("Keep titles"), where, href },
     { key: "keep-sources-from", title: t("Keep takes copies from"), where, href },
+    { key: "keep-tries", title: t("Tries for each title"), where, href },
   ];
 }

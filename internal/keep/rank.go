@@ -2,16 +2,19 @@ package keep
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // People come first. A job has the rank of its title (jobRankSQL): 0 when a person wants the
-// title, or a show it belongs to, and 1 when only lists do. The leader does all
+// title, or a show it belongs to, and 1 when only lists do or an import. The leader does all
 // due jobs of rank 0 before those of rank 1, and looks for new ones between two of
 // these (WalkDueJobs).
 
@@ -45,11 +48,105 @@ func rankSQL(keep string) string {
 	return `CASE WHEN ` + reasonSQL(title, listReasons) + ` AND NOT ` + reasonSQL(title, peopleReasons) + ` THEN 1 ELSE 0 END`
 }
 
-// jobRankSQL is the rank of a job: that of its title, but one that puts a lost
-// copy back, which nobody pressed for, is never before what people wait for, and an
-// upgrade is a person's if one pressed for it, and comes last of all if none did
-// (WalkDueJobs).
-var jobRankSQL = `CASE WHEN keep_jobs.kind='` + string(JobPutBack) + `' THEN 1 WHEN keep_jobs.kind='` + string(JobUpgrade) + `' THEN CASE WHEN keep_jobs.batch='' THEN 1 ELSE 0 END ELSE ` + rankSQL("keep_jobs.keep_id") + ` END`
+// importRankSQL is the rank of the keep that an expression names, for the job of an import
+// (onlyLists).
+func importRankSQL(keep string) string {
+	title := titleSQL(keep)
+	return `CASE WHEN (SELECT COUNT(*) FROM keep_reasons w WHERE w.keep_id=` + title + ` AND w.reason IN (` + peopleReasons + `))
+ +(SELECT COUNT(*) FROM keep_reasons w JOIN keep_reasons v ON v.keep_id=CASE WHEN w.reason='monitor' THEN CAST(w.source AS BIGINT) END
+ WHERE w.keep_id=` + title + ` AND v.reason IN (` + peopleReasons + `))<=1 THEN 1 ELSE 0 END`
+}
+
+// Unattended is the one rule for whether nobody waits for what the job gets: whether it leaves
+// people the last place on an account and the last part of a source's day, for its searches and
+// its downloads, and but for a season's job whether it is of rank 1. lists says that only
+// lists want its title, or an import (onlyLists). One that puts a lost copy back, which nobody pressed for, is never
+// before what people wait for, and an upgrade is a person's if one pressed for it, and comes
+// last of all if none did. A press, a pick or one more version is a person's, whoever wants the title. What a
+// list of titles that are searched for made or found is not, however few they are and whoever
+// began it: one title that somebody presses for goes before all of these.
+func (j Job) Unattended(lists bool) bool {
+	switch {
+	case j.Kind == JobSeason, j.Kind == JobPutBack, j.Automatic(), j.OfList():
+		return true
+	case j.Kind == JobRetry, j.Kind == JobUpgrade:
+		return j.triesListed()
+	}
+	return lists && !strings.HasPrefix(j.Batch, pressBatch) || j.triesListed()
+}
+
+// Unattended is Job.Unattended with who wants the title now, and with that the one word on who pays
+// for what j asks: the lists, or people.
+func (s *Store) Unattended(ctx context.Context, j Job) (bool, error) {
+	lists, err := s.onlyLists(ctx, j)
+	return j.Unattended(lists), err
+}
+
+// onlyLists is ListOnly for the title of j. An import counts as a list: what it says is to be
+// there it says of hundreds at once, in the name of the person who began it. So one person who
+// wants the title of its job is that one, and a second one waits for it.
+func (s *Store) onlyLists(ctx context.Context, j Job) (bool, error) {
+	if !j.Imported() {
+		return s.ListOnly(ctx, j.KeepID)
+	}
+	if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
+		return false, err
+	}
+	var rank int
+	err := s.db.QueryRowContext(ctx, `SELECT `+importRankSQL("CAST(? AS BIGINT)"), j.KeepID, j.KeepID).Scan(&rank)
+	return rank == 1, err
+}
+
+// Stands reports whether the job j, which is at work, is for what its title is wanted for now, and
+// was not taken from its step, and whether nobody waits for what it gets (Unattended).
+func (s *Store) Stands(ctx context.Context, j Job) (stands, nobody bool, err error) {
+	var now Job
+	if err := s.db.QueryRowContext(ctx, `SELECT j.status,j.owner_node,j.batch,vu.revision,b.revision FROM keep_jobs j JOIN keep_titles vu ON vu.id=j.keep_id
+ JOIN keep_bindings b ON b.keep_id=j.keep_id AND b.title_key=j.title_key WHERE j.id=?`, j.ID).Scan(&now.Status, &now.OwnerNode, &now.Batch, &now.KeepRevision, &now.BindingRevision); errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	} else if err != nil {
+		return false, false, err
+	}
+	if now.Status != j.Status || now.OwnerNode != j.OwnerNode || now.KeepRevision != j.KeepRevision || now.BindingRevision != j.BindingRevision {
+		return false, false, nil
+	}
+	if stands, err = s.permitted(ctx, j); err != nil || !stands {
+		return false, false, err
+	}
+	j.Batch = now.Batch
+	nobody, err = s.Unattended(ctx, j)
+	return true, nobody, err
+}
+
+// PressedAt is when a person began the search of j, zero if it is one that nobody waits for
+// (nobody, as Unattended says) or that Ether made by itself: an answer or a count from before
+// that is none for it. The batch alone says nothing of it, for a list names one too.
+func (j Job) PressedAt(nobody bool) time.Time {
+	if nobody || j.Batch == "" {
+		return time.Time{}
+	}
+	return j.CreatedAt
+}
+
+// triesListed reports whether the job tries what was found for a list of titles.
+func (j Job) triesListed() bool {
+	o := j.fedOffer()
+	return o != nil && o.List
+}
+
+// behind reports whether the job is of rank 1. That is by Unattended, but a season's job goes by
+// the rank of its show, and what a job tries for a moment does not move it.
+func (j Job) behind(lists bool) bool {
+	if j.ResumeRelease = ""; j.Kind == JobSeason {
+		j.Kind = JobAdd
+	}
+	return j.Unattended(lists)
+}
+
+// jobRankSQL is the rank of a job, as Job.behind has it (WalkDueJobs).
+var jobRankSQL = `CASE WHEN keep_jobs.kind='` + string(JobPutBack) + `' OR keep_jobs.kind='` + string(JobUpgrade) + `' AND keep_jobs.batch='' OR substr(keep_jobs.batch,1,5)='` + listBatch + `' THEN 1
+ WHEN keep_jobs.kind IN ('` + string(JobRetry) + `','` + string(JobUpgrade) + `') OR substr(keep_jobs.batch,1,6)='` + pressBatch + `' THEN 0
+ WHEN keep_jobs.kind='` + string(JobAdd) + `' AND substr(keep_jobs.batch,1,7)='` + importBatch + `' THEN ` + importRankSQL("keep_jobs.keep_id") + ` ELSE ` + rankSQL("keep_jobs.keep_id") + ` END`
 
 // ListOnly reports whether only lists want the title of keep id. Its rank then is
 // 1, that of every other 0.
@@ -65,11 +162,13 @@ func (s *Store) ListOnly(ctx context.Context, id int64) (bool, error) {
 // rerank gives the active jobs of the keeps where selects (a condition on
 // keep_id) the rank their titles have now. It follows every change of reasons, in
 // its transaction, which has the titles, or the show, locked. A title that a
-// person wants from now on is due at once if it waits for its next search or for a
-// download place; one that waits for an add, anything else of an account, a file
-// selection or a source's own time goes on as it was. The revision goes up, so that nobody claims the job by what it
-// was; one at work keeps it, and its lease. up reports whether some job is a
-// person's now that was not before, which is a change to notify of.
+// person wants from now on is due at once if it waits for its next search or for
+// an account, which may have a place for a person; one that stands in line for an
+// account goes among those of people by its rank alone, and one that waits for an add, a
+// file selection or a source's own time goes on as it was. The revision goes up,
+// so that nobody claims the job by what it was. One at work is taken from its step, which
+// began for a list (press); one that is a list's by now keeps it, and its lease. up reports whether
+// some job is a person's now that was not before, which is a change to notify of.
 func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool, err error) {
 	if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
 		return false, err
@@ -96,10 +195,10 @@ func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool,
 			if err != nil {
 				return false, err
 			}
-			if _, err := s.db.ExecContext(ctx, hurrySQL+` AND id IN (`+marks(len(part))+`)`, append([]any{ms(at)}, anys(part)...)...); err != nil {
+			if _, err := s.byIDs(ctx, requeueSQL, part); err != nil {
 				return false, err
 			}
-			if err := s.hurryOffers(ctx, part); err != nil {
+			if err := s.hurry(ctx, part, at); err != nil {
 				return false, err
 			}
 		}
@@ -107,12 +206,82 @@ func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool,
 	return len(moved[true]) > 0, nil
 }
 
+// openWithin are the open jobs of the title of keep id, in whatever version, that a person's
+// press on it changes: behind are those that look for a copy and that nobody waits for, as only a
+// list wants it or a list of titles has it searched for, and fed those that try what the feeds or
+// such a list found (hurryOffers).
+func (s *Store) openWithin(ctx context.Context, id int64) (behind, fed []int64, err error) {
+	ok, err := s.applied(ctx, "keep", listStep, listRankStep)
+	if err != nil {
+		return nil, nil, err
+	}
+	unattended := `0`
+	if ok {
+		unattended = unattendedSQL
+	}
+	return behind, fed, s.each(ctx, `SELECT id,`+unattended+`,CASE WHEN resume_release LIKE '{"fed":%' THEN 1 ELSE 0 END FROM keep_jobs
+ WHERE keep_id IN (`+rowsSQL(`?`)+`) AND status IN ('queued','running','waiting') ORDER BY id`, func(rows *sql.Rows) error {
+		var job int64
+		var waited, tries bool
+		if err := rows.Scan(&job, &waited, &tries); err != nil {
+			return err
+		}
+		if waited {
+			behind = append(behind, job)
+		}
+		if tries {
+			fed = append(fed, job)
+		}
+		return nil
+	}, id)
+}
+
+const unattendedSQL = `CASE WHEN rank=1 AND kind IN ('add','retry') AND reason<>'picked' THEN 1 ELSE 0 END`
+
+// press makes these jobs, which were of rank 1, those of a person who has just pressed for their
+// title, as if they were made now: the title is searched for anew, by people's share of the
+// sources and before the lists, and its place in line stays. One at work is taken from its step,
+// as after a restart: that began for a list. If it had sent an add that is read later. were
+// reports whether there was one.
+func (s *Store) press(ctx context.Context, jobs []int64) (were bool, err error) {
+	if len(jobs) == 0 {
+		return false, nil
+	}
+	if jobs, err = s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND id IN (`+marks(len(jobs))+`)`, anys(jobs)...); err != nil || len(jobs) == 0 {
+		return false, err
+	}
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return false, err
+	}
+	if _, err := s.byIDs(ctx, requeueSQL, jobs); err != nil {
+		return false, err
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET batch=?,rank=0,created_at=?,revision=revision+1 WHERE id IN (`+marks(len(jobs))+`)`, append([]any{rand.Text(), ms(at)}, anys(jobs)...)...); err != nil {
+		return false, err
+	}
+	return true, s.hurry(ctx, jobs, at)
+}
+
+// hurry is for jobs, 256 at most, that people wait for from now on. An answer that a list had
+// without a source, to spare that for people, is none for them (dropSpared).
+func (s *Store) hurry(ctx context.Context, jobs []int64, at time.Time) error {
+	if err := s.dropSpared(ctx, jobs); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, hurrySQL+` AND id IN (`+marks(len(jobs))+`)`, append([]any{ms(at)}, anys(jobs)...)...); err != nil {
+		return err
+	}
+	if _, err := s.byIDs(ctx, wakeForAccount, jobs); err != nil {
+		return err
+	}
+	return s.hurryOffers(ctx, `id IN (`+marks(len(jobs))+`)`, anys(jobs)...)
+}
+
 // hurrySQL ends the wait for the next search, and with it the count of those
-// before (NoReleaseWait), and the wait for a download place: the one that is left free
-// is for this title now.
-const hurrySQL = `UPDATE keep_jobs SET wait_until=0,waiting_since=0,retry_at=CASE outcome WHEN 'no-release' THEN retry_at ELSE 0 END,
- due_at=CASE outcome WHEN 'no-release' THEN retry_at ELSE 0 END,revision=revision+1,updated_at=?
- WHERE status='waiting' AND park='' AND (outcome='no-release' OR outcome='waiting' AND reason='` + ReasonWaitingForSlot + `')`
+// before (NoReleaseWait).
+const hurrySQL = `UPDATE keep_jobs SET wait_until=0,waiting_since=0,due_at=retry_at,revision=revision+1,updated_at=?
+ WHERE status='waiting' AND park='' AND outcome='no-release'`
 
 // rerankKeep is rerank after a reason of a keep came or went: for a show, of the
 // episodes it keeps, and of each title in all its versions.

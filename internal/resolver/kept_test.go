@@ -292,12 +292,17 @@ func (w *keptWorld) resolver(record *keep.Held, inner core.Indexer, more ...func
 	}
 	if record != nil {
 		held := *record
-		opts.KeptCopy = func(k core.RatingKey) (keep.Held, bool) { return held, k == held.TitleKey }
-		opts.KeptContent = func(k core.RatingKey) string {
+		opts.KeptCopies = func(k core.RatingKey, into []keep.Held) []keep.Held {
 			if k != held.TitleKey {
-				return ""
+				return into
 			}
-			return held.InfoHash
+			return append(into, held)
+		}
+		opts.KeptContents = func(k core.RatingKey) []string {
+			if k != held.TitleKey {
+				return nil
+			}
+			return []string{held.InfoHash}
 		}
 		opts.KeptCredentials = w.svc.KeepCredentials
 		opts.KeptOpen = func(h keep.Held) func(string) {
@@ -757,8 +762,8 @@ func TestKeptPlay(t *testing.T) {
 				if err != nil || !p.Held || p.TorrentID != "kept" || !strings.EqualFold(p.InfoHash, hashTop) || p.Path != "/"+setup.path {
 					t.Fatalf("payload %+v %v", p, err)
 				}
-				if tr := s.Traces()[0]; !slices.ContainsFunc(tr.Discovery, func(d DiscoveryTrace) bool { return d.Path == "kept" }) {
-					t.Errorf("trace %v", tr.Discovery)
+				if tr := s.Traces()[0]; tr.KeptVersion != "" || !slices.ContainsFunc(tr.Discovery, func(d DiscoveryTrace) bool { return d.Path == "kept" }) {
+					t.Errorf("trace %v, the version %q", tr.Discovery, tr.KeptVersion)
 				}
 				if status["served"] != int64(1) {
 					t.Errorf("status %v", status)
@@ -961,7 +966,8 @@ func (x localFileIndexer) NativeLocalFileReleases(context.Context, core.SearchRe
 
 // TestKeptPlaySameNameStaysEligible: the kept item is gone; a Usenet post
 // with the kept release's name is another copy, and the same request plays
-// it.
+// it. Adds are not counted: a Play checks the library's torrent beside the
+// post, with a kept copy or without, and adds it if the post takes a moment.
 func TestKeptPlaySameNameStaysEligible(t *testing.T) {
 	w := newKeptWorld(t, filmSetup())
 	w.rd.gone = true
@@ -973,9 +979,6 @@ func TestKeptPlaySameNameStaysEligible(t *testing.T) {
 	}
 	if n := w.opens.Load(); n != 1 {
 		t.Errorf("%d opens", n)
-	}
-	if n := w.rd.adds(); n != 0 {
-		t.Errorf("%d adds", n)
 	}
 }
 

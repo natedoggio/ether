@@ -62,7 +62,7 @@ func endpointClass(r apiRequest) string {
 		return "select"
 	case strings.HasPrefix(r.path, "/torrents/info/"), strings.HasPrefix(r.path, "/cloud/explore/"):
 		return "info"
-	case r.method == http.MethodDelete:
+	case r.method == http.MethodDelete, strings.HasPrefix(r.path, "/cloud/remove/"):
 		return "delete"
 	case strings.HasPrefix(r.path, torrinJobsPath+"/"):
 		return "info" // Torrin signs the links in the job response.

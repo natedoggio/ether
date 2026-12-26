@@ -46,6 +46,22 @@ func TestIndexerOrderListsBothKindsInSearchOrder(t *testing.T) {
 	}
 }
 
+// The console is told of a source that is asked only for its own library.
+func TestIndexerOrderNamesOwnLibrarySources(t *testing.T) {
+	rec := func(id, scope string) plugins.Record {
+		return plugins.Record{ID: id, Enabled: true, Manifest: plugins.Manifest{ID: id, Ether: &plugins.EtherBlock{Kind: plugins.KindContent, Capabilities: []plugins.Capability{plugins.CapStreamSource},
+			Contributes: plugins.Contributes{Source: &plugins.SourceMeta{Class: "indexer", Scope: scope, Search: &plugins.SourceSearchMeta{Categories: []int{8000}}},
+				MediaKinds: []plugins.MediaKindMeta{{Key: "book", SearchCategories: []int{8000}, Library: plugins.KindLibraryDecl{Name: "Books"}}}}}}}
+	}
+	got := map[string]bool{}
+	for _, p := range indexerOrder(config.Config{}, []plugins.Record{rec("own", "own"), rec("shared", "shared")}).Plugins {
+		got[p.Plugin] = p.OwnLibrary
+	}
+	if !got["own"] || got["shared"] || len(got) != 2 {
+		t.Errorf("own library: %v", got)
+	}
+}
+
 func TestSourcesFileUsesUnifiedOrderAlongsideProwlarr(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "sources.json")

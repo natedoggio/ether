@@ -21,7 +21,7 @@ func TestNZBOfARenumberedShow(t *testing.T) {
 	title := episode
 	title.IDs.TMDB = 5
 	s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { t := title; return &t, nil }
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		return []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, nil
 	}
 	bound := func(j keep.Job, file string) keep.Job {

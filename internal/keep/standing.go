@@ -129,7 +129,7 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string, wa
 	in.quiet = true // the press is one change
 	rows := []int64{k.ID}
 	if was.several {
-		of, err := in.lockVersionRows(ctx, k.ID)
+		of, err := in.rowsThatStand(ctx, k.ID)
 		if err != nil {
 			return err
 		}
@@ -192,7 +192,7 @@ func (s *Store) takeUpRow(ctx context.Context, tx *sql.Tx, id int64, key core.Ra
 	if _, picked, err := s.latestPick(ctx, id, key); err != nil || picked {
 		return err
 	}
-	j, err := activeJob(ctx, tx, id, key)
+	j, err := s.activeJob(ctx, tx, id, key)
 	switch {
 	case err == nil && j.Kind == JobSeason:
 		err = s.takeOver(ctx, tx, j, batch)
@@ -204,7 +204,8 @@ func (s *Store) takeUpRow(ctx context.Context, tx *sql.Tx, id int64, key core.Ra
 	return err
 }
 
-// searchRows begins a search for each of these rows, in one batch.
+// searchRows begins a search for each of these rows, in one batch. Several are locked by
+// lockTitles.
 func (s *Store) searchRows(ctx context.Context, rows []int64, batch string) error {
 	for _, id := range rows {
 		if _, err := s.AddJob(ctx, Job{KeepID: id, Kind: JobAdd, Batch: batch}); err != nil {

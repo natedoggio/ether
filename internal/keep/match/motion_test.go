@@ -74,16 +74,20 @@ func TestReduceMotion(t *testing.T) {
 	}
 }
 
-// TestReduceTooLarge: a torrent larger than the account takes is of no use,
-// whether the add's item says so by its id or in the list. That is no word on
-// the account.
+// TestReduceTooLarge: a torrent larger than the account takes has failed there,
+// whether the add's item says so by its id or in the list. That is this account's
+// no, and says nothing of the torrent on another.
 func TestReduceTooLarge(t *testing.T) {
 	d := rcDispatch(func(d *keep.Dispatch) { d.ItemID, d.State, d.Charged = "I1", keep.DispatchPending, true })
 	listed := byIDAnswer(debrid.KeepUnsupported, "", 0)
 	listed.Reading = rcReading(debrid.CoverageComplete, nil, torrent("I1", debrid.ObservedTooLarge))
 	for name, ev := range map[string]Evidence{"by id": byIDAnswer(debrid.KeepPresent, rcHash, debrid.ObservedTooLarge), "in the list": listed} {
-		if got := Reduce(d, ev).Reading; got.Item != keep.ItemUnusable || got.ItemID != "I1" {
+		if got := Reduce(d, ev); got.Reading.Item != keep.ItemFailed || got.Reading.ItemID != "I1" || got.No != keep.NoTooLarge {
 			t.Errorf("%s: %+v", name, got)
+		}
+		ev.Content.Dead = true
+		if got := Reduce(d, ev); got.Reading.Item != keep.ItemUnusable || got.No != "" {
+			t.Errorf("%s, dead content: %+v", name, got)
 		}
 	}
 	listed.Reading = rcReading(debrid.CoveragePartial, debrid.ErrListIncomplete, torrent("I1", debrid.ObservedTooLarge))

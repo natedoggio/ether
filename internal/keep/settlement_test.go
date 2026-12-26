@@ -38,6 +38,32 @@ func TestBackoffTable(t *testing.T) {
 	if DownloadRecheck != 5*time.Minute {
 		t.Fatal(DownloadRecheck)
 	}
+	// A download is looked at soon and never forgotten, but nothing asks for a whole list
+	// before five minutes, whatever began it and however long ago.
+	for _, tc := range []struct {
+		elapsed   time.Duration
+		low, high time.Duration // asked for by its id
+		list      time.Duration // the lowest of any other look
+	}{
+		{0, 30 * s, 37500 * time.Millisecond, 300 * s},
+		{40 * s, 45 * s, 75 * s, 300 * s},
+		{2 * time.Minute, 90 * s, 150 * s, 300 * s},
+		{5 * time.Minute, 180 * s, 300 * s, 300 * s},
+		{8 * time.Minute, 360 * s, 600 * s, 360 * s},
+		{30 * time.Hour, 360 * s, 600 * s, 360 * s},
+	} {
+		if low, high, list := FollowDelay(tc.elapsed, 0, true), FollowDelay(tc.elapsed, 1, true), FollowDelay(tc.elapsed, 0, false); low != tc.low || high != tc.high || list != tc.list {
+			t.Errorf("FollowDelay(%v) from %v to %v, %v with a list; want %v, %v and %v", tc.elapsed, low, high, list, tc.low, tc.high, tc.list)
+		}
+	}
+	// Whoever waits for a slot asks again within seconds, however long that goes on.
+	for _, tc := range []struct{ elapsed, low, high time.Duration }{
+		{0, 3 * s, 4 * s}, {8 * s, 6 * s, 8 * s}, {15 * s, 11250 * time.Millisecond, 15 * s}, {3 * time.Hour, 11250 * time.Millisecond, 15 * s},
+	} {
+		if low, high := SlotWait(tc.elapsed, 0), SlotWait(tc.elapsed, 1); low != tc.low || high != tc.high {
+			t.Errorf("SlotWait(%v) from %v to %v, want %v and %v", tc.elapsed, low, high, tc.low, tc.high)
+		}
+	}
 }
 
 // A legacy publication of an add (Publish with OriginAdded) charges the

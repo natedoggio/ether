@@ -172,6 +172,7 @@ func (h *Handler) trySaveConfig(counts *ProfileCounts, prepare func(config.Confi
 			next.Personalize.HomeNetworkCollections = prev.Personalize.HomeNetworkCollections
 		}
 		next.ArrIntegrations = prev.ArrIntegrations // Saved only through the integrations API.
+		prepareErrs = append(prepareErrs, h.validateVersionsHere(prev, next)...)
 		nameErrs, err := counts.Settle(&next, prev)
 		if err != nil {
 			return err
@@ -192,9 +193,12 @@ func (h *Handler) trySaveConfig(counts *ProfileCounts, prepare func(config.Confi
 			if slices.Contains(scope, "quality") {
 				config.AssignRuleIDs(&next.Quality)
 			}
+			versionErrs := h.validateNewVersions(prev, next)
+			config.AssignKeepVersionIDs(&next.Keep)
 			scope = configValidationScope(next, scope)
 			errs = ValidateConfigSections(next, scope)
 			errs = append(errs, validateNewSourceIDs(prev, next, scope)...)
+			errs = append(errs, versionErrs...)
 			if h.deps.ValidateExtra != nil {
 				errs = append(errs, h.deps.ValidateExtra(next, scope)...)
 			}

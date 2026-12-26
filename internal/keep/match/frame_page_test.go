@@ -34,7 +34,9 @@ func TestBindingPinAndPayload(t *testing.T) {
 			rel := pack
 			rel.ID, rel.Private, rel.Target = id, private, &core.ReleaseTarget{Season: 1, Episode: n + 1}
 			src.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &title, nil }
-			src.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{rel}, nil }
+			src.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return []core.Release{rel}, nil
+			}
 			r := src.NewPass().Run(ctx, j)
 			if r.Publish == nil {
 				t.Fatal(r)

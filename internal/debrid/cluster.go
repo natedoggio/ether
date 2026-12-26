@@ -158,6 +158,13 @@ type limiter struct {
 
 func newLimiter(n int) *limiter { return &limiter{limit: max(n, 1), wake: make(chan struct{})} }
 
+// wanted reports whether somebody waits for a slot.
+func (l *limiter) wanted() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.waiting > 0
+}
+
 func (l *limiter) acquire(ctx context.Context) error {
 	for {
 		l.mu.Lock()

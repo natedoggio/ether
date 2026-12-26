@@ -42,7 +42,9 @@ func newOutWorld(t *testing.T, releases int) *outWorld {
 	j = must(s.Store.Job(t.Context(), j.ID))
 	w := &outWorld{t: t, s: s, j: j, now: executionTime, rows: rankedRows(releases), does: map[string]string{}}
 	w.s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.now, nil })
-	w.s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return slices.Clone(w.rows), nil }
+	w.s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return slices.Clone(w.rows), nil
+	}
 	w.s.Inventories = func(context.Context) []debrid.KeepInventory { return slices.Clone(w.accounts) }
 	w.s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 		add := id + " " + q.Release.ID
@@ -220,7 +222,7 @@ func TestExcludedAccounts(t *testing.T) {
 			w.pick()
 			w.does["a r000"] = "has it"
 		}},
-		{name: "all sends used", accounts: "a=out", releases: 2, set: func(w *outWorld) { w.j.Adds = keep.MaxAdds }, ends: true},
+		{name: "all sends used", accounts: "a=out", releases: 2, set: func(w *outWorld) { w.j.Adds = keep.FirstTries }, ends: true},
 		{name: "the exclusion has ended", accounts: "a=out", releases: 2, sent: "a r000", asked: 1,
 			set: func(w *outWorld) { w.now = w.now.Add(keep.ExcludedFor) }},
 		{name: "the release has another torrent", accounts: "a=out", releases: 2, sent: "a r000", asked: 1,
@@ -487,7 +489,7 @@ func TestReceiptFailsThere(t *testing.T) {
 		ends   bool
 		told   string
 	}{
-		{"fails", false, "a r000, b r000, a r001, b r001", false, ""},
+		{"fails", false, "a r000, b r000, a r001, b r001", true, ""},
 		{"is of no use", false, "a r000, a r001", true, ""},
 		{"fails", true, "a r000, b r000", true, "failed failed"},
 		{"is of no use", true, "a r000", true, "failed failed"},

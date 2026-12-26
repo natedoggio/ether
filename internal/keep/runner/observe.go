@@ -15,12 +15,29 @@ func (r Runner) AccountsChanged(ctx context.Context) {
 	observes := r.Reconcile != nil && r.Reconcile.Observe != nil
 	if observes {
 		r.Reconcile.changed.Store(true)
-		r.Reconcile.edited.Store(true)
+		r.Reconcile.edited.Store(time.Now().UnixNano())
 	}
 	if r.Imports != nil {
 		r.Imports.edited.Store(true)
 	}
 	if observes || r.Imports != nil {
+		r.Store.Changed(ctx)
+	}
+}
+
+// SearchesChanged is called with every edit of the settings. asks names what a search for a
+// kept title asks and goes by: the sources, the Usenet providers, the profiles. When that is
+// another than before, the titles that wait for an account with room search anew. The first
+// call only says what there is.
+func (r Runner) SearchesChanged(ctx context.Context, asks string) {
+	if r.Reconcile == nil || r.Reconcile.Observe == nil {
+		return
+	}
+	if before := r.Reconcile.asks.Swap(&asks); before != nil && *before != asks {
+		if r.Seasons != nil {
+			r.Seasons.edited.Store(true) // before they are woken
+		}
+		r.Reconcile.anew.Store(time.Now().UnixNano())
 		r.Store.Changed(ctx)
 	}
 }
@@ -142,7 +159,7 @@ func exactStatus(answer debrid.KeepLookup, hash string) keep.RouteStatus {
 		return ""
 	case answer.Answer == debrid.KeepGone:
 		return keep.RouteGone
-	case answer.Answer == debrid.KeepPresent && answer.Hash == hash:
+	case answer.Answer == debrid.KeepPresent && answer.Names(hash):
 		switch answer.State {
 		case debrid.ObservedFinished:
 			return keep.RoutePresent

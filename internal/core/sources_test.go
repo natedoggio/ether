@@ -84,3 +84,23 @@ func TestAsksAllOf(t *testing.T) {
 		}
 	}
 }
+
+// No name of an indexer reads as others in a key, so that a search for two asks for both.
+func TestKeysOfOddNames(t *testing.T) {
+	one := func(ids ...string) *SourcePolicy { return NewSourcePolicy(nil, "", &ReleaseSources{Indexers: ids}) }
+	for _, odd := range []string{"a,b", "a),(b", `a","b`, "a|b", "a]", `"a"`} {
+		p, q := one(odd), one("a", "b")
+		both := OneOfSourcePolicies(p, q)
+		if p.Key() == q.Key() || p.Key() == one("a").Key() || p.Covers(q) || q.AsksAllOf(p) {
+			t.Errorf("%s reads as %s", p.Key(), q.Key())
+		}
+		for _, id := range []string{odd, "a", "b"} {
+			if !both.MayServe(IndexerSource{ID: id, Protocol: ProtocolTorrent}) {
+				t.Errorf("a search for %s and %s does not ask %s", p.Key(), q.Key(), id)
+			}
+		}
+	}
+	if key := one("a", "b").Key(); key != "(a,b)" {
+		t.Errorf("plain names have the key %s", key)
+	}
+}

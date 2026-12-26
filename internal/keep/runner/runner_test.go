@@ -34,6 +34,17 @@ type stepFunc func(context.Context, keep.Job) Result
 
 func (f stepFunc) Run(ctx context.Context, j keep.Job) Result { return f(ctx, j) }
 
+// joiningStep is a step that makes rounds. It never searches where it may not.
+type joiningStep struct {
+	stepFunc
+	join func(keep.Job, *Round) Result
+}
+
+func (s joiningStep) Join(_ context.Context, j keep.Job, of *Round) Result { return s.join(j, of) }
+func (s joiningStep) Rest(_ context.Context, j keep.Job, until time.Time) Result {
+	return LooksAt(j, until)
+}
+
 var reason = keep.Reason{Reason: "owner", Source: "1"}
 
 // endWaits ends every timed wait as if its deadline passed, keeping the
@@ -497,7 +508,7 @@ func TestPassRechecksCannotStarveWish(t *testing.T) {
 }
 
 // The jobs that a step's search was for as well run right after it, each once in a pass,
-// also one that is due itself.
+// also one that is due itself. One that is another by now is out of the round.
 func TestPassRunsVersionsNext(t *testing.T) {
 	ctx := t.Context()
 	s := testStore(store.OpenTest(t))
@@ -508,14 +519,19 @@ func TestPassRunsVersionsNext(t *testing.T) {
 	}
 	var order []int64
 	_, _, _, err := worker{store: s, node: "a"}.pass(ctx, time.Now, func() Step {
-		return stepFunc(func(_ context.Context, j keep.Job) Result {
+		return joiningStep{func(_ context.Context, j keep.Job) Result {
 			order = append(order, j.ID)
 			r := Result{Verdict: NoRelease}
 			if j.ID == jobs[0].ID {
-				r.Versions = []keep.Job{jobs[3], jobs[2]}
+				other := jobs[1]
+				other.Revision++
+				r.Round = &Round{Versions: []keep.Job{jobs[3], other, jobs[2]}}
 			}
 			return r
-		})
+		}, func(j keep.Job, _ *Round) Result {
+			order = append(order, j.ID)
+			return Result{Verdict: NoRelease}
+		}}
 	})
 	if want := []int64{jobs[0].ID, jobs[3].ID, jobs[2].ID, jobs[1].ID}; err != nil || !slices.Equal(order, want) {
 		t.Errorf("ran %v, want %v; %v", order, want, err)
@@ -606,8 +622,8 @@ func TestReleasedParkThenSettingsChange(t *testing.T) {
 		got := must(w.advance(ctx, j, claim, Result{}))
 		var active int
 		check(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_jobs WHERE keep_id=? AND status IN ('queued','running','waiting')`, k.ID).Scan(&active))
-		if got.Status != keep.JobCancelled || active != 0 {
-			t.Fatalf("parked %v: claim gave %v with %d active jobs, want cancelled and none", parked, got.Status, active)
+		if got.Status != keep.JobCancelled || active != 1 {
+			t.Fatalf("parked %v: claim gave %v with %d active jobs, want cancelled and the one that begins anew", parked, got.Status, active)
 		}
 	}
 }

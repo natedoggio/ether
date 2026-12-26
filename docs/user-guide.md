@@ -856,9 +856,10 @@ for again by that person until you choose **Allow again**. If you ended the aski
 person and began it again since, what is on their watchlist counts as there before: then
 **Allow again** brings no new request until they take the title off and add it again later.
 
-A person has at most ten open requests; the rest of their watchlist waits its turn. If they
-take a title off the watchlist before you answer, the request goes too, but only after three
-days, when Ether has read the watchlist several times without it. If you change your
+A person has at most 50 open requests; the rest of their watchlist waits its turn. If they
+take a title off the watchlist before you answer, the request goes too: at once if the
+watchlist is only in Ether, and after three days, when Ether has read it several times without
+the title, if it also comes from an account elsewhere. If you change your
 choice for a person, what they asked by then still waits for your answer, unless their
 watchlist now keeps it. While a person is switched off, nothing more is asked for. A name
 marked **cannot see it now** is of somebody who is switched off or whose restrictions leave
@@ -1190,9 +1191,49 @@ for one, adds it to your debrid account or saves it from Usenet, and gets it aga
 it is lost. Switching it off deletes nothing. Ether stops looking for copies and adding
 them, and plays these titles like any other.
 
+A kept show gets the episodes it misses by itself, a season at a time, from both kinds of
+source. Between a torrent and an NZB the better quality wins, and the torrent if they are
+equal. While your debrid accounts are full, episodes still come from Usenet. Ether checks
+one NZB at a time, and gives way to whoever is watching, so a long show without a debrid
+account takes a while. It uses at most half of what an indexer allows in a day. When that
+is spent, the season goes on with other releases, or waits for the next day.
+
 **Keep takes copies from** narrows, for kept titles only, what their quality profile
 allows. With one 4K profile you can keep debrid copies alone and still play from Usenet
 on demand.
+
+**Tries for each title** is how many releases Ether tries for a title before it stops: 10,
+unless you choose another number from 1 to 50. A release that an account refuses, that it
+has not cached, that stands still, or whose NZB is no good is one each. After the last the
+title says that nothing worked, and you search again or pick a release yourself. If you raise the
+number, titles that had stopped go on by themselves, after what people wait for.
+
+**Add another version** keeps titles in one more quality beside that of home, for example a
+smaller copy for phones. Give it a name and a quality profile, and choose whether new movies,
+new shows or both get it. Then Ether asks whether the titles you keep already get it too, and
+says how many these are and how long looking for them takes. With **Not now** they stay as
+they are; **Give it to present titles** asks again later. Each title gets one more copy, so
+this needs space on your accounts. The page works through them while it is open, and says how
+many are left if you stop it. **Remove** takes a version from new titles only, or from present
+ones too, and it leaves the settings when no title has it any more. The copies stay on your
+accounts. **Keep takes copies from** also goes for every version without a choice of its own. In
+**Edit**, **Where its copies come from** gives a version one: debrid, Usenet or both, and
+which indexers, within what its quality profile allows. A title is still searched for once,
+for all its versions, and no indexer is asked that none of them may use. Another choice
+starts no searches, and copies that are there stay.
+
+With several versions the page of a kept movie, episode or show has **Kept versions**: where
+each one is, and a switch to keep this title in it or not. What you switch there is chosen
+for this title, and changes for the household leave it alone until you press **As the
+household has it**. For a movie or an episode **Search for all versions** looks for the copies
+that are missing and for better ones, with one search; each version can be searched for alone
+too. Better copies come to each version by its own profile, also from what your feeds bring. An episode
+that only its show keeps goes with the versions of the show. One that is also kept by itself
+gets the versions that its show has, and a version you switch off at the show stays with such
+an episode until you switch it off there.
+
+A version leaves the settings when no title has it any more. Titles that are kept in it alone
+stay: give them another version or let them go first.
 
 ### Let Ether handle Radarr and Sonarr downloads
 
@@ -1323,7 +1364,8 @@ For an imported profile a sync sets all of this again, except that off stays off
 The page of a kept film or episode shows its copy under **Kept copy**, and what
 the profile still wants. **Look for a better copy** searches once. The title
 keeps its copy until a better one is there, and says afterwards whether there was
-one. If Ether may not replace the copy, it says why: you picked it yourself, for
+one. The copy that it had before stays on your account: Ether does not remove it
+by itself. If Ether may not replace the copy, it says why: you picked it yourself, for
 example. This needs permission to manage Sources.
 
 ## How releases are ranked
@@ -2332,7 +2374,12 @@ four built-in sites, a replayed day used 50–64 requests on each Usenet indexer
 and 49 on each site. The total across indexers can be lowered under Sources >
 Indexers (Daily budgets). A `429` response, a `Retry-After` header or a Newznab
 API-limit error pauses that indexer for background and playback alike until the
-time it gives (15 minutes when it gives none, 24 hours at most).
+time it gives (15 minutes when it gives none, 24 hours at most). One that a
+request of Keep's own met pauses only Keep there: playback goes on until the
+indexer refuses it too. The searches that Keep begins by itself for kept shows
+go to one indexer at least five seconds apart, and wait while none can be asked.
+A total that you set for all indexers is shared among their feeds, so that they
+are read all day.
 
 Work nobody is waiting on (detail-page and next-episode warm-ups, preloads,
 prefetches, watchlist checks) shares another 10% of each indexer's daily API

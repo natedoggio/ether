@@ -75,7 +75,7 @@ func newArrWorld(t *testing.T) *arrWorld {
 		t.Error("an add")
 		return debrid.KeepReceipt{}, errors.New("no")
 	}
-	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		t.Error("a search")
 		return nil, nil
 	}
@@ -671,7 +671,7 @@ func TestImportLeavesAloneWhatIsNotMonitored(t *testing.T) {
 				return keep.ListAccounts{Configured: map[string]string{arrOne: arrOne + " cred"}}
 			})
 			check(t, w.Store.RememberAccount(ctx, arrOne, arrOne+" cred", arrOne+" user", func() bool { return true }))
-			w.RankHeld = func(_ context.Context, title *core.Title, _ string, held []core.Release) ([]core.Release, error) {
+			w.RankHeld = func(_ context.Context, title *core.Title, _ core.KeepAsker, held []core.Release) ([]core.Release, error) {
 				held[0].Target = &core.ReleaseTarget{Season: title.Season, Episode: title.Episode}
 				return held, nil
 			}

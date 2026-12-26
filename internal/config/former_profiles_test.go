@@ -77,11 +77,15 @@ func TestSettleFormerProfiles(t *testing.T) {
 	prev, next := quality(nil, "A", "C"), quality(entries{f("A", "B")}, "B", "C")
 	next.Quality.Rules = []QualityRule{{ID: "1", Profile: "A"}, {ID: "2", Profile: "C"}, {ID: "3"}}
 	next.Quality.Default, next.Quality.DefaultAway = "A", "C"
+	next.Keep.Versions = []KeepVersion{{ID: KeepVersionHousehold}, {ID: "v_1", Profile: "A"}, {ID: "v_2", Profile: "C"}}
 	if _, _, err := next.SettleFormerProfiles(prev); err != nil {
 		t.Fatal(err)
 	}
 	if q := next.Quality; q.Rules[0].Profile != "B" || q.Rules[1].Profile != "C" || q.Rules[2].Profile != "" || q.Default != "B" || q.DefaultAway != "C" {
 		t.Errorf("%+v", q)
+	}
+	if v := next.Keep.Versions; v[0].Profile != "" || v[1].Profile != "B" || v[2].Profile != "C" {
+		t.Errorf("%+v", v)
 	}
 }
 

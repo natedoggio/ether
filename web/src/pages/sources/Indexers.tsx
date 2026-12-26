@@ -28,6 +28,7 @@ import {
   TestButton,
   type TestState,
 } from "../../components/fields";
+import { useKeptSearches } from "../../components/kept-searches/useKeptSearches";
 import { Section } from "../../components/layout";
 import { PageSections } from "../../components/PageHeader";
 import { metadataSourcesOverview } from "../../lib/metadataSources";
@@ -37,6 +38,13 @@ import { SettingsRow } from "../../components/SettingsRow";
 import { api, apiFetch, errorMessage, newId } from "../../lib/api";
 import { formatNumber, isPlainObject, relativeTime } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
+import {
+  keptSearchesApi,
+  keptSearchLine,
+  keptSearchWhy,
+  keptSearchWords,
+  type KeptSearch,
+} from "../../lib/keptSearches";
 import { useStreamEvent } from "../../lib/stream";
 import type {
   ClientIdentityConfig,
@@ -64,6 +72,7 @@ import {
   prowlarrLimitMatches,
 } from "../../components/DailyLimitField";
 import type { IndexerUsage, UsageReport } from "./IndexerUsage";
+import { SearchHere, SearchHereBox } from "./SearchHere";
 import {
   BoolRow,
   NumRow,
@@ -446,6 +455,14 @@ export function IndexerList({
 
   const cfg = config.data;
   const indexers = cfg?.indexers ?? [];
+  const searches = useKeptSearches(cfg?.keep?.enabled ?? false);
+  /** Whether saving the new indexer has missing titles looked for there. */
+  const [searchHere, setSearchHere] = useState(false);
+  const [searchVain, setSearchVain] = useState(false);
+  /** Whether the server searches it, as it is saved. */
+  const searchable = (ix?: Indexer) =>
+    !!ix?.enabled &&
+    !(cfg?.prowlarr?.disabled && (ix.prowlarrImport || ix.id.startsWith("prowlarr-")));
   const identityRules = identitySection.data?.value?.rules ?? cfg?.clientIdentity?.rules ?? [];
   const defaultUserAgent = identitySection.data?.defaultUserAgent ?? "";
   const definitions = sites.data ?? null;
@@ -507,6 +524,7 @@ export function IndexerList({
     await config.reload();
     setOrderVersion((v) => v + 1);
     void statuses.reload();
+    void searches.reload();
     void refreshDashboard();
   }
 
@@ -529,6 +547,7 @@ export function IndexerList({
     reset(draft.id);
     setSiteTest({ state: { status: "idle" } });
     setPicking(false);
+    setSearchHere(false);
     setEditing({ index, draft: structuredClone(draft) });
   };
   const close = () => {
@@ -599,12 +618,23 @@ export function IndexerList({
     try {
       await commit(list, index < indexers.length ? t("Indexer saved") : t("Indexer added"));
       setEditing(null);
+      if (isNew && searchHere && draft.enabled && !searchVain) await lookFor(draft.id);
     } catch (e) {
       setError(e);
       setErrors(recordErrors(e, `indexers[${index}].`));
     } finally {
       setSaving(false);
     }
+  }
+
+  /** The indexer is saved whatever becomes of this. */
+  async function lookFor(source: string) {
+    try {
+      await keptSearchesApi.start(source);
+    } catch (e) {
+      toast.error(keptSearchWords(e));
+    }
+    await searches.reload();
   }
 
   async function remove() {
@@ -651,6 +681,7 @@ export function IndexerList({
       toast.success(t("Indexer saved"));
       setPluginEditing(null);
       setOrderVersion((v) => v + 1);
+      void searches.reload();
       void refreshDashboard();
     } catch (e) {
       setError(e);
@@ -792,7 +823,12 @@ export function IndexerList({
                         source={source}
                         position={i + 1}
                         plugin={pluginsById.get(source.plugin)}
-                        details={usage ? <IndexerRequestSummary usage={usage} /> : null}
+                        details={
+                          <>
+                            {usage ? <IndexerRequestSummary usage={usage} /> : null}
+                            <SearchLine list={searches.of(source.id)} />
+                          </>
+                        }
                         status={
                           <LiveStatusBadge s={statFor(source)} dailyLimit={0} dailyGrabs={0} />
                         }
@@ -857,6 +893,7 @@ export function IndexerList({
                                 : t("Set on this indexer")}
                             </p>
                           ) : null}
+                          <SearchLine list={searches.of(ix.id)} />
                         </div>
                       }
                       meta={
@@ -1200,6 +1237,21 @@ export function IndexerList({
                 route={stremio ? "stremio" : "indexers"}
               />
             )}
+            {!isNew ? (
+              <SearchHere
+                key={draft.id}
+                source={draft.id}
+                enabled={searchable(indexers[editing?.index ?? -1])}
+                searches={searches}
+              />
+            ) : searches.shown && searches.manage && draft.enabled ? (
+              <SearchHereBox
+                draft={draft}
+                value={searchHere}
+                onChange={setSearchHere}
+                onVain={setSearchVain}
+              />
+            ) : null}
             <IndexerIdentityRow
               indexer={draft}
               rules={identityRules}
@@ -1433,6 +1485,16 @@ export function IndexerList({
           const usage = pluginEditing ? usageFor(pluginEditing.source) : undefined;
           return usage ? <IndexerRequestSummary usage={usage} /> : null;
         })()}
+        search={
+          pluginEditing && !pluginEditing.source.ownLibrary ? (
+            <SearchHere
+              key={pluginEditing.source.id}
+              source={pluginEditing.source.id}
+              enabled={pluginEditing.source.enabled}
+              searches={searches}
+            />
+          ) : null
+        }
         testState={(pluginEditing && tests[pluginEditing.source.id]) || { status: "idle" }}
         onTest={() => {
           if (!pluginEditing) return;
@@ -1459,6 +1521,16 @@ export function IndexerList({
         }}
       />
     </>
+  );
+}
+
+/** How far the search for missing titles at an indexer is, while it goes on. */
+function SearchLine({ list }: { list?: KeptSearch }) {
+  if (!list || list.state === "finished") return null;
+  return (
+    <p className="break-words text-xs text-fg-muted">
+      {[keptSearchLine(list), ...keptSearchWhy(list)].join(" · ")}
+    </p>
   );
 }
 

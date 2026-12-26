@@ -552,7 +552,7 @@ func TestShowEpisodeWanted(t *testing.T) {
 							return &core.Title{Key: key, Title: "Episode", Released: testEpoch.AddDate(-1, 0, 0)}, nil
 						},
 						HeldOn: func(context.Context) (map[string][]Place, bool) { return nil, true },
-						Review: func(context.Context, *core.Title, string) (core.KeepReview, error) {
+						Review: func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 							searched = true
 							return core.KeepReview{}, nil
 						}}.SearchCandidates(w.t.Context(), manager, sxe(1, 1))

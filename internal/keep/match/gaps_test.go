@@ -97,13 +97,13 @@ func gapJobs() []gapJob {
 			j.Kind, j.Reason, j.ResumeRelease = keep.JobRetry, keep.ReasonPicked, p.encode()
 			if season {
 				search := s.Search
-				s.SearchSeason = func(ctx context.Context, t *core.Title, profile, source string) ([]core.Release, error) {
+				s.SearchSeason = func(ctx context.Context, t *core.Title, as core.KeepAsker, source string) ([]core.Release, error) {
 					if source != rows[0].IndexerID {
 						return nil, errors.New("another source was asked")
 					}
-					return search(ctx, t, profile)
+					return search(ctx, t, as)
 				}
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 					return nil, errors.New("every source was asked")
 				}
 			}
@@ -115,8 +115,8 @@ func gapJobs() []gapJob {
 			f := core.Title{Key: j.TitleKey, Type: core.TypeMovie, Title: "Signal", Year: 2001, Released: out}
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &f, nil }
 			s.Home = func(context.Context, *core.Title) (HomeRules, error) { return HomeRules{}, nil }
-			s.Review = func(ctx context.Context, t *core.Title, profile string) (core.KeepReview, error) {
-				rows, err := s.Search(ctx, t, profile)
+			s.Review = func(ctx context.Context, t *core.Title, as core.KeepAsker) (core.KeepReview, error) {
+				rows, err := s.Search(ctx, t, as)
 				return core.KeepReview{Eligible: rows}, err
 			}
 		}
@@ -261,7 +261,7 @@ func newGapWorld(t *testing.T, kind gapJob, found string, gap func(time.Time) er
 		check(t, authorize(ctx, id, q))
 		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
 	}
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		w.searches++
 		return w.has, gap(w.now)
 	}
@@ -333,8 +333,8 @@ func TestSearchBeforeTheHomeRelease(t *testing.T) {
 				w.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &f, nil }
 				w.Home = func(context.Context, *core.Title) (HomeRules, error) { return HomeRules{}, nil }
 				search := w.Search
-				w.Review = func(ctx context.Context, t *core.Title, profile string) (core.KeepReview, error) {
-					found, err := search(ctx, t, profile)
+				w.Review = func(ctx context.Context, t *core.Title, as core.KeepAsker) (core.KeepReview, error) {
+					found, err := search(ctx, t, as)
 					return core.KeepReview{Eligible: found, IndexerRows: rows}, err
 				}
 				want := 1
@@ -368,7 +368,7 @@ func TestSearchBeforeTheHomeRelease(t *testing.T) {
 // one look for a source that is missing, and its own searches in the history.
 func TestVersionsHaveTheirOwnRounds(t *testing.T) {
 	w := newGapWorld(t, gapJobs()[0], "nothing", gapKinds[1].err) // an hour
-	check(t, keep.Service{Store: w.Store}.SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, w.j.TitleKey, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "second", Profile: "4K"}}))
+	check(t, keep.Service{Store: w.Store}.SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, w.j.TitleKey, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "second", Profile: "4K"}}, nil))
 	second := must(w.Store.Find(t.Context(), w.j.TitleKey, keep.ScopeTitle, "second"))
 	jobs := []keep.Job{must(w.Store.AddJob(t.Context(), keep.Job{KeepID: w.j.KeepID, Kind: keep.JobAdd})), must(w.Store.AddJob(t.Context(), keep.Job{KeepID: second.ID, Kind: keep.JobAdd}))}
 	start, began := w.now, []time.Duration{0, 30 * time.Minute}
@@ -458,11 +458,13 @@ func TestUnrankedBacksOff(t *testing.T) {
 			w := newSeasonShow(t, 2, 2)
 			w.answers("", debrid.ErrKeepAddsOff)
 			s, j = w.Sources, w.give(1, rankedHash(1))
-			s.Offered = func(context.Context, *core.Title, string, core.Release) ([]core.Release, error) {
+			s.Offered = func(context.Context, *core.Title, core.KeepAsker, core.Release) ([]core.Release, error) {
 				return nil, core.ErrKeepUnranked
 			}
 		} else {
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, core.ErrKeepUnranked }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return nil, core.ErrKeepUnranked
+			}
 		}
 		now := executionTime
 		s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
@@ -484,7 +486,7 @@ func TestSearchesInThirtyDays(t *testing.T) {
 		s, j := execution(t)
 		now := executionTime
 		s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			searches++
 			return nil, missing(searches, now)
 		}

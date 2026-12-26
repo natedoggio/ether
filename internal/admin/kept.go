@@ -68,6 +68,13 @@ var keptErrors = []struct {
 	{[]error{errRequestID}, http.StatusNotFound, "not_found", "There is no such request, or nobody was told no."},
 	{[]error{errRequestRevision}, http.StatusConflict, "changed", "This request has changed since it was loaded. Load it again."},
 	{[]error{errRequestTitle}, http.StatusConflict, "unknown_title", "This title is not in the catalogue now, so nothing can be kept."},
+	{[]error{errKeptVersion}, http.StatusNotFound, "not_found", "There is no such version."},
+	{[]error{errKeptVersionGone}, http.StatusConflict, "version_gone", "The household does not give this version to titles any more."},
+	{[]error{errKeptVersionsWere}, http.StatusConflict, "changed", "The versions of this title have changed since they were loaded. Load them again."},
+	{[]error{errKeptVersionNew}, http.StatusConflict, "for_new_titles", "New titles still get this version. Say first that none does."},
+	{[]error{keep.ErrNoVersion}, http.StatusBadRequest, "no_version", "A title is kept in one version at least. To keep it in none, let it go."},
+	{[]error{errKeptByShow}, http.StatusConflict, "kept_by_show", "Only its show keeps this episode. Choose the versions of the show."},
+	{[]error{keep.ErrOwner}, http.StatusForbidden, "owner_required", "Only the owner can change the versions of all kept titles."},
 	{[]error{errListID}, http.StatusNotFound, "not_found", "There is no such list."},
 	{[]error{errListRevision}, http.StatusConflict, "changed", "This list has changed since it was loaded. Load it again."},
 	{[]error{keep.ErrOtherViewer}, http.StatusForbidden, "forbidden", "Another viewer's watchlist also requires Viewers and Library permission. Only the owner can open the owner's watchlist or change an administrator's."},
@@ -80,6 +87,11 @@ var keptErrors = []struct {
 	{[]error{keep.ErrUnknownCopy}, http.StatusConflict, "unknown_copy", "The name of this title's copy does not say its quality, so nothing can be told to be better."},
 	{[]error{keep.ErrAccountFrozen}, http.StatusConflict, "account_frozen", "The account with this title's copy reported too much missing at once. Check it first, then search again."},
 	{[]error{keep.ErrChosen}, http.StatusConflict, "picked", "This title's release was picked by hand or is pinned, so Ether does not replace it."},
+	{[]error{keep.ErrWalkEmpty}, http.StatusConflict, "nothing_to_search", "There is no kept title to search for here."},
+	{[]error{keep.ErrSourceGone}, http.StatusNotFound, "source_gone", "This indexer is not there any more, or it only serves its own library."},
+	{[]error{keep.ErrSourceOff}, http.StatusConflict, "source_off", "This indexer is switched off."},
+	{[]error{keep.ErrSourceDay}, http.StatusConflict, "source_day", "The daily limit of this indexer leaves nothing for this."},
+	{[]error{keep.ErrWalkMany}, http.StatusBadRequest, "invalid_request", "These are too many titles for one search."},
 	{[]error{keep.ErrPicked}, http.StatusConflict, "picked", "A release was picked for this title. Let Ether choose again first."},
 }
 
@@ -101,6 +113,14 @@ func keptWhileOff(method, path string) bool {
 		return true
 	case "/api/kept-requests/{id}/answer":
 		return true // for a no; keptAnswer refuses a yes
+	case "/api/kept/searches":
+		return method != http.MethodPost // Stop works
+	case "/api/kept/searches/preview", "/api/kept/versions/{version}/preview":
+		return true
+	case "/api/kept/versions/{version}/apply":
+		return true // to take one away; keptVersions refuses to give one
+	case "/api/kept/{key}/versions":
+		return true // so does keptTitleVersions
 	case "/api/kept-lists/asks":
 		return true // to end it; keptAsks refuses to begin
 	}
@@ -128,6 +148,12 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 		out, err = h.keptLists(r, p, path)
 	case strings.HasPrefix(path, "/api/kept-requests"):
 		out, err = h.keptRequests(r, p, path)
+	case strings.HasPrefix(path, "/api/kept/searches"):
+		out, err = h.keptSearches(r, p, path)
+	case strings.HasPrefix(path, "/api/kept/versions"):
+		out, err = h.keptVersions(r, p, path)
+	case path == "/api/kept/{key}/versions":
+		out, err = h.keptTitleVersions(r, p)
 	case path == "/api/kept/{key}/preview":
 		out, err = h.keptPreview(r, p)
 	case path == "/api/kept/{key}/episodes/{episode}":
@@ -187,10 +213,14 @@ func (h *Handler) keptWrite(r *http.Request, p keep.Principal) (any, error) {
 		return h.keptShowWrite(r, p, show)
 	}
 	key, err := keptKey(r.PathValue("key"))
-	if err != nil || len(r.URL.Query()) != 0 || !EmptyRequestBody(r) {
+	if err != nil || r.Method != http.MethodPost && len(r.URL.Query()) != 0 || !EmptyRequestBody(r) {
 		return nil, cmp.Or(err, errKeptInput)
 	}
-	s, ctx := h.deps.Kept, r.Context()
+	s, err := h.keptOf(r)
+	if err != nil {
+		return nil, err
+	}
+	ctx := r.Context()
 	switch r.Method {
 	case http.MethodPut:
 		k, err := s.Keep(ctx, p, key)
@@ -204,7 +234,7 @@ func (h *Handler) keptWrite(r *http.Request, p keep.Principal) (any, error) {
 }
 
 // keptCandidates reads a title's stored candidate review (GET), or runs a
-// new review and returns it (POST). Neither takes a body or a query.
+// new review and returns it (POST), for the version that ?version= names or for the first one.
 func (h *Handler) keptCandidates(r *http.Request, p keep.Principal) (any, error) {
 	// Owner or Sources manage, here and again in the service: the role
 	// layer lets Sources viewers GET under /api/kept.
@@ -212,10 +242,14 @@ func (h *Handler) keptCandidates(r *http.Request, p keep.Principal) (any, error)
 		return nil, keep.ErrForbidden
 	}
 	key, err := keptKey(r.PathValue("key"))
-	if err != nil || len(r.URL.Query()) != 0 || !EmptyRequestBody(r) {
+	if err != nil || !EmptyRequestBody(r) {
 		return nil, cmp.Or(err, errKeptInput)
 	}
-	s, ctx := h.deps.Kept, r.Context()
+	s, err := h.keptOf(r)
+	if err != nil {
+		return nil, err
+	}
+	ctx := r.Context()
 	if r.Method == http.MethodPost {
 		return s.SearchCandidates(ctx, p, key)
 	}
@@ -223,17 +257,20 @@ func (h *Handler) keptCandidates(r *http.Request, p keep.Principal) (any, error)
 }
 
 // keptSeasonCandidates reads an episode's list from its season's last search
-// (GET), or searches the season first (POST). Neither takes a body or a query.
+// (GET), or searches the season first (POST), with ?version= as keptCandidates.
 func (h *Handler) keptSeasonCandidates(r *http.Request, p keep.Principal) (any, error) {
 	// Owner or Sources manage, here and again in the service.
 	if !p.Owner && !p.Role.Has("sources.manage") {
 		return nil, keep.ErrForbidden
 	}
 	key, err := keptKey(r.PathValue("key"))
-	if err != nil || len(r.URL.Query()) != 0 || !EmptyRequestBody(r) {
+	if err != nil || !EmptyRequestBody(r) {
 		return nil, cmp.Or(err, errKeptInput)
 	}
-	s := h.deps.Kept
+	s, err := h.keptOf(r)
+	if err != nil {
+		return nil, err
+	}
 	read := s.SeasonCandidates
 	if r.Method == http.MethodPost {
 		read = s.SearchSeason
@@ -263,17 +300,22 @@ func (h *Handler) keptSeasonCandidates(r *http.Request, p keep.Principal) (any, 
 }
 
 // keptPick picks the release a token of the title's candidate list names
-// (POST {"token": "..."}) or clears the title's pick (DELETE, no body).
+// (POST {"token": "..."}) or clears the title's pick (DELETE, no body), with ?version= as
+// keptCandidates.
 func (h *Handler) keptPick(r *http.Request, p keep.Principal) (any, error) {
 	// Owner or Sources manage, here and again in the service.
 	if !p.Owner && !p.Role.Has("sources.manage") {
 		return nil, keep.ErrForbidden
 	}
 	key, err := keptKey(r.PathValue("key"))
-	if err != nil || len(r.URL.Query()) != 0 {
-		return nil, cmp.Or(err, errKeptInput)
+	if err != nil {
+		return nil, err
 	}
-	s, ctx := h.deps.Kept, r.Context()
+	s, err := h.keptOf(r)
+	if err != nil {
+		return nil, err
+	}
+	ctx := r.Context()
 	if r.Method == http.MethodDelete {
 		if !EmptyRequestBody(r) {
 			return nil, errKeptInput
@@ -358,6 +400,10 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 			page, err = s.Title(ctx, p, key, e)
 		}
 		out := h.keptPage(r, p, page, details, true)
+		out["enabled"] = s.On()
+		if err == nil {
+			err = h.keptIn(r, p, page.Keeps, out)
+		}
 		if err == nil && details {
 			err = h.keptHistory(ctx, p, key, out)
 		}
@@ -489,7 +535,7 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 	if err != nil {
 		return err
 	}
-	accounts := h.keptAccounts()
+	accounts, version := h.keptAccounts(), h.keptVersionNames()
 	row := func(e keep.HistoryEvent) map[string]any {
 		m := map[string]any{"key": e.Title.String()}
 		keptTime(m, "at", e.At)
@@ -512,11 +558,12 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 				service = accounts[keep.UsenetProvider][1]
 			}
 		}
-		for name, v := range map[string]string{"account": e.Account, "accountName": accounts[e.Account][0], "service": service, "result": e.Result, "attempt": e.Attempt, "version": e.Version} {
+		for name, v := range map[string]string{"account": e.Account, "accountName": accounts[e.Account][0], "service": service, "result": e.Result, "attempt": e.Attempt} {
 			if v != "" {
 				m[name] = v
 			}
 		}
+		version(m, e.Version, "")
 		return m
 	}
 	attempts, history := []any{}, []any{}
@@ -542,9 +589,7 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 				if e.Detail.Missing {
 					search["sourceMissing"] = true
 				}
-				if e.Version != "" {
-					search["version"] = e.Version
-				}
+				version(search, e.Version, "")
 				out["search"] = search
 			}
 		}
@@ -618,7 +663,7 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 			names[t.Key] = t
 		}
 	}
-	accounts := h.keptAccounts()
+	accounts, version := h.keptAccounts(), h.keptVersionNames()
 	// So are the facts of the files; an episode's file is found by its number.
 	media := h.deps.Kept.Media(r.Context(), page.Keeps, names)
 	waits := h.keptHomeWaits(r.Context(), page.Keeps, names)
@@ -650,7 +695,8 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 		for _, row := range k.Rows {
 			title := keptRow(row, details, accounts)
 			if row.Version != "" {
-				title["version"], title["profile"] = row.Version, row.Profile
+				version(title, row.Version, row.Profile)
+				title["profile"] = row.Profile
 			}
 			if t, ok := names[row.TitleKey]; ok && row.TitleKey != k.TitleKey { // an episode under its show
 				title["title"], title["season"], title["episode"] = t.Title, t.Season, t.Episode
@@ -679,7 +725,7 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 					title["upgrade"] = upgrade
 				}
 			}
-			if nobody := h.deps.Kept.NoSources; nobody != nil && (row.State == keep.State{Kind: keep.NotHeld, Detail: keep.NoRelease}) && nobody(cmp.Or(row.Profile, k.Profile)) {
+			if nobody := h.deps.Kept.NoSources; nobody != nil && (row.State == keep.State{Kind: keep.NotHeld, Detail: keep.NoRelease}) && nobody(core.KeepAsker{Version: row.Version, Profile: cmp.Or(row.Profile, k.Profile)}) {
 				title["noSources"] = true
 			}
 			titles = append(titles, title)
@@ -760,12 +806,15 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 	if j != nil && j.Batch != "" {
 		out["batch"] = j.Batch
 	}
+	if row.ForVersion { // a Search takes its place
+		out["follows"] = true
+	}
 	// A timed wait has a next run. A title stopped at the file selection of
 	// its add goes on when the add ends at the latest. Any other passive
 	// wait and "no release found" have no time, unless a source was missing and the
-	// title is looked at once more for that.
+	// title is looked at once more for that. Nor has one in line for an account: nobody knows.
 	again := j != nil && j.LooksAgain()
-	if j != nil && j.Status == keep.JobParked && j.Park == "" && (again || j.Outcome != keep.JobNoRelease && j.Outcome != keep.JobAddsOff) {
+	if j != nil && j.Status == keep.JobParked && j.Park == "" && !j.InLine() && (again || j.Outcome != keep.JobNoRelease && j.Outcome != keep.JobAddsOff) {
 		due := j.WaitUntil
 		if j.RetryAt.After(due) {
 			due = j.RetryAt

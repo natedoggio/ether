@@ -25,13 +25,13 @@ func TestAnotherShowsFolder(t *testing.T) {
 	}
 	hash := rankedHash(3)
 	finds := func(w *seasonShow, hash string) {
-		w.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+		w.Search = func(_ context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 			w.searched = append(w.searched, title.Episode)
 			return []core.Release{packFor(title.Episode, hash)}, nil
 		}
 	}
 	none := func(w *seasonShow) {
-		w.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+		w.Search = func(_ context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 			w.searched = append(w.searched, title.Episode)
 			return nil, nil
 		}

@@ -31,7 +31,7 @@ CREATE INDEX keep_replaced_content ON keep_replaced(content_key) WHERE protocol=
 }
 
 // reTorrent finds the torrents a record names, whatever shape it has: a release picked or
-// put back (Pick), one a search found (withAnswer), what the feeds brought and the record
+// put back (Pick), one a search found (WithAnswer), what the feeds brought and the record
 // beside it (fedOffer.Was), the release an automatic job goes on with (match.Resume), and
 // the copies of a title that is imported (ImportTitle). A shape nobody knows here is read
 // as well.

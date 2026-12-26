@@ -15,40 +15,40 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// SearchForKeep returns the releases Keep can get, torrents and, where there are
-// Usenet providers, NZBs (keepTakes), ranked together under the stored profile.
+// SearchForKeep returns the releases Keep can get for a version of t, torrents and, where
+// there are Usenet providers, NZBs (keepTakes), ranked together under the stored profile.
 // An incomplete result can prove a match, never a definitive miss. Run only
 // the primary search, without Play's live search, rescue or health checks.
 // Private torrents are ranked as Play ranks them: privacy is recorded
 // through Play's own marking and governs acquisition, not ranking.
-func (s *Service) SearchForKeep(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
-	return s.searchForKeep(ctx, t, profile, nil)
+func (s *Service) SearchForKeep(ctx context.Context, t *core.Title, as core.KeepAsker) ([]core.Release, error) {
+	return s.searchForKeep(ctx, t, as, nil)
 }
 
 // ReviewForKeep runs the same search and ranking pass once and also returns
 // what it ruled out and why. It never asks a source more than SearchForKeep
 // would, checks no cache and adds nothing.
-func (s *Service) ReviewForKeep(ctx context.Context, t *core.Title, profile string) (core.KeepReview, error) {
+func (s *Service) ReviewForKeep(ctx context.Context, t *core.Title, as core.KeepAsker) (core.KeepReview, error) {
 	var review core.KeepReview
-	rows, err := s.searchForKeep(ctx, t, profile, &review)
+	rows, err := s.searchForKeep(ctx, t, as, &review)
 	review.Eligible = rows
 	return review, err
 }
 
 // searchForKeep is SearchForKeep. With review it also traces the ranking
 // pass and fills in the rest of the review; the eligible rows are the same.
-func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile string, review *core.KeepReview) ([]core.Release, error) {
+func (s *Service) searchForKeep(ctx context.Context, t *core.Title, as core.KeepAsker, review *core.KeepReview) ([]core.Release, error) {
 	if t == nil || core.ExplicitPlay(ctx) {
 		return nil, core.ErrNotFound
 	}
-	if _, ok := core.FindProfile(s.qualityCfg().Profiles, profile); !ok {
+	if _, ok := core.FindProfile(s.qualityCfg().Profiles, as.Profile); !ok {
 		return nil, ErrUnknownProfile
 	}
 	ctx = keepLane(ctx)
 	ctx, coverage := core.WithSearchCoverage(ctx)
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
-	ranked, err := s.rankForKeep(ctx, t, profile, review, s.normalizeSearchResults, nil, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+	ranked, err := s.rankForKeep(ctx, t, as, review, s.normalizeSearchResults, nil, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		rows, answers, incomplete := s.askForTitle(ctx, search, coverage, gather)
 		return rows, func() error { return s.keepVerdict(coverage, gather, answers, incomplete) }
 	})
@@ -162,7 +162,7 @@ func (s *Service) keepVerdict(coverage *core.SearchCoverage, gather *core.Search
 	return &core.KeepGapError{Until: at, Near: near, Nobody: nobody, Err: err}
 }
 
-// rankForKeep ranks for t, by the stored profile, what ask gives for its
+// rankForKeep ranks for a version of t, by the stored profile, what ask gives for its
 // request together with what the library has, and returns the rows Keep would
 // take, best first. ctx carries keepLane's marks and a coverage record of t's
 // own. normalize prepares the library's rows, normalizeSearchResults or
@@ -171,19 +171,18 @@ func (s *Service) keepVerdict(coverage *core.SearchCoverage, gather *core.Search
 // one is judged with that too (withSaid). ask returns rows prepared the same way and, for after the
 // library was read, the sources' verdict. It is not called while a strict pin
 // chooses t's release or while t's numbering is not known.
-func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, said map[string]core.Release, ask func(context.Context, core.SearchRequest) ([]core.Release, func() error)) ([]core.Release, error) {
-	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
+func (s *Service) rankForKeep(ctx context.Context, t *core.Title, as core.KeepAsker, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, said map[string]core.Release, ask func(context.Context, core.SearchRequest) ([]core.Release, func() error)) ([]core.Release, error) {
+	p, ok := core.FindProfile(s.qualityCfg().Profiles, as.Profile)
 	if !ok {
 		return nil, ErrUnknownProfile
 	}
 	coverage := core.SearchCoverageFrom(ctx)
 	req := core.ResolveRequest{Title: t}
 	search := s.numberedRequest(ctx, s.searchRequest(ctx, t), true)
-	search.Sources = s.keepSources(p)
+	search.Sources = s.keepSources(p, as.Version)
 	if review != nil {
 		// A review says a strict pin even when it returns early below.
-		pin, ok := s.PinFor(t.Key)
-		review.Strict = ok && !pin.Fallback
+		_, review.Strict = s.strictPinFor(t.Key)
 	}
 	// Unknown numbering withholds the ranking whatever the sources answer,
 	// so it spends none of their allowance.
@@ -192,7 +191,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	}
 	// A strict pin is the only candidate, so the sources are not asked.
 	pin, hasPin := s.PinFor(t.Key)
-	strict := hasPin && !pin.Fallback
+	_, strict := s.strictPinFor(t.Key)
 	if review != nil {
 		review.Strict = strict
 	}
@@ -231,7 +230,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	if review != nil {
 		trace = &Trace{}
 	}
-	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, trace, "", rankEnv{homeSince: core.HomeSince(ctx), anySource: strict})
+	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, trace, "", rankEnv{homeSince: core.HomeSince(ctx), anySource: strict, version: as.Version})
 	if err != nil {
 		return nil, err
 	}
@@ -350,18 +349,18 @@ func (s *Service) KeepSameQuality(profile string, a, b core.Release) bool {
 
 // KeepWithinLimits reports whether a release an add recorded still meets the
 // stored profile's size and quality limits, by the rules that rank a search
-// row. The other rules were asked when the release was chosen. An add records
+// row, and may come to that version at all. The other rules were asked when the release was chosen. An add records
 // the release's name and size, not its indexer nor what that said about it,
 // so what depends on its source and resolution, the size limits, the lower
 // quality limit and the listed qualities, is asked only of a name that says
 // both; the quality limits only while no indexer keeps its own order (such
 // rows are not held to them).
-func (s *Service) KeepWithinLimits(t *core.Title, profile string, rel core.Release) (bool, error) {
-	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
+func (s *Service) KeepWithinLimits(t *core.Title, as core.KeepAsker, rel core.Release) (bool, error) {
+	p, ok := core.FindProfile(s.qualityCfg().Profiles, as.Profile)
 	if !ok {
 		return false, ErrUnknownProfile
 	}
-	if !s.keepSources(p).Takes(rel.Protocol) {
+	if !s.keepSources(p, as.Version).Takes(rel.Protocol) {
 		return false, nil // it is there no more, so the setting of today decides
 	}
 	rel.Info = releaseparse.Parse(rel.Name)
@@ -376,22 +375,23 @@ func (s *Service) KeepWithinLimits(t *core.Title, profile string, rel core.Relea
 	return !below && rejectPolicy(rel, t, p, core.ClientCaps{}, false, false) == "", nil
 }
 
-// RankHeldForKeep ranks held torrents for t under the stored profile, by
-// SearchForKeep's rules, and returns those Keep would take, best first. A held
+// RankHeldForKeep ranks held torrents for a version of t under the stored profile, by
+// SearchForKeep's rules, and returns those Keep would take, best first. Which indexer
+// they once came from does not count, only whether the version takes torrents. A held
 // release may come as it was matched for another episode: it is judged as the
 // whole torrent (askedAsPack). Each row gets t's own target and release ID, and
 // a strict pin leaves only the pinned torrent. It asks no source and fetches
 // nothing: where a fact is not stored, it returns an error and the search
 // decides.
-func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile string, held []core.Release) ([]core.Release, error) {
+func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, as core.KeepAsker, held []core.Release) ([]core.Release, error) {
 	if t == nil || core.ExplicitPlay(ctx) {
 		return nil, core.ErrNotFound
 	}
-	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
+	p, ok := core.FindProfile(s.qualityCfg().Profiles, as.Profile)
 	if !ok {
 		return nil, ErrUnknownProfile
 	}
-	if !slices.ContainsFunc(held, func(r core.Release) bool { return !s.titleNameBlocked(t.Key, r.Name) }) {
+	if !slices.ContainsFunc(held, func(r core.Release) bool { return !s.KeptRefused(t.Key, r, time.Time{}) }) {
 		return nil, nil // whatever else is unknown
 	}
 	if usesPluginRanking(p) {
@@ -410,7 +410,7 @@ func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile st
 		held[i].Info = core.ReleaseInfo{} // it can say the one episode's file; the name is read again
 	}
 	var rows []core.Release
-	if pin, ok := s.PinFor(t.Key); ok && !pin.Fallback {
+	if pin, ok := s.strictPinFor(t.Key); ok {
 		core.NotePrivate(ctx, []core.Release{pin.Release})
 		hash := pin.Release.TorrentInfoHash()
 		if hash != "" && slices.ContainsFunc(held, func(r core.Release) bool { return r.TorrentInfoHash() == hash }) {
@@ -419,9 +419,9 @@ func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile st
 	} else {
 		rows = s.normalizeSearchResults(search, held)
 	}
-	sources := s.keepSources(p)
+	sources := s.keepSources(p, as.Version)
 	rows = slices.DeleteFunc(rows, func(r core.Release) bool {
-		return r.Protocol != core.ProtocolTorrent || !sources.Takes(r.Protocol) || s.titleNameBlocked(t.Key, r.Name)
+		return r.Protocol != core.ProtocolTorrent || !sources.Takes(r.Protocol) || s.KeptRefused(t.Key, r, time.Time{})
 	})
 	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, nil, "", rankEnv{anySource: true})
 	if err != nil {
@@ -473,9 +473,7 @@ func (s *Service) keepGate(key core.RatingKey, c *candidate) core.KeepReason {
 		return core.KeepNotEligible
 	case s.isBadRelease(r):
 		return core.KeepMarkedBad
-	case s.titleReleaseBlocked(key, r.ID):
-		return core.KeepTitleBlocked
-	case r.Target != nil && r.Target.PackID != "" && s.titleReleaseBlocked(key, r.Target.PackID):
+	case s.KeptRefused(key, r, time.Time{}):
 		return core.KeepTitleBlocked
 	case r.Protocol == core.ProtocolTorrent && r.TorrentInfoHash() == "":
 		// Keep never fetches a .torrent from a tracker, so a hashless row

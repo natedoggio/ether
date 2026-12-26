@@ -20,7 +20,7 @@ func (f *keptFixture) reviewing(review func() (core.KeepReview, error)) *atomic.
 	f.svc.CatalogTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: key, Type: core.TypeMovie, Released: time.Now().AddDate(-1, 0, 0)}, nil
 	}
-	f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+	f.svc.Review = func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 		calls.Add(1)
 		return review()
 	}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -71,7 +73,7 @@ func (s *Service) readStored(ctx context.Context, scan func(*sql.Rows) error, qu
 	}
 	defer rows.Close()
 	for n := 1; rows.Next(); n++ {
-		if n > rdListMaxRows {
+		if n > keepListMaxRows {
 			return errStoredRows
 		}
 		if err := scan(rows); err != nil {
@@ -95,12 +97,37 @@ const storedPage = 1000
 // stored later is noted as it is stored (savePayload), and another
 // server's is found by StoredPrivate.
 func (s *Service) NoteStoredPrivate(ctx context.Context) error {
+	return s.noteStored(ctx, `CASE WHEN payload LIKE '%"private":true%' THEN payload ELSE '' END`, func(string, string) error { return nil })
+}
+
+// storedHash finds the torrent of a descriptor that is no longer whole.
+var storedHash = regexp.MustCompile(`"infoHash"\s*:\s*"([0-9A-Za-z]+)"`)
+
+// noteAllStored is NoteStoredPrivate for the account clean-up. A descriptor that
+// cannot be read may be a private torrent's: it returns the torrents such ones
+// name. One that names none could be any torrent's, and is an error.
+func (s *Service) noteAllStored(ctx context.Context) (unread map[string]bool, err error) {
+	unread = map[string]bool{}
+	return unread, s.noteStored(ctx, `payload`, func(release, raw string) error {
+		found := storedHash.FindStringSubmatch(raw)
+		if found == nil || normalizeBareHash(found[1]) == "" {
+			return fmt.Errorf("debrid: the stored descriptor of release %q cannot be read and names no torrent", release)
+		}
+		unread[normalizeBareHash(found[1])] = true
+		return nil
+	})
+}
+
+// noteStored notes the private ones among the stored descriptors, as column
+// gives them; an empty one is passed over. unread decides about one that cannot
+// be read.
+func (s *Service) noteStored(ctx context.Context, column string, unread func(release, raw string) error) error {
 	if s.db == nil {
 		return nil
 	}
 	for after, n := "", storedPage; n == storedPage; {
 		var err error
-		if after, n, err = s.noteStoredPage(ctx, after); err != nil {
+		if after, n, err = s.noteStoredPage(ctx, after, column, unread); err != nil {
 			return err
 		}
 	}
@@ -109,8 +136,8 @@ func (s *Service) NoteStoredPrivate(ctx context.Context) error {
 
 // noteStoredPage notes the page of descriptors after key after, and
 // returns its last key and how many rows it had.
-func (s *Service) noteStoredPage(ctx context.Context, after string) (last string, n int, err error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT release_key, CASE WHEN payload LIKE '%"private":true%' THEN payload ELSE '' END
+func (s *Service) noteStoredPage(ctx context.Context, after, column string, unread func(release, raw string) error) (last string, n int, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT release_key, `+column+`
 FROM debrid_payloads WHERE release_key>? ORDER BY release_key LIMIT ?`, after, storedPage)
 	if err != nil {
 		return "", 0, err
@@ -125,8 +152,14 @@ FROM debrid_payloads WHERE release_key>? ORDER BY release_key LIMIT ?`, after, s
 		if raw == "" {
 			continue
 		}
-		if p, err := DecodePayload([]byte(raw)); err == nil && p.Private && p.InfoHash != "" {
+		p, err := DecodePayload([]byte(raw))
+		if err != nil {
+			err = unread(last, raw)
+		} else if p.Private && p.InfoHash != "" {
 			hashes = append(hashes, p.InfoHash)
+		}
+		if err != nil {
+			return "", 0, err
 		}
 	}
 	core.NotePrivateHashes(ctx, hashes)

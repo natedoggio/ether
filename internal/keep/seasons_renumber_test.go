@@ -160,7 +160,7 @@ func TestAskedWhileOpen(t *testing.T) {
 		for ep := 1; ep <= 3; ep++ {
 			f.waits(ep)
 		}
-		f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+		f.svc.Review = func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 			return core.KeepReview{Eligible: []core.Release{singleRow(12, 2)}}, nil
 		}
 		old := f.press(2).Eligible[0].Token
@@ -219,7 +219,7 @@ func TestPickAfterTheOrderChanged(t *testing.T) {
 	for _, own := range []bool{true, false} {
 		f, _ := newNumberedSeason(t)
 		f.waits(2)
-		f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+		f.svc.Review = func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 			return core.KeepReview{Eligible: []core.Release{singleRow(12, 2)}}, nil
 		}
 		var token string

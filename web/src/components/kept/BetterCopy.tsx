@@ -15,16 +15,33 @@ import {
   keptCopyApi,
   outcomeMark,
 } from "../../lib/keptUpgrade";
+import { TitleVersions } from "./TitleVersions";
 
 /**
  * The copy of a kept film or episode, and the button that looks for a better one. It knows
- * nothing of the page around it, and shows nothing for a title without a copy.
+ * nothing of the page around it, and shows nothing for a title without a copy. A household that
+ * keeps titles in several versions sees these in its place.
  */
 export function BetterCopy({ titleKey }: { titleKey: string }) {
-  return <Copy key={titleKey} titleKey={titleKey} />;
+  const several = useAppOptional()?.boot.keepVersions;
+  // The settings can have lost the version that a title is kept in: its own answer says so.
+  const [lost, setLost] = useState("");
+  const copy = <Copy key={titleKey} titleKey={titleKey} onVersions={setLost} />;
+  return several || lost === titleKey ? (
+    <TitleVersions titleKey={titleKey} otherwise={copy} />
+  ) : (
+    copy
+  );
 }
 
-function Copy({ titleKey }: { titleKey: string }) {
+function Copy({
+  titleKey,
+  onVersions,
+}: {
+  titleKey: string;
+  /** The title is kept in several versions. */
+  onVersions: (titleKey: string) => void;
+}) {
   const access = keptListAccess(useAppOptional()?.boot.admins, ""); // of Sources alone
   const read = useAsync(
     (signal) =>
@@ -36,6 +53,10 @@ function Copy({ titleKey }: { titleKey: string }) {
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const [refused, setRefused] = useState<unknown>(null);
+  const inSeveral = !!read.data?.versions;
+  useEffect(() => {
+    if (inSeveral) onVersions(titleKey);
+  }, [inSeveral, onVersions, titleKey]);
   const keep = read.data?.keeps[0];
   const title = keep?.titles[0];
   const history = read.data?.history;

@@ -19,11 +19,17 @@ type LibraryTitles struct {
 	Here []core.RatingKey
 }
 
+// listedHereSQL is the one rule for whether the row i of the kept list says that there is a
+// copy of its title k that can be played (TitleRow.Plays), in any version, and for a show
+// one of any episode.
+var listedHereSQL = fmt.Sprintf(`(i.state LIKE '%%%s' OR k.scope<>'show' AND i.status=%d OR k.scope='show' AND i.state LIKE '%s/%%' AND i.state NOT LIKE '%s/%%')`,
+	stateHere, StatusReady, strings.Replace(showStateHeld, "%d", "%", 1), fmt.Sprintf(showStateHeld, 0))
+
 // libraryRowsSQL reads the listed keeps, with their rows of the list where they have
 // one. The further versions of a title are not read, which have no reasons of their own, nor
 // the episodes that only a show keeps: the title's row speaks for the ones, the show's for the others.
-var libraryRowsSQL = `SELECT k.title_key,k.scope,CASE WHEN ` + titleRestsSQL("k.id") + ` THEN 0 ELSE 1 END,COALESCE(l.status,0),COALESCE(l.state,''),COALESCE(c.show_key,0)
- FROM keep_titles k LEFT JOIN keep_list l ON l.keep_id=k.id LEFT JOIN catalog_titles c ON c.key=k.title_key
+var libraryRowsSQL = `SELECT k.title_key,k.scope,CASE WHEN ` + titleRestsSQL("k.id") + ` THEN 0 ELSE 1 END,CASE WHEN ` + listedHereSQL + ` THEN 1 ELSE 0 END,COALESCE(c.show_key,0)
+ FROM keep_titles k LEFT JOIN keep_list i ON i.keep_id=k.id LEFT JOIN catalog_titles c ON c.key=k.title_key
  WHERE k.id IN (SELECT keep_id FROM keep_reasons WHERE reason<>'monitor')`
 
 // LibraryTitles are the films and the shows for libraries, by media type: the one
@@ -54,10 +60,8 @@ func (s *Store) LibraryTitles(ctx context.Context) (map[core.MediaType]LibraryTi
 		return st.each(ctx, libraryRowsSQL, func(rows *sql.Rows) error {
 			var key, show core.RatingKey
 			var scope Scope
-			var state string
-			var wanted int
-			var status ListStatus
-			if err := rows.Scan(&key, &scope, &wanted, &status, &state, &show); err != nil {
+			var wanted, here int
+			if err := rows.Scan(&key, &scope, &wanted, &here, &show); err != nil {
 				return err
 			}
 			if scope != ScopeShow && key.Kind() != core.KindMovie {
@@ -70,7 +74,7 @@ func (s *Store) LibraryTitles(ctx context.Context) (map[core.MediaType]LibraryTi
 				return nil // an episode the catalogue does not know: its show is not known either
 			}
 			was := found[key]
-			found[key] = in{was.kept || wanted != 0, was.here || listedHere(scope, status, state)}
+			found[key] = in{was.kept || wanted != 0, was.here || here != 0}
 			return nil
 		})
 	})
@@ -93,18 +97,4 @@ func (s *Store) LibraryTitles(ctx context.Context) (map[core.MediaType]LibraryTi
 		out[typ] = of
 	}
 	return out, nil
-}
-
-// listedHere is whether a row of the list says that there is a copy (TitleRow.Plays), for
-// a show one of any episode.
-func listedHere(scope Scope, status ListStatus, state string) bool {
-	if strings.HasSuffix(state, stateHere) {
-		return true
-	}
-	if scope != ScopeShow {
-		return status == StatusReady
-	}
-	var held int
-	_, err := fmt.Sscanf(state, showStateHeld, &held)
-	return err == nil && held > 0
 }

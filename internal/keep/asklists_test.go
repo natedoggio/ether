@@ -28,6 +28,9 @@ type watchWorld struct {
 	// linked: the readings have a second account.
 	linked bool
 	longer bool // ListReading.Longer
+	// exact: the watchlist is only here, and unshown is what it does not show.
+	exact   bool
+	unshown []core.RatingKey
 }
 
 func newWatchWorld(t *testing.T) *watchWorld {
@@ -46,7 +49,7 @@ func newWatchWorld(t *testing.T) *watchWorld {
 		if w.linked {
 			stamp["another account"] = mark
 		}
-		return ListReading{Titles: w.has[source], Stamp: stamp, Settled: true, Longer: w.longer}, nil
+		return ListReading{Titles: w.has[source], Stamp: stamp, Settled: true, Longer: w.longer, Exact: w.exact, Hidden: w.unshown}, nil
 	}
 	w.svc.ViewerOf = func(source string) (id int64) {
 		fmt.Sscanf(source, "watchlist:%d", &id)
@@ -153,24 +156,52 @@ func TestWatchlistAsksForWhatIsAdded(t *testing.T) {
 	}
 }
 
-// A person has ten open requests, the rest waits, what was added first comes first, and
+// A person has AsksOpen open requests, the rest waits, what was added first comes first, and
 // nothing is lost.
 func TestWatchlistWaitsForRoom(t *testing.T) {
 	w := newWatchWorld(t)
 	w.asks(child, true)
 	w.turn()
-	w.add(child, films(601, 13)...)
-	w.wantAsked("thirteen", child, 601, 602, 603, 604, 605, 606, 607, 608, 609, 610)
+	w.add(child, films(601, AsksOpen+3)...)
+	numbers := func(n int64) (out []int64) {
+		for i := range n {
+			out = append(out, 601+i)
+		}
+		return out
+	}
+	w.wantAsked("three more than there is room for", child, numbers(AsksOpen)...)
 	if l := must(w.svc.Asking(t.Context(), keeper, "")); len(l) != 1 || l[0].Waiting != 3 || l[0].Viewer != child || l[0].Name != "viewer 11" {
 		t.Errorf("asking %+v", l)
 	}
 	check(t, w.answer(core.MovieKey(604), RequestAnswer{}))
 	w.turn()
-	w.wantAsked("after an answer", child, 601, 602, 603, 605, 606, 607, 608, 609, 610, 611)
+	w.wantAsked("after an answer", child, slices.DeleteFunc(numbers(AsksOpen+1), func(n int64) bool { return n == 604 })...)
 	w.asks(parent, true)
 	w.turn()
-	w.add(parent, core.MovieKey(613))
-	w.wantAsked("of another person", parent, 613)
+	w.add(parent, core.MovieKey(653))
+	w.wantAsked("of another person", parent, 653)
+}
+
+// A title that leaves a watchlist that is only here is asked for no more at the next reading.
+// One that went with an account is missed as on any other list (TestWatchlistTakesBack), and
+// so is one that is only hidden.
+func TestWatchlistTakesBackAtOnce(t *testing.T) {
+	w := newWatchWorld(t)
+	w.exact = true
+	w.asks(child, true)
+	w.turn()
+	one, two, three := core.MovieKey(601), core.MovieKey(602), core.MovieKey(603)
+	w.add(child, one, two, three)
+	w.remove(child, one)
+	w.wantAsked("taken off", child, 602, 603)
+	w.unshown = []core.RatingKey{two}
+	w.remove(child, two)
+	w.wantAsked("only hidden", child, 602, 603)
+	w.linked = true
+	w.remove(child, three)
+	w.linked = false
+	w.look(child)
+	w.wantAsked("gone with an account", child, 602, 603)
 }
 
 // A title that leaves the watchlist is asked for no more, by the rule of lists: not after
@@ -441,7 +472,7 @@ func TestOlderServerKeepsNothingUnasked(t *testing.T) {
 	w.has[source] = []core.RatingKey{film}
 	check(t, w.s.LookAtList(ctx, source))
 	// All that such a server does for lists is chosen by these (nextListPiece).
-	if piece, _, err := w.s.nextListPiece(ctx, w.clock.db.Add(time.Hour), func(context.Context, time.Time) (bool, error) { return true, nil }, true); err != nil || piece != nil {
+	if piece, _, err := w.s.nextListPiece(ctx, w.clock.db.Add(time.Hour), func(context.Context, time.Time) (bool, time.Time, error) { return true, time.Time{}, nil }, true); err != nil || piece != nil {
 		t.Errorf("an older server has %+v to do, %v", piece, err)
 	}
 	if n := w.count(`SELECT (SELECT COUNT(*) FROM keep_lists)+(SELECT COUNT(*) FROM keep_list_titles)`); n != 0 {
@@ -527,9 +558,13 @@ func TestWaitingIsForAnAnswer(t *testing.T) {
 	w.add(child, films(601, 4)...)
 	w.wantAsked("one that they may not see", child, 602, 603, 604)
 	waiting("put off, and there is room", 0)
-	w.add(child, films(605, 9)...)
-	w.wantAsked("ten", child, 602, 603, 604, 605, 606, 607, 608, 609, 610, 611)
-	waiting("ten are open", 2)
+	w.add(child, films(605, AsksOpen-1)...)
+	var asked []int64
+	for i := range AsksOpen {
+		asked = append(asked, int64(602+i))
+	}
+	w.wantAsked("as many as may be open", child, asked...)
+	waiting("so many are open", 2)
 	check(t, w.answer(core.MovieKey(602), RequestAnswer{}))
 	waiting("there is room again", 0)
 	w.turn()
@@ -552,9 +587,13 @@ func TestWatchlistRestsWithItsViewer(t *testing.T) {
 	w.has[watchlistOf(child)] = films(1, 200)
 	w.asks(child, true)
 	w.turn()
-	w.add(child, films(601, 11)...)
-	ten := []int64{601, 602, 603, 604, 605, 606, 607, 608, 609, 610}
-	w.wantAsked("before", child, ten...)
+	w.add(child, films(601, AsksOpen+1)...)
+	var all []int64
+	for i := range int64(AsksOpen) {
+		all = append(all, 601+i)
+	}
+	next := int64(601 + AsksOpen)
+	w.wantAsked("before", child, all...)
 	on = false
 	check(t, w.answer(core.MovieKey(601), RequestAnswer{}))
 	reads := w.reads.Load()
@@ -563,7 +602,7 @@ func TestWatchlistRestsWithItsViewer(t *testing.T) {
 		w.clock.db = w.clock.db.Add(listLookEvery)
 		w.turn()
 	}
-	w.wantAsked("switched off, with room for one", child, ten[1:]...)
+	w.wantAsked("switched off, with room for one", child, all[1:]...)
 	l := must(w.svc.Asking(t.Context(), keeper, ""))
 	if w.reads.Load() != reads || len(l) != 1 || l[0].Trouble != ListRests {
 		t.Errorf("read %d times, %+v", w.reads.Load()-reads, l)
@@ -574,10 +613,10 @@ func TestWatchlistRestsWithItsViewer(t *testing.T) {
 	on = true
 	w.clock.db = w.clock.db.Add(listLookEvery)
 	w.turn()
-	w.wantAsked("back", child, append(ten[1:], 611)...)
+	w.wantAsked("back", child, append(all[1:], next)...)
 	check(t, w.answer(core.MovieKey(602), RequestAnswer{}))
 	w.turn()
-	w.wantAsked("what was added meanwhile", child, append([]int64{501}, append(ten[2:], 611)...)...)
+	w.wantAsked("what was added meanwhile", child, append([]int64{501}, append(all[2:], next)...)...)
 	if l := must(w.svc.Asking(t.Context(), keeper, "")); l[0].Trouble != ListFine {
 		t.Errorf("%+v", l)
 	}

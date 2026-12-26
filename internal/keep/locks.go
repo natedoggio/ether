@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -35,6 +36,10 @@ import (
 // one key (lockImport): by a person's change of it, and by the leader for what becomes
 // of a row.
 //
+// A list of titles that are searched for (keep_walks and the rows of keep_walk_titles) is
+// locked before every title by one key (lockWalk): by a person's change of it, and by the
+// leader when the turn of a title begins, with the title, or ends.
+//
 // What people ask for (keep_requests, keep_request_people, keep_ask_lists,
 // keep_ask_titles) is changed under one lock
 // (lockRequests), after a list's and before every title: an answer keeps the title with
@@ -45,6 +50,14 @@ import (
 // theirs (rowOrder), whatever the IDs: whoever ends or renumbers titles takes all rows of
 // each, and one kept later can have a version with the lower one. Whoever has a further
 // row locked and asks who wants it reads the first without a lock, as it does a show.
+// Whoever gives one row a copy, or takes it away, locks the bindings of all the title's rows
+// with its own, by their IDs, for they are told whom the title is for (lockStories). It
+// needs no other lock on those rows.
+//
+// A write that goes from one row of a title to the next, or from one title to the next, takes
+// all rows it can come to need of all of them at its beginning, in this order, and none of
+// another title or version after that (lockTitles). A title in one version needs no such
+// thing: its write goes through the tables once.
 //
 // A show is locked before the films and episodes, whatever its ID: an episode
 // kept before its show has the lower one. A further version of a show comes with the
@@ -114,6 +127,48 @@ func (s *Store) lockChoice(ctx context.Context, keepID int64, title core.RatingK
 		return 0, ErrStale
 	}
 	return id, err
+}
+
+// choice is what a row's binding has, locked: its hold and revision, and whether the title
+// has more rows, whose bindings are locked with it then.
+type choice struct {
+	hold, revision int64
+	several        bool
+}
+
+// lockChoices is lockChoice for who gives the row a copy or takes it away, for all rows of
+// the title are told whom it is for then (tellStories).
+func (s *Store) lockChoices(ctx context.Context, keepID int64, title core.RatingKey) (choice, error) {
+	rows, err := s.lockStories(ctx, keepID)
+	if err != nil {
+		return choice{}, err
+	}
+	c, there := choicesOf(rows)[keepID]
+	if !there || !slices.ContainsFunc(rows, func(r storyRow) bool { return r.keep == keepID && r.key == title }) {
+		return choice{}, ErrStale
+	}
+	return c, nil
+}
+
+// choicesOf are the choices of rows, which are all of their titles, by row.
+func choicesOf(rows []storyRow) map[int64]choice {
+	of, out := map[int64]int{}, map[int64]choice{}
+	for _, r := range rows {
+		of[r.title]++
+	}
+	for _, r := range rows {
+		out[r.keep] = choice{r.hold, r.revision, of[r.title] > 1}
+	}
+	return out
+}
+
+// lockBindings locks the bindings of rows, in the order of locks.go.
+func (s *Store) lockBindings(ctx context.Context, ids []int64) error {
+	if store.DialectOf(s.pool) != store.Postgres {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `SELECT 1 FROM keep_bindings WHERE keep_id IN (`+marks(len(ids))+`) ORDER BY keep_id,title_key FOR UPDATE`, anys(ids)...)
+	return err
 }
 
 func (s *Store) lockHolds(ctx context.Context, ids ...int64) error {
@@ -243,4 +298,90 @@ func (s *Store) lockSeasonEpisodes(ctx context.Context, where string, args ...an
 
 func (s *Store) lockSeasons(ctx context.Context, where string, args ...any) error {
 	return s.lockRows(ctx, `keep_seasons`, `show_key,season`, where, args...)
+}
+
+// titleLocks is what lockTitles is told of a write.
+type titleLocks struct {
+	rows     []int64 // all rows of the titles, if those are locked already
+	back     []int64 // the first rows that can have the copy again that they had (standUp)
+	oneByOne bool    // it changes one title after another
+}
+
+// lockTitles locks what a write can come to need of titles, films or episodes, whose first
+// rows are locked in the order of their IDs: their further rows, and of all rows the jobs,
+// bindings, holds, routes and open losses, each table for all of them before the next
+// (locks.go). Is there a title in several versions, or does the write go from title to title,
+// it is also the open adds, the rows among a season's episodes and the turns of all seasons of
+// the shows that keep the titles: a search that begins for one goes on to those. It returns the
+// rows. A row that the write makes after that is nobody else's to wait for.
+func (s *Store) lockTitles(ctx context.Context, titles []int64, w titleLocks) (all []int64, err error) {
+	if len(titles) == 0 {
+		return nil, nil
+	}
+	if all = w.rows; all == nil {
+		if all, err = s.allRows(ctx, titles); err != nil {
+			return nil, err
+		}
+		if err := s.lockKeeps(ctx, all[len(titles):]); err != nil {
+			return nil, err
+		}
+	}
+	if store.DialectOf(s.pool) != store.Postgres {
+		return all, nil
+	}
+	in, args := ` IN (`+marks(len(all))+`)`, anys(all)
+	if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id`+in, args...); err != nil {
+		return nil, err
+	}
+	if err := s.lockBindings(ctx, all); err != nil {
+		return nil, err
+	}
+	held, losses, of := `SELECT hold_id FROM keep_bindings WHERE hold_id IS NOT NULL AND keep_id`+in, `keep_id`+in, args
+	if len(w.back) > 0 {
+		// Whoever has such a copy too can have lost it.
+		former := `SELECT named_hold FROM keep_bindings WHERE hold_id IS NULL AND named_hold<>0 AND keep_id IN (` + marks(len(w.back)) + `)`
+		held, losses = held+` UNION `+former, losses+` OR keep_id IN (SELECT keep_id FROM keep_bindings WHERE hold_id IN (`+former+`))`
+		of = append(slices.Clone(args), anys(w.back)...)
+	}
+	holds, err := s.readIDs(ctx, held, of...)
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(holds)
+	holds = slices.Compact(holds)
+	if err := s.lockHolds(ctx, holds...); err != nil {
+		return nil, err
+	}
+	if err := s.lockHoldRoutes(ctx, holds...); err != nil {
+		return nil, err
+	}
+	if ok, err := s.lossesKnown(ctx); err != nil {
+		return nil, err
+	} else if ok {
+		if _, err := s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND (`+losses+`)`, of...); err != nil {
+			return nil, err
+		}
+	}
+	if len(all) == len(titles) && !w.oneByOne {
+		return all, nil
+	}
+	if _, err := s.lockIDs(ctx, `SELECT id FROM keep_dispatches WHERE keep_id`+in, args...); err != nil {
+		return nil, err
+	}
+	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep, seasonStep, seasonTurnStep); err != nil || !ok {
+		return all, err
+	}
+	if err := s.lockSeasonEpisodes(ctx, `keep_id`+in, args...); err != nil {
+		return nil, err
+	}
+	var shows []any
+	if err := s.each(ctx, `SELECT DISTINCT source FROM keep_reasons WHERE reason='`+ReasonMonitor+`' AND keep_id IN (`+marks(len(titles))+`)`, func(rows *sql.Rows) error {
+		r := Reason{Reason: ReasonMonitor}
+		err := rows.Scan(&r.Source)
+		shows = append(shows, ShowOf([]Reason{r}))
+		return err
+	}, anys(titles)...); err != nil || len(shows) == 0 {
+		return all, err
+	}
+	return all, s.lockSeasons(ctx, `show_key IN (SELECT title_key FROM keep_titles WHERE scope='show' AND id IN (`+marks(len(shows))+`))`, shows...)
 }

@@ -356,16 +356,8 @@ func TestKeptLists(t *testing.T) {
 	}
 	edit(nil, []core.RatingKey{film, other})
 	read(picked, true)
-	for range 3 { // within a moment
-		if got := state(); got != keep.ListKept {
-			t.Fatalf("just taken off: %q", got)
-		}
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE keep_list_titles SET missed_at=missed_at-?`, (73 * time.Hour).Milliseconds()); err != nil {
-		t.Fatal(err)
-	}
-	if got := state(); got != "" {
-		t.Fatalf("after three days: %q", got)
+	if got := state(); got != "" { // only a person takes a title off this list
+		t.Fatalf("taken off: %q", got)
 	}
 	// One from elsewhere that was found empty has been read once, however often it is
 	// looked at: a build that finds it empty again keeps its time.

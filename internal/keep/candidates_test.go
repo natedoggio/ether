@@ -53,10 +53,10 @@ func newReviewFixture(t *testing.T) *reviewFixture {
 		t.Key = key
 		return &t, nil
 	}
-	f.svc.Review = func(ctx context.Context, _ *core.Title, profile string) (core.KeepReview, error) {
+	f.svc.Review = func(ctx context.Context, _ *core.Title, as core.KeepAsker) (core.KeepReview, error) {
 		f.reviews.Add(1)
-		if profile != f.film.Profile {
-			return core.KeepReview{}, fmt.Errorf("profile %q", profile)
+		if as.Profile != f.film.Profile {
+			return core.KeepReview{}, fmt.Errorf("profile %q", as)
 		}
 		return f.review(ctx)
 	}
@@ -520,7 +520,7 @@ func TestCandidateUpgrade(t *testing.T) {
 	var searched atomic.Int32
 	svc := Service{Store: s, CatalogTitle: func(context.Context, core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Released: testEpoch.AddDate(-1, 0, 0)}, nil
-	}, Review: func(context.Context, *core.Title, string) (core.KeepReview, error) {
+	}, Review: func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 		searched.Add(1)
 		return core.KeepReview{Eligible: []core.Release{torrentRow(1, "Film.2029.1080p.WEB.H264-GRP")}}, nil
 	}}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,6 +76,64 @@ func TestBindHeld(t *testing.T) {
 	}
 	if _, err := w.s.BindHeld(ctx, w.show.ID, SeasonSeen{}, hashOf(1), append(fills, fills[0]), fine); !errors.Is(err, errTooMany) {
 		t.Errorf("too many: %v", err)
+	}
+}
+
+// A page binds an episode to its own torrent again, whose block was lifted, before the
+// leader wrote that down: it is refused no more, as when the episode is bound by itself. One
+// that gets its own copy back so is not bound to another, of which nothing is said either.
+func TestBindHeldAfterABlockIsLifted(t *testing.T) {
+	w, fills := heldShow(t, 3)
+	ctx := t.Context()
+	nameTables(t, w.db)
+	page := func(fills []Fill) []int64 {
+		t.Helper()
+		var ids []int64
+		for _, f := range fills {
+			ids = append(ids, f.KeepID)
+		}
+		for i, vacant := 0, must(w.s.Vacancies(ctx, ids)); i < len(fills); i++ {
+			v, ok := vacant[fills[i].KeepID]
+			if !ok {
+				t.Fatalf("%d is not vacant: %s", fills[i].KeepID, losses(t, w.s))
+			}
+			fills[i].Vacancy = v
+		}
+		return must(w.s.BindHeld(ctx, w.show.ID, SeasonSeen{}, hashOf(1), fills, fine))
+	}
+	two, three := fills[:1], fills[1:]
+	if two[0].TitleKey != sxe(1, 2) {
+		two, three = three, two
+	}
+	if bound := page(two); len(bound) != 1 {
+		t.Fatalf("bound %v", bound)
+	}
+	other := must(w.s.PutHold(ctx, Hold{ReleaseID: "other", Protocol: core.ProtocolTorrent, ContentKey: hashOf(2), Name: "Other"}))
+	k := must(w.s.Get(ctx, three[0].KeepID))
+	check(t, w.s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: must(w.s.Bindings(ctx, k.ID))[0].Revision, HoldID: other.ID, ReleaseID: "other", BoundBy: BoundByMatch, FilePath: "e3", FileSize: 1}))
+	b := blocks{blockOf(sxe(1, 2), hashOf(1)): w.clock.db, blockOf(sxe(1, 3), hashOf(2)): w.clock.db}
+	compared(t, w.s, b.env())
+	repairs(t, w.s, w.db)
+	if n := strings.Count(losses(t, w.s), "refused another"); n != 2 {
+		t.Fatalf("%d wait for their season: %s", n, losses(t, w.s))
+	}
+	must(w.db.ExecContext(ctx, `UPDATE keep_routes SET selection='{"paths":["e1","e2"]}'`))
+	clear(b)
+	if bound := page(three); len(bound) != 0 {
+		t.Errorf("bound to another: %v", bound)
+	}
+	if r := must(w.s.AllRoutes(ctx, 1)); r[0].Selection.Covers("e3") {
+		t.Errorf("it is said to have the file: %+v", r[0].Selection)
+	}
+	if bound := page(two); len(bound) != 1 {
+		t.Errorf("bound %v", bound)
+	}
+	if got := losses(t, w.s); !strings.Contains(got, fmt.Sprint(two[0].KeepID, " refused ended:refusal-lifted")) || !strings.Contains(got, fmt.Sprint(three[0].KeepID, " refused another")) {
+		t.Error(got)
+	}
+	compared(t, w.s, b.env())
+	if b := must(w.s.Bindings(ctx, three[0].KeepID))[0]; b.HoldID != other.ID || strings.Contains(losses(t, w.s), "another") {
+		t.Errorf("has %d; %s", b.HoldID, losses(t, w.s))
 	}
 }
 

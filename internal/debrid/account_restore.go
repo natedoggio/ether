@@ -218,7 +218,7 @@ var restoreClaimTimers = func() (late, look <-chan time.Time, stop func()) {
 var (
 	// ErrRestoreAccount ends a restore: the account is not the one it was
 	// started for.
-	ErrRestoreAccount = errors.New("debrid: the account changed during the restore")
+	ErrRestoreAccount = errors.New("debrid: the account changed meanwhile")
 	// ErrRestoreUnavailable is a restore that cannot run now: another
 	// restore or a clean-up runs, or nothing can be recorded.
 	ErrRestoreUnavailable = errors.New("debrid: the account restore cannot run now")
@@ -264,6 +264,8 @@ type AccountRestore struct {
 	done    map[string]restoredRow
 	reread  map[string]bool // hashes the account was read again for
 	sent    int             // Sent
+	asked   int             // Asked
+	chosen  int             // file selections that may have left
 	agreed  bool
 }
 
@@ -297,10 +299,14 @@ func (r *AccountRestore) mayDownload() error {
 // CanRestore says why an account's provider allows no restore at all: it
 // cannot say what is missing, or Ether has no measured pace for adds there.
 func (s *Service) CanRestore(providerID string) error {
-	e := s.entryByID(providerID)
-	if e == nil {
-		return ErrNoProvider
+	e, err := s.oneAccount(providerID)
+	if err != nil {
+		return err
 	}
+	return e.canRestore()
+}
+
+func (e *entry) canRestore() error {
 	kind := e.config().Kind
 	if policy := keepPolicies[kind]; !policy.lists || policy.history {
 		return ErrRestoreListing
@@ -309,6 +315,92 @@ func (s *Service) CanRestore(providerID string) error {
 		return fmt.Errorf("%w: %s", ErrKeepUnmeasured, kind)
 	}
 	return nil
+}
+
+// ErrAccountAmbiguous: two accounts in use answer to the same id.
+var ErrAccountAmbiguous = errors.New("debrid: two accounts have the same id")
+
+// oneAccount is the account in use with that id, when it is the only one.
+func (s *Service) oneAccount(id string) (*entry, error) {
+	var found *entry
+	for _, e := range s.active() {
+		if e.config().ID != id {
+			continue
+		}
+		if found != nil {
+			return nil, ErrAccountAmbiguous
+		}
+		found = e
+	}
+	if found == nil {
+		return nil, ErrNoProvider
+	}
+	return found, nil
+}
+
+// AccountRef names an account in use by the id it is asked for with.
+type AccountRef struct{ ID, Name, Kind string }
+
+// Accounts are the accounts in use. A name that holds the account's key is
+// not repeated.
+func (s *Service) Accounts() []AccountRef {
+	var out []AccountRef
+	for _, e := range s.active() {
+		c := e.config()
+		if providerCredentialEcho(c.APIKey, c.Name) {
+			c.Name = ""
+		}
+		out = append(out, AccountRef{ID: c.ID, Name: displayName(c), Kind: c.Kind})
+	}
+	return out
+}
+
+// ObserveForBackup is ObserveKeepAccount for the only account in use with
+// that id. For any other the reading is unsupported, with the reason in Err.
+func (s *Service) ObserveForBackup(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) Observation {
+	e, err := s.oneAccount(providerID)
+	if err != nil {
+		return Observation{ProviderID: providerID, Err: err}
+	}
+	return s.observeOneAccount(ctx, e, providerID, clock)
+}
+
+// CanList says why nothing on an account can be backed up: it is not in use,
+// or its provider has no listing by hash.
+func (s *Service) CanList(providerID string) error {
+	e, err := s.oneAccount(providerID)
+	if err != nil {
+		return err
+	}
+	if !keepPolicies[e.config().Kind].lists {
+		return ErrUnsupported
+	}
+	return nil
+}
+
+// RestoreReady says why a restore to the account would be refused now. It is
+// for showing: BeginRestore asks again.
+func (s *Service) RestoreReady(providerID string) error {
+	if s.clusterNode() != nil {
+		return ErrRestoreCluster
+	}
+	e, err := s.oneAccount(providerID)
+	if err != nil {
+		return err
+	}
+	if err := e.canRestore(); err != nil {
+		return err
+	}
+	if !s.keepAdds.enabled(keepClass(e.config().Kind)) {
+		return ErrKeepAddsOff
+	}
+	return nil
+}
+
+// RestoreNeedsAgreement reports that a restore to the account ends in
+// ErrRestoreDownloads unless the person agrees to downloads.
+func (s *Service) RestoreNeedsAgreement(providerID string) bool {
+	return s.RestoreMayDownload(providerID) && s.Config().CachedOnly
 }
 
 // BeginRestore starts a restore on the provider, which must still be the
@@ -321,11 +413,14 @@ func (s *Service) BeginRestore(ctx context.Context, q RestoreStart) (*AccountRes
 	if s.db == nil || s.claims == nil || q.AccountFP == "" {
 		return nil, ErrRestoreUnavailable
 	}
-	e := s.entryByID(q.ProviderID)
-	if e == nil || e.accountFP() != q.CredentialFP {
+	e, err := s.oneAccount(q.ProviderID)
+	if errors.Is(err, ErrAccountAmbiguous) {
+		return nil, err
+	}
+	if err != nil || e.accountFP() != q.CredentialFP {
 		return nil, ErrRestoreAccount
 	}
-	if err := s.CanRestore(q.ProviderID); err != nil {
+	if err := e.canRestore(); err != nil {
 		return nil, err
 	}
 	r := &AccountRestore{s: s, e: e, caller: ctx, account: q.AccountFP, agreed: q.MayDownload, listing: q.Listing, done: map[string]restoredRow{}, reread: map[string]bool{}}
@@ -345,6 +440,12 @@ func (s *Service) BeginRestore(ctx context.Context, q RestoreStart) (*AccountRes
 	}
 	work, cancel := context.WithCancel(work)
 	stop := context.AfterFunc(ctx, cancel)
+	begun := false
+	defer func() {
+		if !begun {
+			r.Close() // also when the reading panics
+		}
+	}()
 	r.ctx = work
 	r.end = func() {
 		stop()
@@ -353,9 +454,9 @@ func (s *Service) BeginRestore(ctx context.Context, q RestoreStart) (*AccountRes
 		s.cleaning.Store(false)
 	}
 	if err := r.haveListing(); err != nil {
-		r.Close()
 		return nil, err
 	}
+	begun = true
 	return r, nil
 }
 
@@ -373,6 +474,13 @@ func (r *AccountRestore) Listing() *RestoreListing { return r.listing }
 // Sent is how many adds this run sent, without those that ended with an answer
 // about the account: their rows are open, and an add may be sent for them again.
 func (r *AccountRestore) Sent() int { return r.sent }
+
+// Asked is how many adds this run sent that ended as RestoreAsked: the account may
+// have taken them.
+func (r *AccountRestore) Asked() int { return r.asked }
+
+// Selected is how often this run chose an item's files, or may have.
+func (r *AccountRestore) Selected() int { return r.chosen }
 
 func (r *AccountRestore) current() bool {
 	return r.end != nil && !r.s.closing() && r.s.entryByID(r.e.config().ID) == r.e
@@ -559,6 +667,9 @@ func (r *AccountRestore) Restore(hash, name string, add bool) (outcome RestoreOu
 		},
 		AuthorizeSelect: r.maySelect(hash, &selected),
 	})
+	if selected {
+		r.chosen++
+	}
 	defer func() {
 		if !rcpt.Sent {
 			return
@@ -566,7 +677,9 @@ func (r *AccountRestore) Restore(hash, name string, add bool) (outcome RestoreOu
 		if KeepHeld(err) && outcome == RestoreSkipped {
 			outcome = RestoreUnread // the account has it, whatever could not be read
 		}
-		if outcome != RestoreSkipped && outcome != RestoreAsked {
+		if outcome == RestoreAsked {
+			r.asked++
+		} else if outcome != RestoreSkipped {
 			r.sent++
 		}
 	}()
@@ -661,6 +774,9 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string, add bool) (Res
 		AllowDownload:   func() bool { return r.mayDownload() == nil },
 		AuthorizeSelect: r.maySelect(row.Hash, &selected),
 	})
+	if selected {
+		r.chosen++
+	}
 	outcome, reason, stop := r.result(gone(r.judge(row, name, true, selected, err)))
 	if !outcome.OpenAfter(stop) {
 		r.done[row.Hash] = restoredRow{outcome, reason}

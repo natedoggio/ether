@@ -32,12 +32,14 @@ type Feeds struct {
 	// for nothing, and since is KeepSeasonEpisode.HomeSince. Without When it may be
 	// all.
 	When func(ctx context.Context, t *core.Title) (since time.Time, takes func(core.Release) bool, err error)
-	Rank func(ctx context.Context, titles []core.KeepSeasonEpisode, rows []core.Release, giveWay func() bool) []core.KeepSeasonReview
+	// Later is Service.Later. Without it the feeds bring no NZBs.
+	Later func(core.Release) (core.Release, bool)
+	Rank  func(ctx context.Context, titles []core.KeepSeasonEpisode, rows []core.Release, giveWay func() bool) []core.KeepSeasonReview
 }
 
 const (
 	feedPage = 256 // rows read at once
-	// fedFor is how long a torrent is offered after a feed listed it first, as
+	// fedFor is how long a release is offered after a feed listed it first, as
 	// long as the list of a search counts: what did not work until then does not
 	// come again with each listing.
 	fedFor = 7 * 24 * time.Hour
@@ -70,7 +72,8 @@ func (f *Feeds) FedReleases(ctx context.Context, asks []core.KeepSeasonEpisode, 
 
 // foundRows are the rows that can be of one film or show.
 type foundRows struct {
-	offered []core.Release
+	offered []core.Release  // torrents
+	nzbs    []core.Release  // as Later gives them: a season takes them (joinTo)
 	private map[string]bool // the torrents that any row says are private, however old it is
 	anime   bool
 }
@@ -104,10 +107,19 @@ func (f *Feeds) find(ctx context.Context, root core.RatingKey, now time.Time, gi
 			return nil, nil
 		}
 	}
-	found := &foundRows{offered: stillOffered(rows, now), private: map[string]bool{}, anime: titles[0].IsAnime()}
+	found := &foundRows{private: map[string]bool{}, anime: titles[0].IsAnime()}
 	for _, r := range rows {
 		if hash := r.TorrentInfoHash(); hash != "" && r.Private {
 			found.private[hash] = true
+		}
+	}
+	for _, r := range stillOffered(rows, now) {
+		if r.Protocol != core.ProtocolUsenet {
+			found.offered = append(found.offered, r)
+		} else if f.Later != nil {
+			if r, ok := f.Later(r); ok {
+				found.nzbs = append(found.nzbs, r)
+			}
 		}
 	}
 	return found, nil
@@ -134,7 +146,7 @@ func (f *Feeds) load(t *core.Title) {
 	}
 }
 
-// stillOffered are the rows of torrents that no feed listed longer than fedFor ago.
+// stillOffered are the rows of releases that no feed listed longer than fedFor ago.
 func stillOffered(found []core.FedRelease, now time.Time) (rows []core.Release) {
 	over := map[string]bool{}
 	for _, r := range found {

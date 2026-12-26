@@ -126,3 +126,31 @@ func TestSelectionPass(t *testing.T) {
 		})
 	}
 }
+
+// An account's claim says that it had the torrent already. That is its own word, and
+// another account that takes adds may have the release: as at the add's own answer.
+func TestReconciledThere(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		takers  []string
+		held    bool
+		purpose string
+		want    string
+	}{
+		{"two accounts", []string{"cred", "other"}, true, debrid.KeepPurposeNew, keep.NoThere},
+		{"it is the only one", []string{"cred"}, true, debrid.KeepPurposeNew, ""},
+		{"a lost one is put back", []string{"cred", "other"}, true, debrid.KeepPurposeRestore, ""},
+		{"it did not have it", []string{"cred", "other"}, false, debrid.KeepPurposeNew, ""},
+	} {
+		f := &fakeAccounts{}
+		src := f.sources()
+		src.Takers = func() []string { return tc.takers }
+		src.Claim = func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
+			return debrid.KeepClaim{ClaimID: "c1", State: "refused", Held: tc.held}, true, nil
+		}
+		in, _ := src.Pass()(t.Context(), rcDispatch(func(d *keep.Dispatch) { d.Purpose = tc.purpose }))
+		if in.No != tc.want || in.Claim.Held != tc.held {
+			t.Errorf("%s: %+v", tc.name, in)
+		}
+	}
+}

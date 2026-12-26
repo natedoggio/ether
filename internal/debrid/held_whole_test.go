@@ -69,7 +69,7 @@ func TestOpenHeldNeedsWholeAnswers(t *testing.T) {
 				row{name: "a page to " + req, req: req, answer: lookupAnswer{200, "<html>"}},
 				row{name: "another shape to " + req, req: req, answer: lookupAnswer{200, map[string]string{
 					config.DebridRealDebrid: `[]`, config.DebridAllDebrid: `{"status":"success","data":{"magnets":"x"}}`,
-					config.DebridTorBox: `{"success":true,"data":[]}`, config.DebridDebridLink: `{"success":true,"value":{}}`, config.DebridTorrin: `[]`,
+					config.DebridTorBox: `{"success":true,"data":[]}`, config.DebridDebridLink: `{"success":true,"value":{}}`, config.DebridTorrin: `[]`, config.DebridOffcloud: `[]`,
 				}[fx.kind]}})
 		}
 		// What a partial answer says against the item is not known either.
@@ -103,6 +103,12 @@ func TestOpenHeldNeedsWholeAnswers(t *testing.T) {
 				row{name: "null for the link", req: tbLink, answer: lookupAnswer{200, `{"success":true,"data":null}`}})
 		case config.DebridTorrin:
 			rows = append(rows, row{name: "no file list", req: "GET " + torrinJobsPath + "/7", answer: lookupAnswer{200, `{"id":"7","info_hash":"` + testHash + `","status":"complete"}`}})
+		case config.DebridOffcloud:
+			const files = "GET /cloud/explore/7"
+			rows = append(rows,
+				row{name: "links alone", req: files, answer: lookupAnswer{200, `["https://cdn.oc.invalid/Show.S01E01.mkv"]`}},
+				row{name: "the files in an object", req: files, ok: true, answer: lookupAnswer{200, `{"files":` + good[files].body + `}`}},
+				row{name: "the words for no such item, about its files", req: files, answer: lookupAnswer{404, `{"error":"Transfer not found"}`}})
 		}
 		if item != "" {
 			ready := heldRows(t, fx.kind, good[item])

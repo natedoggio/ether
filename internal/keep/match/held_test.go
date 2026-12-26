@@ -61,14 +61,14 @@ func newPackShow(t *testing.T, episodes, files int) *packShow {
 	w.Inventories = func(context.Context) []debrid.KeepInventory {
 		return append([]debrid.KeepInventory{w.account}, w.more...)
 	}
-	w.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+	w.Search = func(_ context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 		w.searched = append(w.searched, title.Episode)
 		if title.Episode != w.lead {
 			return nil, nil
 		}
 		return []core.Release{pack}, nil
 	}
-	w.RankHeld = func(_ context.Context, title *core.Title, _ string, held []core.Release) ([]core.Release, error) {
+	w.RankHeld = func(_ context.Context, title *core.Title, _ core.KeepAsker, held []core.Release) ([]core.Release, error) {
 		var rows []core.Release
 		for _, r := range held {
 			r.ID, r.Target = "parent", &core.ReleaseTarget{Season: 1, Episode: title.Episode, PackID: "parent"}
@@ -163,7 +163,9 @@ func TestDueEpisodeTakesTheHeldPack(t *testing.T) {
 	}
 	ranked := func(rows []core.Release, err error) func(w *packShow) {
 		return func(w *packShow) {
-			w.RankHeld = func(context.Context, *core.Title, string, []core.Release) ([]core.Release, error) { return rows, err }
+			w.RankHeld = func(context.Context, *core.Title, core.KeepAsker, []core.Release) ([]core.Release, error) {
+				return rows, err
+			}
 		}
 	}
 	off := file(epFile(4))
@@ -195,7 +197,6 @@ func TestDueEpisodeTakesTheHeldPack(t *testing.T) {
 		{name: "being removed", setup: func(w *packShow) {
 			w.RemovalStarted = func(context.Context, string, string, string) (bool, error) { return true, nil }
 		}, asked: 1},
-		{name: "named only in the account's list", setup: func(w *packShow) { w.account.Kind = config.DebridOffcloud }},
 		{name: "a hand pick", job: func(j *keep.Job) {
 			r := pack
 			r.ID, r.InfoHash = "picked", rankedHash(4)
@@ -240,7 +241,7 @@ func TestNoLookForATitleWithItsOwnCopy(t *testing.T) {
 		check(t, q.Authorize(ctx, debrid.KeepDispatch{ProviderID: id, CredentialFP: "one cred", InfoHash: q.Release.InfoHash, Purpose: q.Purpose, ClaimID: "claim", CachedOnly: !q.Download}))
 		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepPending, ItemID: "own", Origin: "created", Proof: "strong", ClaimID: "claim"}, nil
 	}
-	w.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+	w.Search = func(_ context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 		return []core.Release{packFor(title.Episode, rankedHash(5))}, nil
 	}
 	sent := w.run(w.NewPass(), w.job(4))
@@ -251,9 +252,9 @@ func TestNoLookForATitleWithItsOwnCopy(t *testing.T) {
 	if sent.Outcome != keep.JobDownloading || len(must(w.Store.TitleDispatches(t.Context(), sent.KeepID, sent.TitleKey))) != 1 {
 		t.Fatalf("no add under way: %+v", sent)
 	}
-	w.RankHeld = func(ctx context.Context, title *core.Title, profile string, held []core.Release) ([]core.Release, error) {
+	w.RankHeld = func(ctx context.Context, title *core.Title, as core.KeepAsker, held []core.Release) ([]core.Release, error) {
 		t.Errorf("looked for episode %d", title.Episode)
-		return rank(ctx, title, profile, held)
+		return rank(ctx, title, as, held)
 	}
 	if sent = w.run(w.NewPass(), sent); sent.Outcome != keep.JobDownloading {
 		t.Fatalf("its add is not followed: %+v", sent)
@@ -365,7 +366,7 @@ func TestSearchAfterALook(t *testing.T) {
 		step = ctx
 		return title(ctx, key)
 	}
-	w.Search = func(ctx context.Context, title *core.Title, _ string) ([]core.Release, error) {
+	w.Search = func(ctx context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 		if _, limited := ctx.Deadline(); step.Err() == nil || ctx.Err() != nil || !limited {
 			t.Errorf("the search goes on in the time of the look: %v, %v", step.Err(), ctx.Err())
 		}
@@ -453,7 +454,7 @@ func TestLookIsBounded(t *testing.T) {
 					hash = fixtureHash
 				}
 				w.account.Items[hash] = []debrid.KeepItem{{ID: "item " + hash[36:], State: debrid.ObservedFinished}}
-				w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 					return []core.Release{packFor(ep, hash)}, nil
 				}
 				if j := w.run(w.NewPass(), w.job(ep)); j.Status != keep.JobDone {
@@ -511,8 +512,8 @@ func TestTwoHeldPacks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newPackShow(t, 8, 6)
 			search := w.Search
-			w.Search = func(ctx context.Context, title *core.Title, profile string) ([]core.Release, error) {
-				rows, err := search(ctx, title, profile)
+			w.Search = func(ctx context.Context, title *core.Title, as core.KeepAsker) ([]core.Release, error) {
+				rows, err := search(ctx, title, as)
 				if title.Episode == 1 {
 					rows = []core.Release{packFor(1, better)}
 				}
@@ -530,8 +531,8 @@ func TestTwoHeldPacks(t *testing.T) {
 			w.RankHeld = nil // episode 1 finds its own
 			w.run(w.NewPass(), w.job(1))
 			w.held()
-			w.RankHeld = func(ctx context.Context, title *core.Title, profile string, held []core.Release) ([]core.Release, error) {
-				rows, err := rank(ctx, title, profile, held)
+			w.RankHeld = func(ctx context.Context, title *core.Title, as core.KeepAsker, held []core.Release) ([]core.Release, error) {
+				rows, err := rank(ctx, title, as, held)
 				slices.SortFunc(rows, func(a, _ core.Release) int {
 					if a.InfoHash == better {
 						return -1
@@ -566,9 +567,9 @@ func TestHandPickedPackIsNotOffered(t *testing.T) {
 		t.Fatalf("took the pick: %+v", b)
 	}
 	search := w.Search
-	w.Search = func(ctx context.Context, title *core.Title, profile string) ([]core.Release, error) {
+	w.Search = func(ctx context.Context, title *core.Title, as core.KeepAsker) ([]core.Release, error) {
 		if title.Episode != 5 {
-			return search(ctx, title, profile)
+			return search(ctx, title, as)
 		}
 		return []core.Release{packFor(5, fixtureHash)}, nil
 	}

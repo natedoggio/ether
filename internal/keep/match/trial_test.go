@@ -253,10 +253,10 @@ func TestResumeAsksLimits(t *testing.T) {
 					o.j.Reason, o.j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
 				}
 				asked := 0
-				o.s.WithinLimits = func(title *core.Title, profile string, rel core.Release) (bool, error) {
+				o.s.WithinLimits = func(title *core.Title, as core.KeepAsker, rel core.Release) (bool, error) {
 					want := rankedRows(1)[0]
-					if title.Key != episode.Key || profile != "HD" || rel.Name != want.Name || rel.Size != want.Size {
-						t.Errorf("asked for %v %q %+v", title.Key, profile, rel)
+					if title.Key != episode.Key || as.Profile != "HD" || rel.Name != want.Name || rel.Size != want.Size {
+						t.Errorf("asked for %v %q %+v", title.Key, as, rel)
 					}
 					asked++
 					return within, nil

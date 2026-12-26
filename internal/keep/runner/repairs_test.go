@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -34,14 +36,36 @@ type repairWorld struct {
 	key      string   // of the account in the settings
 	others   []string // the other releases that every search finds, after the first
 	searches int
+	// refused is the torrent that a person blocks, "" for none, and older says that a
+	// server is there that does not know such copies.
+	refused string
+	older   bool
+	// Of films, and with the resolver itself behind Keep (blocked_test.go).
+	films bool
+	rules *resolver.Service
+	creds func() map[string]string // of the accounts in use
 }
 
 func newRepairWorld(t *testing.T, kind string, shows int) *repairWorld {
-	w := &repairWorld{T: t, known: true, key: "test-key-123", a: &countedAccount{kind: kind, pack: true, seen: map[string]int{}, sent: map[string]int{}, at: time.UnixMilli(1_900_000_000_000)}}
-	ctx := t.Context()
-	if w.db = store.OpenTest(t); store.DialectOf(w.db) != store.SQLite {
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.SQLite {
 		t.Skip("what is sent does not depend on the database")
 	}
+	return newRepairWorldOn(t, db, kind, shows)
+}
+
+func newRepairWorldOn(t *testing.T, db *sql.DB, kind string, shows int) *repairWorld {
+	w := &repairWorld{T: t, known: true, key: "test-key-123", a: &countedAccount{kind: kind, pack: true, seen: map[string]int{}, sent: map[string]int{}, at: time.UnixMilli(1_900_000_000_000)}}
+	w.db = db
+	w.begin(shows)
+	return w
+}
+
+// begin keeps the titles and has each get its copy.
+func (w *repairWorld) begin(shows int) {
+	t, kind := w.T, w.a.kind
+	t.Helper()
+	ctx := t.Context()
 	_, err := w.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL, pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`)
 	check(t, err)
 	_, err = w.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS catalog_titles(key BIGINT PRIMARY KEY, type TEXT NOT NULL DEFAULT 'movie', title TEXT NOT NULL DEFAULT '', year INTEGER NOT NULL DEFAULT 0,
@@ -56,7 +80,11 @@ func newRepairWorld(t *testing.T, kind string, shows int) *repairWorld {
 	}
 	for show := 1; show <= shows; show++ {
 		for ep := 1; ep <= 2; ep++ {
-			k, err := w.st.Add(ctx, keep.Keep{TitleKey: core.EpisodeKey(int64(show), 1, ep), Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"})
+			key := core.EpisodeKey(int64(show), 1, ep)
+			if w.films {
+				key = core.MovieKey(int64(2*show + ep - 2))
+			}
+			k, err := w.st.Add(ctx, keep.Keep{TitleKey: key, Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"})
 			check(t, err)
 			_, err = w.st.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd})
 			check(t, err)
@@ -69,24 +97,37 @@ func newRepairWorld(t *testing.T, kind string, shows int) *repairWorld {
 				ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: w.a}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 		t.Cleanup(svc.Close)
 		check(t, svc.SetKeepAdds(true, kind))
-		w.st.SetRepairs(keep.RepairEnv{TakesAdds: svc.KeepTakesAdds, Takers: svc.KeepTakers, Proves: svc.KeepProvesAbsence})
+		env := keep.RepairEnv{TakesAdds: svc.KeepTakesAdds, Takers: svc.KeepTakers, Proves: svc.KeepProvesAbsence,
+			Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool { return r.InfoHash == w.refused }}
+		if w.rules != nil {
+			env.Bars, env.Refused, env.PinBlocked = w.rules.KeepBars, w.rules.KeptRefused, w.rules.PinBlocked
+		}
+		w.st.SetRepairs(env)
+		w.creds = svc.KeepCredentials
 		w.st.IndexList(func() keep.ListAccounts { return keep.ListAccounts{Configured: svc.KeepCredentials()} })
 		yes := func() bool { return true }
 		w.r = runner.Runner{Store: w.st, Enabled: yes, AddsOn: yes,
-			Repairs: &runner.Repairs{Known: func(context.Context) (bool, error) { return w.known, nil }},
-			NewPass: match.Sources{Store: w.st, Vault: v, InstallID: install, Download: yes,
+			Repairs: &runner.Repairs{Known: func(context.Context) (bool, error) { return w.known, nil },
+				RefusedKnown: func(context.Context) (bool, error) { return !w.older, nil }},
+			NewPass: match.Sources{Store: w.st, Vault: v, InstallID: install, Download: yes, Bars: env.Bars,
 				Title: func(_ context.Context, k core.RatingKey) (*core.Title, error) {
+					if w.films {
+						return filmAt(k), nil
+					}
 					return &core.Title{Key: k, Type: core.TypeEpisode, Title: "Show", Season: 1, Episode: k.Episode()}, nil
 				},
-				Search: func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+				Search: func(ctx context.Context, title *core.Title, as core.KeepAsker) ([]core.Release, error) {
 					w.searches++
+					if w.rules != nil {
+						return w.rules.SearchForKeep(ctx, title, as)
+					}
 					found := []core.Release{{ID: "r", IndexerID: "idx", Name: "Show.S01.1080p", Size: 4_000_000_000, Protocol: core.ProtocolTorrent, InfoHash: showHash(title.Key)}}
 					for i, hash := range w.others {
 						found = append(found, core.Release{ID: fmt.Sprint("o", i), IndexerID: "idx", Name: "Show.S01.1080p.OTHER", Size: 4_000_000_000, Protocol: core.ProtocolTorrent, InfoHash: hash})
 					}
-					return found, nil
+					return slices.DeleteFunc(found, func(r core.Release) bool { return r.InfoHash == w.refused }), nil
 				},
-				Inventories: svc.KeepInventories, Add: svc.AcquireForKeep, ResumeSelection: svc.ResumeKeepSelection,
+				Inventories: svc.KeepInventories, Add: svc.AcquireForKeep, AddIn: svc.KeepAddIn, ResumeSelection: svc.ResumeKeepSelection,
 				Claim: svc.ReadKeepClaim, RemovalStarted: svc.KeepAdoptionRemovalStarted,
 			}.LeaderPass,
 			Reconcile: &runner.Reconcile{Credentials: svc.KeepCredentials, Observe: svc.ObserveKeepAccount, RemovalStarted: svc.KeepAdoptionRemovalStarted,
@@ -94,14 +135,20 @@ func newRepairWorld(t *testing.T, kind string, shows int) *repairWorld {
 		w.turn = runner.Term(w.r, "node")
 	}
 	w.start()
-	w.turns(time.Hour)
-	if w.count(`SELECT COUNT(*) FROM keep_jobs WHERE status='done'`) != 2*shows || w.a.seen["add"] != shows {
-		t.Fatalf("not kept: %v", w.a.seen)
+	kept := `SELECT COUNT(*) FROM keep_jobs WHERE status='done'`
+	for i := 0; i < 12 && (i == 0 || w.count(kept) < 2*shows); i++ {
+		w.turns(time.Hour) // one add in a turn, at the account's pace
+	}
+	adds := shows
+	if w.films {
+		adds = 2 * shows
+	}
+	if w.count(kept) != 2*shows || w.a.seen["add"] != adds {
+		t.Fatalf("not kept: %v; %s", w.a.seen, w.left())
 	}
 	w.searches = 0
 	clear(w.a.sent)
 	clear(w.a.seen)
-	return w
 }
 
 // showHash is the torrent of an episode's show.
@@ -116,7 +163,14 @@ func (w *repairWorld) count(q string) (n int) {
 // left says what became of the losses and of their jobs.
 func (w *repairWorld) left() (out string) {
 	w.Helper()
-	check(w.T, w.db.QueryRowContext(w.Context(), `SELECT COALESCE((SELECT group_concat(cause||' '||why||' '||COALESCE(due,'work')) FROM keep_losses),'')||'; '||COALESCE((SELECT group_concat(status||' '||outcome||' '||reason||' '||attempts) FROM keep_jobs WHERE kind='put-back'),'')`).Scan(&out))
+	list := func(of string) string {
+		if store.DialectOf(w.db) == store.Postgres {
+			return `string_agg(` + of + `,',')`
+		}
+		return `group_concat(` + of + `)`
+	}
+	check(w.T, w.db.QueryRowContext(w.Context(), `SELECT COALESCE((SELECT `+list(`cause||' '||why||' '||COALESCE(CAST(due AS TEXT),'work')`)+` FROM keep_losses),'')||'; '||COALESCE((SELECT `+
+		list(`status||' '||outcome||' '||reason||' '||CAST(attempts AS TEXT)`)+` FROM keep_jobs WHERE kind='put-back'),'')`).Scan(&out))
 	return out
 }
 
@@ -313,8 +367,9 @@ func TestLostCopyDownloads(t *testing.T) {
 }
 
 // An account that says nothing definite about the lost item gets no add, and the
-// job does not wait for it for ever. Where nothing proves that an item is gone,
-// nothing is lost.
+// job does not wait for it for ever. An account whose list proves nothing
+// is asked for the item by its id: without its own words that it is gone, nothing
+// is lost.
 func TestRepairWithoutAnAnswer(t *testing.T) {
 	w := newRepairWorld(t, config.DebridRealDebrid, 6)
 	w.a.remove(showHash(core.EpisodeKey(3, 1, 1)))
@@ -355,8 +410,85 @@ func TestRepairWithoutAnAnswer(t *testing.T) {
 	}
 	w = newRepairWorld(t, config.DebridOffcloud, 6)
 	w.a.remove(showHash(core.EpisodeKey(3, 1, 1)))
+	w.a.vague = true
 	w.turns(36 * time.Hour)
 	if w.a.seen["add"] != 0 || w.count(`SELECT COUNT(*) FROM keep_losses`) != 0 {
 		t.Errorf("Offcloud: sent %v; %s", w.a.sent, w.left())
 	}
+	w.a.vague = false
+	w.turns(48 * time.Hour)
+	if w.a.seen["add"] != 1 || w.count(`SELECT COUNT(*) FROM keep_losses WHERE why='back'`) != 2 {
+		t.Errorf("Offcloud, then: sent %v; %s", w.a.sent, w.left())
+	}
+}
+
+// A person blocks a torrent that is there: its episodes get another release with one add,
+// the old copy stays on the account, and nobody asks for either. When the block goes the
+// copy of a title that found nothing is there again without an add. While an older server
+// is there nothing is compared.
+func TestRefusedCopyGetsAnother(t *testing.T) {
+	hash, other := showHash(core.EpisodeKey(3, 1, 1)), fmt.Sprintf("%040x", 1<<20)
+	count := func(w *repairWorld, content string) int {
+		return w.count(`SELECT COUNT(*) FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE h.content_key='` + content + `'`)
+	}
+	open := `SELECT COUNT(*) FROM keep_losses WHERE ended IS NULL AND cause='refused'`
+	t.Run("there is another", func(t *testing.T) {
+		w := newRepairWorldOn(t, store.OpenTest(t), config.DebridRealDebrid, 6)
+		w.others = []string{other}
+		w.turns(time.Hour) // the pass of the term is over
+		w.refused = hash
+		w.turns(time.Hour)
+		if n := w.count(open); n != 0 {
+			t.Errorf("%d losses, and nobody said that a block changed", n)
+		}
+		woken := 0
+		stop := w.st.OnChange(func(context.Context) { woken++ })
+		w.r.BlocksChanged(t.Context())
+		if stop(); woken != 1 {
+			t.Errorf("woken %d times", woken)
+		}
+		w.turns(time.Hour)
+		if w.a.seen["add"] != 1 || w.a.sent[other] != 1 || count(w, other) != 2 || count(w, hash) != 0 {
+			t.Errorf("sent %v, %d titles have the other release; %s", w.a.sent, count(w, other), w.left())
+		}
+		if n := w.count(open); n != 0 || w.count(`SELECT COUNT(*) FROM keep_losses`) != 2 {
+			t.Errorf("%d losses are open; %s", n, w.left())
+		}
+		if !slices.Contains(w.a.rows, hash) {
+			t.Error("the blocked copy is not on the account any more")
+		}
+	})
+	t.Run("there is none, and it is let in again", func(t *testing.T) {
+		w := newRepairWorldOn(t, store.OpenTest(t), config.DebridRealDebrid, 6)
+		w.refused = hash
+		w.start() // a new term looks by itself
+		w.turns(time.Hour)
+		if n := w.count(open); n != 2 || w.a.seen["add"] != 0 {
+			t.Errorf("%d losses are open, sent %v", n, w.a.sent)
+		}
+		w.refused = ""
+		w.r.BlocksChanged(t.Context())
+		w.turns(5 * time.Minute)
+		if n := w.count(open); n != 0 || count(w, hash) != 2 {
+			t.Errorf("%d losses are open; %s", n, w.left())
+		}
+		w.turns(48 * time.Hour)
+		if w.a.seen["add"] != 0 || count(w, hash) != 2 {
+			t.Errorf("sent %v", w.a.sent)
+		}
+	})
+	t.Run("an older server", func(t *testing.T) {
+		w := newRepairWorldOn(t, store.OpenTest(t), config.DebridRealDebrid, 6)
+		w.refused, w.older, w.others = hash, true, []string{other}
+		w.start()
+		w.turns(time.Hour)
+		if n := w.count(open); n != 0 || w.a.seen["add"] != 0 {
+			t.Errorf("%d losses are open", n)
+		}
+		w.older = false
+		w.turns(time.Hour)
+		if count(w, other) != 2 {
+			t.Errorf("it is gone, and nothing follows: %s", w.left())
+		}
+	})
 }

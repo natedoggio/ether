@@ -27,10 +27,6 @@ import (
 // and an interrupted turn leaves nothing to undo.
 
 const (
-	// repairsAtOnce is how many torrents are repaired for one account in
-	// repairsWithin.
-	repairsAtOnce = 10
-	repairsWithin = 6 * time.Hour
 	// lossRest is when a loss is looked at again that nothing can be done for.
 	lossRest = 24 * time.Hour
 	// unprovenSends is how often a torrent is sent, without having been there in
@@ -48,9 +44,20 @@ type RepairEnv struct {
 	// Proves reports whether the list of a provider proves that it does not have
 	// an item (debrid.KeepProvesAbsence).
 	Proves func(provider string) bool
-	// Bars reports whether a block or a strict pin keeps the release from the
-	// title.
+	// Bars reports whether the title cannot have the release for its strict pin or for
+	// what Ether found of it (resolver.KeepBars). It says nothing of what persons block.
 	Bars func(core.RatingKey, core.Release) bool
+	// Refused is the one rule for whether a person refuses a title its copy, which a
+	// person chose at a time or, zero, nobody (resolver.KeptRefused). It must not wait: it
+	// is asked under Keep's locks.
+	Refused func(core.RatingKey, core.Release, time.Time) bool
+	// PinBlocked reports whether a person refuses the title the release of its strict pin:
+	// such a pin chooses nothing (resolver.PinBlocked).
+	PinBlocked func(core.RatingKey) bool
+	// RemovalStarted reports whether an item is being removed from its account, or was
+	// (debrid.KeepAdoptionRemovalStarted). It reads the database, so it is not asked in a
+	// transaction.
+	RemovalStarted func(ctx context.Context, credential, item, hash string) (bool, error)
 }
 
 // SetRepairs is called once, before the store is used.
@@ -80,7 +87,6 @@ type lossFacts struct {
 	times    int       // which loss of the title this is
 	record   repairRecord
 	proves   bool      // the account can prove that it does not have an item
-	free     time.Time // when the account has a repair left
 	room     time.Time // until when the account is full (keep_account_full): it can take nothing until then
 	unfit    bool      // the torrent had nothing for this title
 	partly   bool      // the torrent is there again, or still, without the title's file
@@ -97,13 +103,12 @@ type lossFacts struct {
 }
 
 // lossNext is what follows for an open loss: it ends, waits for work under way,
-// has its turn when the account has one left, goes on with another release, by a job
-// of its own not before until, rests until a time, or, with none of these, the
-// torrent can be put back now.
+// goes on with another release, by a job of its own not before until, rests until a
+// time, or, with none of these, the torrent can be put back now.
 type lossNext struct {
-	end, wait, turn, another bool
-	until                    time.Time
-	why                      string
+	end, wait, another bool
+	until              time.Time
+	why                string
 }
 
 // seasonRest is when a loss is looked at again that the season sees to.
@@ -118,9 +123,8 @@ func (f lossFacts) seasonRest() time.Duration {
 func (f lossFacts) next(now time.Time) lossNext {
 	rest := func(why string) lossNext { return lossNext{until: now.Add(lossRest), why: why} }
 	// goesOn: the torrent cannot be had there, for why. A title that takes only this
-	// release rests for that; any other gets another one, if some account takes an add
-	// and the account that lost it has a repair left. After a job of its own that used
-	// up its adds that is as long off as after a season's leads (missesRest).
+	// release rests for that; any other gets another one, if some account takes an
+	// add. After a job of its own that used up its adds that is as long off as after a season's leads (missesRest).
 	goesOn := func(why string, until time.Time) lossNext {
 		again := f.tried.Add(missesRest)
 		switch {
@@ -130,10 +134,6 @@ func (f lossFacts) next(now time.Time) lossNext {
 			return rest(lossAddsOff)
 		case !f.season && !f.tried.IsZero() && again.After(now):
 			return lossNext{another: true, until: again, why: why}
-		case f.free.After(now) && f.another:
-			return lossNext{another: true, until: f.free, why: why}
-		case f.free.After(now):
-			return lossNext{turn: true, why: lossAllowance}
 		}
 		return lossNext{another: true, why: why}
 	}
@@ -199,33 +199,8 @@ func (f lossFacts) next(now time.Time) lossNext {
 		return waits(f.record.until, f.record.outcome)
 	case f.times >= RepeatedLosses && !f.record.started.IsZero() && daily.After(now):
 		return lossNext{until: daily, why: lossDaily}
-	case f.free.After(now):
-		return lossNext{turn: true, why: lossAllowance}
 	}
 	return lossNext{}
-}
-
-// repairPlaces are when each account that has begun its repairs for now has one
-// left again. starts are when its torrents were begun last; one that lies in the
-// future counts as now.
-func repairPlaces(starts map[string][]time.Time, now time.Time) map[string]time.Time {
-	out := map[string]time.Time{}
-	for account, at := range starts {
-		if len(at) < repairsAtOnce {
-			continue
-		}
-		at = slices.Clone(at)
-		for i, t := range at {
-			if t.After(now) {
-				at[i] = now
-			}
-		}
-		slices.SortFunc(at, time.Time.Compare)
-		if free := at[len(at)-repairsAtOnce].Add(repairsWithin); free.After(now) {
-			out[account] = free
-		}
-	}
-	return out
 }
 
 // lossLead is a title that can lead the repair of its torrent.
@@ -275,6 +250,7 @@ func (j Job) yields() bool {
 // anything else is a day.
 func restAfter(last Attempt, now time.Time) (until time.Time, why string) {
 	day := now.Add(lossRest)
+	last.No = "" // there is no next account for it
 	switch what, at := EndOf(last, "", now); what {
 	case EndEpisode:
 		return day, lossDaily
@@ -400,8 +376,7 @@ func (s *Store) repairRecord(ctx context.Context, content, account string) (r re
 	return r, err
 }
 
-// repairBegins notes that a repair of the torrent begins, which takes a place of the
-// account. The caller holds the leadership.
+// repairBegins notes that a repair of the torrent begins. The caller holds the leadership.
 func (s *Store) repairBegins(ctx context.Context, content, account string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO keep_repairs(content_key,account_fp,started) VALUES(?,?,?) ON CONFLICT(content_key,account_fp) DO UPDATE SET started=excluded.started`, content, account, ms(now))
 	return err
@@ -422,9 +397,9 @@ func (s *Store) repairSent(ctx context.Context, content, account string, n int) 
 	return err
 }
 
-// notBegun gives back the place and the day of a repair that its account had no
-// room for, and has the torrent rest until there is some. That started is 0 beside a
-// time says that it is for this (repairsHaveRoom). The caller holds the leadership.
+// notBegun gives back the day of a repair that its account had no room for, and has
+// the torrent rest until there is some. That started is 0 beside a time says that it is
+// for this (repairsHaveRoom). The caller holds the leadership.
 func (s *Store) notBegun(ctx context.Context, p Pick) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE keep_repairs SET started=0,until=?,outcome=? WHERE content_key=? AND account_fp=?`, p.EndUntil, lossWait, p.Content, p.Account)
 	return err
@@ -512,9 +487,11 @@ type lostTitle struct {
 	tried              time.Time // when a job of its own since the loss used up its adds
 }
 
-// exact reports that the title takes no other release: a person picked its copy, or
-// a strict pin chooses what it lost.
-func (t lostTitle) exact() bool { return t.pinned && !t.repinned || t.BoundBy == BoundByPick }
+// exact reports that the title takes no other release: a person picked its copy and
+// does not refuse it, or a strict pin chooses what it lost.
+func (t lostTitle) exact() bool {
+	return t.pinned && !t.repinned || t.BoundBy == BoundByPick && t.loss.cause != lossRefused
+}
 
 // patience is until when the account that lost the copy has time to take it back, a day
 // from the loss, or from when that was found if nobody knows its date.
@@ -549,7 +526,9 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 	}
 	for _, b := range bindings {
 		if t := out[b.KeepID]; t != nil {
-			t.Binding = b
+			if t.Binding = b; !t.loss.endsByRoute() && t.loss.why == lossBack && t.loss.hold == b.HoldID {
+				t.loss.why = "" // an older server's word
+			}
 		}
 	}
 	marked, picked := map[int64]bool{}, map[int64]bool{}
@@ -557,7 +536,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 		query string
 		on    func(*lostTitle)
 	}{
-		{`SELECT b.keep_id FROM keep_bindings b JOIN resolver_pins p ON p.rating_key=b.title_key AND p.fallback=0 WHERE b.keep_id` + in, func(t *lostTitle) { t.pinned = true }},
+		{`SELECT b.keep_id FROM keep_bindings b JOIN resolver_pins p ON p.rating_key=b.title_key AND p.fallback=0 WHERE b.keep_id` + in, func(t *lostTitle) { t.pinned = !s.pinBlocked(t.TitleKey) }},
 		{`SELECT id FROM keep_titles WHERE ` + listedSQL("keep_titles.id") + ` AND id` + in, func(t *lostTitle) { t.listed = true }},
 		{`SELECT b.keep_id FROM keep_bindings b WHERE ` + unsettledSQL + ` AND b.keep_id` + in, func(t *lostTitle) { marked[t.loss.keep] = true }},
 	} {
@@ -599,6 +578,14 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 	if err != nil {
 		return nil, err
 	}
+	var titles []core.RatingKey
+	for _, t := range out {
+		titles = append(titles, t.TitleKey)
+	}
+	refusals, err := s.Refusals(ctx, titles...) // with the time its copy was chosen, and its episode
+	if err != nil {
+		return nil, err
+	}
 	env := s.changes.repairs
 	configured, _ := s.configuredNow()
 	for id, t := range out {
@@ -614,6 +601,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 			t.partly = t.partly || r.status == RoutePresent && len(r.selection.Paths) > 0
 		}
 		has, _, _ := lossOf(t.FilePath, routes[t.loss.hold])
+		has = has && t.loss.endsByRoute()
 		switch {
 		case t.HoldID != t.loss.hold && t.loss.why != lossBack:
 			t.bar = lossReplaced
@@ -625,6 +613,8 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 			t.bar = lossPick
 		case barred[id] != "":
 			t.bar = barred[id]
+		case t.loss.cause == lossRefused:
+			t.never = lossRefused
 		case t.loss.cause == lossArticles:
 			t.never = lossNoArticles
 		case t.loss.cause != lossGone:
@@ -633,7 +623,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 			t.never = lossNoAccount
 		case t.repinned:
 			t.never = lossBlocked
-		case env.Bars != nil:
+		default:
 			h, ok := holds[t.HoldID]
 			if !ok {
 				if h, err = s.Hold(ctx, t.HoldID); err != nil {
@@ -641,7 +631,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 				}
 				holds[t.HoldID] = h
 			}
-			if env.Bars(t.TitleKey, t.release(h)) {
+			if rel := t.release(h); env.Bars != nil && env.Bars(t.TitleKey, rel) || refusals.Covers(t.KeepID, t.TitleKey, rel, time.Time{}) {
 				t.never = lossBlocked
 			}
 		}
@@ -754,12 +744,12 @@ func (s *Store) RepairClaimed(ctx context.Context, j Job, adding bool) (bool, er
 }
 
 // LostRelease is the release a title has lost and that its own search tries before
-// any other (match), "" as its content if there is none: its copy is there, or the
-// torrent has nothing for the title.
+// any other (match), "" as its content if there is none: its copy is there, the
+// torrent has nothing for the title, or a person refuses it.
 func (s *Store) LostRelease(ctx context.Context, keep int64) (p Pick, err error) {
 	titles, err := s.lostTitles(ctx, []int64{keep})
 	t := titles[keep]
-	if err != nil || t == nil || t.bar == lossBack || t.bar == lossReplaced || t.partly || t.loss.why == lossUnfit {
+	if err != nil || t == nil || t.bar == lossBack || t.bar == lossReplaced || t.partly || t.loss.why == lossUnfit || t.loss.cause == lossRefused {
 		return p, err
 	}
 	h, err := s.Hold(ctx, t.HoldID)
@@ -819,42 +809,13 @@ const (
 	// puttingBackSQL is whether the torrent of a loss l is being put back there now,
 	// for whichever title.
 	puttingBackSQL = `EXISTS(SELECT 1 FROM keep_losses o JOIN keep_jobs j ON j.keep_id=o.keep_id AND j.status IN ` + activeStatus + ` AND j.kind='put-back' WHERE o.hold_id=l.hold_id AND o.account_fp=l.account_fp AND o.ended IS NULL AND o.why<>'` + lossAnother + `')`
-	// One that waits for its turn is not looked at while its account has none,
-	// unless its torrent has had one already.
-	dueLossesSQL    = `l.due<=? AND (l.why<>'` + lossAllowance + `' OR p.started>?`
-	repairsBegunSQL = `SELECT account_fp,started FROM keep_repairs WHERE started>? AND account_fp IN (SELECT account_fp FROM keep_losses WHERE ended IS NULL)`
+	dueLossesSQL   = `l.due<=?`
 )
 
 // LostTorrent is a torrent that was lost on an account.
 type LostTorrent struct {
 	Hold    int64
 	Account string
-}
-
-// places are when the accounts that have had their repairs for now have one left.
-func (s *Store) places(ctx context.Context, now time.Time) (map[string]time.Time, error) {
-	starts := map[string][]time.Time{}
-	err := s.each(ctx, repairsBegunSQL, func(rows *sql.Rows) error {
-		var fp string
-		var at int64
-		err := rows.Scan(&fp, &at)
-		starts[fp] = append(starts[fp], fromMS(at))
-		return err
-	}, ms(now.Add(-repairsWithin)))
-	return repairPlaces(starts, now), err
-}
-
-// dueLosses is the condition for the losses that are to be looked at now.
-func dueLosses(places map[string]time.Time, now time.Time) (string, []any) {
-	full := slices.Sorted(maps.Keys(places))
-	args := []any{ms(now), ms(now.Add(-repairsWithin))}
-	if len(full) == 0 {
-		return dueLossesSQL + ` OR 1=1)`, args
-	}
-	for _, fp := range full {
-		args = append(args, fp)
-	}
-	return dueLossesSQL + ` OR l.account_fp NOT IN (` + marks(len(full)) + `))`, args
 }
 
 // DueLosses are up to n torrents with a loss to look at: those never tried first,
@@ -868,17 +829,12 @@ func (s *Store) DueLosses(ctx context.Context, n int) (out []LostTorrent, err er
 	if err != nil {
 		return nil, err
 	}
-	places, err := s.places(ctx, now)
-	if err != nil {
-		return nil, err
-	}
-	due, args := dueLosses(places, now)
-	return out, s.each(ctx, `SELECT hold_id,account_fp FROM (`+lossSort+due+` UNION ALL `+lossSort+waitedSQL+`) d GROUP BY hold_id,account_fp ORDER BY MIN(started),MIN(CASE WHEN at=0 THEN `+maxID+` ELSE at END),MIN(id)`+limit(n), func(rows *sql.Rows) error {
+	return out, s.each(ctx, `SELECT hold_id,account_fp FROM (`+lossSort+dueLossesSQL+` UNION ALL `+lossSort+waitedSQL+`) d GROUP BY hold_id,account_fp ORDER BY MIN(started),MIN(CASE WHEN at=0 THEN `+maxID+` ELSE at END),MIN(id)`+limit(n), func(rows *sql.Rows) error {
 		var l LostTorrent
 		err := rows.Scan(&l.Hold, &l.Account)
 		out = append(out, l)
 		return err
-	}, args...)
+	}, ms(now))
 }
 
 // NextLoss is when a loss is to be looked at next; zero for never.
@@ -890,36 +846,15 @@ func (s *Store) NextLoss(ctx context.Context) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	places, err := s.places(ctx, now)
-	if err != nil {
-		return time.Time{}, err
-	}
 	if due, err := s.DueLosses(ctx, 1); err != nil || len(due) > 0 {
 		return now, err
 	}
-	var first time.Time
-	at := func(t time.Time) {
-		if first.IsZero() || t.Before(first) {
-			first = t
-		}
-	}
 	var next sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MIN(due) FROM keep_losses WHERE ended IS NULL AND due>?`, ms(now)).Scan(&next); err != nil {
+	err = s.db.QueryRowContext(ctx, `SELECT MIN(due) FROM keep_losses WHERE ended IS NULL AND due>?`, ms(now)).Scan(&next)
+	if err != nil || !next.Valid {
 		return time.Time{}, err
 	}
-	if next.Valid {
-		at(fromMS(next.Int64))
-	}
-	for fp, free := range places {
-		var waits bool
-		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_losses WHERE ended IS NULL AND due<=? AND account_fp=?)`, ms(now), fp).Scan(&waits); err != nil {
-			return time.Time{}, err
-		}
-		if waits {
-			at(free)
-		}
-	}
-	return first, nil
+	return fromMS(next.Int64), nil
 }
 
 const (
@@ -1111,18 +1046,10 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	places, err := s.places(ctx, now)
-	if err != nil {
-		return false, err
-	}
 	accounts, _ := s.listAccounts()
 	full, err := s.FullAccounts(ctx, slices.Collect(maps.Values(accounts.Configured)), now)
 	if err != nil {
 		return false, err
-	}
-	free := places[lost.Account]
-	if record.started.After(now.Add(-repairsWithin)) {
-		free = time.Time{} // it has its place
 	}
 	open := map[int64]bool{}
 	adds, err := s.readIDs(ctx, `SELECT DISTINCT keep_id FROM keep_dispatches WHERE keep_id`+in, args...)
@@ -1139,16 +1066,18 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 			return false, err
 		}
 		for _, j := range active {
-			if t := titles[j.KeepID]; j.Kind == JobUpgrade && t != nil && t.bar != lossBack && t.bar != lossReplaced && !open[j.KeepID] {
-				// It comes before a better copy. What an open add brings is seen through.
+			t := titles[j.KeepID]
+			_, repairs := j.Repairs()
+			if t != nil && (j.Kind == JobUpgrade || repairs && t.loss.cause == lossRefused) && t.bar != lossBack && t.bar != lossReplaced && !open[j.KeepID] {
+				// It comes before a better copy, and nothing puts back what is refused. What
+				// an open add brings is seen through.
 				if err := s.giveWay(ctx, j); err != nil && !errors.Is(err, ErrNotFound) {
 					return false, err
 				}
 				continue
 			}
 			working[j.KeepID] = true
-			_, repairs := j.Repairs()
-			puttingBack = puttingBack || repairs && titles[j.KeepID] != nil
+			puttingBack = puttingBack || repairs && t != nil
 		}
 	}
 	// An add of the torrent there that outlived its title counts for all: what
@@ -1182,7 +1111,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	var ready []lossLead
 	for _, id := range slices.Sorted(maps.Keys(titles)) {
 		t := titles[id]
-		f := lossFacts{posting: t.loss.cause == lossArticles, bar: t.bar, never: t.never, cannot: t.cannot, working: working[id] || puttingBack, addOpen: adding || open[id], patience: t.patience(), times: t.loss.times, record: record, free: free, room: full[accounts.Configured[t.provider]], unfit: t.loss.why == lossUnfit,
+		f := lossFacts{posting: t.loss.cause == lossArticles, bar: t.bar, never: t.never, cannot: t.cannot, working: working[id] || puttingBack, addOpen: adding || open[id], patience: t.patience(), times: t.loss.times, record: record, room: full[accounts.Configured[t.provider]], unfit: t.loss.why == lossUnfit,
 			proves: s.changes.repairs.Proves == nil || s.changes.repairs.Proves(t.provider), partly: t.partly, dead: dead,
 			exact: t.exact(), takes: takes || nzbs[id], others: others || nzbs[id], another: t.loss.why == lossAnother, season: first[id], ownNext: nzbs[id], tried: t.tried}
 		next[id], facts[id] = f.next(now), f
@@ -1230,8 +1159,6 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 			default:
 				on.begin = append(on.begin, lossGoing{titles[id], n.why, false})
 			}
-		case n.turn:
-			due = 0
 		case !n.until.IsZero():
 			due = max(ms(n.until), ms(now)+1)
 		case !n.wait && l.why == lossAnother:

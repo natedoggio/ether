@@ -223,7 +223,7 @@ func TestRestartAtWait(t *testing.T) {
 	if !got.RetryAt.Equal(saved.RetryAt) || got.ResumeRelease != "next" || got.Adds != 1 || !slices.Equal(got.Attempts, j.Attempts) {
 		t.Fatal(got)
 	}
-	got.Adds = MaxAdds + 1
+	got.Adds = MostTries + 1
 	if _, err := s.UpdateJob(ctx, got); err == nil {
 		t.Fatal("accepted an add beyond the cap")
 	}
@@ -371,9 +371,9 @@ func TestOverspentJobRecovery(t *testing.T) {
 			s, _, _ := newTestStore(t)
 			ctx := t.Context()
 			k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
-			late := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Adds: MaxAdds - 1}))
+			late := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Adds: MostTries - 1}))
 			j := late
-			j.Adds = MaxAdds
+			j.Adds = MostTries
 			must(s.UpdateJob(ctx, j))
 			h := Hold{ReleaseID: "late", Protocol: "torrent", ContentKey: "abc"}
 			r := Route{ProviderID: "p", AccountFP: "a", ItemID: "1", Origin: OriginAdded, Status: RoutePresent}
@@ -389,7 +389,7 @@ func TestOverspentJobRecovery(t *testing.T) {
 			}
 			got, err := s.UpdateJob(ctx, j)
 			check(t, err)
-			if got.Status != status || got.Adds != MaxAdds+1 || !slices.Equal(got.Attempts, []Attempt{{ReleaseID: "late", Outcome: "added", Content: "abc"}}) {
+			if got.Status != status || got.Adds != MostTries+1 || !slices.Equal(got.Attempts, []Attempt{{ReleaseID: "late", Outcome: "added", Content: "abc"}}) {
 				t.Fatal(got)
 			}
 		})
@@ -409,21 +409,21 @@ func TestSupersedeDatabaseTime(t *testing.T) {
 	}
 }
 
-func TestTenAddBoundary(t *testing.T) {
+func TestMostAddsOfAJob(t *testing.T) {
 	s, _, _ := newTestStore(t)
 	ctx := t.Context()
 	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
 	j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd}))
-	for n := 1; n <= 10; n++ {
-		j.Adds = n
+	for n := range MostTries {
+		j.Adds = n + 1
 		saved, err := s.UpdateJob(ctx, j)
 		if err != nil {
-			t.Fatalf("add %d: %v", n, err)
+			t.Fatalf("add %d: %v", n+1, err)
 		}
 		j = saved
 	}
-	j.Adds = 11
-	if _, err := s.UpdateJob(ctx, j); err == nil || must(s.Job(ctx, j.ID)).Adds != 10 {
-		t.Fatal("eleventh add accepted")
+	j.Adds = MostTries + 1
+	if _, err := s.UpdateJob(ctx, j); err == nil || must(s.Job(ctx, j.ID)).Adds != MostTries {
+		t.Fatal("one add too many was accepted")
 	}
 }

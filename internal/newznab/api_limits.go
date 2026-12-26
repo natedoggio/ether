@@ -67,6 +67,15 @@ type searchGapError struct {
 func (e *searchGapError) Error() string { return e.err.Error() }
 func (e *searchGapError) Unwrap() error { return e.err }
 
+// SpentUntil is err, the refusal of a search because a source's whole allowance is used up
+// for everybody, with the time when some is free again; zero for not known.
+func SpentUntil(until time.Time, err error) error {
+	if until.IsZero() {
+		return err
+	}
+	return &searchGapError{until: until, err: err}
+}
+
 // noteSearchMiss records on ctx's coverage that an indexer's answer is
 // missing because of err: a Keep refusal, or a gap when Ether refused
 // the search without a request until a known time, otherwise an incomplete

@@ -13,9 +13,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// maxDailyFeedHits bounds the single-page recent-release poll per source.
-const maxDailyFeedHits = 48
-
 // FeedSources reports capabilities without making a request. Built-in sites
 // remain searchable but are not treated as paginated feeds without that contract.
 func (m *Manager) FeedSources() []core.ReleaseFeed {
@@ -66,16 +63,12 @@ func (m *Manager) feedSources(upgrade bool) []core.ReleaseFeed {
 			mediaTypes = append(mediaTypes, core.TypeEpisode)
 		}
 		categories := supportedCategories(recentCategories(cfg), caps)
-		feedLimit := maxDailyFeedHits
-		if cfg.UnlimitedDailyLimit {
-			feedLimit = 0
-		}
 		f := core.ReleaseFeed{
 			ID: indexerIDFor(cfg), Name: indexerName(cfg), Protocol: cfg.Protocol,
 			Generation: feedGeneration(cfg), Source: sourceOf(cfg, indexerIDFor(cfg)),
 			Categories: categories, MediaTypes: mediaTypes, Supported: hasRecentFeed(cfg) && caps.allowsMode("search") && !anime && len(categories) > 0,
 			DailyLimit: c.DailyAPILimit(), UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
-			PageMax: page, DailyFeedLimit: feedLimit,
+			PageMax:    page,
 			SinglePage: cfg.UsesBackend(), AnimeOnly: anime,
 		}
 		if upgrade {

@@ -373,17 +373,22 @@ func TestKeysGoWithTheRow(t *testing.T) {
 	}
 }
 
-// The limits are apart: searches push out no row that a feed brought.
+// The limits are apart, and that of what searches found is the smaller one: they push out no
+// row that a feed brought.
 func TestRowLimitsAreApart(t *testing.T) {
 	x := setup(t)
-	x.s.rowLimit = 2
-	x.brings(t, true, lantern("a", "Paper.Lanterns.S01E01-GRP"), lantern("b", "Paper.Lanterns.S01E02-GRP"))
+	if x.s.rowLimit != retainedRows || x.s.searchedLimit != searchedRows || searchedRows >= retainedRows {
+		t.Fatal(x.s.rowLimit, x.s.searchedLimit)
+	}
+	x.s.rowLimit, x.s.searchedLimit = 5, 2
+	x.brings(t, true, lantern("a", "Paper.Lanterns.S01E01-GRP"), lantern("b", "Paper.Lanterns.S01E02-GRP"), lantern("f", "Paper.Lanterns.S01E06-GRP"),
+		lantern("g", "Paper.Lanterns.S01E07-GRP"), lantern("h", "Paper.Lanterns.S01E08-GRP"), lantern("i", "Paper.Lanterns.S01E09-GRP"))
 	x.now = x.now.Add(time.Hour)
 	x.brings(t, false, lantern("c", "Paper.Lanterns.S01E03-GRP"), lantern("d", "Paper.Lanterns.S01E04-GRP"), lantern("e", "Paper.Lanterns.S01E05-GRP"))
 	if err := x.s.prune(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got := x.found(t, 10, fedKeys("Paper Lanterns")...); len(got) != 2 {
+	if got := x.found(t, 10, fedKeys("Paper Lanterns")...); len(got) != 5 {
 		t.Errorf("a feed's: %+v", got)
 	}
 	if n := x.count(t, `SELECT COUNT(*) FROM availability_feed_items WHERE feed_searched=1`); n != 2 {

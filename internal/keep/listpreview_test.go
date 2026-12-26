@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -193,13 +192,5 @@ func TestPreviewList(t *testing.T) {
 	}
 	if _, err := w.svc.PreviewList(ctx, actor(2, "sources.view"), ListChoice{Source: "a:1"}); !errors.Is(err, ErrForbidden) {
 		t.Errorf("for a reader: %v", err)
-	}
-}
-
-func TestListPreviewDays(t *testing.T) {
-	for seasons, want := range map[int]int{0: 0, 1: 1, 720: 1, 721: 2, int(48 * time.Hour / seasonPace): 2} {
-		if got := (ListPreview{Seasons: seasons}).Days(); got != want {
-			t.Errorf("%d seasons: %d days", seasons, got)
-		}
 	}
 }

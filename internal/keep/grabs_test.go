@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"context"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -284,7 +285,7 @@ func TestGrabIsForItsJob(t *testing.T) {
 			if _, err := db.ExecContext(ctx, tc.change); err != nil {
 				t.Fatal(err)
 			}
-			if err := departGrab(t, db, s.NewGrabFor(j), "ix", "a"); !errors.Is(err, tc.want) || tc.want == nil && err != nil {
+			if err := departGrab(t, db, s.NewGrabFor(j, false), "ix", "a"); !errors.Is(err, tc.want) || tc.want == nil && err != nil {
 				t.Fatal(err)
 			}
 			if _, err := s.LookupGrab(ctx, "ix", []string{"a"}); (err == nil) != (tc.want == nil) {
@@ -319,5 +320,21 @@ func TestGrabLearnsNames(t *testing.T) {
 	}
 	if _, err := s.KnownGrab(ctx, "ix", []string{"new"}); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
+	}
+}
+
+// Beside a server that does not know what the download is for, it does not leave, and no receipt
+// says that it did.
+func TestGrabBesideAnOlderServer(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	g := s.NewGrab()
+	g.Known = func(context.Context) (bool, error) { return false, nil }
+	if err := departGrab(t, db, g, "ix", "a"); !errors.Is(err, ErrOlderServer) || must(g.Sent(t.Context())) {
+		t.Errorf("%v", err)
+	}
+	g = s.NewGrab()
+	g.Known = func(context.Context) (bool, error) { return true, nil }
+	if err := departGrab(t, db, g, "ix", "a"); err != nil || !must(g.Sent(t.Context())) {
+		t.Errorf("%v", err)
 	}
 }

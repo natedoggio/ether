@@ -361,14 +361,13 @@ func TestPacedHandBackReturnsToItsDay(t *testing.T) {
 // verification hit's indexer and check-request units.
 func TestUnsentHitHandsBackEveryBucket(t *testing.T) {
 	x := setup(t)
-	x.f.sources[0].DailyFeedLimit = 1000
 	for _, tc := range []struct {
 		name    string
 		ctx     context.Context
 		buckets []string
 	}{
 		{"feed page", core.WithIndexerPurpose(x.s.budgetContext(t.Context(), feedPage), core.IndexerPurposeFeed),
-			[]string{indexerBucket("f"), feedPagesBucket("f"), "feedRequests"}},
+			[]string{indexerBucket("f"), "feedRequests"}},
 		{"verification", x.s.budgetContext(t.Context(), verifyCheck),
 			[]string{indexerBucket("f"), "checkRequests"}},
 	} {

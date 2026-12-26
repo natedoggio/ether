@@ -37,7 +37,7 @@ const lookRequests = 4
 //
 // That is what episodes in the version of the job hold. With others it is what other
 // versions alone have (keep.OthersHave), which is no more than an offer.
-func (p *pass) fromHeld(ctx context.Context, j keep.Job, t *core.Title, profile string, others bool, now time.Time) (decision, bool) {
+func (p *pass) fromHeld(ctx context.Context, j keep.Job, t *core.Title, as core.KeepAsker, others bool, now time.Time) (decision, bool) {
 	show := t.EpisodeShowKey()
 	if p.RankHeld == nil || p.Episodes == nil || show == 0 {
 		return decision{}, false
@@ -60,14 +60,26 @@ func (p *pass) fromHeld(ctx context.Context, j keep.Job, t *core.Title, profile 
 	if !p.loaded && p.load(ctx, now) != nil {
 		return decision{}, false
 	}
+	return p.bestHeld(ctx, t, as, held, nil, now)
+}
+
+// bestHeld is the best of these torrents that has a copy of t, for that version: by its profile, pin and
+// blocks. its are the files that another version of t is bound to, by the torrent.
+func (p *pass) bestHeld(ctx context.Context, t *core.Title, as core.KeepAsker, held []core.Release, its map[string]keep.HeldFile, now time.Time) (decision, bool) {
+	if len(held) == 0 {
+		return decision{}, false
+	}
 	ctx, stop := lookContext(debrid.WithKeepRequests(ctx, lookRequests))
 	defer stop()
-	rows, err := p.RankHeld(ctx, t, profile, held)
+	rows, err := p.RankHeld(ctx, t, as, held)
 	if err != nil {
 		return decision{}, false
 	}
 	for _, r := range rows {
-		if d, ok, err := p.heldCopy(ctx, t, r, now); ok || err != nil {
+		if p.refuses(t, r) {
+			continue
+		}
+		if d, ok, err := p.heldCopy(ctx, t, r, its[r.TorrentInfoHash()], now); ok || err != nil {
 			return d, ok
 		}
 	}
@@ -156,14 +168,20 @@ func (p *pass) numberedOtherwise(ctx context.Context, episodes []core.RatingKey)
 	return out, nil
 }
 
-// heldCopy is t's copy in the torrent r. The error says that an item could not
-// be read and no other one serves, so nobody can tell whether r does.
-func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, now time.Time) (decision, bool, error) {
+// heldCopy is t's copy in the torrent r: the very file that another version of t is bound to,
+// whose it is was judged then, and any other by its name and folder. The error says that an
+// item could not be read and no other one serves, so nobody can tell whether r does.
+func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, its keep.HeldFile, now time.Time) (decision, bool, error) {
 	var d decision
 	var files []debrid.KeepFile
 	_, unread := p.heldItems(ctx, r, func(it heldItem) func() bool {
 		var found decision
-		if !found.addItem(t, r, it.on, it.id, it.files, now, p.marked, false) || !namesEpisode(found.binding.FilePath, r.Name, t.Season, t.Episode) {
+		add := func(judged bool) bool {
+			found = decision{}
+			return found.addItem(t, r, it.on, it.id, it.files, now, p.marked, judged)
+		}
+		same := its.File != "" && add(true) && its.File == found.binding.FilePath && its.FileSize == found.binding.FileSize
+		if !same && !(add(false) && namesEpisode(found.binding.FilePath, r.Name, t.Season, t.Episode)) {
 			return nil
 		}
 		return func() bool {
@@ -195,11 +213,10 @@ type heldItem struct {
 }
 
 // heldItems reads the items of the torrent r that Keep's records name, by their
-// ids, one after the other and each once, until enough is taken; an account that
-// names an item's torrent only in its list is not asked. try says what it would
-// take from an item, nil for nothing. That is taken if no removal of the item
-// has begun, and says whether it is enough. partly: an item is there whose files
-// nobody can tell yet. The error says that an item could not be read.
+// ids, one after the other and each once, until enough is taken. try says what it
+// would take from an item, nil for nothing. That is taken if no removal of the
+// item has begun, and says whether it is enough. partly: an item is there whose
+// files nobody can tell yet. The error says that an item could not be read.
 func (p *pass) heldItems(ctx context.Context, r core.Release, try func(heldItem) (take func() (enough bool))) (partly bool, _ error) {
 	hash := r.TorrentInfoHash()
 	ids, err := p.Store.HeldItems(ctx, []string{hash})
@@ -217,10 +234,6 @@ func (p *pass) heldItems(ctx context.Context, r core.Release, try func(heldItem)
 		partly = partly || unknown && len(held[hash]) > 0 && !slices.ContainsFunc(p.accounts, on)
 	}
 	for _, a := range p.accounts {
-		if !debrid.KeepConfirmsByID(a.Kind) {
-			partly = partly || len(ids[a.Fingerprint][hash]) > 0
-			continue
-		}
 		for _, id := range ids[a.Fingerprint][hash] {
 			files, err := p.files(ctx, a, hash, id, &look)
 			if look.exhausted {

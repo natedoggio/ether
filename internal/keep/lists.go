@@ -141,15 +141,13 @@ type List struct {
 
 // ListReading is what a list has: its films and shows in its order. Nobody has to
 // know whether that is all: what it has counts at once, and what it does not have only
-// after several new ones (missing).
+// after several new ones (missing), unless the list says who took it off (Exact).
 type ListReading struct {
 	Name   string // of the collection or the viewer
 	Titles []core.RatingKey
 	Stamp  ListStamp
 	// Settled: nothing of this list is still being gathered, so that the reading a
-	// person confirms is its whole beginning (List.SettledAt). The rest of it is as with any
-	// other: also of a list that only a person changes nobody can say why a title is
-	// missing.
+	// person confirms is its whole beginning (List.SettledAt).
 	Settled bool
 	// Longer: it goes on after Titles, and nobody knows with what (absent). InOrder: what
 	// is there comes after all of them.
@@ -158,6 +156,11 @@ type ListReading struct {
 	Gaps bool
 	// Here: nothing of it comes from outside, so that it can be old and right.
 	Here bool
+	// Exact: what a person put on it, and nobody took off, is in Titles or in Hidden, which
+	// are those that it does not show just now. So what is in neither was taken off by a
+	// person. Nobody can say that of a list from outside.
+	Exact  bool
+	Hidden []core.RatingKey
 }
 
 const listColumns = `id,source,enabled,by_id,policy,most,now_on,stamp,stamped_at,settled_at,had,name,read_at,trouble,COALESCE(look_at,0),revision,created_at`
@@ -377,7 +380,7 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Ti
 			away = t.missing.after(news, at)
 			// What is not there at the beginning is added when it comes.
 			begins := confirmed && l.Now && !in.Longer && (t.state == ListLeft || t.state == ListLeaving || t.state == ListBefore)
-			f.gone = !l.On || begins || news == listAnew && away.long(at)
+			f.gone = !l.On || begins || in.gone(key, t.missing, away, news, at)
 		}
 		state, _ := nextListed(f)
 		// What has left, or is about to, is counted on, until it was gone.

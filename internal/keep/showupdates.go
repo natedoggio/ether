@@ -38,9 +38,10 @@ const (
 	// updateEvery is the least time between two refreshes of a show: it is looked
 	// at once a day (showLookEvery), so it need not be fresher.
 	updateEvery = 24 * time.Hour
-	// updatePause is between two shows, so that a round, after a start above all,
-	// is no burst of requests beside people who browse.
-	updatePause = 5 * time.Second
+	// updatePause is between two shows, so that a round, after a start above all, leaves
+	// the database to others between them. The requests give way to people who browse by
+	// themselves (tmdb.Background).
+	updatePause = 250 * time.Millisecond
 	// updateMost is the longest a show may take. What was loaded by then stays.
 	updateMost = time.Minute
 	// A show whose provider fails waits updateRetry, then twice as long each time,

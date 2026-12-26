@@ -16,7 +16,8 @@ func TestKeepNoOf(t *testing.T) {
 		want KeepNo
 	}{
 		{ErrBlocked, KeepNoBlocked}, {ErrBlockedHash, KeepNoBlocked}, {ErrBlockedFile, KeepNoBlocked}, {keepEnded(t.Context(), errKeepItemFailed), KeepNoBlocked},
-		{ErrAddRefused, KeepNoDeclined}, {errKeepRDDeclined, KeepNoDeclined}, {ErrTooLarge, KeepNoDeclined}, {ErrGone, KeepNoDeclined}, {errKeepHeld, KeepNoDeclined}, {ErrDownloadLimit, KeepNoDeclined},
+		{fmt.Errorf("%w: %w", errKeepItemFailed, ErrTooLarge), KeepNoTooLarge},
+		{ErrAddRefused, KeepNoDeclined}, {errKeepRDDeclined, KeepNoDeclined}, {ErrTooLarge, KeepNoTooLarge}, {ErrGone, KeepNoDeclined}, {errKeepHeld, KeepNoDeclined}, {ErrDownloadLimit, KeepNoDeclined},
 		{core.ErrNotCached, KeepNoUncached}, {core.ErrPrivateUncached, KeepNoUncached},
 		{errKeepDead, KeepNoUse}, {core.ErrWrongContent, KeepNoUse}, {errNoVideo, KeepNoUse}, {core.ErrReleaseRejected, KeepNoUse}, {core.ErrNoMatchingReleaseFile, KeepNoUse},
 		{ErrAuth, KeepNoUse}, {ErrTransport, KeepNoUse}, {errors.New("anything"), KeepNoUse},

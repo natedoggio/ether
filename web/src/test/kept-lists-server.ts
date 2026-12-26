@@ -40,6 +40,8 @@ export function keptListsServer(...lists: KeptList[]) {
     /** How many titles a source has, 6 of them stopped by hand. */
     titles: 350,
     missing: [] as string[],
+    /** The further versions that the household has. */
+    versions: undefined as KeptListPreview["versions"],
     now: { keepable: true } as Partial<KeptListSource>,
     /** Answers every read of lists in place of the server. */
     read: undefined as (() => Response) | undefined,
@@ -72,7 +74,7 @@ export function keptListsServer(...lists: KeptList[]) {
         upcoming: 0,
         episodesUnknown: 0,
       },
-      days: some(1),
+      versions: at.versions,
     };
   };
   const answer: ExtraRoute = (method, path, raw, query) => {

@@ -10,8 +10,8 @@ import (
 // One torrent can be on an account more than once. There are two ways to
 // remove items:
 //   - RemoveConfirmed, for items nobody wants: every copy may go, the last
-//     one only with the caller's word. The page says where that is needed
-//     (LastCopies).
+//     one only with the owner's word for it. Confirm refuses a choice where
+//     that is missing (LastCopies).
 //   - RemoveDuplicate, for spare copies: one copy always stays. The server
 //     decides which, again for every removal.
 //
@@ -84,6 +84,20 @@ func (p *CleanupPreview) LastCopies(chosen []int) []int {
 		}
 	}
 	slices.Sort(out)
+	return out
+}
+
+// CopyStays says of each chosen row whether a copy that standsIn for it is left
+// on the account once the whole choice is gone, as far as this preview knows.
+func (p *CleanupPreview) CopyStays(chosen []CleanupChoice) []bool {
+	goes := map[int]bool{}
+	for _, c := range chosen {
+		goes[c.Row] = true
+	}
+	out := make([]bool, len(chosen))
+	for i, c := range chosen {
+		out[i] = slices.ContainsFunc(p.copies(c.Row), func(other int) bool { return !goes[other] && p.standsIn(other, c.Row) })
+	}
 	return out
 }
 

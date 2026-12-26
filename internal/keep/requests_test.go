@@ -60,7 +60,7 @@ func (w *asksWorld) ask(key core.RatingKey, viewers ...int64) {
 
 func (w *asksWorld) open() []Request {
 	w.Helper()
-	return must(w.svc.Requests(w.Context(), keeper, true, RequestsAt{}, 50, Evidence{}))
+	return must(w.svc.Requests(w.Context(), keeper, true, RequestsAt{}, 100, Evidence{}))
 }
 
 func (w *asksWorld) answered() []Request {
@@ -396,7 +396,7 @@ func TestNoStandsUntilAllowed(t *testing.T) {
 	wantPeople(t, w.open()[0], "12 open", "11 open")
 }
 
-// A person has ten open requests at most, whatever others have.
+// A person has AsksOpen open requests at most, whatever others have.
 func TestTenOpenRequests(t *testing.T) {
 	w := newAsksWorld(t)
 	for n := range int64(AsksOpen) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,11 +54,19 @@ func (s *Service) notifyPin(key core.RatingKey) {
 }
 
 func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
+	var pins map[core.RatingKey]bool // that a block keeps from counting
+	if all || slices.ContainsFunc(hints, func(h string) bool {
+		kind, _, _ := strings.Cut(h, ":")
+		return kind == "title-blocks" || kind == "bad" || kind == "rejections"
+	}) {
+		pins = s.blockedPins()
+	}
 	if all {
 		s.mu.Lock()
 		s.subVerdicts = nil
 		s.subMiss = nil
 		s.bad = map[string]badMark{}
+		s.badByID = nil
 		s.badContent = map[string]badMark{}
 		s.contentByRelease = map[string]contentLink{}
 		s.failedGrabs = map[string]failedGrabMark{}
@@ -83,10 +92,11 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 		s.relSets.mu.Unlock()
 		s.clearReleaseTitlesMem()
 		s.loadPersisted(ctx)
+		s.noteBlocksAndPins(pins)
 		s.queueChapterRefresh()
 		return
 	}
-	reps, chapters := false, false
+	reps, chapters, blocks := false, false, slices.Contains(hints, "title-blocks")
 	for _, h := range hints {
 		kind, arg, _ := strings.Cut(h, ":")
 		switch kind {
@@ -98,8 +108,10 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 		case "rejections":
 			if key, err := strconv.ParseInt(arg, 10, 64); err == nil {
 				s.loadRejectionsFor(ctx, core.RatingKey(key))
+				blocks = blocks || s.rejectedByBlock(core.RatingKey(key))
 			} else {
 				s.loadRejections(ctx)
+				blocks = true // of any title
 			}
 		case "title-blocks":
 			s.loadTitleBlocks(ctx)
@@ -116,7 +128,9 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 				s.usenetVerdicts.forgetAvailable(urlKey, nzbHash, contentID)
 			}
 		case "bad":
+			before := s.ownersBlock(arg)
 			s.reloadBad(ctx, arg)
+			blocks = blocks || before || s.ownersBlock(arg)
 		case "grabfail":
 			s.reloadFailedGrab(ctx, arg)
 		case "avail":
@@ -150,6 +164,9 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 			}
 		}
 	}
+	if blocks {
+		s.noteBlocksAndPins(pins)
+	}
 	if chapters {
 		s.queueChapterRefresh()
 	}
@@ -163,11 +180,12 @@ func (s *Service) reloadBad(ctx context.Context, id string) {
 		return
 	}
 	var cid, reason string
-	var at int64
+	var at, blocked int64
 	var manual int
-	err := s.db.QueryRowContext(ctx, `SELECT content_id, reason, updated_at, manual FROM resolver_bad WHERE release_id=?`, id).Scan(&cid, &reason, &at, &manual)
+	err := s.db.QueryRowContext(ctx, `SELECT content_id, reason, updated_at, manual, blocked_at FROM resolver_bad WHERE release_id=?`, id).Scan(&cid, &reason, &at, &manual, &blocked)
 	contentKeys := s.idContentKeysDB(ctx, id)
-	if cid != "" {
+	torrent := storedTorrent(cid)
+	if cid != "" && torrent == "" {
 		contentKeys = appendUniqueKey(contentKeys, cid)
 	}
 	s.mu.Lock()
@@ -178,11 +196,13 @@ func (s *Service) reloadBad(ctx context.Context, id string) {
 	}
 	switch {
 	case err == nil:
-		mark := badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1}
-		s.bad[id] = mark
+		mark := badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1, blocked: blockedAt(blocked), torrent: torrent}
+		s.forgetBadLocked(id)
+		s.setBadLocked(id, mark)
+		s.markTorrentsLocked(torrent)
 		s.markBadContentLocked(contentKeys, mark)
 	case errors.Is(err, sql.ErrNoRows):
-		delete(s.bad, id) // unblocked on another node
+		s.forgetBadLocked(id) // unblocked on another node
 		for _, k := range contentKeys {
 			delete(s.badContent, k)
 		}

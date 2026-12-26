@@ -490,6 +490,22 @@ func (s *Service) keptGoodEnough(c candidate, playing core.QualityProfile, held 
 	return keptCutoffQuality(c, p)
 }
 
+// bestWithinHeight is the line for playing a copy that is kept with another profile: c has
+// the best quality that this profile can have within the height that the play is held to,
+// so a search could find none that is better. An unknown quality is not that, and a profile
+// without an order or a maximum height names none.
+func bestWithinHeight(c candidate, playing core.QualityProfile) bool {
+	playing.Upgrade = nil
+	step, none, ok := upgradeUntil(playing)
+	if !ok || none {
+		return false
+	}
+	if len(playing.QualityOrder) == 0 {
+		return core.ResolutionTier(0, c.keys.height) >= step
+	}
+	return c.keys.position >= step
+}
+
 // keptCutoffQuality is the quality line for playing a kept copy without a
 // search, with p the keep's own profile (keepProfile): a copy at the quality
 // its upgrades stop at is good enough, and so is any while the profile

@@ -49,7 +49,7 @@ func (s *Store) Advance(ctx context.Context, expected Job, node string, epoch in
 		if err := tx.QueryRowContext(ctx, `SELECT revision FROM keep_titles WHERE id=?`+lock, expected.KeepID).Scan(&settings); err != nil {
 			return err
 		}
-		j, err := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, expected.ID))
+		j, err := s.scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, expected.ID))
 		if err != nil {
 			return err
 		}
@@ -94,6 +94,11 @@ func (s *Store) Advance(ctx context.Context, expected Job, node string, epoch in
 		if err != nil {
 			return err
 		}
+		if !current && out.Status == JobCancelled {
+			if err := st.beginAnew(ctx, j, binding); err != nil {
+				return err
+			}
+		}
 		// Publishing a pending download can advance the choice while parking.
 		if out.Status == JobParked {
 			before := out.BindingRevision
@@ -114,4 +119,30 @@ func (s *Store) Advance(ctx context.Context, expected Job, node string, epoch in
 		return Job{}, err
 	}
 	return out, nil
+}
+
+// beginAnew has the title of j, which just ended because the title was changed since the job was
+// made, looked for by what is wanted now, so that none stands still without a copy. A pick stays
+// one, also beside a copy, while nothing else was chosen (binding: the revision of the choice).
+// Not of a season, an upgrade and a lost copy: whoever makes those jobs sees to the title again.
+// It is no press: whom the job was for and since when stays, and it is due since then. An edit of the
+// household does this to all titles at once, and what somebody presses for, which is due since ever,
+// has its turn before them.
+func (s *Store) beginAnew(ctx context.Context, j Job, binding int64) error {
+	if j.Kind != JobAdd && j.Kind != JobRetry {
+		return nil
+	}
+	if ok, err := s.wanted(ctx, j.KeepID); err != nil || !ok {
+		return err
+	}
+	picked := j.Reason == ReasonPicked && j.BindingRevision == binding
+	if missing, err := s.HasNoCopy(ctx, j.KeepID, j.TitleKey); err != nil || !missing && !picked {
+		return err
+	}
+	next := Job{KeepID: j.KeepID, TitleKey: j.TitleKey, Kind: j.Kind, Batch: j.Batch, CreatedAt: j.CreatedAt, RetryAt: j.CreatedAt}
+	if picked {
+		next.Reason, next.ResumeRelease = j.Reason, j.ResumeRelease
+	}
+	_, err := s.addJob(ctx, next)
+	return err
 }

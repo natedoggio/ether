@@ -1,13 +1,17 @@
 package admin
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -125,6 +129,72 @@ func validateNewSourceIDs(prev, next config.Config, scope []string) []FieldError
 	return v.errs
 }
 
+// validateVersionsHere refuses another set of further versions on a server that does not have
+// Keep: it cannot say what is kept in them.
+func (h *Handler) validateVersionsHere(prev, next config.Config) []FieldError {
+	further := func(k config.Keep) []config.KeepVersion {
+		return slices.DeleteFunc(slices.Clone(k.Versions), func(v config.KeepVersion) bool { return v.ID == config.KeepVersionHousehold })
+	}
+	if h.deps.Kept != nil || slices.EqualFunc(further(prev.Keep), further(next.Keep), func(a, b config.KeepVersion) bool { return reflect.DeepEqual(a, b) }) {
+		return nil
+	}
+	return []FieldError{{Field: "keep.versions", Message: "can only be changed on a server that runs Keep"}}
+}
+
+// validateNewVersions checks the further versions that prev does not have, and the sources of
+// their own that prev does not have like this. The server alone gives ids, for kept titles have
+// them. While a server is there that would not know a further version in the settings, and would
+// take what is kept in it for titles of their own, none can be added. One that knows them but
+// not their sources would take no settings with such.
+func (h *Handler) validateNewVersions(prev, next config.Config) (errs []FieldError) {
+	var versions, sources func(context.Context) (bool, error)
+	if h.deps.Kept != nil {
+		versions, sources = h.deps.Kept.VersionsKnown, h.deps.Kept.VersionSourcesKnown
+	}
+	versionsKnown, sourcesKnown := onceKnown(versions), onceKnown(sources)
+	for i, v := range next.Keep.Versions {
+		if v.ID == config.KeepVersionHousehold {
+			continue
+		}
+		field := fmt.Sprintf("keep.versions[%d]", i)
+		at := slices.IndexFunc(prev.Keep.Versions, func(p config.KeepVersion) bool { return p.ID == v.ID })
+		switch {
+		case at < 0 && strings.TrimSpace(v.ID) != "":
+			errs = append(errs, FieldError{Field: field + ".id", Message: "must be empty for a new version"})
+			continue
+		case at < 0 && !versionsKnown():
+			errs = append(errs, FieldError{Field: field, Message: "can be added once every server of the household has been updated"})
+			continue
+		}
+		if v.Sources != nil && (at < 0 || !sameSources(prev.Keep.Versions[at].Sources, v.Sources)) && !sourcesKnown() {
+			errs = append(errs, FieldError{Field: field + ".sources", Message: "can be chosen once every server of the household has been updated"})
+		}
+	}
+	return errs
+}
+
+// sameSources reports whether two choices say the same, in whatever order they name the indexers.
+func sameSources(a, b *core.ReleaseSources) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return core.NewSourcePolicy(nil, "", a).Key() == core.NewSourcePolicy(nil, "", b).Key()
+}
+
+// onceKnown asks whether every live server knows something at the first call alone. Not to be
+// told is a no, and nobody to ask a yes.
+func onceKnown(ask func(context.Context) (bool, error)) func() bool {
+	return sync.OnceValue(func() bool {
+		if ask == nil {
+			return true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		known, err := ask(ctx)
+		return err == nil && known
+	})
+}
+
 func checkNewSourceIDs[T any](v *validator, path string, prev, next []T, id func(T) string) {
 	existing := make(map[string]bool, len(prev))
 	for _, row := range prev {
@@ -166,6 +236,8 @@ func labelConfigItems(cfg config.Config, errs []FieldError) []FieldError {
 		case scanListPosition(errs[i].Field, "quality.databases", &position) && position < len(cfg.Quality.Databases):
 			row := cfg.Quality.Databases[position]
 			item = firstNonempty(row.Name, row.ID)
+		case scanListPosition(errs[i].Field, "keep.versions", &position) && position < len(cfg.Keep.Versions):
+			item = cfg.Keep.Versions[position].Name
 		case scanListPosition(errs[i].Field, "clients.overrides", &position) && position < len(cfg.Clients.Overrides):
 			row := cfg.Clients.Overrides[position]
 			item = firstNonempty(row.Product, row.Platform, row.Device, row.ID)
@@ -197,8 +269,12 @@ func displayServiceType(value string) string {
 	return strings.ToUpper(value[:1]) + value[1:]
 }
 
-// A shared-mode cache edit replaces both policies and uses the node mount path.
+// A shared-mode cache edit replaces both policies and uses the node mount path. Kept
+// versions name profiles.
 func configValidationScope(cfg config.Config, sections []string) []string {
+	if len(cfg.Keep.Further()) > 0 && slices.Contains(sections, "quality") && !slices.Contains(sections, "keep") {
+		sections = append(slices.Clone(sections), "keep")
+	}
 	if cfg.Cache.Storage == "shared" && slices.Contains(sections, "cache") && !slices.Contains(sections, "sharedCache") {
 		return append(slices.Clone(sections), "sharedCache")
 	}
@@ -681,16 +757,51 @@ func (v *validator) releaseSources(field string, s *core.ReleaseSources) {
 	}
 }
 
-// checkKeep checks the versions the household keeps. There is one as yet.
+// checkKeep checks the versions the household keeps.
 func (v *validator) checkKeep(cfg config.Config) {
+	if n := cfg.Keep.Tries; n < 0 || n > config.MaxKeepTries {
+		v.add("keep.tries", "must be 1 to %d", config.MaxKeepTries)
+	}
+	ids, names := map[string]bool{}, map[string]bool{}
 	for i, k := range cfg.Keep.Versions {
 		f := fmt.Sprintf("keep.versions[%d]", i)
-		if k.ID != config.KeepVersionHousehold {
-			v.add(f+".id", "must be %q", config.KeepVersionHousehold)
-		} else if i > 0 {
+		switch {
+		case ids[k.ID]:
 			v.add(f+".id", "duplicate version %q", k.ID)
+		case k.ID != config.KeepVersionHousehold && !config.ValidKeepVersionID(k.ID):
+			v.add(f+".id", "must be empty for a new version")
 		}
-		v.releaseSources(f+".sources", k.Sources)
+		ids[k.ID] = true
+		name := strings.ToLower(strings.TrimSpace(k.Name))
+		switch {
+		case utf8.RuneCountInString(k.Name) > config.MaxKeepVersionName:
+			v.add(f+".name", "must have at most %d characters", config.MaxKeepVersionName)
+		case name != "" && names[name]:
+			v.add(f+".name", "duplicate version name %q", k.Name)
+		}
+		names[name] = true
+		if k.ID == config.KeepVersionHousehold {
+			if k.Profile != "" {
+				v.add(f+".profile", "must be empty: the first version has the profile that each title has at home")
+			}
+			if k.For != config.KeepForAll {
+				v.add(f+".for", "must be empty: the first version is for all titles")
+			}
+			v.releaseSources(f+".sources", k.Sources)
+			continue
+		}
+		if name == "" {
+			v.add(f+".name", "is required")
+		}
+		if k.Profile == "" {
+			v.add(f+".profile", "is required")
+		} else if _, ok := core.FindProfile(cfg.Quality.Profiles, k.Profile); !ok {
+			v.add(f+".profile", "unknown profile %q", k.Profile)
+		}
+		if k.For != config.KeepForAll {
+			v.oneOf(f+".for", k.For, config.KeepForMovies, config.KeepForShows, config.KeepForNone)
+		}
+		v.releaseSources(f+".sources", k.Sources) // none: as the first version
 	}
 }
 

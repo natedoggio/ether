@@ -232,7 +232,12 @@ func TestKeptNZBFilesApart(t *testing.T) {
 					slices.Reverse(titles)
 				}
 				s := w.resolver(&w.held, &fakeIndexer{})
-				s.keptCopy = func(k core.RatingKey) (keep.Held, bool) { h, ok := held[k]; return h, ok }
+				s.keptCopies = func(k core.RatingKey, into []keep.Held) []keep.Held {
+					if h, ok := held[k]; ok {
+						into = append(into, h)
+					}
+					return into
+				}
 				s.keptCredentials = func() map[string]string { return map[string]string{keep.UsenetProvider: "set"} }
 				var told []string
 				s.keptMissing = func(h keep.Held) { told = append(told, h.FilePath) }

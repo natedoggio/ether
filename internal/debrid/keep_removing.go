@@ -254,7 +254,7 @@ func keepRemovingOutcome(res KeepLookup, hash string) (gone bool, why KeepLeftov
 	switch {
 	case res.Answer == KeepGone:
 		return true, 0, true
-	case res.Answer == KeepPresent && strings.EqualFold(res.Hash, hash):
+	case res.Answer == KeepPresent && res.Names(hash):
 		return false, KeepLeftoverPresent, true
 	case res.Answer == KeepPresent:
 		return false, KeepLeftoverOtherItem, true

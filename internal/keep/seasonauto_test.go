@@ -2,6 +2,8 @@ package keep
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -63,13 +65,28 @@ func seenNow(ctx context.Context, s *Store, season int) int64 {
 }
 
 func searchAuto(ctx context.Context, svc Service, season int, missing []MissingEpisode) (SeasonSearch, error) {
-	return svc.SearchSeasonAuto(ctx, core.ShowKey(5), season, seenNow(ctx, svc.Store, season), missing)
+	return svc.SearchSeasonAuto(ctx, core.ShowKey(5), season, seenNow(ctx, svc.Store, season), rowsOf(ctx, svc.Store, missing))
+}
+
+// rowsOf are the episodes in all versions that miss a copy, as a look at the season finds them.
+func rowsOf(ctx context.Context, s *Store, missing []MissingEpisode) (out []MissingEpisode) {
+	for _, m := range missing {
+		n := len(out)
+		must(0, s.each(ctx, `SELECT k.id FROM keep_titles k JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key WHERE k.scope='title' AND k.has_version=1 AND k.title_key=? AND NOT (`+hasCopySQL+`) ORDER BY k.id`, func(rows *sql.Rows) error {
+			out = append(out, m)
+			return rows.Scan(&out[len(out)-1].Keep)
+		}, m.Key))
+		if len(out) == n {
+			out = append(out, m) // nobody keeps it
+		}
+	}
+	return out
 }
 
 // missingEps are episodes that were out when they were kept, at the epoch.
 func missingEps(numbers ...int) (missing []MissingEpisode) {
 	for _, key := range seasonEps(numbers...) {
-		missing = append(missing, MissingEpisode{key, testEpoch.AddDate(-1, 0, 0), testEpoch})
+		missing = append(missing, MissingEpisode{0, key, testEpoch.AddDate(-1, 0, 0), testEpoch})
 	}
 	return missing
 }
@@ -270,7 +287,7 @@ func TestSeasonAutoOutcomes(t *testing.T) {
 // A person's search of a season counts for the episodes that it could find something for.
 func TestSeasonPressWithoutASource(t *testing.T) {
 	f := newAutoFixture(t)
-	f.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "only Usenet", true })
+	f.s.SetSeasonSources(func(as core.KeepAsker) (bool, bool) { return as.Profile != "only Usenet", true })
 	f.profile(2, "only Usenet")
 	f.press(1)
 	if one, two := f.wait(1), f.wait(2); one.Searches != 1 || two.Searches+two.Tries != 0 {
@@ -287,6 +304,340 @@ func TestSeasonAutoLeavesOtherProfilesOut(t *testing.T) {
 	f.profile(3, "4K")
 	if got := f.auto(1); !got.Started || len(f.asked) != 1 || !slices.Equal(f.asked[0], []int{1, 2}) {
 		t.Errorf("%+v, asked for %v", got, f.asked)
+	}
+}
+
+// A search in the background that asks nobody for a version leaves its list as it is, with its
+// tokens and its time, however often that happens. A title in one version loses it as ever.
+func TestSeasonListOfAnotherVersionStays(t *testing.T) {
+	for _, several := range []bool{true, false} {
+		t.Run(fmt.Sprintf("several %v", several), func(t *testing.T) {
+			f := newAutoFixture(t)
+			ctx, other := t.Context(), []Keep{}
+			for n := 1; n <= 3; n++ {
+				if several {
+					keptIn(t, f.s, seasonEp(n), []Version{{AutoSlot, "HD"}, {"uhd", "4K"}})
+					other = append(other, versionRow(t, f.s, seasonEp(n), "uhd"))
+				} else if f.profile(n, []string{"", "HD", "HD", "4K"}[n]); n == 3 {
+					other = append(other, versionRow(t, f.s, seasonEp(n), AutoSlot))
+				}
+			}
+			f.press(1)
+			lists := func() []string { return f.listsOf(other...) }
+			stored := func() (n int) {
+				t.Helper()
+				var raw string
+				check(t, f.db.QueryRowContext(ctx, `SELECT releases FROM keep_season_searches`).Scan(&raw))
+				var found seasonReleases
+				check(t, json.Unmarshal([]byte(raw), &found))
+				return len(found.Releases)
+			}
+			offers := func() (n int) {
+				t.Helper()
+				facts := seasonFacts{now: f.clock.db}
+				for _, k := range other {
+					facts.missing = append(facts.missing, missingEpisode{Vacancy: Vacancy{KeepID: k.ID, TitleKey: k.TitleKey, KeepAsker: k.Asker(), KeepRevision: k.Revision, revision: must(f.s.bindingRevision(ctx, k.ID, k.TitleKey))}, number: k.TitleKey.Episode()})
+				}
+				check(t, f.s.readOffers(ctx, seasonKey{core.ShowKey(5), 1}, &facts))
+				for _, e := range facts.missing {
+					n += len(e.offers)
+				}
+				return n
+			}
+			for _, k := range other { // not due any more
+				must(f.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=3 WHERE keep_id=?`, k.ID))
+			}
+			want, first, had := lists(), offers(), 0
+			f.review = func(episodes []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+				for _, e := range episodes {
+					if e.Profile != "HD" {
+						t.Errorf("asked for %s", e.Profile)
+					}
+					out = append(out, core.KeepSeasonReview{KeepReview: core.KeepReview{Eligible: []core.Release{singleRow(20+len(f.asked), e.Title.Episode)}}})
+				}
+				return out, nil
+			}
+			for n, days := range []int{3, 1, 1, 3} {
+				if n == 2 { // one that cannot be read any more
+					must(f.db.ExecContext(ctx, `UPDATE keep_season_candidates SET ranked=REPLACE(ranked,'"row":','"row":9') WHERE keep_id=?`, other[0].ID))
+				}
+				f.clock.db = f.clock.db.AddDate(0, 0, days)
+				must(f.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0 WHERE searches<3`))
+				if got := f.auto(1, 2, 3); !got.Started || got.Outcome != SeasonAnswered {
+					t.Fatalf("%+v", got)
+				}
+				if !several {
+					if got := lists(); !slices.Equal(got, []string{"none"}) {
+						t.Errorf("one version, search %d: %v", n, got)
+					}
+					continue
+				}
+				left := [][]string{want, want, {"none", want[1], want[2]}, {"none", "none", "none"}}[n]
+				if got := lists(); !slices.Equal(got, left) {
+					t.Errorf("search %d: %v, want %v", n, got, left)
+				}
+				got := stored()
+				if n == 1 && got != had || n == 3 && got != 1 {
+					t.Errorf("search %d: %d releases, %d before", n, got, had)
+				}
+				had = got
+				// It stays for as long as a lead goes by it: a week since it was made, and not
+				// since the last search.
+				if got := offers(); first == 0 || (got == first) != (n < 2) || (got == 0) != (n == 3) {
+					t.Errorf("search %d: %d offers, at first %d", n, got, first)
+				}
+			}
+		})
+	}
+}
+
+// listsOf are the stored lists of rows, with the tokens and the time of each.
+func (f *autoFixture) listsOf(rows ...Keep) (out []string) {
+	f.Helper()
+	for _, k := range rows {
+		r := must(f.s.seasonRecord(f.Context(), k, k.TitleKey))
+		l, _, ok, err := r.list()
+		check(f.T, err)
+		if !ok {
+			out = append(out, "none")
+			continue
+		}
+		var rows []string
+		for i, c := range slices.Concat(l.rows.Eligible, l.rows.RuledOut) {
+			rows = append(rows, fmt.Sprint(c.Name, " ", c.Release, " ", c.Rank))
+			if i < len(l.choices) {
+				rows = append(rows, fmt.Sprintf("%+v", l.choices[i]))
+			}
+		}
+		out = append(out, fmt.Sprint(l.stamp.checked.Int64, " ", rows))
+	}
+	return out
+}
+
+// A version whose own sources did not answer keeps its list, whoever searched: what those of the
+// other one found says nothing of what there is for it.
+func TestListOfAVersionWithoutAnAnswer(t *testing.T) {
+	for _, pressed := range []bool{true, false} {
+		for _, stale := range []bool{false, true} { // there is none to keep, or it is too old
+			f := newAutoFixture(t)
+			keptIn(t, f.s, seasonEp(1), []Version{{AutoSlot, "HD"}, {"uhd", "4K"}})
+			first, uhd := versionRow(t, f.s, seasonEp(1), AutoSlot), versionRow(t, f.s, seasonEp(1), "uhd")
+			f.press(1)
+			was, stays := f.listsOf(first), f.listsOf(uhd)
+			f.review = func(episodes []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+				for _, e := range episodes {
+					r := core.KeepSeasonReview{KeepReview: core.KeepReview{Silent: true}, Err: core.ErrSourceUnavailable}
+					if e.Profile == "HD" {
+						r = core.KeepSeasonReview{KeepReview: core.KeepReview{IndexerRows: 1, Eligible: []core.Release{singleRow(20, e.Title.Episode)}}}
+					}
+					out = append(out, r)
+				}
+				return out, nil
+			}
+			if f.clock.db = f.clock.db.AddDate(0, 0, 3); stale {
+				f.clock.db = f.clock.db.Add(listFor)
+			}
+			f.clock.t = f.clock.db
+			must(f.db.ExecContext(t.Context(), `UPDATE keep_season_candidates SET searches=0`))
+			if pressed {
+				f.press(1)
+			} else {
+				f.auto(1)
+			}
+			if got := f.listsOf(first); got[0] == "none" || got[0] == was[0] {
+				t.Errorf("pressed %v: the one that was answered has %v", pressed, got)
+			}
+			if got := f.listsOf(uhd); stays[0] == "none" || slices.Equal(got, stays) == stale {
+				t.Errorf("pressed %v, too old %v: the other has %v, and had %v", pressed, stale, got, stays)
+			}
+			var ranked string // that its source did not answer is nothing the episode lacks
+			check(t, f.db.QueryRowContext(t.Context(), `SELECT ranked FROM keep_season_candidates WHERE keep_id=?`, uhd.ID).Scan(&ranked))
+			if (ranked == "") != stale {
+				t.Errorf("pressed %v, too old %v: %s", pressed, stale, ranked)
+			}
+		}
+	}
+}
+
+// The source of one version is held back, and the other one's answers but cannot be ranked: the
+// first has waited then, and not been searched for.
+func TestVersionAloneRankedKeepsItsOwnAnswers(t *testing.T) {
+	f := newAutoFixture(t)
+	keptIn(t, f.s, seasonEp(1), []Version{{AutoSlot, "HD"}, {"uhd", "4K"}})
+	first := versionRow(t, f.s, seasonEp(1), AutoSlot)
+	until := f.clock.db.Add(9 * time.Hour)
+	f.svc.ReviewSeason = handedOn(func(ctx context.Context, episodes []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+		core.NoteSourceAnswer(ctx, core.SourceAnswered, time.Time{})
+		core.NoteSourceAnswer(ctx, core.SourceHeld, until)
+		held, a := core.WithSourceAnswers(t.Context())
+		core.NoteSourceAnswer(held, core.SourceHeld, until)
+		for _, e := range episodes {
+			r := core.KeepSeasonReview{Err: core.ErrKeepUnranked}
+			if e.Profile == "HD" {
+				r = core.KeepSeasonReview{KeepReview: core.KeepReview{Ranked: true, Answers: a}, Err: core.ErrSourceUnavailable}
+			}
+			out = append(out, r)
+		}
+		return out, nil
+	})
+	f.auto(1)
+	var searches, tries, unasked int64
+	check(t, f.db.QueryRowContext(t.Context(), `SELECT searches,tries,unasked_until FROM keep_season_candidates WHERE keep_id=?`, first.ID).Scan(&searches, &tries, &unasked))
+	if searches != 0 || tries != 0 || unasked == 0 {
+		t.Errorf("%d searches, %d tries, waits until %d", searches, tries, unasked)
+	}
+}
+
+// Nor does a version lose its list to a search that was for it as well, but could ask none
+// of the sources that its profile has.
+func TestSeasonListOfAVersionNobodyWasAskedFor(t *testing.T) {
+	f := newAutoFixture(t)
+	var first, further []Keep
+	for n := 1; n <= 2; n++ {
+		keptIn(t, f.s, seasonEp(n), []Version{{AutoSlot, "HD"}, {"uhd", "4K"}})
+		first, further = append(first, versionRow(t, f.s, seasonEp(n), AutoSlot)), append(further, versionRow(t, f.s, seasonEp(n), "uhd"))
+	}
+	f.press(1)
+	was, stays := f.listsOf(first...), f.listsOf(further...)
+	f.review = func(episodes []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+		answers := map[string]*core.SourceAnswers{}
+		for profile, how := range map[string]core.SourceAnswer{"HD": core.SourceAnswered, "4K": core.SourceHeld} {
+			ctx, a := core.WithSourceAnswers(t.Context())
+			core.NoteSourceAnswer(ctx, how, f.clock.db.Add(9*time.Hour))
+			answers[profile] = a
+		}
+		for _, e := range episodes {
+			r := core.KeepSeasonReview{KeepReview: core.KeepReview{Answers: answers[e.Profile]}}
+			if e.Profile == "HD" {
+				r.Eligible = []core.Release{singleRow(20, e.Title.Episode)}
+			}
+			out = append(out, r)
+		}
+		return out, nil
+	}
+	f.clock.db = f.clock.db.AddDate(0, 0, 3)
+	must(f.db.ExecContext(t.Context(), `UPDATE keep_season_candidates SET searches=0`))
+	if got := f.auto(1, 2); !got.Started || got.Outcome != SeasonAnswered {
+		t.Fatalf("%+v", got)
+	}
+	if got := f.listsOf(first...); got[0] == "none" || got[0] == was[0] || got[1] == was[1] {
+		t.Errorf("the version that was asked for has %v", got)
+	}
+	if got := f.listsOf(further...); stays[0] == "none" || !slices.Equal(got, stays) {
+		t.Errorf("the other has %v, want %v", got, stays)
+	}
+}
+
+// A version that waits beside those that are due is part of their search only if all that it may
+// ask is asked: if it was in part, that is no answer for it, and its list stays. So it is with
+// the same profile too.
+func TestVersionBesideASearch(t *testing.T) {
+	first, uhd := core.KeepAsker{Profile: "HD"}, core.KeepAsker{Version: "uhd", Profile: "HD"}
+	for _, covers := range []bool{true, false} {
+		f := newAutoFixture(t)
+		var further []Keep
+		for n := 1; n <= 2; n++ {
+			keptIn(t, f.s, seasonEp(n), []Version{{AutoSlot, "HD"}, {"uhd", "HD"}})
+			further = append(further, versionRow(t, f.s, seasonEp(n), "uhd"))
+		}
+		f.press(1)
+		stays := f.listsOf(further...)
+		for _, k := range further { // not due any more
+			must(f.db.ExecContext(t.Context(), `UPDATE keep_season_candidates SET searches=3 WHERE keep_id=?`, k.ID))
+		}
+		f.svc.Covers = func(asked []core.KeepAsker, as core.KeepAsker) bool {
+			if !slices.Equal(asked, []core.KeepAsker{first}) {
+				t.Errorf("does a search for %v cover %v", asked, as)
+			}
+			return covers && as == uhd
+		}
+		ranked := map[core.KeepAsker]int{}
+		f.review = func(episodes []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
+			for _, e := range episodes {
+				ranked[e.KeepAsker]++
+				out = append(out, core.KeepSeasonReview{KeepReview: core.KeepReview{Eligible: []core.Release{singleRow(20, e.Title.Episode)}}})
+			}
+			return out, nil
+		}
+		f.clock.db = f.clock.db.AddDate(0, 0, 3)
+		if got := f.auto(1, 2); !got.Started || ranked[first] != 2 || ranked[uhd] != map[bool]int{true: 2}[covers] {
+			t.Errorf("covers %v: ranked for %v, %+v", covers, ranked, got)
+		}
+		if got := f.listsOf(further...); stays[0] == "none" || slices.Equal(got, stays) == covers {
+			t.Errorf("covers %v: the further version has %v, and had %v", covers, got, stays)
+		}
+	}
+}
+
+// The lists that stay have, with the new ones, the room of one search. The latest come first,
+// each whole or not at all.
+func TestRoomOfListsThatStay(t *testing.T) {
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		name     string
+		rows     int // of each list, each with releases of its own
+		size     int // of a release
+		staying  []time.Duration
+		want     []int // which of them stay
+		releases int   // at the end, with 50 that are new
+	}{
+		{"room for all", 10, 10, []time.Duration{3 * day, 2 * day, day}, []int{0, 1, 2}, 80},
+		{"too many releases", 150, 10, []time.Duration{3 * day, day, 2 * day}, []int{1, 2}, 350},
+		{"too many bytes", 4, 45 << 10, []time.Duration{2 * day, 3 * day, day}, []int{0, 2}, 58},
+		{"one that is too large", 401, 10, []time.Duration{day}, nil, 50},
+		{"too old", 10, 10, []time.Duration{listFor, listFor - time.Second}, []int{1}, 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAutoFixture(t)
+			ctx, season := t.Context(), seasonKey{core.ShowKey(5), 1}
+			releases := func(name string, n, size int) (out []seasonRelease) {
+				for i := range n {
+					r := seasonRelease{}
+					r.Name = fmt.Sprintf("%s %d %s", name, i, strings.Repeat("x", size))
+					out = append(out, r)
+				}
+				return out
+			}
+			var before seasonReleases
+			var ids []int64
+			for i, ago := range tc.staying {
+				k := must(f.s.Add(ctx, Keep{TitleKey: seasonEp(100 + i), Profile: "HD"}, owner))
+				ids = append(ids, k.ID)
+				l := seasonRanked{Listed: ms(f.clock.db.Add(-ago))}
+				for n := range tc.rows {
+					l.Eligible = append(l.Eligible, seasonRow{Row: len(before.Releases) + n})
+				}
+				before.Releases = append(before.Releases, releases(fmt.Sprint("list ", i), tc.rows, tc.size)...)
+				must(f.db.ExecContext(ctx, `INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,ranked,choices) VALUES(?,?,?,1,1,1,'HD',?,?)`, k.ID, k.TitleKey, season.show, string(must(json.Marshal(l))), fmt.Sprint(i)))
+			}
+			must(f.db.ExecContext(ctx, `INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state,listed_at,releases) VALUES(?,1,'s',1,?,?,?)
+ ON CONFLICT(show_key,season) DO UPDATE SET search_id='s',listed_at=excluded.listed_at,releases=excluded.releases`, season.show, SeasonSearching, ms(f.clock.db), string(must(json.Marshal(before)))))
+			raw, stay, err := f.s.listsThatStay(ctx, season, "s", ids, string(must(json.Marshal(seasonReleases{Releases: releases("new", 50, 10)}))), f.clock.db)
+			check(t, err)
+			var all seasonReleases
+			check(t, json.Unmarshal([]byte(raw), &all))
+			if len(all.Releases) != tc.releases || len(raw) > maxSeasonBytes+1000 {
+				t.Errorf("%d releases, %d bytes", len(all.Releases), len(raw))
+			}
+			var got []int
+			for i, id := range ids {
+				l, ok := stay[id]
+				if !ok {
+					continue
+				}
+				got = append(got, i)
+				var ranked seasonRanked
+				check(t, json.Unmarshal([]byte(l.ranked), &ranked))
+				for n, r := range ranked.Eligible {
+					if name := all.Releases[r.Row].Name; !strings.HasPrefix(name, fmt.Sprintf("list %d %d ", i, n)) || l.choices != fmt.Sprint(i) {
+						t.Fatalf("release %d of list %d is %.20s", n, i, name)
+					}
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("%v stay, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -326,7 +677,7 @@ func TestSeasonPressWithSilentSources(t *testing.T) {
 func TestSeasonAutoWithoutASource(t *testing.T) {
 	f := newAutoFixture(t)
 	without := true
-	f.s.SetSeasonSources(func(profile string) (bool, bool) { return !without || profile != "only Usenet", true })
+	f.s.SetSeasonSources(func(as core.KeepAsker) (bool, bool) { return !without || as.Profile != "only Usenet", true })
 	f.keep(3)
 	f.profile(2, "only Usenet")
 	f.profile(3, "only Usenet")
@@ -340,7 +691,6 @@ func TestSeasonAutoWithoutASource(t *testing.T) {
 		t.Errorf("counted %+v and %+v", one, two)
 	}
 	without = false
-	f.clock.db = f.clock.db.Add(seasonPace)
 	if got := f.auto(1, 2); !got.Started || !slices.Equal(got.Ranked, seasonEps(2)) || f.wait(2).Searches != 1 {
 		t.Errorf("with a source: %+v, %+v", got, f.wait(2))
 	}
@@ -438,7 +788,6 @@ func TestSeasonAutoDue(t *testing.T) {
 			t.Errorf("episode %d: %+v", n, w)
 		}
 	}
-	f.clock.db = f.clock.db.Add(seasonPace)
 	if _, err := searchAuto(t.Context(), f.svc, 1, missingEps(4)); !errors.Is(err, ErrNotFound) {
 		t.Errorf("one nobody keeps: %v", err)
 	}
@@ -458,7 +807,7 @@ func TestSeasonAutoAllocated(t *testing.T) {
 	must(f.svc.Keep(t.Context(), Principal{Owner: true, ID: 1}, key))
 	must(f.db.ExecContext(t.Context(), `INSERT INTO catalog_allocated_child(key,show_key,parent_key,kind,season,episode) VALUES(?,?,?,?,1,9)`, key, core.ShowKey(5), core.SeasonKey(5, 1), core.KindEpisode))
 	f.svc.EpisodeNumbers = nil
-	got := must(searchAuto(t.Context(), f.svc, 1, []MissingEpisode{{key, testEpoch.AddDate(-1, 0, 0), testEpoch}}))
+	got := must(searchAuto(t.Context(), f.svc, 1, []MissingEpisode{{0, key, testEpoch.AddDate(-1, 0, 0), testEpoch}}))
 	if !got.Started || !slices.Equal(got.Ranked, []core.RatingKey{key}) {
 		t.Errorf("%+v", got)
 	}
@@ -562,7 +911,6 @@ func TestSeasonAutoMany(t *testing.T) {
 				t.Fatalf("%s: episode %d counted %+v, list %+v", name, n, w, l)
 			}
 		}
-		f.clock.db = f.clock.db.Add(seasonPace)
 		if again := f.auto(all...); again.Started || !again.NotBefore.Equal(testEpoch.Add(72*time.Hour)) || len(f.asked) != 1 || len(f.asked[0]) != len(all) {
 			t.Errorf("%s: another one %+v, %d questions", name, again, len(f.asked))
 		}
@@ -584,13 +932,7 @@ func TestSeasonAutoHeldBack(t *testing.T) {
 			_, _ = f.svc.SearchSeason(f.Context(), f.manager, seasonEp(1))
 		}, seasonRest},
 		{"a press on a server that stopped", func(f *autoFixture) { f.crash() }, seasonRest},
-		{"another in the background", func(f *autoFixture) { f.auto(1) }, seasonPace},
 		{"one on a server that stopped", func(f *autoFixture) { f.crashAuto() }, seasonAutoDeadline},
-		{"one for another season", func(f *autoFixture) {
-			next := core.EpisodeKey(5, 2, 1)
-			must(f.svc.Keep(f.Context(), Principal{Owner: true, ID: 1}, next))
-			must(searchAuto(f.Context(), f.svc, 2, []MissingEpisode{{next, testEpoch.AddDate(-1, 0, 0), testEpoch}}))
-		}, seasonPace},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newAutoFixture(t)
@@ -614,6 +956,23 @@ func TestSeasonAutoHeldBack(t *testing.T) {
 	}
 }
 
+// One in the background follows the other at once, of the same season and of another.
+func TestSeasonAutoWithoutAPause(t *testing.T) {
+	f := newAutoFixture(t)
+	next := core.EpisodeKey(5, 2, 1)
+	must(f.svc.Keep(t.Context(), Principal{Owner: true, ID: 1}, next))
+	f.keep(4)
+	if got := f.auto(1); !got.Started {
+		t.Errorf("the first: %+v", got)
+	}
+	if got := must(searchAuto(t.Context(), f.svc, 2, []MissingEpisode{{0, next, testEpoch.AddDate(-1, 0, 0), testEpoch}})); !got.Started {
+		t.Errorf("another season: %+v", got)
+	}
+	if got := f.auto(4); !got.Started || f.searched.Load() != 3 {
+		t.Errorf("the same season: %+v, %d searches", got, f.searched.Load())
+	}
+}
+
 func (f *autoFixture) readAny(n int) SeasonCandidates {
 	f.Helper()
 	return must(f.svc.SeasonCandidates(f.Context(), f.manager, seasonEp(n)))
@@ -622,13 +981,13 @@ func (f *autoFixture) readAny(n int) SeasonCandidates {
 // crashAuto leaves a search in the background as a server does that stops in it.
 func (f *autoFixture) crashAuto() {
 	f.Helper()
-	if _, reserved, err := f.s.startSeason(f.Context(), seasonKey{core.ShowKey(5), 1}, "gone in the background", nil, nil, &automaticStart{missing: missingEps(1), seen: seenNow(f.Context(), f.s, 1)}); err != nil || !reserved {
+	if _, reserved, err := f.s.startSeason(f.Context(), seasonKey{core.ShowKey(5), 1}, "gone in the background", nil, nil, &automaticStart{missing: rowsOf(f.Context(), f.s, missingEps(1)), seen: seenNow(f.Context(), f.s, 1)}, nil); err != nil || !reserved {
 		f.Fatal(reserved, err)
 	}
 }
 
 // A search a server did not finish counts nothing: the episode is due again,
-// when the household's pace lets it. A press takes its place at once.
+// when that one would be over. A press takes its place at once.
 func TestSeasonAutoCrash(t *testing.T) {
 	f := newAutoFixture(t)
 	f.crashAuto()
@@ -823,34 +1182,12 @@ func TestSeasonAutoRefused(t *testing.T) {
 		db.SetMaxIdleConns(2)
 	}
 	check(t, store.Migrate(ctx, db))
+	check(t, addNeed(ctx, db))
 	old.s = old.clock.store(db)
 	old.service(old.s)
 	old.clock.db = testEpoch.Add(2 * seasonRest)
 	if got := must(searchAuto(ctx, old.svc, 1, missingEps(1))); got.Started || !got.NotBefore.Equal(testEpoch.Add(candidateWindow)) {
 		t.Errorf("after the step: %+v", got)
-	}
-}
-
-// The household's last start is read from its index.
-func TestSeasonPacePlan(t *testing.T) {
-	f := newAutoFixture(t)
-	if store.DialectOf(f.db) == store.Postgres {
-		t.Skip("a table this small is read whole on PostgreSQL")
-	}
-	for n := range 50 {
-		must(f.db.ExecContext(t.Context(), `INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state,auto_started_at) VALUES(?,1,'',1,'done',?)`, n+100, n))
-	}
-	rows := must(f.db.QueryContext(t.Context(), `EXPLAIN QUERY PLAN `+lastAutomaticSQL, 40))
-	defer rows.Close()
-	var plan string
-	for rows.Next() {
-		var id, parent, unused int
-		var detail string
-		check(t, rows.Scan(&id, &parent, &unused, &detail))
-		plan += fmt.Sprintln(detail)
-	}
-	if want := "keep_season_searches_auto"; !strings.Contains(plan, want) {
-		t.Errorf("plan without %s:\n%s", want, plan)
 	}
 }
 
@@ -969,7 +1306,6 @@ func TestSearchEndsAnOlderNote(t *testing.T) {
 	w := newTurnWorld(t, 2)
 	w.search(1)
 	w.exec(`UPDATE keep_season_searches SET unasked_until=-1`)
-	w.clock.db = w.clock.db.Add(seasonPace)
 	must(w.svc.SearchSeason(t.Context(), actor(2, "sources.manage"), sxe(1, 1)))
 	var left int64
 	if check(t, w.db.QueryRowContext(t.Context(), `SELECT MIN(unasked_until) FROM keep_season_searches`).Scan(&left)); left != 0 {

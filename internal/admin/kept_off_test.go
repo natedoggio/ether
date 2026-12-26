@@ -15,9 +15,12 @@ func TestKeptOff(t *testing.T) {
 	if got := f.call(f.read, "GET", "", 200); got["enabled"] != true {
 		t.Fatal(got["enabled"])
 	}
+	key := "/" + f.film.String()
+	if got := f.call(f.read, "GET", key, 200); got["enabled"] != true {
+		t.Fatal(got)
+	}
 	f.off = true
 	before := count()
-	key := "/" + f.film.String()
 	for _, tc := range [][2]string{{"PUT", "/" + f.waiting.String()}, {"PUT", "/9999"}, {"DELETE", key + "/pick"}, {"POST", key + "/pick"}, {"POST", key + "/candidates"}, {"POST", key + "/season-candidates"}, {"POST", key + "/retry"}, {"POST", key + "/search"},
 		{"POST", "/confirm-loss"}} {
 		for _, token := range []string{"owner", f.manage} {
@@ -35,7 +38,9 @@ func TestKeptOff(t *testing.T) {
 	if got := f.call(f.read, "GET", "", 200); got["enabled"] != false || len(got["keeps"].([]any)) != 3 {
 		t.Fatal(got)
 	}
-	f.call("owner", "GET", key+"?details=1", 200)
+	if got := f.call("owner", "GET", key+"?details=1", 200); got["enabled"] != false {
+		t.Fatal(got)
+	}
 	if got := f.call("owner", "DELETE", key, 200); got["removed"] != true || got["stillKept"] != false {
 		t.Fatal(got)
 	}

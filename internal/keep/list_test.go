@@ -126,7 +126,7 @@ func (w *readyWorld) exact(name string) {
 func TestListStatusOfEveryState(t *testing.T) {
 	want := map[string]string{ // with a job at work
 		"ready": "ready", "not-held/looking": "looking", "not-held/looking-another": "looking", "not-held/downloading": "downloading",
-		"not-held/waiting": "waiting", "not-held/not-released": "waiting", "not-held/no-release": "waiting", "not-held/adds-off": "waiting", "not-held/left": "waiting", "not-held/unconfirmed": "waiting",
+		"not-held/waiting": "waiting", "not-held/not-released": "waiting", "not-held/no-release": "waiting", "not-held/adds-off": "waiting", "not-held/left": "waiting", "not-held/unconfirmed": "waiting", "not-held/refused": "waiting",
 		"needs-you/nothing-added": "problem", "needs-you/gone-from-account": "problem", "needs-you/account-full-or-paused": "problem",
 		"needs-you/pin-unavailable": "problem", "needs-you/removed-repeatedly": "problem", "needs-you/select-files": "problem", "needs-you/failed-on-account": "problem",
 		"needs-you/renumbered": "problem",

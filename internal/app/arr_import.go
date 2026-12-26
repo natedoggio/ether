@@ -46,12 +46,12 @@ func (a *App) keptImports(sources func() match.Sources) *runner.Imports {
 		}
 		find := &match.Finder{Sources: with, Known: a.resolver.KnownForKeep, Names: a.debrid.KeepAccountNames}
 		from := &arrImporter{app: a}
-		return &keep.Imports{Store: leader, Read: from.read, Came: from.came, Find: find.Find, Prepare: find.Prepare,
+		return &keep.Imports{Store: leader, Takes: with.Takes(false), Read: from.read, Came: from.came, Find: find.Find, Prepare: find.Prepare,
 			Forget: func() { find.Forget(); from.links = nil },
 			Resolve: func(ctx context.Context, show bool, ids core.IDs) (core.RatingKey, error) {
 				return a.collections.ResolveArrTitle(behind(ctx), show, ids)
 			},
-			Episodes: a.catalog.StoredEpisodeList, Load: a.loadImported, Profile: a.keepProfile, AddsOn: a.debrid.KeepAddsAvailable, Known: a.keptImportsKnown}
+			Episodes: a.catalog.StoredEpisodeList, Load: a.loadImported, Profile: a.keepProfile, AddsOn: a.canKeep, Known: a.keptImportsKnown}
 	}}
 }
 
@@ -262,7 +262,7 @@ type arrImportDTO struct {
 	Waits  int    `json:"waits,omitempty"`
 	// WaitsFor names the accounts that titles wait for because they cannot be read.
 	WaitsFor []string `json:"waitsFor,omitempty"`
-	// NoAdds says that no account takes adds: what is not on them waits.
+	// NoAdds says that no account takes adds and there is no Usenet: what is not on them waits.
 	NoAdds bool `json:"noAdds,omitempty"`
 	// Each title is in one of these six.
 	Films        int `json:"films"`
@@ -369,7 +369,7 @@ func (a *App) arrImportNow(ctx context.Context, s *keep.Service, p keep.Principa
 	if sum.Running {
 		out.State, out.WaitsFor = "running", labels(sum.WaitsFor)
 	}
-	out.NoAdds = (sum.Running || sum.Ready) && !a.debrid.KeepAddsAvailable()
+	out.NoAdds = (sum.Running || sum.Ready) && !a.canKeep()
 	if !sum.Ready {
 		return out, nil
 	}

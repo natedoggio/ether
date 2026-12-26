@@ -13,11 +13,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // A kept title the Kept page calls Ready plays its kept copy without a
-// search. The record (Options.KeptCopy) is a hint, never the authority:
+// search. The record (Options.KeptCopies) is a hint, never the authority:
 // what it claims is checked again here against what Play holds or reads
 // anyway (pins, live credentials, the vault entry and its frame, the
 // provider's own answer). Any doubt falls through to the ordinary Play
@@ -38,7 +39,7 @@ const (
 	keptAccess                     // this viewer may not play the title here
 	keptRank                       // ranking turned it away
 	keptGateFail                   // admission (marks, audio, device) refused it
-	keptCutoff                     // an automatic choice below the cutoff
+	keptCutoff                     // an automatic choice below the cutoff, or another profile's version in doubt (sure)
 	keptOpen                       // no recorded item could be opened
 	keptFalls
 )
@@ -134,46 +135,48 @@ func keptEligible(ctx context.Context, req core.ResolveRequest, profile core.Qua
 	return previous == nil && !final && core.PlaybackVersionOffer(ctx, req.Prefer).ID == ""
 }
 
-// resolveKept plays the title's kept copy, or returns nil to let the
+// resolveKept plays a kept copy of the title, or returns nil to let the
 // ordinary Play run. A copy that does not open changes nothing for it: the
 // torrent may be on another account, or be added again, and the ordinary Play
 // finds that out as it does for any other release.
 func (s *Service) resolveKept(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, k keptRequest, trace *Trace) *core.Resolution {
-	if s.keptCopy == nil || s.fetchHeld == nil || !keptEligible(ctx, req, profile, k, trace) {
+	if s.keptCopies == nil || s.fetchHeld == nil || !keptEligible(ctx, req, profile, k, trace) {
 		return nil
 	}
-	held, ok := s.keptCopy(req.Title.Key)
-	if !ok {
+	copies := s.keptCopies(req.Title.Key, nil)
+	if len(copies) == 0 {
 		s.kept.misses.Add(1)
 		return nil
 	}
 	s.kept.hits.Add(1)
 	defer core.SourceSelectionStage(ctx, "kept_copy")()
-	res, fall := s.playKept(ctx, req, sreq, profile, k, held, trace)
+	stage := keptStage{s: s, req: req, sreq: sreq, profile: profile, k: k, trace: trace}
+	res, fall := stage.play(ctx, copies)
+	if stage.renumbered && s.keptRenumbered != nil {
+		s.keptRenumbered(req.Title.Key)
+	}
 	if res != nil {
 		s.kept.served.Add(1)
-	} else {
-		s.kept.fell[fall].Add(1)
-		if fall == keptRenumbered && s.keptRenumbered != nil {
-			s.keptRenumbered(req.Title.Key)
-		}
+		return res
 	}
-	return res
+	s.kept.fell[fall].Add(1)
+	return nil
 }
 
-// boundContent is the info hash of the torrent, or the key of the NZB, that a film is kept with, as long as the
+// boundContents are the info hashes of the torrents, and the keys of the NZBs, that a
+// film is kept with in its versions, each of them whether it plays or not, as long as the
 // film's dates can refuse it: until its home release, or in its first weeks in cinemas
-// without one. It is ranked without those dates, however Play comes to it. What feeds
+// without one. They are ranked without those dates, however Play comes to them. What feeds
 // bring to the availability check is not (feedEvaluation): a film is not out for being
 // kept. Later the library's copy passes like any other.
-func (s *Service) boundContent(t *core.Title) string {
-	if s.keptContent == nil || t == nil || t.Type != core.TypeMovie {
-		return ""
+func (s *Service) boundContents(t *core.Title) []string {
+	if s.keptContents == nil || t == nil || t.Type != core.TypeMovie {
+		return nil
 	}
 	if p := releasepolicy.MoviePublicationFor(t, s.now()); !p.HomeReleasePending && !p.AwaitingHomeDate {
-		return ""
+		return nil
 	}
-	return s.keptContent(t.Key)
+	return s.keptContents(t.Key)
 }
 
 // pinnedTo reports whether the owner pinned rel for t, also as another source lists it.
@@ -182,9 +185,15 @@ func (s *Service) pinnedTo(t *core.Title, rel core.Release) bool {
 	return ok && (sameConsoleSource(pin.Release, rel) || isContent(rel, pin.Release.TorrentInfoHash()) || isContent(rel, pin.Release.ContentID))
 }
 
-// KeptWith reports whether t is kept with rel now, a torrent or an NZB.
+// KeptWith reports whether t is kept with rel now, a torrent or an NZB, in whatever
+// version.
 func (s *Service) KeptWith(t *core.Title, rel core.Release) bool {
-	return s.keptContent != nil && t != nil && isContent(rel, s.keptContent(t.Key))
+	return s.keptContents != nil && t != nil && isContentOf(rel, s.keptContents(t.Key))
+}
+
+// isContentOf reports whether rel is one of these (isContent).
+func isContentOf(rel core.Release, contents []string) bool {
+	return slices.ContainsFunc(contents, func(c string) bool { return isContent(rel, c) })
 }
 
 // isContent reports whether rel is the torrent with this info hash, or the NZB with
@@ -193,33 +202,174 @@ func isContent(rel core.Release, content string) bool {
 	return content != "" && (strings.EqualFold(rel.TorrentInfoHash(), content) || rel.ContentID == content || string(vault.KeyOf(rel)) == content)
 }
 
-func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, k keptRequest, held keep.Held, trace *Trace) (*core.Resolution, keptFall) {
-	if _, pinned := s.PinFor(req.Title.Key); pinned {
+// keptStage is one play's turn at the copies its title is kept with.
+type keptStage struct {
+	s       *Service
+	req     core.ResolveRequest
+	sreq    core.SearchRequest
+	profile core.QualityProfile
+	k       keptRequest
+	trace   *Trace
+
+	opening    time.Time  // when the first open began: all of them share its time (until)
+	opened     []keptFile // each one that was asked for
+	renumbered bool       // a copy is another episode's
+}
+
+// keptTry is a kept copy that this play may open.
+type keptTry struct {
+	ctx    context.Context
+	req    core.ResolveRequest
+	held   keep.Held
+	routes []keep.HeldRoute
+	ranked []candidate // the copy, ranked alone
+	trace  Trace       // which replaces the play's only when the copy plays
+}
+
+// play plays one of the copies, those of the title's versions, the first one first, or
+// says why the first that was asked did not play. The play's profile decides: first come
+// the versions that are kept with it, and of these one that a person picked. When none of
+// them plays, a title in several versions has the best copy of the others that is beyond
+// doubt (sure). For all else a search decides, which has these copies among its results.
+// A file that two versions share is opened once.
+func (p *keptStage) play(ctx context.Context, copies []keep.Held) (*core.Resolution, keptFall) {
+	if _, pinned := p.s.PinFor(p.req.Title.Key); pinned {
 		return nil, keptPinned
 	}
-	if k.playing {
+	if p.k.playing {
 		return nil, keptPlaying
 	}
-	if k.local {
+	if p.k.local {
 		return nil, keptLocal
 	}
-	if held.TitleKey != req.Title.Key || held.Profile != profile.Name {
-		return nil, keptProfile
+	copies = slices.DeleteFunc(copies, func(h keep.Held) bool {
+		return h.TitleKey != p.req.Title.Key || h.Profile != p.profile.Name && !h.Several
+	})
+	turn := func(h keep.Held) int {
+		switch {
+		case h.Profile != p.profile.Name:
+			return 2
+		case h.BoundBy != keep.BoundByPick:
+			return 1
+		}
+		return 0
 	}
+	slices.SortStableFunc(copies, func(a, b keep.Held) int { return turn(a) - turn(b) })
+	fall, first := keptProfile, true
+	fell := func(why keptFall) {
+		if first {
+			fall, first = why, false
+		}
+		p.renumbered = p.renumbered || why == keptRenumbered
+	}
+	var others []keptTry
+	for _, held := range copies {
+		if p.done(ctx, held) {
+			continue
+		}
+		try, why, ok := p.judge(ctx, held)
+		switch other := turn(held) == 2; {
+		case !ok:
+			fell(why)
+		case other && !p.sure(try):
+			fell(keptCutoff)
+		case other:
+			others = append(others, try)
+		case held.BoundBy != keep.BoundByPick && !p.s.keptGoodEnough(try.ranked[0], p.profile, held):
+			fell(keptCutoff)
+		default:
+			if res := p.open(try); res != nil {
+				return res, 0
+			}
+			fell(keptOpen)
+		}
+	}
+	slices.SortStableFunc(others, func(a, b keptTry) int {
+		return store.BoolInt(compareCandidates(b.ranked[0], a.ranked[0])) - store.BoolInt(compareCandidates(a.ranked[0], b.ranked[0]))
+	})
+	for _, try := range others {
+		if p.done(ctx, try.held) {
+			continue
+		}
+		if res := p.open(try); res != nil {
+			return res, 0
+		}
+		fell(keptOpen)
+	}
+	return nil, fall
+}
+
+// done reports that there is nothing to open the copy for: this play did already, for
+// another version, or the opens before left no time for it.
+func (p *keptStage) done(ctx context.Context, held keep.Held) bool {
+	return slices.Contains(p.opened, keptFileOf(held)) || !p.opening.IsZero() && !time.Now().Before(p.until(ctx, held))
+}
+
+// sure reports whether a copy that is kept with another profile will do without a search:
+// it has the best quality that the play can have, the play does not ask for a size, and
+// the device gets the picture as it is, within every limit. A copy without the preferred
+// language, or one that was slow when it played, leaves a doubt, and so does what is not
+// known.
+func (p *keptStage) sure(try keptTry) bool {
+	client, c := try.req.Client, try.ranked[0]
+	selection, asked := core.PlaybackSourceDecision(try.ctx)
+	o := selection.Options
+	if !asked || client.NoDeviceFit || len(client.VideoCodecs) == 0 || client.PreferredSourceHeight > 0 || o.AllowStreamSizeLimit && (o.MaxWidth > 0 || o.MaxHeight > 0) ||
+		!c.knownVideoCopy() || !bestWithinHeight(c, p.profile) || c.audioKnownWrong || c.playbackSlowness > 0 {
+		return false
+	}
+	_, remote := p.s.transcodeSettingsFor(client)
+	caps := client // all its limits, for the picture is to be copied
+	if h := caps.DeviceMaxHeight; caps.DeviceMaxHeightCaptured && h > 0 && (caps.MaxHeight == 0 || h < caps.MaxHeight) {
+		caps.MaxHeight = h
+	}
+	file := c.rel // the one of the title alone
+	file.Size, file.Info.FullSeason, file.Info.Episodes = try.held.FileSize, false, nil
+	if penalty, _, _ := releaseDevicePenalties(file, try.req.Title, caps, remote, c.media, c.videoProbed, false, nil, &o); penalty != 0 {
+		return false
+	}
+	if selection.Decide != nil && c.videoProbed {
+		if d := selection.Decide(c.media, &core.Resolution{Release: c.rel, Title: try.req.Title.Key}); d.EncodesVideo(c.media) {
+			return false
+		}
+	}
+	if !client.Remote {
+		remote = 0
+	}
+	// A rule of the household has lowered the client's (applyRuleLimits).
+	for _, limit := range []int{client.MaxBitrateKbps, client.UploadBudgetCapKbps, o.MaxBitrateKbps, remote} {
+		if limit > 0 && sourceBandwidthFit(file, core.ClientCaps{MaxBitrateKbps: limit}, try.req.Title) <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// keptFile is a kept file as it is stored: the same one can serve several versions.
+type keptFile struct{ protocol, content, vaultKey, path string }
+
+func keptFileOf(h keep.Held) keptFile {
+	return keptFile{h.Protocol, strings.ToLower(h.InfoHash), h.VaultKey, h.FilePath}
+}
+
+// judge ranks a copy alone under this viewer's own profile and admits it as any release
+// that is ready. How good its quality has to be is for the caller to say.
+func (p *keptStage) judge(ctx context.Context, held keep.Held) (try keptTry, why keptFall, ok bool) {
+	s, req, sreq, profile := p.s, p.req, p.sreq, p.profile
 	routes := s.liveKeptRoutes(held.Routes)
 	if len(routes) == 0 {
-		return nil, keptAccount
+		return try, keptAccount, false
 	}
 	// This key can be another episode's since: the file still fits the number,
 	// and only the id tells. Keep moves the copy after it (keep.Follower).
 	if held.Story.Other(keep.StoryOf(req.Title)) {
-		return nil, keptRenumbered
+		return try, keptRenumbered, false
 	}
 	number, renumbered := core.EpisodeNumber{Season: req.Title.Season, Episode: req.Title.Episode}, false
 	req, sreq, renumbered = s.keptNumber(req, sreq, held.Story)
 	rel, ok := s.keptRelease(ctx, sreq, held)
 	if !ok {
-		return nil, keptProof
+		return try, keptProof, false
 	}
 	if req.Title.Type == core.TypeMovie && rel.TitleIDs == (core.IDs{}) && !releaseparse.YearMatches(rel.Info.Year, req.Title.Year) {
 		// Keep took it by an ID that its source gave, and the library does not store
@@ -233,54 +383,85 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 		target.CanonicalSeason, target.CanonicalEpisode = number.Season, number.Episode
 		rel.Target = &target
 	}
-	if k.showFits != nil && !k.showFits(rel) {
-		return nil, keptShowChoice
+	if p.k.showFits != nil && !p.k.showFits(rel) {
+		return try, keptShowChoice, false
 	}
 	req, denied, err := s.knownCopyViewer(core.WithLocalResponse(ctx), req)
 	if denied || err != nil {
-		return nil, keptAccess
+		return try, keptAccess, false
 	}
 	core.NotePrivate(ctx, []core.Release{rel})
 	if held.Protocol == keep.UsenetProtocol {
 		ctx = context.WithValue(ctx, keptNZBKey{}, keptNZBFile{vault.Key(held.VaultKey), held.FilePath})
 	}
-	// Ranked alone under this viewer's own profile, on a copy of the trace
-	// that replaces it only when the copy plays.
-	local := *trace
-	local.Candidates = slices.Clone(trace.Candidates)
-	local.Discovery = slices.Clone(trace.Discovery)
+	local := *p.trace
+	local.Candidates = slices.Clone(p.trace.Candidates)
+	local.Discovery = slices.Clone(p.trace.Discovery)
 	ranked, _, err := s.rankCandidatesLocal(core.WithLocalResponse(ctx), req, sreq, profile, []core.Release{rel}, &local, "", false)
 	if err != nil || len(ranked) != 1 || ranked[0].rel.ID != rel.ID {
-		return nil, keptRank
+		return try, keptRank, false
 	}
 	c := ranked[0]
 	if !s.keptAdmits(ctx, req, profile, c, held) {
-		return nil, keptGateFail
+		return try, keptGateFail, false
 	}
-	if !viewerCutoffWishes(req, profile)(c) || !vaultCutoffEligible(c) ||
-		held.BoundBy != keep.BoundByPick && !s.keptGoodEnough(c, profile, held) {
-		return nil, keptCutoff
+	if !viewerCutoffWishes(req, profile)(c) || !vaultCutoffEligible(c) {
+		return try, keptCutoff, false
 	}
+	return keptTry{ctx: ctx, req: req, held: held, routes: routes, ranked: ranked, trace: local}, 0, true
+}
+
+// open opens the copy and has the play go on with it; nil when it does not open.
+func (p *keptStage) open(try keptTry) *core.Resolution {
+	s, ctx, held, c := p.s, try.ctx, try.held, try.ranked[0]
+	if p.opening.IsZero() {
+		p.opening = time.Now()
+	}
+	p.opened = append(p.opened, keptFileOf(held))
 	var payload []byte
-	if held.Protocol == keep.UsenetProtocol {
-		payload, ok = s.openKeptNZB(ctx, ranked, held, &local)
+	ok := false
+	if until := p.until(ctx, held); held.Protocol == keep.UsenetProtocol {
+		payload, ok = s.openKeptNZB(ctx, until, try.ranked, try.held, &try.trace)
 	} else {
-		payload, ok = s.openKept(ctx, req, c.rel, held, routes)
+		payload, ok = s.openKept(ctx, until, try.req, c.rel, held, try.routes)
 	}
 	if !ok {
-		return nil, keptOpen
+		return nil
 	}
-	local.Candidates[c.trace].Attempted = true
-	*trace = local
-	trace.Discovery = append(trace.Discovery, DiscoveryTrace{Path: "kept", Count: 1})
-	res := s.acceptResolution(ctx, req.Title.Key, ranked, 0, payload, trace)
+	try.trace.Candidates[c.trace].Attempted = true
+	*p.trace = try.trace
+	p.trace.Discovery = append(p.trace.Discovery, DiscoveryTrace{Path: "kept", Count: 1})
+	if held.Several {
+		p.trace.KeptVersion = held.Slot
+	}
+	res := s.acceptResolution(ctx, p.req.Title.Key, try.ranked, 0, payload, p.trace)
 	if held.Protocol == keep.UsenetProtocol {
 		// A session that outlives a restart has the release and not the document:
 		// this names the file there (openVaultResolution).
 		res.Release.FileName = held.FilePath
 	}
 	res.SelectionDetail, res.KeptCopy = keptSelectionDetail, true
-	return res, 0
+	if held.Several {
+		s.cfgMu.RLock()
+		name, known := s.keepVersions[held.Slot]
+		if !known && held.Slot != keep.AutoSlot { // not in the settings any more
+			name = held.Profile
+		}
+		if name != "" {
+			res.SelectionDetail += ", version " + name
+		}
+		s.cfgMu.RUnlock()
+	}
+	return res
+}
+
+// until is when an open of the copy has to have ended, whichever open of this play it is.
+func (p *keptStage) until(ctx context.Context, held keep.Held) time.Time {
+	most := keptOpenCap
+	if held.Protocol == keep.UsenetProtocol {
+		most = keptNZBCap
+	}
+	return p.opening.Add(keptOpenBudget(ctx, p.opening, most))
 }
 
 // keptNumber asks for the episode under the number its copy was chosen by,
@@ -417,14 +598,14 @@ func (s *Service) keptAdmits(ctx context.Context, req core.ResolveRequest, profi
 const keptOpenCap = 2 * time.Second
 
 // keptOpenBudget is the part of the request's own play-start time the kept
-// open may use: at most half of what remains, and never more than
-// keptOpenCap, so a slow open leaves the ordinary Play its time.
-func keptOpenBudget(ctx context.Context, now time.Time) time.Duration {
+// opens may use: at most half of what remains, and never more than most
+// (keptOpenCap, keptNZBCap), so a slow open leaves the ordinary Play its time.
+func keptOpenBudget(ctx context.Context, now time.Time, most time.Duration) time.Duration {
 	remaining := playStartDeadline
 	if deadline, ok := core.DebridPlaybackDeadline(ctx); ok {
 		remaining = deadline.Sub(now)
 	}
-	return max(0, min(remaining/2, keptOpenCap))
+	return max(0, min(remaining/2, most))
 }
 
 // keptNZBCap is keptOpenCap for an NZB, whose sample the providers are asked for.
@@ -447,12 +628,8 @@ func keptNZBFrom(ctx context.Context, rel core.Release) (file string, ok bool) {
 // openKeptNZB is the document to play the bound file from, once the sample that any
 // play begins with is there. Nothing is searched or downloaded for it. s.keptOpen hears
 // of the open as of any other (openKept).
-func (s *Service) openKeptNZB(ctx context.Context, ranked []candidate, held keep.Held, trace *Trace) (payload []byte, ok bool) {
-	remaining := playStartDeadline
-	if deadline, ok := core.DebridPlaybackDeadline(ctx); ok {
-		remaining = time.Until(deadline)
-	}
-	octx, cancel := context.WithTimeout(ctx, max(0, min(remaining/2, keptNZBCap)))
+func (s *Service) openKeptNZB(ctx context.Context, until time.Time, ranked []candidate, held keep.Held, trace *Trace) (payload []byte, ok bool) {
+	octx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 	ended := func(string) {}
 	if s.keptOpen != nil {
@@ -480,15 +657,28 @@ func (s *Service) openKeptNZB(ctx context.Context, ranked []candidate, held keep
 	return nil, false
 }
 
+// keptIdentityReason is why the check of whose title a copy is did not pass. One that the
+// viewer left, or that ran out of time, says nothing of the copy.
+func keptIdentityReason(ctx context.Context, err error) string {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "time"
+	}
+	return keptIdentity
+}
+
 // openKept opens the recorded item through the existing-item-only open,
-// route by route, all within keptOpenBudget. It never falls back to
+// route by route, all asked for before until. It never falls back to
 // ordinary acquisition. s.keptOpen hears of the open once Play's own checks
 // let it begin, and how it ended: that it opened, or else the first outcome,
 // in route order, that says something about the copy (keptNoted).
-func (s *Service) openKept(ctx context.Context, req core.ResolveRequest, rel core.Release, held keep.Held, routes []keep.HeldRoute) (payload []byte, ok bool) {
+func (s *Service) openKept(ctx context.Context, until time.Time, req core.ResolveRequest, rel core.Release, held keep.Held, routes []keep.HeldRoute) (payload []byte, ok bool) {
 	title, _ := ctx.Value(observationTitleKey{}).(*core.Title)
-	if s.ExecutableRelease(rel) || core.CheckPlaybackIdentity(ctx, title, rel, nil) != nil {
+	if s.ExecutableRelease(rel) {
 		s.kept.openFailed[keptIdentity].Add(1)
+		return nil, false
+	}
+	if err := core.CheckPlaybackIdentity(ctx, title, rel, nil); err != nil {
+		s.kept.openFailed[keptIdentityReason(ctx, err)].Add(1)
 		return nil, false
 	}
 	ended := func(string) {}
@@ -502,7 +692,7 @@ func (s *Service) openKept(ctx context.Context, req core.ResolveRequest, rel cor
 			noted = reason
 		}
 	}
-	octx, cancel := context.WithTimeout(ctx, keptOpenBudget(ctx, time.Now()))
+	octx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 	for _, r := range routes {
 		if octx.Err() != nil {
@@ -515,8 +705,8 @@ func (s *Service) openKept(ctx context.Context, req core.ResolveRequest, rel cor
 			failed(debrid.HeldOpenReason(err))
 			continue
 		}
-		if core.CheckPlaybackIdentity(ctx, title, rel, p) != nil {
-			failed(keptIdentity)
+		if err := core.CheckPlaybackIdentity(ctx, title, rel, p); err != nil {
+			failed(keptIdentityReason(ctx, err))
 			continue
 		}
 		ended("")

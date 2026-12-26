@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -41,45 +42,80 @@ func (s *Store) SetProfiles(there func(string) bool) {
 	s.changes.mu.Unlock()
 }
 
-// SetSeasonSources gives the store what tells whether the settings leave a profile, by its
-// name, a source that can have torrents, which are all that a season is searched for.
-// known is false if there is no profile of that name.
-func (s *Store) SetSeasonSources(of func(profile string) (has, known bool)) {
+// SetSeasonSources gives the store what tells whether the settings leave a version a source
+// that can have torrents. known is false if there is no profile of that name.
+func (s *Store) SetSeasonSources(of func(core.KeepAsker) (has, known bool)) {
 	s.changes.mu.Lock()
 	s.changes.sources = of
 	s.changes.mu.Unlock()
 }
 
-// seasonSources is the one answer to whether a season can be searched for titles with the
-// profile, by its name: which sources there are is a question about a profile, and not
-// about the household. known is false while no profile has that name, also when it leads to
+// servedBy is seasonServed for a household that can add torrents, or save NZBs, or both. One
+// that can do neither waits for that, and not for a source.
+func (s *Store) servedBy(as core.KeepAsker, adds, nzbs bool) (has, known bool) {
+	switch has, known = s.seasonSources(as); {
+	case !known, !adds && !nzbs, has && adds:
+		return true, known
+	}
+	return nzbs && s.usenetSources(as), known
+}
+
+// SetSeasonMeans gives the store what tells whether the household can add torrents, and
+// whether it saves NZBs.
+func (s *Store) SetSeasonMeans(of func() (adds, nzbs bool)) {
+	s.changes.mu.Lock()
+	s.changes.means = of
+	s.changes.mu.Unlock()
+}
+
+// seasonServed is the one answer to whether a season can be searched for titles in a
+// version: for torrents, or for NZBs, each if the household gets them. It is a question about
+// that and its profile, and not about the household.
+func (s *Store) seasonServed(as core.KeepAsker) (has, known bool) {
+	s.changes.mu.Lock()
+	of, on := s.changes.means, kinds{torrents: true, nzbs: s.changes.usenet != nil}
+	s.changes.mu.Unlock()
+	if of != nil {
+		on.torrents, on.nzbs = of()
+	}
+	return s.servedFor(as, on)
+}
+
+// servedFor is seasonServed for a household that gets these. One that gets neither can still
+// be asked whether there are sources of torrents.
+func (s *Store) servedFor(as core.KeepAsker, on kinds) (has, known bool) {
+	return s.servedBy(as, on.torrents || !on.nzbs, on.nzbs)
+}
+
+// seasonSources reports whether the version has a source of torrents. known is false while no
+// profile has that name, also when it leads to
 // another one: nothing is searched for its titles before they have that. What the store
 // was not told of does not stand in the way.
-func (s *Store) seasonSources(profile string) (has, known bool) {
+func (s *Store) seasonSources(as core.KeepAsker) (has, known bool) {
 	s.changes.mu.Lock()
 	of := s.changes.sources
 	s.changes.mu.Unlock()
-	if known = s.profileThere(profile); of == nil || !known {
+	if known = s.profileThere(as.Profile); of == nil || !known {
 		return true, known
 	}
-	return of(profile)
+	return of(as)
 }
 
-// SetUsenetSources gives the store what tells whether the settings leave a profile, by its
-// name, a source of NZBs that Keep can save.
-func (s *Store) SetUsenetSources(of func(profile string) bool) {
+// SetUsenetSources gives the store what tells whether the settings leave a version a source
+// of NZBs that Keep can save.
+func (s *Store) SetUsenetSources(of func(core.KeepAsker) bool) {
 	s.changes.mu.Lock()
 	s.changes.usenet = of
 	s.changes.mu.Unlock()
 }
 
-// usenetSources reports that for a profile; what the store was not told of does not stand
+// usenetSources reports that for a version; what the store was not told of does not stand
 // in the way. Whether the household saves NZBs at all is asked beside it (takeNZBs).
-func (s *Store) usenetSources(profile string) bool {
+func (s *Store) usenetSources(as core.KeepAsker) bool {
 	s.changes.mu.Lock()
 	of := s.changes.usenet
 	s.changes.mu.Unlock()
-	return of == nil || of(profile)
+	return of == nil || of(as)
 }
 
 // ProfileUses counts what is kept with each profile, by name.
@@ -196,13 +232,25 @@ func profilesUsedSQL(n int, imports bool) string {
 func (s *Store) dialect() store.Dialect { return store.DialectOf(s.pool) }
 
 // moveTitlesSQL takes every row, of whatever version and also a first one that stands for
-// none, and locks them in the order of all (rowOrder).
-func moveTitlesSQL(d store.Dialect) string {
-	if d == store.Postgres {
-		return `UPDATE keep_titles SET profile=? WHERE id IN (SELECT id FROM keep_titles WHERE profile=?` + rowOrder + ` FOR UPDATE)`
+// none, and locks them in the order of all (rowOrder). A profile that was not renamed but
+// removed is another one for them, as after an edit of each (giveProfile): a job that was made
+// for the old one ends, and the title is looked for anew (beginAnew).
+func moveTitlesSQL(d store.Dialect, renamed bool) string {
+	set := `UPDATE keep_titles SET profile=?`
+	if !renamed {
+		set += `,revision=revision+1`
 	}
-	return `UPDATE keep_titles SET profile=? WHERE profile=?`
+	if d == store.Postgres {
+		return set + ` WHERE id IN (SELECT id FROM keep_titles WHERE profile=?` + rowOrder + ` FOR UPDATE)`
+	}
+	return set + ` WHERE profile=?`
 }
+
+// movedWaitsSQL are the jobs of a removed profile's titles that are looked at then: what is on
+// its way for another version may not be the best any more, and a permanent park ends with an
+// edit. Any other job of so many titles ends at its own next look. The titles are read as a
+// whole, as to move them, and their jobs by the index keep_jobs_active.
+const movedWaitsSQL = `SELECT id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND status='waiting' AND (park='permanent' OR outcome='downloading') AND keep_id IN (SELECT id FROM keep_titles WHERE profile=?)`
 
 const moveImportsSQL = `UPDATE keep_imports SET profile=? WHERE profile=? AND source=?`
 
@@ -231,22 +279,40 @@ func (s *Store) moveImports(ctx context.Context, m ProfileMove) error {
 }
 
 func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
-	asked := 0
+	asked, woken := 0, int64(0)
 	err := s.twice(ctx, s.WithLeaderTx, func(tx *sql.Tx) error { // a save of the settings begins it
-		asked = 0
+		asked, woken = 0, 0
 		st := s.WithTx(tx)
-		var shows []int64
-		if !m.Renamed { // after a rename there are the sources that there were
+		var shows, waits []int64
+		var of []core.KeepAsker // the versions of these shows that have it, as they are then
+		if !m.Renamed {         // after a rename there are the sources that there were
 			var err error
 			// All of them, and not the shows alone: they are locked in one order (rowOrder).
-			if shows, err = st.readIDs(ctx, `SELECT CASE WHEN `+showVersionsSQL+` THEN title_key ELSE 0 END FROM keep_titles WHERE profile=?`+rowOrder+store.ForUpdate(s.dialect()), m.From); err != nil {
+			if err := st.each(ctx, `SELECT CASE WHEN `+showVersionsSQL+` THEN title_key ELSE 0 END,slot FROM keep_titles WHERE profile=?`+rowOrder+store.ForUpdate(s.dialect()), func(rows *sql.Rows) error {
+				var show int64
+				var slot string
+				if err := rows.Scan(&show, &slot); err != nil || show == 0 {
+					return err
+				}
+				shows = append(shows, show)
+				if as := core.KeepAskerFor(slot, m.To); !slices.Contains(of, as) {
+					of = append(of, as)
+				}
+				return nil
+			}, m.From); err != nil {
 				return err
 			}
 			slices.Sort(shows)
-			shows = slices.DeleteFunc(slices.Compact(shows), func(show int64) bool { return show == 0 }) // several versions can have it
+			shows = slices.Compact(shows) // several versions can have it
+			if waits, err = st.lockIDs(ctx, movedWaitsSQL, m.From); err != nil {
+				return err
+			}
 		}
-		n, err := changedRows(tx.ExecContext(ctx, moveTitlesSQL(s.dialect()), m.To, m.From))
+		n, err := changedRows(tx.ExecContext(ctx, moveTitlesSQL(s.dialect(), m.Renamed), m.To, m.From))
 		if err != nil || n == 0 {
+			return err
+		}
+		if woken, err = st.lookAfterEdit(ctx, waits); err != nil {
 			return err
 		}
 		// What was found with the same profile stays a title's list. With another one
@@ -276,17 +342,17 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 			}
 		}
 		// Their seasons last: no row of a title is locked after one of a season (locks.go).
-		if asked, err = st.askMoved(ctx, shows, m.To); err != nil {
+		if asked, err = st.askMoved(ctx, shows, of); err != nil {
 			return err
 		}
-		if asked > 0 {
+		if asked > 0 || woken > 0 {
 			if err := s.notify(ctx, tx); err != nil {
 				return err
 			}
 		}
 		return s.evidence(ctx, tx, "") // of any number of titles: all
 	})
-	if err == nil && asked > 0 {
+	if err == nil && (asked > 0 || woken > 0) {
 		s.wake(ctx) // nothing else tells the leader that these are due
 	}
 	return err
@@ -294,9 +360,11 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 
 // askMoved has the seasons looked at that another profile helps, of the shows that just got
 // it (askUnasked): what they waited for was said of the one before. A profile that this
-// server does not know yet counts as one with sources: the look finds out.
-func (s *Store) askMoved(ctx context.Context, shows []int64, profile string) (int, error) {
-	if has, _ := s.seasonSources(profile); !has || len(shows) == 0 {
+// server does not know yet counts as one with sources: the look finds out. versions are
+// those of the shows that have it.
+func (s *Store) askMoved(ctx context.Context, shows []int64, versions []core.KeepAsker) (int, error) {
+	versions = slices.DeleteFunc(versions, func(as core.KeepAsker) bool { has, _ := s.seasonServed(as); return !has })
+	if len(versions) == 0 || len(shows) == 0 {
 		return 0, nil
 	}
 	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep, seasonAutoStep, seasonTurnStep); err != nil || !ok {
@@ -313,7 +381,7 @@ func (s *Store) askMoved(ctx context.Context, shows []int64, profile string) (in
 	}); err != nil {
 		return 0, err
 	}
-	return s.askUnasked(ctx, at, true, of, []any{profile})
+	return s.askUnasked(ctx, at, true, of, versions)
 }
 
 func jsonProfile(name string) string {

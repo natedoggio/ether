@@ -233,8 +233,8 @@ func TestListsGoOnAfterSeasons(t *testing.T) {
 }
 
 // The two loops do not keep each other awake, neither with nothing to do nor with a
-// list whose seasons wait in line: in an hour the list is read once, and one season is
-// searched if there is one.
+// list whose seasons wait in line for the turn of their source: in an hour the list is read
+// once, and one season is searched if the source had one turn.
 func TestListsAndSeasonsSleep(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -247,7 +247,7 @@ func TestListsAndSeasonsSleep(t *testing.T) {
 				h := newHarness(t)
 				h.due = make(chan time.Time)
 				src, calm := h.listOfShows(c.shows)
-				if !c.line {
+				if src.paced = true; !c.line {
 					h.noSource()
 				}
 				h.start()
@@ -259,6 +259,7 @@ func TestListsAndSeasonsSleep(t *testing.T) {
 					}
 					h.elapse(s)
 					if c.line {
+						src.rested()
 						h.due <- time.Time{}
 					}
 					s = calm()

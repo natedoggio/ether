@@ -34,7 +34,7 @@ func TestRankedResume(t *testing.T) {
 			j = leaseJob(t, s, j)
 			rows := rankedRows(n)
 			var searchErr error
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, searchErr }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, searchErr }
 			items := map[string][]debrid.KeepItem{rankedHash(0): {{ID: "queued", State: debrid.ObservedTransfer}}}
 			fail := true
 			s.Inventories = func(context.Context) []debrid.KeepInventory {
@@ -75,7 +75,7 @@ func TestRankedResume(t *testing.T) {
 			if high.Release != nil {
 				high.Release()
 			}
-			if high.Verdict != runner.AccountUnreadable || high.ResumeRelease != onlyWaits(high.ResumeRelease) || waitsOf(high.ResumeRelease) == "" || high.Publish != nil {
+			if high.Verdict != runner.AccountUnreadable || high.ResumeRelease != (Resume{Version: 1, Waits: waitsOf(high.ResumeRelease)}).encode() || waitsOf(high.ResumeRelease) == "" || high.Publish != nil {
 				t.Errorf("passed failure: %v cursor %s", high.Verdict, high.ResumeRelease)
 			}
 			j.ResumeRelease = high.ResumeRelease

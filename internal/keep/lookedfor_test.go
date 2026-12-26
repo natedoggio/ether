@@ -121,6 +121,14 @@ func TestOpenTitles(t *testing.T) {
 			}
 		}
 	}
+	blocked := func(also func(w *openWorld, id int64)) func(*openWorld) {
+		return ready(func(w *openWorld, id int64) {
+			w.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,why) VALUES(?,?,?,?,1,0,'')`, id, id, lossRefused, lossRefused)
+			if also != nil {
+				also(w, id)
+			}
+		})
+	}
 	type row struct {
 		open bool
 		set  func(*openWorld)
@@ -149,6 +157,11 @@ func TestOpenTitles(t *testing.T) {
 		"with another number": {true, ready(func(w *openWorld, _ int64) {
 			w.exec(`UPDATE keep_bindings SET renumbered_revision=revision,renumbered_at=1`)
 		}), false},
+		"with a copy that is blocked": {true, blocked(nil), false},
+		"with a copy that was blocked": {false, blocked(func(w *openWorld, _ int64) {
+			w.exec(`UPDATE keep_losses SET ended=1`)
+		}), false},
+		"blocked, and it left its list":   {false, blocked(left), false},
 		"pinned":                          {false, pin("r", ""), false},
 		"pinned to another release":       {true, pin("x", ""), false},
 		"its pin cannot be had":           {true, pin("r", "unavailable"), false},
@@ -192,6 +205,12 @@ func TestOpenTitles(t *testing.T) {
 
 		"a better copy is looked for": {false, job(JobUpgrade, "queued", ""), false},
 		"a better copy is chosen":     {true, job(JobUpgrade, "queued", `{"v":1}`), true},
+		"in line in a list of titles": {false, ready(func(w *openWorld, _ int64) {
+			w.exec(`INSERT INTO keep_walk_titles(source,title_key) VALUES('',?)`, core.MovieKey(1))
+		}), false},
+		"in line in a list of titles, without a copy": {true, film(func(w *openWorld, _ int64) {
+			w.exec(`INSERT INTO keep_walk_titles(source,title_key) VALUES('',?)`, core.MovieKey(1))
+		}), false},
 		"a job at work beside a copy": {true, job(JobRetry, "waiting", ""), true},
 		"a job that nobody knows":     {true, job(JobRetry, "new", ""), true},
 		"a pick that failed": {true, ready(func(w *openWorld, id int64) {
@@ -261,8 +280,69 @@ func TestOpenTitles(t *testing.T) {
 	for i := range reflect.TypeFor[Input]().NumField() {
 		fields = append(fields, reflect.TypeFor[Input]().Field(i).Name)
 	}
-	if want := []string{"Bound", "Routes", "Job", "Pin", "Payload", "Losses", "Repair", "Unconfirmed", "Renumbered", "Rests"}; !slices.Equal(fields, want) {
+	if want := []string{"Bound", "Routes", "Job", "Pin", "Payload", "Losses", "Repair", "Unconfirmed", "Refused", "Renumbered", "Rests"}; !slices.Equal(fields, want) {
 		t.Errorf("Input has %v: does openTitles see what makes a title no longer ready?", fields)
+	}
+}
+
+// Whoever is not protected in full is counted: a title with no name that anything can be
+// compared with, and one that may have more names than are known.
+func TestLookedForCounts(t *testing.T) {
+	missing := func(key core.RatingKey, title string) func(*openWorld) {
+		return func(w *openWorld) {
+			w.n++
+			w.exec(`INSERT INTO keep_imports(id,source,item,title_key,by_id,step,detail,created_at) VALUES(?,'s',?,?,1,?,?,0)`, w.n, w.n, key, ImportMissing, string(must(json.Marshal(ImportTitle{Name: title}))))
+		}
+	}
+	both := func(sets ...func(*openWorld)) func(*openWorld) {
+		return func(w *openWorld) {
+			for _, set := range sets {
+				set(w)
+			}
+		}
+	}
+	film := func(w *openWorld) { w.kept(core.MovieKey(1), "auto") }
+	show := func(w *openWorld) { w.kept(core.EpisodeKey(1, 1, 1), "auto") }
+	named := core.Title{Type: core.TypeMovie, Title: "Glass Harbour"}
+	for name, tc := range map[string]struct {
+		set              func(*openWorld)
+		title            core.Title // "": the catalogue does not know it
+		shown            bool
+		nameless, partly int
+	}{
+		"details read":                              {film, named, false, 0, 0},
+		"only shown":                                {film, named, true, 0, 1},
+		"only signs":                                {film, core.Title{Type: core.TypeMovie, Title: "?!...", OriginalTitle: "*"}, false, 1, 0},
+		"only signs, and shown":                     {film, core.Title{Type: core.TypeMovie, Title: "?!..."}, true, 1, 0},
+		"only spaces":                               {film, core.Title{Type: core.TypeMovie, Title: "  "}, false, 1, 0},
+		"nobody knows it":                           {film, core.Title{}, false, 1, 0},
+		"a show nobody knows for an anime yet":      {show, core.Title{Type: core.TypeShow, Title: "Hoshi no Mori"}, true, 0, 1},
+		"an anime whose names are still loaded":     {show, core.Title{Type: core.TypeShow, Title: "Hoshi no Mori", Genres: []string{"Animation"}, Language: "ja"}, false, 0, 1},
+		"imports without a key":                     {both(missing(0, "Glass Harbour"), missing(0, "Tin Rider"), missing(0, ""), missing(0, " "), missing(0, "?!")), core.Title{}, false, 3, 2},
+		"an import of one that is known":            {missing(core.MovieKey(1), "Glass Harbour"), named, false, 0, 0},
+		"an import of one that nobody else knows":   {missing(core.MovieKey(1), "Glass Harbour"), core.Title{}, false, 0, 1},
+		"without a name, and by signs in an import": {both(film, missing(core.MovieKey(1), "?!")), core.Title{}, false, 1, 0},
+	} {
+		w := newOpenWorld(t)
+		tc.set(w)
+		l := &LookedFor{Store: w.s, NameKey: func(name string) string { return name }, Configured: func() map[string]string { return w.conf },
+			Titles: func(_ context.Context, keys []core.RatingKey) (out, shown []core.Title, _ error) {
+				if tc.title.Type == "" {
+					return nil, nil, nil
+				}
+				title := tc.title
+				title.Key = keys[0]
+				if tc.shown {
+					return nil, []core.Title{title}, nil
+				}
+				return []core.Title{title}, nil, nil
+			},
+			Anime: func(*core.Title) ([]string, bool) { return nil, false }, Load: func(*core.Title) {}}
+		for range 2 { // what is known already counts no other way
+			if got := must(l.Of(t.Context(), 1, []LookedForItem{{Name: "Another.Thing.2011"}})); got.Nameless != tc.nameless || got.PartlyNamed != tc.partly {
+				t.Errorf("%s: %d without a name, %d not with all, want %d and %d", name, got.Nameless, got.PartlyNamed, tc.nameless, tc.partly)
+			}
+		}
 	}
 }
 
@@ -364,7 +444,7 @@ func TestLookedForByName(t *testing.T) {
 	}
 	imported(1, ImportTitle{Name: "Lowland Signal", Year: 1988, Copies: []ImportCopy{{Name: "lls-xv1d", From: []string{`D:\library\odd folder\Season 01\a.mkv`, "/downloads/one more/b.mkv"}}}})
 	known = false
-	if got := of("Another.Thing.2011.1080p"); !got.Unread || got.Looking[0] || loaded != 1 {
+	if got := of("Another.Thing.2011.1080p"); !got.Unread || got.Nameless != 1 || got.Looking[0] || loaded != 1 {
 		t.Errorf("an anime whose names are not known: %+v, loaded %d times", got, loaded)
 	}
 	known = true
@@ -388,6 +468,10 @@ func TestLookedForByName(t *testing.T) {
 			t.Errorf("%q: %t, want %t", tc.name, got.Looking[i], tc.want)
 		}
 	}
+	if got.Nameless != 1 || got.PartlyNamed != 1 { // the import has one name of its title
+		t.Errorf("%d titles without a name, %d not with all", got.Nameless, got.PartlyNamed)
+	}
+	partly := got.PartlyNamed
 	// A file of an item counts as the item does, but for one that says no title.
 	for file, want := range map[string]bool{"A24 Box/Glass Harbour (2011)/film.mkv": true, "x/odd folder/film.mkv": true, "x/film.mkv": false, "Season 01/S01E02.mkv": false, "Box/Another.Thing.2011.mkv": false} {
 		if got := must(l.Of(ctx, reading, []LookedForItem{{Name: "Elsewhere.Box.1080p", Files: []string{"readme.txt", file}}})); got.Looking[0] != want {
@@ -401,16 +485,16 @@ func TestLookedForByName(t *testing.T) {
 	}
 	// Nor is one known whose names are empty, or that only a list showed: more can come.
 	stored[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: " "}
-	if got := of("Sister.Falcon.2011"); got.Looking[0] || reads != n+2 {
+	if got := of("Sister.Falcon.2011"); got.Looking[0] || got.Nameless != 1 || reads != n+2 {
 		t.Errorf("without a name: %+v, %d reads", got, reads-n)
 	}
 	stored[core.MovieKey(9)], listed[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: "Sister Falcon"}, true
-	if got := of("Sister.Falcon.2011", "Schwester.Falke.2011"); !got.Looking[0] || got.Looking[1] || reads != n+3 {
+	if got := of("Sister.Falcon.2011", "Schwester.Falke.2011"); !got.Looking[0] || got.Looking[1] || got.Nameless != 0 || got.PartlyNamed != partly+1 || reads != n+3 {
 		t.Errorf("as a list showed it: %+v, %d reads", got, reads-n)
 	}
 	stored[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: "Sister Falcon", OriginalTitle: "Schwester Falke"}
 	delete(listed, core.MovieKey(9))
-	if got := of("Schwester.Falke.2011"); !got.Looking[0] || reads != n+4 {
+	if got := of("Schwester.Falke.2011"); !got.Looking[0] || got.Nameless != 0 || got.PartlyNamed != partly || reads != n+4 {
 		t.Errorf("all its names are known now: %+v, %d reads", got, reads-n)
 	}
 	n += 2

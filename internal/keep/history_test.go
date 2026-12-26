@@ -824,7 +824,7 @@ func TestHistoryPrunesReviews(t *testing.T) {
 	state := func(when, want string) {
 		t.Helper()
 		pruneAll(t, f.s)
-		got := must(f.s.candidates(ctx, key))
+		got := must(f.s.candidates(ctx, key, ""))
 		at := must(f.s.reviewedAt(ctx, ""))
 		if got.State != want || (len(at) == 0) != (want == CandidatesNone) || got.SearchedAt.IsZero() != (want == CandidatesNone) {
 			t.Fatalf("%s: %+v, reviewed %v", when, got, at)

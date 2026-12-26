@@ -94,20 +94,20 @@ func TestCheckLoop(t *testing.T) {
 	yielded.over <- time.Time{}
 	failed := sleeps(retryFirst, 2)
 	failed.over <- time.Time{}
-	failed = sleeps(checkRest*took, 3) // twice for the same file: no answer, and the next one's turn
+	failed = sleeps(checkRest, 3) // twice for the same file: no answer, and the next one's turn
 	broken = nil
 	failed.over <- time.Time{}
 	waits := sleeps(30*time.Minute, 3)
 	h.clock.add(30 * time.Minute)
 	waits.over <- time.Time{}
-	rested := sleeps(checkRest*took, 4)
+	rested := sleeps(checkRest, 4)
 	rested.over <- time.Time{}
 	sleeps(30*time.Minute-4*took, 4)
 	set = "other" // asked of both, one after the other
 	wake.poke()
-	rested = sleeps(checkRest*took, 5)
+	rested = sleeps(checkRest, 5)
 	rested.over <- time.Time{}
-	sleeps(checkRest*took, 6)
+	sleeps(checkRest, 6)
 	stop()
 	<-done
 }

@@ -228,7 +228,7 @@ func TestSeasonOfVersionsBesideAnotherWriter(t *testing.T) {
 	}
 	season, first := seasonKey{w.show.TitleKey, 1}, &core.Title{Key: sxe(1, 1), Type: core.TypeEpisode, ShowKey: w.show.TitleKey, Season: 1, Episode: 1}
 	search := func(ctx context.Context) error {
-		kept, reserved, err := w.s.startSeason(ctx, season, "search", first, nil, nil)
+		kept, reserved, err := w.s.startSeason(ctx, season, "search", first, nil, nil, nil)
 		if err == nil && (len(kept) != 4 || !reserved) {
 			err = fmt.Errorf("%d episodes, %v", len(kept), reserved)
 		}
@@ -265,6 +265,34 @@ func TestMovedProfileBesideAnotherWriter(t *testing.T) {
 	check(t, lock(w.ctx, other, w.show.TitleKey, "uhd"))
 	check(t, other.Commit())
 	check(t, <-moved)
+}
+
+// An edit of the accounts wakes all who wait for one in the order of their jobs, whatever
+// each waits for. The other writer has the first of them and goes on to the last.
+func TestAccountsEditedBesideAnotherWriter(t *testing.T) {
+	w := newRaceWorld(t, newShowWorld(t, Policy{}, 1))
+	var jobs []int64
+	for i, waits := range []string{`adds=10`, `wait_account_fp='a'`} {
+		k := must(w.s.Add(w.ctx, Keep{TitleKey: core.MovieKey(int64(i + 1))}, owner))
+		j := must(w.s.AddJob(w.ctx, Job{KeepID: k.ID, Kind: JobAdd}))
+		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='waiting',wait_until=9,due_at=9,`+waits+` WHERE id=?`, j.ID)
+		jobs = append(jobs, j.ID)
+	}
+	lock := func(ctx context.Context, tx *sql.Tx, id int64) error {
+		_, err := tx.ExecContext(ctx, `SELECT 1 FROM keep_jobs WHERE id=? FOR UPDATE`, id)
+		return err
+	}
+	other := w.begin(func(ctx context.Context, tx *sql.Tx) error { return lock(ctx, tx, jobs[0]) })
+	edited := w.start(func(ctx context.Context) error {
+		n, err := w.s.AccountsEdited(ctx)
+		if err == nil && n != 2 {
+			return fmt.Errorf("it told %d", n)
+		}
+		return err
+	})
+	check(t, lock(w.ctx, other, jobs[1]))
+	check(t, other.Commit())
+	check(t, <-edited)
 }
 
 // The show is set to do nothing by itself while the add waits for the
@@ -306,7 +334,9 @@ var seasonTables = map[string]struct{ untouched, first, last string }{
 }
 
 func seasonWriters() []seasonWriter {
-	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch, true) }
+	source := func(w *showWorld, ctx context.Context) error {
+		return w.s.askSources(ctx, testEpoch, showAskers(w.t, w.s), kinds{torrents: true})
+	}
 	edit := func(w *showWorld, ctx context.Context) error {
 		return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).startOver(ctx, w.show.TitleKey, testEpoch, true, nil) })
 	}
@@ -436,7 +466,9 @@ func TestSeasonRowsAreLockedInOrder(t *testing.T) {
 // it is, and does not wait for. The seasons that the daily walk deletes are of no show
 // that is kept, so it has none of them looked at.
 func TestNewSourceBesideSeasonWriters(t *testing.T) {
-	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch, true) }
+	source := func(w *showWorld, ctx context.Context) error {
+		return w.s.askSources(ctx, testEpoch, showAskers(w.t, w.s), kinds{torrents: true})
+	}
 	for _, by := range seasonWriters() {
 		if by.name == "a new source" || by.name == "the daily walk" && by.table == "keep_seasons" {
 			continue
@@ -564,10 +596,10 @@ func TestPressWhileVersionsChange(t *testing.T) {
 		name string
 		want []Version
 		do   string // the jobs that a Search begins
-		pick int    // the rows that a pick is given: none if the first one stands for no version
+		pick int    // the versions that a pick is given, of which it is for the first that stands
 	}{
 		{"one more", []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}, "auto retry, uhd retry", 2},
-		{"another one", []Version{{"uhd", "4K"}}, "uhd retry", 0},
+		{"another one", []Version{{"uhd", "4K"}}, "uhd retry", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, film := newRaceWorld(t, newShowWorld(t, Policy{}, 1)), core.MovieKey(1)
@@ -588,12 +620,15 @@ func TestPressWhileVersionsChange(t *testing.T) {
 				check(t, other.Commit())
 				return <-pressed
 			}
-			svc, got := Service{Store: w.s}, 0
+			svc, got, first := Service{Store: w.s}, 0, ""
 			err := meanwhile(func(ctx context.Context) error {
-				return svc.pickTx(ctx, film, false, func(_ *Store, _ *sql.Tx, _ Keep, versions []Keep, _ *Job) error { got = len(versions); return nil })
+				return svc.pickTx(ctx, film, false, func(_ *Store, _ *sql.Tx, k Keep, versions []Keep, _ *Job) error {
+					got, first = len(versions), k.Slot
+					return nil
+				})
 			})
-			if got != tc.pick || errors.Is(err, ErrNotEligible) != (tc.pick == 0) {
-				t.Errorf("a pick is given %d rows, %v", got, err)
+			if err != nil || got != tc.pick || first != tc.want[0].ID {
+				t.Errorf("a pick is given %d versions and is for %q: %v", got, first, err)
 			}
 			check(t, meanwhile(func(ctx context.Context) error {
 				_, err := svc.Act(ctx, keeper, film, ActionSearch)

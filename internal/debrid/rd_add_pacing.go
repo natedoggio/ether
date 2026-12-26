@@ -167,8 +167,14 @@ func (p *accountPacer) pacesRDAdds() bool {
 }
 
 func (p *accountPacer) reserveSlot(ctx context.Context, now time.Time, add, background bool, slot *admission) (time.Time, error) {
-	if !add || !p.pacesRDAdds() {
-		return p.windowAt(now, add, background, slot), nil
+	if !add {
+		return p.readAt(ctx, now, background, slot), nil
+	}
+	if !p.pacesRDAdds() {
+		if keepOwnPaced(ctx) {
+			return time.Time{}, nil // paced by Keep's own window
+		}
+		return p.windowAt(now, true, background, slot), nil
 	}
 	if keepOwnPaced(ctx) {
 		// Keep's own window paced it; Play's add ledger does not count it.

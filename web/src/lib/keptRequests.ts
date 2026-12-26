@@ -1,6 +1,7 @@
 import { t, tn } from "../i18n";
 import { ApiError, apiFetch, errorMessage } from "./api";
 import { keepOffLine } from "./keptLists";
+import type { NamedVersion } from "./keptVersions";
 
 /** What is asked for of a show (docs/admin-api.md, "Requests"). */
 export interface RequestShows {
@@ -34,6 +35,8 @@ export interface KeptRequest {
   new?: boolean;
   profile?: string;
   kept?: string;
+  /** The further versions that a yes keeps it in. */
+  versions?: NamedVersion[];
   people: KeptRequestPerson[];
 }
 

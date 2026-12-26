@@ -46,6 +46,9 @@ func (c *Config) eachProfileName(visit func(*string)) {
 	}
 	visit(&c.Quality.Default)
 	visit(&c.Quality.DefaultAway)
+	for i := range c.Keep.Versions {
+		visit(&c.Keep.Versions[i].Profile)
+	}
 }
 
 // SettleFormerProfiles finishes next, which is about to take the place of prev. Its

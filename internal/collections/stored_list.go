@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -52,6 +53,11 @@ type StoredList struct {
 	// not say it, and nobody knows what is missing where.
 	Gaps   bool
 	ByHand bool // every title is picked by hand
+	// Hidden are the films and shows picked by hand that the collection does not show, by its
+	// rules or because nobody knows them just now. Unnamed: there are others, which only an
+	// add-on could name.
+	Hidden  []core.RatingKey
+	Unnamed bool
 }
 
 // listKinds are the sources that are lists somebody keeps.
@@ -152,7 +158,32 @@ func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, err
 			out.Titles = append(out.Titles, key)
 		}
 	}
+	out.Hidden, out.Unnamed = hiddenPicks(sp, out.Titles)
 	return out, rows.Err()
+}
+
+// hiddenPicks are the picked titles that are not among shown, without those that a person
+// took off again: their names stay beside the pick (ExcludeKeys).
+func hiddenPicks(sp core.CollectionSpec, shown []core.RatingKey) (hidden []core.RatingKey, unnamed bool) {
+	seen := make(map[core.RatingKey]bool, len(shown))
+	for _, key := range shown {
+		seen[key] = true
+	}
+	for _, token := range sp.ExcludeKeys {
+		if key, err := core.ParseRatingKey(strings.TrimSpace(token)); err == nil {
+			seen[key] = true
+		}
+	}
+	for _, src := range sp.Sources {
+		for _, token := range src.Keys {
+			key, err := core.ParseRatingKey(strings.TrimSpace(token))
+			unnamed = unnamed || err != nil
+			if k := key.Kind(); err == nil && !seen[key] && (k == core.KindMovie || k == core.KindShow) {
+				seen[key], hidden = true, append(hidden, key)
+			}
+		}
+	}
+	return hidden, unnamed
 }
 
 // listAddress is what a source from outside is, without what a build or a person writes

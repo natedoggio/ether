@@ -154,16 +154,26 @@ describe("the requests of people", () => {
       server([
         film(1, { new: true, people: [asks("Alex"), asks("Sam"), asks(undefined)] }),
         film(2, { title: undefined, people: [asks(undefined), asks(undefined)] }),
-        film(3, { kept: "ready" }),
+        film(3, { kept: "ready", versions: [{ name: "Phones", for: "" }] }),
+        film(4, {
+          versions: [
+            { name: "Phones", for: "" },
+            { name: "4K", for: "movie" },
+          ],
+        }),
       ]),
     );
-    const panel = await openPanel("3 requests");
+    const panel = await openPanel("4 requests");
     expect(await row(panel, "Film 1 (2021)")).toHaveTextContent(
       "Alex, Sam and 1 more · 1 hour ago",
     );
     expect(await row(panel, "Title 1000000000000002")).toHaveTextContent("2 people");
     expect(await row(panel, "Film 3 (2023)")).toHaveTextContent(
       "Kept already. With a yes it is kept for them too.",
+    );
+    expect(await row(panel, "Film 3 (2023)")).not.toHaveTextContent("other versions");
+    expect(await row(panel, "Film 4 (2024)")).toHaveTextContent(
+      "Kept in other versions too: Phones, 4K",
     );
     await act(async () => poll(30_000));
     expect(bodies(fake, "/kept-requests/seen")).toEqual([{ ids: [1] }]);

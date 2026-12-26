@@ -30,8 +30,8 @@ func TestUpgradeVerdicts(t *testing.T) {
 	rows := []row{
 		{"never to be answered", Result{Err: Permanent(errors.New("no title"))}, over},
 		{"a source is away", Result{Err: core.ErrSourceUnavailable}, again},
-		{"every account full", Result{NoRoom: now.Add(time.Hour)}, over},
-		{"every account full, and NZBs that said all", Result{NoRoom: now.Add(time.Hour), Goes: true}, over},
+		{"every account full", Result{NoRoom: now.Add(time.Hour)}, again},
+		{"every account full, and NZBs that said all", Result{NoRoom: now.Add(time.Hour), Goes: true}, again},
 		{"a trial that would stay", Result{Verdict: Unverified, SelectionStop: keep.StopTrial, StopUntil: now.Add(6 * time.Hour)}, over},
 		{"a stop without a time", Result{Verdict: Unverified, SelectionStop: keep.StopAddsOff}, over},
 	}
@@ -44,7 +44,7 @@ func TestUpgradeVerdicts(t *testing.T) {
 		rows = append(rows, row{fmt.Sprintf("verdict %d", v), Result{Verdict: v}, want[v]}, row{fmt.Sprintf("verdict %d, for an account", v), r, want[v]})
 	}
 	var tried []keep.Attempt
-	for i := range keep.NZBFlag {
+	for i := range 10 {
 		tried = append(tried, keep.Attempt{ReleaseID: fmt.Sprint(i), Outcome: keep.NZBIncomplete})
 	}
 	// Its history cannot take what became of an NZB, which is tried only without an add.
@@ -76,8 +76,8 @@ func TestUpgradeVerdicts(t *testing.T) {
 					if !ok || string(got.Status) != want {
 						t.Fatalf("%s, want %s: %+v", got.Status, want, got)
 					}
-					if got.WaitProviderID != "" || got.WaitAccountFP != "" || !got.FlagAt.IsZero() {
-						t.Errorf("it waits for an account: %+v", got)
+					if !got.FlagAt.IsZero() || want == over && got.WaitAccountFP != "" {
+						t.Errorf("it warns of an account: %+v", got)
 					}
 					last := made.Add(keep.SeasonJobWait)
 					if want == again && !at.adding && (got.Park != "" || got.WaitUntil.After(last) || got.RetryAt.After(last)) {
@@ -141,19 +141,50 @@ func TestUpgradeGoesOnWithinItsDay(t *testing.T) {
 		name   string
 		age    time.Duration
 		adding bool
+		others time.Duration // for that long it may still wait for another version
 		want   keep.JobStatus
 	}{
-		{"in time", keep.SeasonJobWait - time.Second, false, keep.JobRunning},
-		{"too late", keep.SeasonJobWait, false, keep.JobFailed},
-		{"its add open", 9 * keep.SeasonJobWait, true, keep.JobRunning},
+		{"in time", keep.SeasonJobWait - time.Second, false, 0, keep.JobRunning},
+		{"too late", keep.SeasonJobWait, false, 0, keep.JobFailed},
+		{"its add open", 9 * keep.SeasonJobWait, true, 0, keep.JobRunning},
+		{"it waits for another version", 2 * keep.SeasonJobWait, false, time.Hour, keep.JobRunning},
+		{"and does so no more", 4 * keep.SeasonJobWait, false, -time.Hour, keep.JobFailed},
 	} {
 		j := keep.Job{ID: 1, Kind: keep.JobUpgrade, Status: keep.JobQueued, CreatedAt: now.Add(-tc.age)}
+		if tc.others != 0 {
+			j.OthersUntil = now.Add(tc.others)
+		}
 		if got, ok := transition(j, event{action: claim, node: "a", now: now, current: true, adding: tc.adding}); !ok || got.Status != tc.want {
 			t.Errorf("%s: %+v", tc.name, got)
 		}
 		j.ResumeRelease = `{"answer":[{"v":1,"release":"x","content":"c"}]}`
 		if got, ok := transition(j, event{action: claim, node: "a", now: now, current: true, adding: tc.adding}); !ok || got.Status != tc.want || len(got.Attempts) != 0 {
 			t.Errorf("%s, for nobody: %+v", tc.name, got)
+		}
+	}
+	// After its day it goes on only as long as it may wait for another version, whatever its
+	// steps say, and the time for that is set once.
+	cannot := Result{Verdict: AccountUnreadable, Err: core.ErrSourceUnavailable}
+	rests := Result{Verdict: Retry, Err: &core.SourceCooldownError{Until: now.Add(time.Hour)}, Rests: true}
+	for _, tc := range []struct {
+		name   string
+		others time.Duration
+		result Result
+		want   keep.JobStatus
+	}{
+		{"it waits on", time.Hour, Result{Verdict: Downloading, Others: true}, keep.JobParked},
+		{"the account cannot be read", time.Hour, cannot, keep.JobParked},
+		{"an account rests", time.Hour, rests, keep.JobParked},
+		{"that was nothing for it", time.Hour, Result{Verdict: Exhausted}, keep.JobFailed},
+		{"its time is over", 0, Result{Verdict: Downloading}, keep.JobFailed},
+		{"and the account cannot be read", 0, cannot, keep.JobFailed},
+		{"and an account rests", 0, rests, keep.JobFailed},
+	} {
+		j := keep.Job{ID: 1, Kind: keep.JobUpgrade, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), CreatedAt: now.Add(-2 * keep.SeasonJobWait),
+			Outcome: keep.JobDownloading, ResumeRelease: `{"answer":[]}`, OthersUntil: now.Add(tc.others)}
+		got, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: tc.result})
+		if !ok || got.Status != tc.want || !got.OthersUntil.Equal(j.OthersUntil) || got.Status == keep.JobParked && (!later(got.RetryAt, got.WaitUntil).After(now) || got.WaitUntil.After(j.OthersUntil)) {
+			t.Errorf("%s: %+v", tc.name, got)
 		}
 	}
 	for _, tc := range []struct {
@@ -163,14 +194,76 @@ func TestUpgradeGoesOnWithinItsDay(t *testing.T) {
 		want keep.JobStatus
 	}{
 		{"another account has room", false, time.Time{}, keep.JobParked},
-		{"all are full", false, now.Add(time.Hour), keep.JobFailed},
+		{"all are full", false, now.Add(time.Hour), keep.JobParked},
 		{"all are full, an NZB is left", true, now.Add(time.Hour), keep.JobParked},
 	} {
 		j := keep.Job{ID: 1, Kind: keep.JobUpgrade, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), CreatedAt: now.Add(-time.Minute)}
 		r := Result{Settle: &keep.Settlement{FullUntil: now.Add(time.Hour)}, NoRoom: tc.none, Goes: tc.goes, WaitProviderID: "rd", WaitAccountFP: "acct"}
 		got, err := Continuation(r)(j, keep.Settled{Current: true, Full: true, Decision: keep.DispatchDecision{Action: keep.DispatchClose}}, now)
-		if err != nil || got.Status != tc.want || got.WaitAccountFP != "" || got.Status == keep.JobParked && got.WaitUntil.After(now) {
+		if err != nil || got.Status != tc.want || !got.FlagAt.IsZero() || got.WaitUntil.After(now) != (!tc.goes && !tc.none.IsZero()) {
 			t.Errorf("%s: %+v, %v", tc.name, got, err)
+		}
+	}
+}
+
+// For its day an upgrade goes on whatever keeps something better from it, also for room, and is
+// looked at when it holds out no more. The answer that it was lent goes with the add that it
+// waited for, whatever the step says beside that.
+func TestUpgradeWaitsForItsDay(t *testing.T) {
+	now := time.Unix(1000000, 0)
+	made := now.Add(-time.Hour)
+	for _, r := range []Result{
+		{Verdict: Retry, Err: &core.SourceCooldownError{Until: now.Add(100 * time.Hour)}},
+		{Verdict: Retry, NoRoom: now.Add(100 * time.Hour), Err: &core.SourceCooldownError{Until: now.Add(100 * time.Hour), Cause: core.ErrDownloadLimit}, WaitAccountFP: "a", WaitProviderID: "p"},
+		{Verdict: AccountUnreadable, Err: core.ErrSourceUnavailable},
+	} {
+		j := keep.Job{ID: 1, Kind: keep.JobUpgrade, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), CreatedAt: made, ResumeRelease: `{"answer":[{"v":1,"release":"x"}]}`}
+		got, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: r})
+		if at := later(got.RetryAt, got.WaitUntil); !ok || got.Status != keep.JobParked || at.After(made.Add(keep.UpgradeHolds)) || !at.After(now) {
+			t.Errorf("%+v: %+v", r, got)
+		}
+	}
+}
+
+func TestLentAnswerGoesWithTheAdd(t *testing.T) {
+	now := time.Unix(1000000, 0)
+	for verdict := range verdicts {
+		for _, over := range []bool{false, true} {
+			for _, rests := range []bool{false, true} {
+				j := keep.Job{ID: 1, Kind: keep.JobAdd, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), CreatedAt: now, ResumeRelease: keep.WithAnswer("", []keep.Pick{{Version: 1, Release: "x"}}, true)}
+				r := Result{Verdict: verdict, Anew: over, Rests: rests}
+				if rests {
+					r.Err = &core.SourceCooldownError{Until: now.Add(time.Hour)}
+				}
+				got, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: r})
+				if !ok || got.Status == keep.JobParked && got.Lent() == over {
+					t.Errorf("verdict %d, over %t, rests %t: %+v", verdict, over, rests, got)
+				}
+			}
+		}
+	}
+}
+
+// A job whose time for another version's add is over, and whose title rests, waits until that is
+// over: it downloads nothing. The wait for others does not begin anew, and an upgrade is looked at
+// at its own time still.
+func TestRestAfterTheWaitForAnotherVersion(t *testing.T) {
+	now := time.Unix(1000000, 0)
+	for _, kind := range []keep.JobKind{keep.JobAdd, keep.JobUpgrade} {
+		for _, anew := range []bool{false, true} {
+			j := keep.Job{ID: 1, Kind: kind, Batch: "b", Status: keep.JobRunning, Outcome: keep.JobDownloading, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), CreatedAt: now.Add(-19 * time.Hour), OthersUntil: now}
+			until := now.Add(50 * time.Minute)
+			if kind == keep.JobUpgrade {
+				j.CreatedAt = now.Add(10*time.Minute - keep.UpgradeHolds)
+				until = now.Add(10 * time.Minute)
+			}
+			r := LooksAt(j, now.Add(50*time.Minute))
+			r.Anew = anew
+			want := map[bool]keep.JobOutcome{false: keep.JobDownloading, true: keep.JobWaiting}[anew]
+			got, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: r})
+			if !ok || got.Status != keep.JobParked || got.Outcome != want || !got.WaitUntil.Equal(until) || !got.OthersUntil.Equal(now) {
+				t.Errorf("%s, over %t: %+v", kind, anew, got)
+			}
 		}
 	}
 }

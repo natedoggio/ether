@@ -2,7 +2,9 @@ package admin_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -193,6 +195,12 @@ func seedKeptStates(t testing.TB, ctx context.Context, f *keptFixture) []keptSee
 	k = add("Crowded Locker", mine)
 	job(k, "", parked(keep.JobWaitedTooLong, time.Hour))
 	seed(k, keptSeed{state: "needs-you/account-full-or-paused", nextAt: true})
+	k = add("Second in Line", mine) // for an account: nobody knows when
+	job(k, "", func(j *keep.Job) {
+		parked(keep.JobWaitedTooLong, time.Hour)(j)
+		j.WaitProviderID, j.WaitAccountFP, j.WaitNeed = "deb-1", "deb-1", keep.NeedAdd
+	})
+	seed(k, keptSeed{state: "needs-you/account-full-or-paused"})
 	k = add("Fixed Point", mine)
 	_, err = f.db.ExecContext(ctx, `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at,last_status) VALUES(?,?,?,?,?)`,
 		k.TitleKey, "rel-pinned", `{"id":"rel-pinned","title":"Fixed.Point.1080p"}`, at, "unavailable")
@@ -288,5 +296,123 @@ func TestKeptFixtureStates(t *testing.T) {
 	page := f.call("owner", "GET", "?limit=25", 200)
 	if page["next"] == nil || page["attention"] != true {
 		t.Fatalf("page next %v attention %v", page["next"], page["attention"])
+	}
+}
+
+// A title that waits for what another version of it downloads says so, for a Search is taken
+// then: also one that has its copy and waits for a better one. One that has an add itself does
+// not.
+func TestKeptFollows(t *testing.T) {
+	f := newKeptFixture(t)
+	for n, tc := range []struct {
+		kind  keep.JobKind
+		until time.Duration
+		want  bool
+	}{{keep.JobAdd, 0, false}, {keep.JobAdd, time.Hour, true}, {keep.JobAdd, -time.Hour, false}, {keep.JobUpgrade, time.Hour, true}, {keep.JobUpgrade, 0, false}} {
+		key := core.MovieKey(int64(9100 + n))
+		k, err := f.st.Add(t.Context(), keep.Keep{TitleKey: key}, keep.Reason{Reason: "owner", Source: "44"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := f.st.AddJob(t.Context(), keep.Job{KeepID: k.ID, Kind: keep.JobAdd, Batch: "press"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.Status, j.Outcome, j.WaitUntil = keep.JobParked, keep.JobDownloading, time.Now().Add(time.Hour)
+		if tc.until != 0 {
+			j.OthersUntil = time.Now().Add(tc.until)
+		}
+		if _, err = f.st.UpdateJob(t.Context(), j); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.db.ExecContext(t.Context(), `UPDATE keep_jobs SET kind=? WHERE id=?`, tc.kind, j.ID); err != nil {
+			t.Fatal(err)
+		}
+		row := f.call("owner", "GET", "/"+key.String(), 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
+		if (row["follows"] == true) != tc.want {
+			t.Errorf("%+v: %v", tc, row)
+		}
+	}
+}
+
+// What the page is told of a title of which one version loads a release and another one waits
+// for that, with copies to replace (better) and without. The page's own test reads the same
+// file (title-versions.test.tsx).
+func TestKeptFollowsForThePage(t *testing.T) {
+	f := newKeptFixture(t)
+	f.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+		return core.KeepTarget{State: core.KeepTargetBelow, Why: core.KeepWhyQuality}, nil
+	}
+	got := map[string]any{}
+	for name, key := range map[string]core.RatingKey{"better": f.film, "missing": f.waiting} {
+		versions := []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "v_1", Profile: "SD"}}
+		if err := f.svc.SetVersions(t.Context(), keep.Principal{ID: 44, Owner: true}, key, versions, nil); err != nil {
+			t.Fatal(err)
+		}
+		kind := keep.JobAdd
+		if name == "better" {
+			kind = keep.JobUpgrade
+		}
+		f.exec(`DELETE FROM keep_jobs WHERE title_key=?`, int64(key))
+		for _, slot := range []string{keep.AutoSlot, "v_1"} {
+			k, err := f.st.Find(t.Context(), key, keep.ScopeTitle, slot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "better" {
+				bs, err := f.st.Bindings(t.Context(), k.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b := bs[0]
+				b.KeepRevision, b.BoundBy, b.FilePath, b.FileSize, b.ReleaseID, b.ChosenAt = k.Revision, keep.BoundByMatch, "f.mkv", 9, "rel-film", time.Time{}
+				if err := f.db.QueryRowContext(t.Context(), `SELECT id FROM keep_holds`).Scan(&b.HoldID); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.st.Bind(t.Context(), b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			j, err := f.st.AddJob(t.Context(), keep.Job{KeepID: k.ID, Kind: keep.JobAdd, Batch: "press"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			j.Status, j.Outcome, j.WaitUntil = keep.JobParked, keep.JobDownloading, time.Now().Add(time.Hour)
+			if slot != keep.AutoSlot {
+				j.OthersUntil = time.Now().Add(keep.OthersWait)
+			}
+			if j, err = f.st.UpdateJob(t.Context(), j); err != nil {
+				t.Fatal(err)
+			}
+			f.exec(`UPDATE keep_jobs SET kind=? WHERE id=?`, kind, j.ID)
+			if slot == keep.AutoSlot {
+				f.exec(`INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,authorized_at,read_at,updated_at)
+ VALUES(?,'deb-1','realdebrid','a','c',?,'new',?,?,?,?,'local','node','pending',1,1,1)`, "open "+name, name, j.ID, k.ID, int64(key), "claim "+name)
+			}
+		}
+		if name == "better" { // its torrent is stored too: it is ready
+			f.exec(`INSERT INTO vault_releases(key,kind,name,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info)
+ VALUES(?,'torrent','n','t',0,0,0,0,0,0,'',0,0,1,'','',0,0,0,'','{}')`, "bt:"+keptHash)
+			f.exec(`UPDATE keep_holds SET vault_key=?`, "bt:"+keptHash)
+			f.exec(`UPDATE keep_bindings SET payload_crc=1 WHERE hold_id IS NOT NULL`)
+		}
+		var titles []any
+		for _, title := range f.call("owner", "GET", "/"+key.String(), 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any) {
+			row := map[string]any{}
+			for _, field := range []string{"key", "version", "state", "status", "working", "follows", "upgrade"} {
+				if v, ok := title.(map[string]any)[field]; ok {
+					row[field] = v
+				}
+			}
+			titles = append(titles, row)
+		}
+		got[name] = titles
+	}
+	want, err := os.ReadFile("testdata/kept-follows.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if is, _ := json.MarshalIndent(got, "", "  "); string(is)+"\n" != string(want) {
+		t.Errorf("the server says\n%s", is)
 	}
 }

@@ -74,7 +74,7 @@ func TestKeepSearchAsksOnlyWhenUseful(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			rows, err := s.SearchForKeep(t.Context(), title, cmp.Or(tc.profile, "1080p"))
+			rows, err := s.SearchForKeep(t.Context(), title, core.KeepAsker{Profile: cmp.Or(tc.profile, "1080p")})
 			if idx.searches != tc.searches || !errors.Is(err, tc.err) || (tc.err == nil) != (err == nil) {
 				t.Fatalf("searches %d err %v rows %v", idx.searches, err, idsForKeep(rows))
 			}

@@ -2,11 +2,11 @@ package core
 
 import "time"
 
-// KeepSeasonEpisode is one kept episode a season search is ranked for, by the
-// profile its own keep stores.
+// KeepSeasonEpisode is one kept episode a season search is ranked for, in one of its
+// versions: by the profile that its own keep stores.
 type KeepSeasonEpisode struct {
-	Title   *Title
-	Profile string
+	Title *Title
+	KeepAsker
 	// HomeSince is that of WithHomeSince for a film.
 	HomeSince time.Time
 }

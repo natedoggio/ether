@@ -737,7 +737,9 @@ func (p *accountPacer) acquireLocked(ctx context.Context, req AcquireRequest, no
 	case errors.Is(err, ErrTooLarge):
 		p.writeAnswer(ctx, key, learnedAnswer{verdict: answerTooLarge}, now())
 	case pendingTorrent(err) != "":
-		p.writeAnswer(ctx, key, learnedAnswer{verdict: answerPending, torrentID: pendingTorrent(err)}, now())
+		if id := followTorrent(err); id != "" {
+			p.writeAnswer(ctx, key, learnedAnswer{verdict: answerPending, torrentID: id}, now())
+		}
 	case !queued && !errors.As(err, &untracked) && errors.Is(err, core.ErrNotCached) && req.TorrentID == "" && !refusal(err) && !errors.Is(err, errSelectionMismatch) && !errors.Is(err, core.ErrDownloadLimit):
 		p.writeAnswer(ctx, key, learnedAnswer{verdict: answerCold}, now())
 	case errors.Is(err, ErrGone) && req.TorrentID != "" && req.TorrentID == a.torrentID:

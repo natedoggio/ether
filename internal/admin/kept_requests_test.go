@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/auth"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/keep"
@@ -59,8 +60,23 @@ func TestKeptRequestsAPI(t *testing.T) {
 	f.asked(7, film, show)
 	f.asked(8, film)
 	f.svc.MaySee = func(_ context.Context, viewer int64, _ core.RatingKey) (bool, error) { return viewer != 8, nil }
+	if err := f.cfg.Update(func(c *config.Config) error {
+		c.Keep.Versions = []config.KeepVersion{{ID: "v_1", Name: "Phones", Profile: "SD"}, {ID: "v_2", Name: "4K", Profile: "UHD", For: config.KeepForMovies}, {ID: "v_3", Name: "Old", Profile: "SD", For: config.KeepForNone}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	got := f.requests("owner", "GET", "?state=open", "", 200)
 	rows := rowsOf(got)
+	for _, r := range rows {
+		want := "[map[for: name:Phones]]"
+		if r["kind"] == "movie" {
+			want = "[map[for: name:Phones] map[for:movie name:4K]]"
+		}
+		if fmt.Sprint(r["versions"]) != want {
+			t.Errorf("a yes to %v keeps it in %v as well, want %s", r["kind"], r["versions"], want)
+		}
+	}
 	for i, want := range []any{nil, true} {
 		if who := rows[0]["people"].([]any)[i].(map[string]any); who["cannotSee"] != want || got["off"] != nil {
 			t.Errorf("person %d: %v, off: %v", i, who, got["off"])

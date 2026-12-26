@@ -339,11 +339,14 @@ func (h *Handler) keptListChoice(r *http.Request, p keep.Principal) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"titles": v.Titles, "counts": v.Counts, "stopped": v.Stopped,
+	out := map[string]any{"titles": v.Titles, "counts": v.Counts, "stopped": v.Stopped,
 		"films": map[string]int{"counts": v.Films, "kept": v.FilmsKept, "held": v.FilmsHeld, "waiting": v.FilmsWaiting},
 		"shows": map[string]int{"counts": v.Shows, "kept": v.ShowsKept, "unknown": v.ShowsUnknown, "uncounted": v.ShowsUncounted,
-			"seasons": v.Seasons, "episodes": v.Episodes, "upcoming": v.Upcoming, "episodesUnknown": v.Unknown},
-		"days": v.Days()}, nil
+			"seasons": v.Seasons, "episodes": v.Episodes, "upcoming": v.Upcoming, "episodesUnknown": v.Unknown}}
+	if also := h.keptAlsoIn(v.Films > 0, v.Shows > 0); len(also) > 0 {
+		out["versions"] = also
+	}
+	return out, nil
 }
 
 // keptStop ends what the caller, every list and requests want of a film, an episode

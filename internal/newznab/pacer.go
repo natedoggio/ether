@@ -84,6 +84,10 @@ type pacer struct {
 	hintUntil       time.Time
 
 	daily, quota backgroundQuota
+
+	fewEnded time.Time // the last search with few requests that asked something
+	fewUntil time.Time // until when the turn is kept for one (keepForFew)
+	listNext time.Time // when the next search for a list's title may begin (listSpacing)
 }
 
 const paceQuietPeriod = 30 * time.Minute
@@ -185,6 +189,11 @@ func (q *backgroundQuota) set(window time.Duration, limit int, until time.Time) 
 	q.until = until
 }
 
+// on reports whether q holds now.
+func (q *backgroundQuota) on(now time.Time) bool {
+	return q.interval > 0 && (q.until.IsZero() || now.Before(q.until))
+}
+
 func (q *backgroundQuota) readyAt() time.Time {
 	ready := q.next.Add(-q.burst)
 	if !q.until.IsZero() && q.until.Before(ready) {
@@ -194,7 +203,7 @@ func (q *backgroundQuota) readyAt() time.Time {
 }
 
 func (q *backgroundQuota) depart(now time.Time) {
-	if q.interval <= 0 || (!q.until.IsZero() && !now.Before(q.until)) {
+	if !q.on(now) {
 		return
 	}
 	// Foreground bursts can spend the reserve without building up
@@ -224,6 +233,96 @@ func (p *pacer) readyAt(now time.Time, cls paceClass) time.Time {
 	free := p.last.Add(p.shortInterval(now))
 	if cls != paceForeground {
 		free = later(free, later(p.daily.readyAt(), p.quota.readyAt()))
+	}
+	return free
+}
+
+// fewSpacing is how far apart the automatic searches of seasons go at one host, whatever else
+// is known of its limits: most sources state none, and a refusal to a burst there can cost a
+// person's Play its answer.
+const fewSpacing = 5 * time.Second
+
+func (p *pacer) noteFew() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.fewEnded, p.fewUntil = time.Now(), time.Time{}
+}
+
+// listSpacing is how far apart the searches for titles of lists go at one host, for the same
+// reason. They are many, and their pace is that of the accounts, which is no faster.
+const listSpacing = 2 * time.Second
+
+func (p *pacer) noteList() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.listNext = later(p.listNext, time.Now().Add(listSpacing))
+}
+
+// waitList waits until the next search for a title of a list may begin.
+func (p *pacer) waitList(ctx context.Context) error {
+	p.mu.Lock()
+	now := time.Now()
+	at := later(p.listNext, now)
+	if at.After(now) {
+		p.listNext = at.Add(listSpacing) // several can wait
+	}
+	p.mu.Unlock()
+	t := time.NewTimer(at.Sub(now))
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// A search with few requests needs two turns of a source that states its limit, and searches
+// for titles of lists take each one as it comes. So one that waits there has the turns kept
+// for it, for as long as it needs to come back, and what only lists want gives way.
+const (
+	fewKeptFor  = 30 * time.Second
+	fewKeptMost = 10 * time.Minute // for a turn that is farther away nothing is kept
+)
+
+func (p *pacer) keepForFew(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if at := p.fewTurnsAt(now); at.After(now) && !at.After(now.Add(fewKeptMost)) {
+		p.fewUntil = at.Add(fewKeptFor)
+	}
+}
+
+// keptForFew is an error with the time until when a list's search gives way, nil if it need not.
+func (p *pacer) keptForFew() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if wait := time.Until(p.fewUntil); wait > 0 {
+		return &PacedBusyError{RetryAfter: wait}
+	}
+	return nil
+}
+
+// fewReadyAt is when a search with few requests can send its first and need not give up its
+// second for want of a turn.
+func (p *pacer) fewReadyAt(now time.Time) time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return later(p.fewTurnsAt(now), p.fewEnded.Add(fewSpacing))
+}
+
+// fewTurnsAt is fewReadyAt by the limits that are known alone.
+func (p *pacer) fewTurnsAt(now time.Time) time.Time {
+	free := p.readyAt(now, paceSearch)
+	for _, q := range []*backgroundQuota{&p.daily, &p.quota} {
+		if !q.on(now) {
+			continue
+		}
+		second := later(q.next, now).Add(q.interval - q.burst)
+		if !q.until.IsZero() {
+			second = earlier(second, q.until)
+		}
+		free = later(free, second)
 	}
 	return free
 }

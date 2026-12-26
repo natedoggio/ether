@@ -14,6 +14,7 @@ import {
   type RequestShows,
 } from "../../lib/keptRequests";
 import { Disclosure } from "../Disclosure";
+import { alsoIn } from "../../lib/keptVersions";
 
 /** How much of a show a yes can keep instead of what was asked for. */
 const AMOUNTS: Record<string, RequestShows> = {
@@ -97,6 +98,12 @@ export function OpenRequest({
         {request.kept ? (
           <p className="mt-0.5 break-words text-xs text-fg-muted">
             {t("Kept already. With a yes it is kept for them too.")}
+          </p>
+        ) : request.versions?.length ? (
+          <p className="mt-0.5 break-words text-xs text-fg-muted">
+            {t("Kept in other versions too: {names}", {
+              names: alsoIn(request.versions, false),
+            })}
           </p>
         ) : null}
       </div>

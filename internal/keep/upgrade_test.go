@@ -581,7 +581,7 @@ func TestSettleLocksTheRoutesItReplaces(t *testing.T) {
 func TestUpgradeNobodyPressedFor(t *testing.T) {
 	w, _ := lossWorld(t, 2)
 	ctx := t.Context()
-	presses, work := w.s.AddStatus().Presses, must(w.s.listWork(ctx, w.clock.db))
+	presses, work := w.s.AddStatus().Presses, must(w.s.listWork(ctx, true, w.clock.db))
 	j := w.offered(1)
 	rank := func() (rank int) {
 		check(t, w.db.QueryRowContext(ctx, `SELECT rank FROM keep_jobs WHERE id=?`, j.ID).Scan(&rank))
@@ -594,7 +594,7 @@ func TestUpgradeNobodyPressedFor(t *testing.T) {
 	if rank() != 1 {
 		t.Error("before the lists once its title is requested")
 	}
-	if n := must(w.s.listWork(ctx, w.clock.db)); n != work {
+	if n := must(w.s.listWork(ctx, true, w.clock.db)); n != work {
 		t.Errorf("work of a list: %d, before %d", n, work)
 	}
 	if got := w.upgrade(2); got.Automatic() {
@@ -618,7 +618,7 @@ func TestUpgradesNobodyPressedForComeLast(t *testing.T) {
 	list := must(w.s.add(ctx, Keep{TitleKey: core.MovieKey(10), Profile: "4K"}, byList, "b"))
 	must(svc.Keep(ctx, actor(1, "sources.manage"), core.MovieKey(11)))
 	pass := func(claims bool) (got []int64) {
-		must(w.s.WalkDueJobs(ctx, 8, func(j Job) (bool, error) {
+		must(w.s.WalkDueJobs(ctx, 8, Between{}, func(j Job) (bool, error) {
 			if got = append(got, j.ID); claims {
 				w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, j.ID)
 			}
@@ -651,5 +651,42 @@ func TestUpgradesNobodyPressedForComeLast(t *testing.T) {
 	check(t, w.s.walkDue(ctx, `rank=1 AND `, w.clock.db, last+9, 8, func(j Job) error { before = append(before, j.ID); return nil }))
 	if !slices.Equal(before, []int64{last}) {
 		t.Errorf("a leader from before visits %v", before)
+	}
+}
+
+// Between any two of them a pass looks for what comes before: what a person pressed for, and
+// titles that leave their lists.
+func TestUpgradesNobodyPressedForGiveWay(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		comes func(t *testing.T, w *readyWorld)
+		want  []int64 // in this pass, of three upgrades and 11, the press
+	}{
+		{"nothing comes", func(*testing.T, *readyWorld) {}, []int64{1, 2, 3}},
+		{"a person presses", func(t *testing.T, w *readyWorld) {
+			must(wishes(w.s).Keep(t.Context(), actor(1, "sources.manage"), core.MovieKey(11)))
+		}, []int64{1, 11, 2, 3}},
+		{"a title leaves its list", func(t *testing.T, w *readyWorld) {
+			w.exec(`INSERT INTO keep_lists(id,source,policy,created_at) VALUES(1,'a:1','{}',1)`)
+			w.exec(`INSERT INTO keep_list_titles(list_id,title_key,place,state,after_at) VALUES(1,5,0,'leaving',0)`)
+		}, []int64{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := lossWorld(t, 3)
+			for n := 1; n <= 3; n++ {
+				w.offered(n)
+			}
+			var got []int64
+			must(w.s.WalkDueJobs(t.Context(), 8, Between{}, func(j Job) (bool, error) {
+				if got = append(got, must(w.s.Job(t.Context(), j.ID)).TitleKey.TMDB()); len(got) == 1 {
+					tc.comes(t, w)
+				}
+				w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, j.ID)
+				return true, nil
+			}))
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("visited %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

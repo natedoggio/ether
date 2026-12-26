@@ -36,7 +36,7 @@ func init() {
 	//
 	// The index finds an episode that is still kept under its former number. It
 	// is written with a new keep and when a row gets another episode, not when
-	// a row moves or a copy is bound.
+	// a row moves or a copy of the same episode is bound.
 	store.Register("keep", 30, `
 ALTER TABLE keep_bindings ADD COLUMN story TEXT NOT NULL DEFAULT '';
 ALTER TABLE keep_bindings ADD COLUMN story_number TEXT NOT NULL DEFAULT '';
@@ -60,8 +60,12 @@ const needRenumbered JobOutcome = "renumbered"
 // currentRenumbered selects, on keep_bindings b, such a title.
 const currentRenumbered = `b.renumbered_revision=b.revision AND b.renumbered_at>0`
 
+// seenSQL is when a comparison found, on keep_bindings b, that the title is not the episode
+// at its key: below 0 the first time, above 0 once it is marked, 0 if none did.
+const seenSQL = `CASE WHEN b.renumbered_revision=b.revision THEN COALESCE(b.renumbered_at,0) ELSE 0 END`
+
 // unsettledSQL is whether a title of a binding b is marked, or waits for its second look.
-const unsettledSQL = `CASE WHEN b.renumbered_revision=b.revision AND b.renumbered_at<>0 THEN 1 ELSE 0 END=1`
+const unsettledSQL = seenSQL + `<>0`
 
 const storiesSQL = `SELECT b.keep_id,b.title_key,b.story,b.story_number,CASE WHEN ` + currentRenumbered + ` THEN b.renumbered_at ELSE 0 END,CASE WHEN ` + currentRenumbered + ` THEN COALESCE(b.renumbered_by,0) ELSE 0 END FROM keep_bindings b`
 
@@ -215,6 +219,9 @@ func (l Layout) proven() []core.SameEpisode {
 type Follower struct {
 	Store     *Store
 	Catalogue Catalogue
+	// Moved, if set, hears that rows have another number or episode now, by which blocks
+	// can name them.
+	Moved func()
 	// Daily: Check is part of the day's one walk, and not of one that is made again for
 	// what is not settled. Only that has an order loaded for a row that is marked: who it
 	// is can be in what is still to come, but nobody waits for it.
@@ -223,8 +230,8 @@ type Follower struct {
 	passes bool // the show's pass goes on after it, and writes the show's list
 }
 
-// compared is what a comparison of a show came to.
-type compared struct {
+// followed is what a comparison of a show came to.
+type followed struct {
 	wait time.Duration // when to look again; 0 for never
 	// open: a row has the id of another provider's order, and is neither proven to be an
 	// episode of this one nor marked yet.
@@ -238,6 +245,14 @@ type compared struct {
 func (f Follower) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisodes, pages int) (used int, done bool, err error) {
 	f.passes = true
 	return f.Store.reconcile(ctx, id, episodes, f.follow, pages)
+}
+
+func (f Follower) apply(ctx context.Context, steps []step, clock time.Time) error {
+	err := f.Store.apply(ctx, steps, clock)
+	if err == nil && f.Moved != nil && slices.ContainsFunc(steps, func(m step) bool { return m.to != m.key || m.now != m.story }) {
+		f.Moved()
+	}
+	return err
 }
 
 // RetrySoon is how soon a row held by a running job, or one that changed
@@ -266,6 +281,7 @@ type step struct {
 	running bool           // its job runs: nothing happens to it yet
 	waits   bool           // it, or one in its way, cannot leave yet
 	root    core.RatingKey // the first one that keeps it from going
+	forgets bool           // the copy that it remembers (forgetCopies)
 }
 
 // stays is the step of a row nothing happens to.
@@ -425,21 +441,22 @@ func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Du
 func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.RatingKey]CatalogueStory) (wait time.Duration, err error) {
 	var learned []step
 	var differ, given []core.RatingKey
-	titles := map[int64]Story{}
+	titles := map[int64][]storyRow{} // a page has all rows of a key, and so of a title
 	for _, r := range rows {
-		if r.story.Known() {
-			titles[r.title] = r.story
-		}
+		titles[r.title] = append(titles[r.title], storyRow{keep: r.keep, title: r.title, story: r.story, seen: r.seen})
 	}
 	for _, r := range rows {
 		at, there := stories[r.key]
 		switch same, told := at.Same(r.story); {
 		case !r.story.Known():
 			is := at.Story
-			if of, known := titles[r.title]; known && (!is.Known() || of.Other(is)) {
-				is = of
+			of := titleStory(titles[r.title])
+			if same, _ := of.Same(is); of.Known() && !same {
+				is = of // also where another provider numbers the show now, as in tellStories
 			}
-			if m := r.learns(is); m.changes() {
+			m := r.learns(is)
+			m.forgets = r.hold == 0 && len(titles[r.title]) > 1 && r.story.loses(is, Story{})
+			if m.changes() {
 				learned = append(learned, m)
 			}
 		case told && same && r.seen == 0:
@@ -457,7 +474,7 @@ func (f Follower) compare(ctx context.Context, rows []keptRow, stories map[core.
 	if len(learned) > 0 {
 		clock, e := f.Store.DatabaseTime(ctx)
 		if e == nil {
-			e = f.Store.apply(ctx, learned, clock)
+			e = f.apply(ctx, learned, clock)
 		}
 		if e != nil {
 			wait, err = RetrySoon, errors.Join(err, e)
@@ -541,8 +558,8 @@ func (s *Store) rowsOf(ctx context.Context, show core.RatingKey, l Layout) ([]ke
 // While the list of a kept show is still the one of the order before, nobody goes: a row
 // is found in it by its place (showEpisodes.works). They go in the show's pass, right
 // before that writes the new list, which it does once no row is open.
-func (f Follower) follow(ctx context.Context, show core.RatingKey) (c compared, err error) {
-	c = compared{wait: RetrySoon, open: true} // for each error
+func (f Follower) follow(ctx context.Context, show core.RatingKey) (c followed, err error) {
+	c = followed{wait: RetrySoon, open: true} // for each error
 	s := f.Store
 	l, err := f.Catalogue.Show(ctx, show)
 	if err != nil {
@@ -606,12 +623,12 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (c compared, 
 		}
 	}
 	steps = slices.DeleteFunc(steps, func(m step) bool { return !m.changes() })
-	if err := s.apply(ctx, steps, clock); errors.Is(err, ErrStale) { // changed since it was read
+	if err := f.apply(ctx, steps, clock); errors.Is(err, ErrStale) { // changed since it was read
 		return c, nil
 	} else if err != nil {
 		return c, err
 	}
-	c = compared{wait, open, l}
+	c = followed{wait, open, l}
 	if held && !f.passes || slices.ContainsFunc(steps, func(m step) bool { return m.touches() || m.at != m.seen }) {
 		// Some have made room for others the show wants, or one is not right
 		// that the show may let go of: before a second look marks any.
@@ -662,12 +679,7 @@ func now0(at, now int64, most time.Duration) int64 { return most.Milliseconds() 
 // its key, unless its copy was chosen by another number.
 func (r keptRow) learns(at Story) step {
 	m := r.stays()
-	if !at.Known() || r.story.Episode != 0 && !r.story.SameNumber(at) {
-		return m
-	}
-	if m.now = at; r.hold == 0 {
-		m.now = Story{By: at.By, ID: at.ID}
-	}
+	m.now = r.story.told(r.hold != 0, at, Story{})
 	return m
 }
 
@@ -883,6 +895,9 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 				return err
 			}
 		}
+		if err := st.forgetCopies(ctx, keepsOf(slices.DeleteFunc(slices.Clone(steps), func(m step) bool { return !m.forgets }))); err != nil {
+			return err
+		}
 		for part := range slices.Chunk(moved, moveChunk) {
 			if err := exec(addsSQL(part)); err != nil {
 				return err
@@ -957,7 +972,7 @@ func keepsOf(steps []step) []int64 {
 }
 
 // valuesOf is a VALUES list, one row for each step, whose columns have types.
-func valuesOf(steps []step, types string, row func(step) []any) (list string, args []any) {
+func valuesOf[T any](steps []T, types string, row func(T) []any) (list string, args []any) {
 	one := `(CAST(? AS ` + strings.ReplaceAll(types, ` `, `),CAST(? AS `) + `))`
 	for _, m := range steps {
 		args = append(args, row(m)...)
@@ -985,6 +1000,132 @@ func boundSQL(steps []step) (string, []any) {
 	return `UPDATE keep_bindings SET title_key=v.column2,story=v.column3,story_number=v.column4,revision=v.column5,
 renumbered_revision=CASE WHEN v.column6=0 THEN NULL ELSE v.column5 END,renumbered_at=NULLIF(v.column6,0),renumbered_by=NULLIF(v.column7,0)
 FROM ` + list + ` WHERE keep_bindings.keep_id=v.column1`, args
+}
+
+// storyRow is a row of a film or an episode as far as it says whom the title is for.
+type storyRow struct {
+	keep, title    int64 // its first row
+	key            core.RatingKey
+	hold, revision int64
+	story          Story
+	seen           int64 // as about has it: marked if above 0
+}
+
+// titleStory is whom a title is for by all its rows.
+func titleStory(rows []storyRow) Story { return titleRow(rows).story }
+
+// titleRow is the row that says whom the title is for: the first one that knows it and is
+// not marked, for a marked one has the copy of the episode before; then a marked one. If
+// none knows it that row says nothing.
+func titleRow(rows []storyRow) storyRow {
+	first := func(r storyRow) int { return store.BoolInt(r.keep != r.title) }
+	rows = slices.SortedFunc(slices.Values(rows), func(a, b storyRow) int {
+		return cmp.Or(cmp.Compare(store.BoolInt(a.seen > 0), store.BoolInt(b.seen > 0)), cmp.Compare(first(a), first(b)), cmp.Compare(a.keep, b.keep))
+	})
+	for _, r := range rows {
+		if r.story.Known() {
+			return r
+		}
+	}
+	return storyRow{}
+}
+
+func rowsOfSQL(n int) string {
+	return `SELECT b.keep_id,` + titleSQL("b.keep_id") + `,b.title_key,COALESCE(b.hold_id,0),b.revision,b.story,b.story_number,` + seenSQL + ` FROM keep_bindings b
+ WHERE b.keep_id IN (SELECT vu.id FROM keep_titles vk CROSS JOIN keep_titles vu WHERE vk.id IN (` + marks(n) + `) AND vu.title_key=vk.title_key AND ` + titleSQL("vu.id") + `=COALESCE(vk.version_of,vk.id)) ORDER BY b.keep_id,b.title_key`
+}
+
+// lockStories locks the bindings of all rows of the titles that keeps are rows of, in the
+// order of locks.go, and reads them. Whoever has them locked waits for nothing.
+func (s *Store) lockStories(ctx context.Context, keeps ...int64) ([]storyRow, error) {
+	return s.readStories(ctx, store.ForUpdate(store.DialectOf(s.pool)), keeps...)
+}
+
+func (s *Store) readStories(ctx context.Context, lock string, keeps ...int64) (out []storyRow, err error) {
+	if len(keeps) == 0 {
+		return nil, nil
+	}
+	return out, s.each(ctx, rowsOfSQL(len(keeps))+lock, func(rows *sql.Rows) error {
+		var r storyRow
+		var id, number string
+		err := rows.Scan(&r.keep, &r.title, &r.key, &r.hold, &r.revision, &id, &number, &r.seen)
+		r.story = parseStory(id, number)
+		out = append(out, r)
+		return err
+	}, anys(keeps)...)
+}
+
+// told is whom a title is for, by one of its rows; what its rows say (titleStory) if of is
+// not known. was is the episode before, if the title is given up to this one.
+type told struct {
+	keep    int64
+	of, was Story
+}
+
+// tellStories tells all rows of titles whom each is for, so that whoever asks can ask the
+// first one. But a copy says what its row is of: one that has the copy of another episode
+// goes on saying that, for else its file would pass for the episode that it is not. The
+// comparison marks such a row. What a row takes on Story.told says.
+//
+// The comparison writes stories too, by its steps and with the same rules (compare), and it
+// alone gives the rows of a title the id that their episode has in another order.
+func (s *Store) tellStories(ctx context.Context, titles ...told) error {
+	keeps := make([]int64, len(titles))
+	for i, t := range titles {
+		keeps[i] = t.keep
+	}
+	rows, err := s.lockStories(ctx, keeps...)
+	if err != nil {
+		return err
+	}
+	of, by := map[int64][]storyRow{}, map[int64]int64{}
+	for _, r := range rows {
+		of[r.title], by[r.keep] = append(of[r.title], r), r.title
+	}
+	var changed []storyRow
+	var forget []int64
+	for _, t := range titles {
+		its := of[by[t.keep]]
+		if !t.of.Known() {
+			t.of = titleStory(its)
+		}
+		for _, r := range its {
+			if r.hold == 0 && r.story.loses(t.of, t.was) {
+				forget = append(forget, r.keep)
+			}
+			if now := r.story.told(r.hold != 0, t.of, t.was); now != r.story {
+				r.story = now
+				changed = append(changed, r)
+			}
+		}
+	}
+	for part := range slices.Chunk(changed, moveChunk) {
+		query, args := storySQL(part)
+		if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+			return err
+		}
+	}
+	return s.forgetCopies(ctx, forget)
+}
+
+// forgetSQL has bindings without a copy forget the one they remember (standDown).
+const forgetSQL = `UPDATE keep_bindings SET release_id='',payload_crc=NULL,file_path='',file_size=0,bound_by='',release_name='',named_hold=0`
+
+// forgetCopies is for rows whose title turns out to be for another episode than the copy
+// that they remember: whoever switches the version on again must not get that one. A
+// version that is off is not marked any more either. One that stands is until the next
+// comparison, which has it searched for then (searchFound).
+func (s *Store) forgetCopies(ctx context.Context, keeps []int64) error {
+	return inChunks(keeps, func(in string, args []any) error {
+		_, err := s.db.ExecContext(ctx, forgetSQL+`,renumbered_at=CASE WHEN keep_id IN (SELECT id FROM keep_titles WHERE has_version=0) THEN NULL ELSE renumbered_at END
+ WHERE hold_id IS NULL AND keep_id`+in, args...)
+		return err
+	})
+}
+
+func storySQL(rows []storyRow) (string, []any) {
+	list, args := valuesOf(rows, `BIGINT TEXT TEXT`, func(r storyRow) []any { return []any{r.keep, r.story.id(), r.story.number()} })
+	return `UPDATE keep_bindings SET story=v.column2,story_number=v.column3 FROM ` + list + ` WHERE keep_bindings.keep_id=v.column1`, args
 }
 
 // addsSQL has the open adds go along: they are for the same episodes.
@@ -1214,7 +1355,7 @@ func (s *Store) about(ctx context.Context, keepID int64, key core.RatingKey) (st
 		return Story{}, 0, err
 	}
 	var id, number string
-	err = s.db.QueryRowContext(ctx, `SELECT b.story,b.story_number,CASE WHEN b.renumbered_revision=b.revision THEN COALESCE(b.renumbered_at,0) ELSE 0 END FROM keep_bindings b WHERE b.keep_id=? AND b.title_key=?`, keepID, int64(key)).Scan(&id, &number, &seen)
+	err = s.db.QueryRowContext(ctx, `SELECT b.story,b.story_number,`+seenSQL+` FROM keep_bindings b WHERE b.keep_id=? AND b.title_key=?`, keepID, int64(key)).Scan(&id, &number, &seen)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Story{}, 0, nil // a job makes it
 	}
@@ -1254,12 +1395,23 @@ func (s *Store) ChosenFor(ctx context.Context, titles []core.RatingKey) (map[str
 	})
 }
 
+// aboutTitle is about, for the title that a row is of in all its versions (titleRow).
+func (s *Store) aboutTitle(ctx context.Context, keepID int64) (story Story, seen int64, err error) {
+	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+		return Story{}, 0, err
+	}
+	rows, err := s.readStories(ctx, "", keepID)
+	of := titleRow(rows)
+	return of.story, of.seen, err
+}
+
 // asks refuses with ErrRenumbered what is asked of a title for the episode at
 // its key, now, while the title is kept for another. givenUp says that the
 // title may be given up to this one: it is marked, or was open for as long as it may be
-// (openFor).
-func (s *Store) asks(ctx context.Context, keepID int64, key core.RatingKey, now Story) (was Story, givenUp bool, err error) {
-	was, seen, err := s.about(ctx, keepID, key)
+// (openFor). The title is asked, not this row alone, whose copy may not say its episode
+// while another version knows it.
+func (s *Store) asks(ctx context.Context, keepID int64, now Story) (was Story, givenUp bool, err error) {
+	was, seen, err := s.aboutTitle(ctx, keepID)
 	if err != nil || !was.Other(now) || seen > 0 {
 		return was, err == nil && was.Other(now), err
 	}
@@ -1277,7 +1429,7 @@ func (s *Store) asks(ctx context.Context, keepID int64, key core.RatingKey, now 
 // on, with one it is marked, and is when another copy is bound. So with each of its
 // versions. It comes after the job's writes, in the order of locks.go.
 func (s *Store) searchAnew(ctx context.Context, keepID int64, key core.RatingKey, now Story, actor int64) error {
-	was, givenUp, err := s.asks(ctx, keepID, key, now)
+	was, givenUp, err := s.asks(ctx, keepID, now)
 	if err != nil || !givenUp {
 		return err
 	}
@@ -1289,8 +1441,19 @@ func (s *Store) searchAnew(ctx context.Context, keepID int64, key core.RatingKey
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET story=CASE WHEN hold_id IS NULL THEN ? ELSE story END,story_number=CASE WHEN hold_id IS NULL THEN '' ELSE story_number END,
-renumbered_at=CASE WHEN hold_id IS NULL THEN NULL ELSE ABS(renumbered_at) END WHERE keep_id IN (`+marks(len(rows))+`) AND title_key=?`, append(append([]any{now.id()}, anys(rows)...), int64(key))...); err != nil {
+	if err := s.tellStories(ctx, told{keepID, now, was}); err != nil {
+		return err
+	}
+	// One with a copy of the episode before may never have been seen by a comparison, for
+	// that did not know its episode.
+	clock, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET
+renumbered_at=CASE WHEN hold_id IS NULL THEN NULL WHEN story<>? THEN renumbered_at WHEN renumbered_revision=revision AND renumbered_at<>0 THEN ABS(renumbered_at) ELSE ? END,
+renumbered_revision=CASE WHEN hold_id IS NOT NULL AND story=? THEN revision ELSE renumbered_revision END
+WHERE keep_id IN (`+marks(len(rows))+`) AND title_key=?`, slices.Concat([]any{was.id(), ms(clock), was.id()}, anys(rows), []any{int64(key)})...); err != nil {
 		return err
 	}
 	for _, id := range rows {
