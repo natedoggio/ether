@@ -182,6 +182,26 @@ func TestCheckNZB(t *testing.T) {
 	} else {
 		check(t, s.Store.WriteNZBCheck(ctx, second, n.set, got, 1))
 	}
+	bigger := wholeFile(member, 7)
+	bigger.Size = 2 << 30
+	check(t, s.Vault.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{bigger}}))
+	must(s.Store.RecordChanged(ctx, key))
+	other := nextCheck(t, s, n.set)
+	for name, answer := range map[string]struct {
+		says core.CopyResult
+		want keep.NZBAnswer
+	}{"no proof": {denied, keep.NZBUnsure}, "missing": {missing, keep.NZBGone}, "there": {ok, keep.NZBThere}} {
+		got := run("another size, "+name, other, [2]core.CopyResult{ok, answer.says}, ok, answer.want, true, append([]string{"a whole"}, map[bool][]string{true: few[2:]}[answer.want == keep.NZBGone]...)...)
+		if got.Proof == nil || got.Proof.FileSize != bigger.Size {
+			t.Fatalf("another size, %s: proof %+v", name, got.Proof)
+		}
+		if answer.want == keep.NZBThere {
+			check(t, s.Store.WriteNZBCheck(ctx, other, n.set, got, 1))
+		}
+	}
+	if n.learned != 0 {
+		t.Error("the files of the NZB were read again")
+	}
 	page := must(s.Store.Page(ctx, 0, 100, keep.Evidence{Configured: map[string]string{keep.UsenetProvider: n.set}}))
 	if page.Counts[keep.State{Kind: keep.Ready}] != 8 {
 		t.Fatal(page.Counts)

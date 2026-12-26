@@ -123,15 +123,15 @@ func (s Sources) lookAtNZB(ctx context.Context, c keep.NZBCheck, set string) (r 
 		return r, err
 	}
 	lost := c.Status == keep.RouteGone // already: nothing more follows
-	b := keep.Binding{FilePath: c.File, FileSize: c.Size}
-	if !b.Prove(rec, crc, c.Key) {
+	b, ok := keep.ProveNZB(rec, crc, c.Key, c.File)
+	if !ok {
 		if r.Answer, err = s.learnAgain(ctx, c); err != nil || r.Answer != keep.NZBThere {
 			return r, err
 		}
 		if rec, crc, err = s.readNZB(ctx, c.Key); err != nil {
 			return r, err
 		}
-		if !b.Prove(rec, crc, c.Key) {
+		if b, ok = keep.ProveNZB(rec, crc, c.Key, c.File); !ok {
 			return keep.NZBResult{Answer: keep.NZBUnread}, nil
 		}
 	}

@@ -145,7 +145,6 @@ type NZBCheck struct {
 	Key       vault.Key
 	Name      string // the release's
 	File      string
-	Size      int64
 	Sum       int64 // the file's description when it was bound or last proven (payload_crc)
 	Described bool  // the vault still describes it so, for every title that has it
 	Title     core.RatingKey
@@ -442,8 +441,8 @@ func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait 
 		var otherwise int
 		// A title that has it as something else goes first: what is proven for it then is
 		// written for all of them (proveNZB).
-		err = s.db.QueryRowContext(ctx, `SELECT b.title_key,b.file_size,COALESCE(b.payload_crc,0),b.story,CASE WHEN `+nzbOtherwise+` THEN 1 ELSE 0 END AS otherwise
- FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.hold_id=? AND b.file_path=? ORDER BY otherwise DESC,b.keep_id LIMIT 1`, c.Hold, c.File).Scan(&c.Title, &c.Size, &c.Sum, &story, &otherwise)
+		err = s.db.QueryRowContext(ctx, `SELECT b.title_key,COALESCE(b.payload_crc,0),b.story,CASE WHEN `+nzbOtherwise+` THEN 1 ELSE 0 END AS otherwise
+ FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.hold_id=? AND b.file_path=? ORDER BY otherwise DESC,b.keep_id LIMIT 1`, c.Hold, c.File).Scan(&c.Title, &c.Sum, &story, &otherwise)
 		if err == nil {
 			c.Story, c.Described = parseStory(story, ""), otherwise == 0
 			return c, 0, true, nil
@@ -633,8 +632,9 @@ func (s *Store) boundNZB(ctx context.Context, r Route, selection string, now tim
 	return s.writeNZB(ctx, c, n, at, now, "", len(found) == 0, told...)
 }
 
-// proveNZB writes that the file c is described as in proof, for the titles bound
-// to it and in the vault. They come before the hold and its routes (locks.go).
+// proveNZB writes that the file c is described as in proof, with its size, for all titles
+// bound to it, whatever they had it as, and in the vault. They come before the hold and
+// its routes (locks.go).
 func (s *Store) proveNZB(ctx context.Context, c NZBCheck, b Binding) error {
 	p := b.proof
 	if p == nil || !p.nzb || p.key != string(c.Key) || p.path != c.File {
@@ -653,7 +653,7 @@ func (s *Store) proveNZB(ctx context.Context, c NZBCheck, b Binding) error {
 	if err := changed(s.db.ExecContext(ctx, `UPDATE vault_members SET file_sum=? WHERE key=? AND member=? AND size=?`, p.sum, c.Key, p.member, p.size)); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET payload_crc=? WHERE hold_id=? AND file_path=? AND file_size=?`, p.sum, c.Hold, c.File, p.size)
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET payload_crc=?,file_size=? WHERE hold_id=? AND file_path=?`, p.sum, p.size, c.Hold, c.File)
 	return err
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -573,6 +574,78 @@ func TestNZBDescribedOtherwise(t *testing.T) {
 	}
 }
 
+// Whatever the NZB says otherwise of a file, its size too, the file is what it says today,
+// for all titles that have it: a look asks for that one, and what it proves is written for
+// all of them, also for one that was bound to it before.
+func TestNZBSaysAnotherSize(t *testing.T) {
+	const size = 2 << 20
+	was := postedFile("a.mkv", 0)
+	bigger, elsewhere, both := was, postedFile("a.mkv", 7), was
+	bigger.Size, both.Size, both.Extents = size, size, []vault.Extent{{Offset: 7, Size: size}}
+	for name, now := range map[string]vault.Member{"the size": bigger, "the description": elsewhere, "both": both} {
+		for _, later := range []bool{false, true} { // the second title has the file as it is now
+			for _, answer := range []NZBAnswer{NZBThere, NZBUnsure, NZBGone} {
+				t.Run(fmt.Sprintf("%s, later %v, answer %d", name, later, answer), func(t *testing.T) {
+					ctx, p := t.Context(), newPosts(t)
+					key, films := p.keep("s", "a.mkv")
+					p.n++
+					films = append(films, must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(p.n)}, owner)))
+					if !later {
+						check(t, p.bind(films[1], key, "a.mkv", "s", true))
+					}
+					check(t, p.v.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{now}}))
+					if later {
+						check(t, p.bind(films[1], key, "a.mkv", "s", true))
+					}
+					is := func(when string, sizes [2]int64, want ...string) {
+						t.Helper()
+						for i, k := range films {
+							p.state(k, "s", want[i])
+							if got := p.row(k, "s").FileSize; got != sizes[i] {
+								t.Errorf("%s: title %d has %d bytes, want %d", when, i, got, sizes[i])
+							}
+						}
+					}
+					look := func(answer NZBAnswer) {
+						t.Helper()
+						c, _, ok := p.next("s")
+						if !ok || c.Described {
+							must(p.s.RecordChanged(ctx, key))
+							if c, _, ok = p.next("s"); !ok || c.Described {
+								t.Fatalf("next %v: %+v", ok, c)
+							}
+						}
+						check(t, p.s.WriteNZBCheck(ctx, c, "s", NZBResult{Answer: answer, Whole: true, Proof: p.proof(key, "a.mkv")}, 1))
+					}
+					before, second := [2]int64{was.Size, was.Size}, "not-held/unconfirmed"
+					if later {
+						before[1], second = now.Size, "ready"
+					}
+					is("changed", before, "not-held/unconfirmed", second)
+					look(answer)
+					switch answer {
+					case NZBUnsure:
+						is("no proof", before, "not-held/unconfirmed", second)
+					case NZBGone:
+						is("missing", before, "not-held/unconfirmed", "not-held/unconfirmed")
+						p.clock.db = p.clock.db.Add(nzbMissAgain)
+						look(answer)
+						is("missing again", before, "needs-you/gone-from-account", "needs-you/gone-from-account")
+					}
+					if answer != NZBThere {
+						p.clock.db = p.clock.db.Add(nzbLostAgain)
+						look(NZBThere)
+					}
+					is("found", [2]int64{now.Size, now.Size}, "ready", "ready")
+					if lost, _, err := p.s.LostNZB(ctx, key, "a.mkv", "s"); err != nil || lost || must(p.s.RecordChanged(ctx, key)) {
+						t.Errorf("lost %v, %v, or still described otherwise", lost, err)
+					}
+				})
+			}
+		}
+	}
+}
+
 // A file that has several routes is what the one on the present providers says, else the
 // newest, whoever reads it, and has that one alone after the next check.
 func TestNZBOneRoute(t *testing.T) {
@@ -669,10 +742,17 @@ func (p *posts) describe(key vault.Key, file string, at int64) {
 	check(p.t, p.v.SetLayout(p.t.Context(), key, vault.Layout{Container: "raw", Members: []vault.Member{postedFile(file, at)}}))
 }
 
+// size is that of the file as the stored NZB has it now.
+func (p *posts) size(key vault.Key, file string) int64 {
+	p.t.Helper()
+	of := must(p.v.Get(p.t.Context(), key)).Layout.Members
+	return of[slices.IndexFunc(of, func(m vault.Member) bool { return m.Name == file })].Size
+}
+
 // proof is the file as the stored NZB describes it now.
 func (p *posts) proof(key vault.Key, file string) *Binding {
 	p.t.Helper()
-	b := &Binding{FilePath: file, FileSize: 1 << 20}
+	b := &Binding{FilePath: file, FileSize: p.size(key, file)}
 	if !b.Verify(p.t.Context(), p.v, key) {
 		p.t.Fatal("not covered")
 	}
@@ -694,7 +774,7 @@ func (p *posts) bind(k Keep, key vault.Key, file, set string, proven bool) error
 	p.t.Helper()
 	ctx := p.t.Context()
 	j := must(p.s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobAdd}))
-	b := Binding{FilePath: file, FileSize: 1 << 20, BoundBy: BoundByMatch, Unproven: !proven}
+	b := Binding{FilePath: file, FileSize: p.size(key, file), BoundBy: BoundByMatch, Unproven: !proven}
 	if !b.Verify(ctx, p.v, key) {
 		p.t.Fatal("not covered")
 	}
@@ -911,7 +991,7 @@ func TestNZBRecordChanged(t *testing.T) {
 	if !ok || c.File != "a.mkv" || c.Described {
 		t.Fatalf("%+v", c)
 	}
-	proof := Binding{FilePath: c.File, FileSize: c.Size}
+	proof := Binding{FilePath: c.File, FileSize: p.size(key, c.File)}
 	if !proof.Verify(ctx, p.v, key) {
 		t.Fatal("not covered")
 	}
