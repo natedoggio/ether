@@ -158,6 +158,9 @@ func TestKeptListStatus(t *testing.T) {
 		if want := w["code"] == "renumbered"; blocked != want || want && (by["key"] != core.EpisodeKey(7, 2, 5).String() || by["season"] != 2.0 || by["episode"] != 5.0) {
 			t.Errorf("a warning %v", w)
 		}
+		if picked, there := w["picked"].(map[string]any); there != blocked || there && (picked["name"] != "Another.Release.2020.1080p-GRP" || len(picked) != 1) {
+			t.Errorf("of what was picked a warning says %v", w)
+		}
 		if code, _ := w["code"].(string); !slices.Contains(codes, code) || w["at"] == nil {
 			t.Errorf("%v warns %v", k.(map[string]any)["key"], w)
 		}

@@ -23,7 +23,9 @@ import (
 // episodes are now: each by an id that is there once. Nothing is ever deleted
 // or put together. A row that is not right where it is, and cannot go, is
 // marked, with a copy or without: it waits for the owner, and Play does not take
-// its copy, until a later look finds it right or the owner searches for it anew.
+// its copy, until a later look finds it right or the owner searches for it anew. Its
+// work ends, also a release that a person picked: the warning names that (endedPick),
+// and the history has it.
 func init() {
 	// story is the episode the row is kept for (Story.id), story_number the
 	// number that goes with it (Story.number). While the row's binding revision
@@ -891,7 +893,8 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 				return err
 			}
 		}
-		if err := st.settleWork(ctx, moved, renamed, marked); err != nil {
+		picks, err := st.settleWork(ctx, moved, renamed, marked)
+		if err != nil {
 			return err
 		}
 		var keys []string
@@ -926,7 +929,7 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 			}
 			events = append(events, e)
 		}
-		if err := st.record(ctx, clock, events...); err != nil {
+		if err := st.record(ctx, clock, append(events, picks...)...); err != nil {
 			return err
 		}
 		// The last, for a job locks its season; in the order of those.
@@ -1108,7 +1111,17 @@ func (s *Store) renameWritten(ctx context.Context, m step) error {
 // and ends the work of what is marked. All other work goes on under the new
 // number. The choices offered for what moved or is marked, in their own lists
 // and in their season's, are taken back: they are for files of the old number.
-func (s *Store) settleWork(ctx context.Context, moved, renamed, marked []step) error {
+// It returns the picks that it ended.
+func (s *Store) settleWork(ctx context.Context, moved, renamed, marked []step) (picks []HistoryEvent, err error) {
+	if err := inChunks(keepsOf(marked), func(in string, args []any) error {
+		return s.each(ctx, pickedSQL+in+` ORDER BY id`, func(rows *sql.Rows) error {
+			e, err := endedPickEvent(rows)
+			picks = append(picks, e)
+			return err
+		}, args...)
+	}); err != nil {
+		return nil, err
+	}
 	for _, end := range []struct {
 		steps         []step
 		which, update string
@@ -1125,23 +1138,33 @@ func (s *Store) settleWork(ctx context.Context, moved, renamed, marked []step) e
 				return err
 			}, args...)
 		}); err != nil {
-			return err
+			return nil, err
 		}
 		if _, err := s.byIDs(ctx, end.update, ids); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	seasons, err := s.applied(ctx, "keep", seasonStep)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return inChunks(keepsOf(slices.Concat(moved, marked)), func(in string, args []any) error {
+	return picks, inChunks(keepsOf(slices.Concat(moved, marked)), func(in string, args []any) error {
 		_, err := s.db.ExecContext(ctx, `DELETE FROM keep_candidates WHERE keep_id`+in, args...)
 		if err == nil && seasons {
 			_, err = s.db.ExecContext(ctx, `DELETE FROM keep_season_candidates WHERE keep_id`+in, args...)
 		}
 		return err
 	})
+}
+
+// endedPickEvent is the event of a pick that ended with the mark, of a row of pickedSQL.
+func endedPickEvent(rows *sql.Rows) (HistoryEvent, error) {
+	e := HistoryEvent{Event: EventPickEnded, Result: string(needRenumbered)}
+	var record string
+	err := rows.Scan(&e.Title, &e.Keep, &record)
+	p, _ := ParsePick(record)
+	e.Name, e.Size, e.Detail.Was = cmp.Or(p.Name, HiddenName), p.Size, p.Episode
+	return e, err
 }
 
 // searchFound has titles searched for whose mark is gone and that have no copy:
@@ -1172,8 +1195,9 @@ func (s *Store) searchFound(ctx context.Context, found []step) error {
 const (
 	waitingSQL      = `SELECT id FROM keep_jobs WHERE status='waiting' AND (park='permanent' OR park='' AND outcome='waiting' AND waiting_since=0 AND found=0 AND reason IN ('','` + ReasonPicked + `')) AND keep_id`
 	activeSQL       = `SELECT id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id`
+	pickedSQL       = `SELECT title_key,keep_id,resume_release FROM keep_jobs WHERE status IN ('queued','running','waiting') AND reason='` + ReasonPicked + `' AND keep_id`
 	workingSQL      = `SELECT keep_id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id`
-	cancelActiveSQL = `UPDATE keep_jobs SET status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?
+	cancelActiveSQL = `UPDATE keep_jobs SET outcome=CASE WHEN reason='` + ReasonPicked + `' THEN '` + string(needRenumbered) + `' ELSE outcome END,status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?
  WHERE status IN ('queued','running','waiting') AND id`
 )
 

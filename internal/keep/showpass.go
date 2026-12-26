@@ -951,11 +951,32 @@ func (s *Store) letGo(ctx context.Context, sh showRow, ids []int64, unheld bool)
 		}
 	}
 	if ids = without(ids, stay); len(ids) > 0 {
+		if unheld {
+			if err := s.tellPicksOf(ctx, sh, ids); err != nil {
+				return err
+			}
+		}
 		if err := s.endKeeps(ctx, ids, r); err != nil {
 			return err
 		}
 	}
 	return s.evidence(ctx, s.db, EvidenceShow(sh.id))
+}
+
+// tellPicksOf tells of the marked ones of titles that a show lets go of which release a
+// person had picked for them: the show's history has it, for the title is not there any more.
+func (s *Store) tellPicksOf(ctx context.Context, sh showRow, titles []int64) error {
+	var events []HistoryEvent
+	if err := s.each(ctx, `SELECT b.title_key,b.keep_id,j.resume_release FROM keep_bindings b JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key WHERE b.keep_id IN (`+marks(len(titles))+`) AND `+currentRenumbered+`
+ AND j.id=(SELECT MAX(o.id) FROM keep_jobs o WHERE o.keep_id=b.keep_id AND o.title_key=b.title_key) AND j.reason='`+ReasonPicked+`' AND j.status='cancelled' AND j.outcome='`+string(needRenumbered)+`' ORDER BY b.keep_id`, func(rows *sql.Rows) error {
+		e, err := endedPickEvent(rows)
+		e.Title, e.Keep = sh.key, 0
+		events = append(events, e)
+		return err
+	}, anys(titles)...); err != nil {
+		return err
+	}
+	return s.recordNow(ctx, events...)
 }
 
 // titlesHeld are those of titles that have or had a copy, in any version.

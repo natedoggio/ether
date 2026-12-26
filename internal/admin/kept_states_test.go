@@ -215,6 +215,14 @@ func seedKeptStates(t testing.TB, ctx context.Context, f *keptFixture) []keptSee
 	k = add("Moved Number", mine)
 	_, err = f.db.ExecContext(ctx, `UPDATE keep_bindings SET renumbered_revision=revision,renumbered_at=?,renumbered_by=?,job_need='renumbered' WHERE keep_id=?`, at, int64(core.EpisodeKey(7, 2, 5)), k.ID)
 	must(err)
+	// A person had picked a release for it, which ended with that.
+	pick := keep.Pick{Version: 1, Source: "s", Release: "r", Name: "Another.Release.2020.1080p-GRP"}
+	ended, err := f.st.AddJob(ctx, keep.Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: keep.JobRetry, Reason: keep.ReasonPicked, ResumeRelease: pick.Encode()})
+	must(err)
+	_, err = f.db.ExecContext(ctx, `UPDATE keep_jobs SET status='cancelled',outcome='renumbered' WHERE id=?`, ended.ID)
+	must(err)
+	_, err = f.db.ExecContext(ctx, `UPDATE keep_bindings SET job_need='renumbered' WHERE keep_id=?`, k.ID)
+	must(err)
 	seed(k, keptSeed{state: "needs-you/renumbered"})
 	// Who keeps it, and names.
 	k = add("Someone Else's Pick", other)

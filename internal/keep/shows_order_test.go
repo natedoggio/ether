@@ -44,6 +44,13 @@ func (w *showWorld) keptFor(ids ...string) (n int) {
 	return n
 }
 
+// pins makes the table of the pins, which is not Keep's.
+func (w *showWorld) pins() {
+	w.t.Helper()
+	w.exec(`CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
+ pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`)
+}
+
 // late is the comparison with its second look: what is not right is marked.
 func (w *showWorld) late() {
 	w.t.Helper()
@@ -682,8 +689,7 @@ func TestOpenForADay(t *testing.T) {
 	if held := len(must(w.s.HeldCopies(ctx, []int64{k.ID}))); held != 1 {
 		t.Fatalf("%d copies", held)
 	}
-	w.exec(`CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
- pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`)
+	w.pins()
 	w.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,due) SELECT keep_id,hold_id,'a','gone',1,1,0 FROM keep_bindings WHERE keep_id=?`, k.ID)
 	w.tvdb(numbered(1, 2, 3), false)
 	expect := func(name string, marked bool, kept int, next time.Duration) {
@@ -1165,6 +1171,89 @@ func TestPlacesOfProvenEpisodes(t *testing.T) {
 		l := Layout{By: core.MetadataTVDB, Episodes: map[core.RatingKey]Story{key: tc.at}, Same: []core.SameEpisode{{By: was.By, ID: was.ID, Is: 9001, Key: key}}}
 		if got := l.places()[was.id()].times; got != tc.want {
 			t.Errorf("%s: it is there %d times, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A release that a person picked, and that is still waited for, ends when nobody can tell
+// which episode it was for, and it is told which one: by the title's warning for as long as
+// that is there, by its history, and by the show's if that lets go of the title.
+func TestPickEndsWithTheMark(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		held, cleared bool
+		gone          bool // the show lets go of it
+	}{
+		{"with a copy", true, false, false}, {"without one", false, false, true}, {"a person had ended it", true, true, false},
+	} {
+		w := newShowWorld(t, Policy{Seasons: []int{1}}, 2)
+		w.pins()
+		ctx := t.Context()
+		w.pass(20)
+		k := w.find(sxe(1, 1))
+		if tc.held {
+			w.hold(sxe(1, 1))
+		}
+		pick := Pick{Version: 1, Source: "idx", Release: "r", Content: hashB, Name: "A.Show.S01E01.1080p", Size: 7, Episode: "tmdb:1001"}
+		j := must(w.s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobRetry, Reason: ReasonPicked, ResumeRelease: pick.Encode()}))
+		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='waiting',due_at=? WHERE id=?`, ms(w.clock.db.Add(9*time.Hour)), j.ID)
+		if tc.cleared {
+			check(t, Service{Store: w.s, Episodes: w.episodes}.ClearPick(ctx, keeper, k.TitleKey))
+		}
+		told := func(of core.RatingKey) (out []string) {
+			check(t, w.s.each(ctx, `SELECT name,size,result,detail FROM keep_history WHERE title_key=? AND event=?`, func(rows *sql.Rows) error {
+				var name, result, detail string
+				var size int64
+				err := rows.Scan(&name, &size, &result, &detail)
+				out = append(out, fmt.Sprintf("%s %d %s %s", name, size, result, detail))
+				return err
+			}, int64(of), EventPickEnded))
+			return out
+		}
+		w.unproven = map[int64]bool{1001: true}
+		w.tvdb(numbered(1, 2), true)
+		w.pass(20)
+		if n := len(told(k.TitleKey)); n != 0 {
+			t.Errorf("%s: it is not marked yet, and told %d times", tc.name, n)
+		}
+		w.clock.db = w.clock.db.Add(SecondLook + time.Minute)
+		w.pass(20)
+		w.pass(20)
+		is := []string{`A.Show.S01E01.1080p 7 renumbered {"was":"tmdb:1001"}`}
+		want, wantShow, wantName := is, []string(nil), pick.Name
+		if tc.gone {
+			wantShow = is
+		}
+		if tc.cleared {
+			want, wantName = nil, ""
+		}
+		if got, show := told(k.TitleKey), told(w.show.TitleKey); !slices.Equal(got, want) || !slices.Equal(show, wantShow) || w.has(k.ID) == tc.gone {
+			t.Errorf("%s: the title's history says %q, the show's %q, and it is there: %t", tc.name, got, show, w.has(k.ID))
+		}
+		if tc.gone {
+			continue
+		}
+		row := func() TitleRow {
+			rows, _, err := w.s.readRows(ctx, Evidence{}, oneBinding, k.ID, int64(k.TitleKey))
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("%s: %d rows, %v", tc.name, len(rows), err)
+			}
+			return rows[0]
+		}
+		name := func(r TitleRow) string {
+			if r.EndedPick == nil {
+				return ""
+			}
+			return r.EndedPick.Name
+		}
+		if r := row(); r.Warning != "renumbered" || r.Pick != nil || r.Active != nil || name(r) != wantName {
+			t.Errorf("%s: it warns %q of %q, pick %+v, active %+v", tc.name, r.Warning, name(r), r.Pick, r.Active)
+		}
+		w.unproven = nil
+		check(t, w.s.LookAt(ctx, w.show.TitleKey))
+		w.pass(20)
+		if r := row(); r.Warning != "" || name(r) != "" {
+			t.Errorf("%s: proven, and it warns %q of %q", tc.name, r.Warning, name(r))
 		}
 	}
 }

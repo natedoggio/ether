@@ -120,6 +120,9 @@ type TitleRow struct {
 	// without one (warn).
 	Warning   string
 	WarningAt time.Time
+	// EndedPick is, of one that was renumbered, the release that a person had picked for
+	// it: that ended with it, for nobody can tell which episode it was for.
+	EndedPick *PickSummary
 	// Story is what the row is about, as far as it is known, and RenumberedAt
 	// since when it waits for the owner because that was renumbered; zero if
 	// it does not. BlockedBy is the title that is where it should go, if one
@@ -777,7 +780,7 @@ func (r *TitleRow) warn(j *Job, out JobOutcome) {
 	default:
 		switch {
 		case out == JobNone && !r.RenumberedAt.IsZero():
-			r.Warning, r.WarningAt = needNames[NeedRenumbered], r.RenumberedAt
+			r.Warning, r.WarningAt, r.EndedPick = needNames[NeedRenumbered], r.RenumberedAt, endedPick(j)
 		case r.Loss != nil && r.Loss.need == string(JobWaitedTooLong):
 			r.Warning, r.WarningAt = needNames[NeedAccountFullPaused], r.Loss.At
 		case r.Loss != nil && r.Loss.need != "":

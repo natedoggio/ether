@@ -88,6 +88,7 @@ const (
 	EventReplaced        = "replaced" // a better copy took the place of its own; name is the one it had, result why (core.KeepWhy)
 	EventPicked          = "picked"
 	EventPickCleared     = "pick-cleared"
+	EventPickEnded       = "pick-ended"      // nobody can tell which episode it was for (endPicks); of the show, once that lets go of the title
 	EventShowChanged     = "show-changed"    // what a show keeps, or how; result narrowed if a part was taken away
 	EventSeasonSearched  = "season-searched" // of a show, in the background; result as SeasonSearch.Outcome
 	EventSeasonLead      = "season-add"      // a release of a season is got; name is the release
