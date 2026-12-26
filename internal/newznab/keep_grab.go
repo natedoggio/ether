@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -143,7 +144,7 @@ func (c *Client) nzbUnderWay(ctx context.Context, g *keepGrabRequest) (bool, err
 func withoutReuse(hc *http.Client) *http.Client {
 	base := hc.Transport
 	if base == nil {
-		base = http.DefaultTransport
+		base = egress.Transport(egress.CapIndexers)
 	}
 	fresh := *hc
 	if t, ok := base.(*http.Transport); ok {
