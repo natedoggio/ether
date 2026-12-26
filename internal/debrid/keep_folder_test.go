@@ -10,7 +10,7 @@ import (
 )
 
 // A file whose name says no show is another show's when its folder says so, beside one
-// of the wanted show.
+// of the wanted show. Which names say one: TestFolderNames.
 func TestOfAnotherShow(t *testing.T) {
 	rel := core.Release{Name: "Signal.S01.1080p.WEB-DL-GRP", Target: &core.ReleaseTarget{Season: 1, Episode: 4}}
 	title := &core.Title{Type: core.TypeEpisode, Season: 1, Episode: 4, AbsoluteEpisode: 17, ShowTitle: "Signal", ShowAlternativeTitles: []string{"Das Zeichen"}}
@@ -21,35 +21,6 @@ func TestOfAnotherShow(t *testing.T) {
 	}{
 		{"Harbour Lights/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
 		{"Harbour Lights/04.mkv", []string{"Signal/03.mkv"}, true},
-		// A word and a number are a name, unless the word is a season's or a disc's.
-		{"Station 19/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
-		{"Station.19/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
-		{"Studio 60/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
-		{"Babylon 5/Season 1/S01E04.mkv", []string{"Signal/Season 1/S01E03.mkv"}, true},
-		{"Area 51/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
-		{"Area 51 S01/S01E04.mkv", []string{"Signal S01/S01E03.mkv"}, true},
-		{"Room104/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
-		{"The 100/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
-		{"Signal/S01E04.mkv", []string{"Station 19/S01E03.mkv"}, false},
-		{"Season 1/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"season.01/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"S01/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"S1/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"T01/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"Saison 1/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"Staffel 1/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"Temporada 1/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"Stagione 1/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"\u0421\u0435\u0437\u043e\u043d 1/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"Disc 1/04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"Disk_2/04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"CD1/04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"DVD 3/04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"Part 1/04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"Vol. 1/04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"Volume 1/04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"Book 1/04.mkv", []string{"Signal/S02E04.mkv"}, false},
-		{"01/S01E04.mkv", []string{"Signal/S02E04.mkv"}, false},
 		{"Harbour Lights/[Grp] 04.mkv", []string{"Signal/[Grp] 03.mkv"}, true},
 		{"Harbour Lights/Season 1/S01E04.mkv", []string{"Signal/Season 1/S01E03.mkv"}, true},
 		{"Harbour Lights/\u0421\u0435\u0437\u043e\u043d 1/S01E04.mkv", []string{"Signal/\u0421\u0435\u0437\u043e\u043d 1/S01E03.mkv"}, true},
@@ -58,8 +29,6 @@ func TestOfAnotherShow(t *testing.T) {
 		{"Signal and Harbour Lights/Harbour Lights/S01E04.mkv", []string{"Signal and Harbour Lights/Signal/S01E03.mkv"}, true},
 		{`Harbour Lights\Season 1\S01E04.mkv`, []string{`Signal\Season 1\S01E03.mkv`}, true},
 		{"[Grp] Harbour Lights [BD 1080p]/Disc 1/04.mkv", []string{"[Grp] Das Zeichen [BD 1080p]/Disc 1/03.mkv"}, true},
-		{"Harbour Lights Final Season/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
-		{"Harbour Lights Uncensored/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
 		{"Harbour Lights/S01E04.mkv", []string{"Signal Dubbed/S01E03.mkv"}, true},
 		{"Signal/Season 1/S01E04.mkv", []string{"Harbour Lights/Season 1/S01E03.mkv"}, false},
 		{"Das Zeichen (2019)/S01E04.mkv", []string{"Harbour Lights/S01E03.mkv"}, false},
@@ -87,15 +56,7 @@ func TestOfAnotherShow(t *testing.T) {
 		// Folders that say nothing.
 		{"S01E04.mkv", []string{"Signal/S01E03.mkv"}, false},
 		{"Season 1/S01E04.mkv", []string{"Season 2/S02E04.mkv", "Specials/S00E01.mkv", "Signal.S01E03.mkv"}, false},
-		{"S01 1080p/S01E04.mkv", []string{"S02 1080p/S02E04.mkv", "Signal.S01E03.mkv"}, false},
-		{"2nd Season/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"\u0421\u0435\u0437\u043e\u043d 1/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"Staffel 1/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"Disc 1/04.mkv", []string{"Signal.S01E03.mkv"}, false},
 		{"BDMV/STREAM/00004.m2ts", []string{"BDMV/STREAM/00003.m2ts"}, false},
-		{"Specials/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"ova/04.mkv", []string{"Signal/S01E03.mkv"}, false},
-		{"Harbour Lights Specials/S01E04.mkv", []string{"Signal/S01E03.mkv"}, true},
 		{"Signal - The Complete Series/Disc 1 (1080p)/04.mkv", []string{"Signal - The Complete Series/Disc 2 (1080p)/09.mkv"}, false},
 		{"Signal.S01.1080p.WEB-DL/Extended Cut/S01E04.mkv", []string{"Signal.S01.1080p.WEB-DL/Signal Specials/S00E01.mkv"}, false},
 		{"Pack/Harbour Lights/S01E04.mkv", []string{"Pack/Signal/S01E03.mkv", "sample.mkv"}, true},
@@ -103,20 +64,6 @@ func TestOfAnotherShow(t *testing.T) {
 		// The show in the name of a file beside the folder says nothing of the folder.
 		{"Harbour Lights/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
 		{"Harbour Lights/S01E04.mkv", []string{"More/Signal.S01E03.mkv"}, false},
-		{"Extras/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"Disc 1 (1080p)/04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"Part 1 (1080p)/04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"01-12/04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"Episodes 1-12/04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"The Complete First Season/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"[Grp] Season 1/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"1. Staffel/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"\u7b2c1\u5b63/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"1080p/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"Extended Cut/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"BDMV/STREAM/00004.m2ts", []string{"Signal.S01E03.mkv"}, false},
-		{"\u3010Grp\u3011Signal/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
-		{"01. Signal/S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
 		// Nothing is known to be the show's.
 		{"The Harbour/04.mkv", []string{"The Tides/09.mkv"}, false},
 		{"Harbour Lights/S01E04.mkv", []string{"Harbour Lights/S01E03.mkv"}, false},

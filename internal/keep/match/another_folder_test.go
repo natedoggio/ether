@@ -89,7 +89,7 @@ func TestAnotherShowsFolder(t *testing.T) {
 			return w.run(w.NewPass(), w.arrives(w.run(w.NewPass(), pick(w, hash)), hash))
 		}},
 	} {
-		for _, folder := range []string{"Harbour Lights", "Station 19"} {
+		for _, folder := range []string{"Harbour Lights", "3 Body Problem S01"} {
 			t.Run(way.name+"/"+folder, func(t *testing.T) {
 				w := newSeasonShow(t, 6, 6)
 				w.files = files(folder)
@@ -110,7 +110,7 @@ func TestAnotherShowsFolder(t *testing.T) {
 			})
 		}
 	}
-	for _, folder := range []string{"Harbour Lights", "Station 19", "Signal"} {
+	for _, folder := range []string{"Harbour Lights", "3 Body Problem S01", "Signal"} {
 		mine, title := folder == "Signal", epTitle(core.EpisodeKey(2, 1, 4))
 		s, _ := fixture(t)
 		var list []vault.TorrentFile
