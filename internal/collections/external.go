@@ -919,10 +919,15 @@ func mdbListExtRef(it mdbListItem) extRef {
 			r.FallbackID = legacyID
 		}
 	}
-	r.Type = listedType(it.MediaType)
-	if r.Type == otherType && r.IMDB != "" && strings.EqualFold(strings.TrimSpace(it.MediaType), "episode") {
-		// It counts as its show, as on a Trakt list, which its IMDb id leads to. All else
-		// that the list says is about the episode.
+	return r.mdbListed(it.MediaType)
+}
+
+// mdbListed is r as an entry that MDBList calls word, however the list is read. An episode
+// counts as its show, as on a Trakt list, if it has an IMDb id, which leads there. All else
+// that the list says of it is about the episode.
+func (r extRef) mdbListed(word string) extRef {
+	r.Type = listedType(word)
+	if r.Type == otherType && r.IMDB != "" && strings.EqualFold(strings.TrimSpace(word), "episode") {
 		return extRef{IMDB: r.IMDB, Type: MediaShow}
 	}
 	return r
@@ -1107,9 +1112,11 @@ func (s *Service) fetchMDBListJSON(ctx context.Context, base, path string, query
 			}
 			return nil, err
 		}
-		known, blank := len(list.refs), 0
+		known, blank, other := len(list.refs), 0, 0
 		for _, it := range items {
-			if r := mdbListExtRef(it); r.blank() {
+			if r := mdbListExtRef(it); r.Type == otherType {
+				other++
+			} else if r.blank() {
 				blank++
 			} else if !list.add(r) {
 				return list.longer()
@@ -1120,7 +1127,7 @@ func (s *Service) fetchMDBListJSON(ctx context.Context, base, path string, query
 		switch {
 		case len(items) == 0, api && more == "false", more != "true" && len(items) < pageSize:
 			return list.end()
-		case page > 1 && len(list.refs) == known:
+		case page > 1 && len(list.refs) == known && other == 0: // else maxPages ends it
 			return list.brokeOff(fmt.Sprintf("page %d repeated prior items without advancing offset", page))
 		case page >= maxPages:
 			return list.brokeOff(fmt.Sprintf("exceeded %d pages without reaching end", maxPages))

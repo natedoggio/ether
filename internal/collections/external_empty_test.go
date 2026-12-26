@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -130,6 +131,8 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 		{"", "", "nobody knows any of them", nil, []string{mdb(99)}, useless},
 		{"", "", "one of nothing among others", nil, []string{`[{},` + mdb(1)[1:], `[]`}, gaps},
 		{"", "", "more than Ether reads", nil, []string{mdb(1, 2), mdb(3, 4)}, goesOn},
+		{"", "", "a full page of persons before the last", nil, []string{mdb(1, 2), `[{"mediatype":"person","title":"P"},{"mediatype":"person","title":"Q"}]`, `[]`}, whole},
+		{"", "", "a full page that came before", nil, []string{mdb(1, 2)}, unsure},
 
 		{"anilistList", "https://anilist.co/user/alice/animelist", "one part", nil, []string{anilist(false, film)}, whole},
 		{"", "", "two parts", nil, []string{anilist(true, film), anilist(false, other)}, whole},
@@ -468,9 +471,20 @@ func TestListEntryKinds(t *testing.T) {
 	}
 	for _, word := range []string{"episode", " Episode "} {
 		for ids, want := range map[string]string{`"imdb_id":"tt0000062","tmdb_id":700001`: has, `"imdb_id":"tt0000063"`: useless, `"tmdb_id":700001`: empty} {
-			got, g := read(readers["MDBList"].src, fmt.Sprintf(`[{"mediatype":%q,"title":"An Episode",%s}]`, word, ids))
-			if got != want || want == has && (len(g.Res.titles) != 1 || g.Res.titles[0].Key != show) {
-				t.Errorf("%q with %s: %s, want %s: %+v", word, ids, got, want, g.Res)
+			links := ""
+			for site, id := range map[string]*regexp.Regexp{"https://www.imdb.com/title/": regexp.MustCompile(`tt[0-9]+`), "https://www.themoviedb.org/movie/": regexp.MustCompile(`70000[0-9]`)} {
+				if found := id.FindString(ids); found != "" {
+					links += fmt.Sprintf(`<a href="%s%s"></a>`, site, found)
+				}
+			}
+			for name, page := range map[string]string{
+				"MDBList":          fmt.Sprintf(`[{"mediatype":%q,"title":"An Episode",%s}]`, word, ids),
+				"a shared MDBList": fmt.Sprintf(`<div id="list-items-count" data-total="1"></div><div class="card" data-media-id="1" data-mediatype=%q>%s<div class="movie-title" title="An Episode (2000)"></div></div>`, word, links),
+			} {
+				got, g := read(readers[name].src, page)
+				if got != want || want == has && (len(g.Res.titles) != 1 || g.Res.titles[0].Key != show) {
+					t.Errorf("%s, %q with %s: %s, want %s: %+v", name, word, ids, got, want, g.Res)
+				}
 			}
 		}
 	}
