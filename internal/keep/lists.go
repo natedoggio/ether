@@ -333,7 +333,13 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Ti
 		}
 	}
 	out.titles = len(places)
-	counts := func(place int) bool { return l.First == 0 || place < l.First }
+	kept := 0
+	for _, t := range rows {
+		if t.state == ListKept {
+			kept++
+		}
+	}
+	counted := l.counted(in, places, kept, func(key core.RatingKey) ListState { return rows[key].state })
 	news, anew := in.Stamp.beside(l.stamp), 0
 	imports, _ := l.begins(in, confirmed, at)
 	imports = imports || confirmed && !l.Now
@@ -345,7 +351,7 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Ti
 		}
 	}
 	for key, t := range rows {
-		if place, on := places[key]; (t.state == ListWaiting || t.state == ListBeyond) && !(on && counts(place)) {
+		if (t.state == ListWaiting || t.state == ListBeyond) && !counted(key) {
 			unsure = append(unsure, key)
 		}
 	}
@@ -363,7 +369,7 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Ti
 			continue
 		}
 		place, on := places[key]
-		f := listFacts{state: t.state, on: on, counts: on && counts(place), imports: imports, asks: asks, now: l.Now, back: t.times == listWasGone, left: left[key]}
+		f := listFacts{state: t.state, on: on, counts: counted(key), imports: imports, asks: asks, now: l.Now, back: t.times == listWasGone, left: left[key]}
 		// What is kept is missing also while it is only not among the first ones.
 		var away missing
 		news := in.absent(news, l.First, on)

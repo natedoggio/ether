@@ -1016,6 +1016,57 @@ func TestListLongerThanItsReading(t *testing.T) {
 	}
 }
 
+// While a list has a gap "the first N" stays N: nothing goes, and no new one comes beyond
+// N that are kept. Without a number new ones come as always.
+func TestFirstOnesOfAListWithAGap(t *testing.T) {
+	for _, first := range []int{0, 2} {
+		w := newListsWorld(t, ListChoice{First: first}, films(1, 2)...)
+		w.feed()
+		gaps, read := true, w.feeder.Read
+		w.feeder.Read = func(ctx context.Context, source string) (ListReading, error) {
+			in, err := read(ctx, source)
+			in.Longer, in.Gaps = gaps, gaps
+			return in, err
+		}
+		has := films(1, 2)
+		next := func(new core.RatingKey) {
+			has = append([]core.RatingKey{new}, has...)
+			w.clock.db, w.stamp = w.clock.db.Add(listGoneAfter), ListStamp{"ether": new.String()}
+			w.read(has...)
+		}
+		for n := range 12 {
+			next(core.MovieKey(int64(10 + n)))
+			want := 2
+			if first == 0 {
+				want = 3 + n
+			}
+			if got := w.now().Titles; got[ListKept] != want || got[ListWaiting] != 0 {
+				t.Fatalf("first %d, reading %d: %v", first, n, got)
+			}
+			if states := w.states(); states[core.MovieKey(1)] != ListKept || states[core.MovieKey(2)] != ListKept {
+				t.Fatalf("first %d, reading %d: %v", first, n, states)
+			}
+		}
+		if first == 0 {
+			continue
+		}
+		// A place that is free again goes to the first of them.
+		must(w.svc.Stop(t.Context(), keeper, core.MovieKey(2)))
+		next(core.MovieKey(50))
+		if states := w.states(); states[core.MovieKey(50)] != ListKept || states[core.MovieKey(21)] != ListBeyond || w.now().Titles[ListKept] != 2 {
+			t.Errorf("one was stopped: %v", states)
+		}
+		// All of it came again: the first ones are those at the top.
+		gaps = false
+		for n := range listGoneReadings + 1 {
+			next(core.MovieKey(int64(60 + n)))
+		}
+		if states := w.states(); states[core.MovieKey(63)] != ListKept || states[core.MovieKey(1)] == ListKept {
+			t.Errorf("without a gap: %v", states)
+		}
+	}
+}
+
 // Nothing is begun for a title that waits and is missing, by whatever reading, and it
 // goes on when it is back.
 func TestListWaitingTitleMissing(t *testing.T) {
