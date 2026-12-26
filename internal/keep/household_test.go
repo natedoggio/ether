@@ -552,7 +552,7 @@ func TestTurnForWhatMisses(t *testing.T) {
 		ctx := t.Context()
 		k, h := w.readyFilm(12, "p", "a")
 		w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL`)
-		w.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+		w.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 			return core.KeepTarget{State: core.KeepTargetBelow}, nil
 		}
 		must(w.svc.GiveVersion(ctx, keeper, Version{"uhd", "4K"}, func(core.RatingKey) bool { return true }))
@@ -635,7 +635,7 @@ func TestAddedToATurnThatBegan(t *testing.T) {
 		ctx := t.Context()
 		w.readyFilm(12, "p", "a")
 		w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL`)
-		w.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+		w.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 			return core.KeepTarget{State: core.KeepTargetBelow}, nil
 		}
 		tc.before(w)
@@ -686,7 +686,7 @@ func TestAddedToATurnThatBegan(t *testing.T) {
 		w := newWalkWorld(t)
 		w.readyFilm(12, "p", "a")
 		w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL`)
-		w.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+		w.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 			return core.KeepTarget{State: core.KeepTargetBelow}, nil
 		}
 		person(w)
@@ -719,7 +719,7 @@ func TestAddedToATurnThatBegan(t *testing.T) {
 		return err
 	}))
 	read := 0
-	w.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+	w.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 		if read++; read == 1 {
 			person(w)
 		}

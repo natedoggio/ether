@@ -47,6 +47,8 @@ type Attempt struct {
 	// Indexer, on a "held" note of an NZB, is the one that gives out nothing to Keep before
 	// Until, whatever the release.
 	Indexer string `json:"indexer,omitempty"`
+	// Saved, on one, says that the NZB is stored: it waits for no indexer then.
+	Saved bool `json:"saved,omitempty"`
 }
 
 // about reports whether a is an attempt on the release id of content hash:

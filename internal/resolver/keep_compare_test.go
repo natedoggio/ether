@@ -189,6 +189,20 @@ func TestCompareForKeep(t *testing.T) {
 				Fallback: []core.ReleaseCondition{{Field: "group", Operator: "equals", Value: "NTB"}}}}
 		}), held: "720p.WEB-DL.x264-GRP", cand: "1080p.WEB-DL.x264-NTB",
 			better: true, why: core.KeepWhyQuality, back: core.KeepWhyLowerQuality, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
+		{name: "a file of a lower resolution than its release", profile: plain, held: "720p.WEB-DL.x264-GRP", cand: "1080p.WEB-DL.x264-GRP", candFile: "The.Signal.S01E01.1080p/the.signal.s01e01.480p.mkv",
+			why: core.KeepWhyLowerQuality, back: core.KeepWhyQuality, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
+		{name: "a file of a higher one", profile: plain, held: "1080p.WEB-DL.x264-GRP", cand: "720p.WEB-DL.x264-GRP", candFile: "the.signal.s01e01.2160p.mkv",
+			why: core.KeepWhyLowerQuality, back: core.KeepWhyQuality, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
+		{name: "the copy's own file is of a lower one", profile: plain, held: "1080p.WEB-DL.x264-GRP", heldFile: "the.signal.s01e01.480p.mkv", cand: "720p.WEB-DL.x264-GRP",
+			better: true, why: core.KeepWhyQuality, back: core.KeepWhyLowerQuality, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
+		{name: "a file of a lower one keeps the copy from its target", profile: plain, held: "2160p.UHD.BluRay.REMUX.HEVC-GRP", heldFile: "the.signal.s01e01.480p.mkv", cand: "1080p.WEB-DL.x264-GRP",
+			better: true, why: core.KeepWhyQuality, back: core.KeepWhyLowerQuality, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
+		{name: "a name without a resolution stays unknown", profile: plain, held: "720p.WEB-DL.x264-GRP", cand: "WEB-DL.x264-GRP", candFile: "the.signal.s01e01.2160p.mkv",
+			why: core.KeepWhyUnknownCandidate, back: core.KeepWhyUnknownCopy, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
+		{name: "a number in a file's name is no resolution", profile: plain, held: "1080p.WEB-DL.x264-GRP", heldFile: "the.signal.s01e01.1480p.480items.mkv", cand: "720p.WEB-DL.x264-GRP",
+			why: core.KeepWhyLowerQuality, back: core.KeepWhyQuality, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
+		{name: "nothing else that a file is called counts", profile: plain, held: "1080p.WEB-DL.x264-GRP", heldFile: "the.signal.s01e01.hdtv.x265-NTB.mkv", cand: "1080p.WEB-DL.x264-GRP",
+			why: core.KeepWhySame, back: core.KeepWhySame, state: core.KeepTargetBelow, stateWhy: core.KeepWhyQuality},
 		{name: "a fallback by a release rule", profile: named(func(p *core.QualityProfile) {
 			p.ReleaseRules = []core.ReleaseRule{{ID: "r", Name: "r", Action: "require", Conditions: []core.ReleaseCondition{{Field: "group", Operator: "equals", Value: "GRP"}},
 				Fallback: []core.ReleaseCondition{{Field: "group", Operator: "equals", Value: "NTB"}}}}
@@ -204,7 +218,7 @@ func TestCompareForKeep(t *testing.T) {
 			if err != nil || got != want {
 				t.Fatalf("%+v, %v; want %+v", got, err, want)
 			}
-			if target, err := s.KeepTargetFor(matrixTitle(), "guide", held.Name); err != nil || target != want.Held {
+			if target, err := s.KeepTargetFor(matrixTitle(), "guide", held); err != nil || target != want.Held {
 				t.Fatalf("read alone the copy is %+v, %v", target, err)
 			}
 			back, err := s.CompareForKeep(matrixTitle(), "guide", cand, held)
@@ -218,7 +232,7 @@ func TestCompareForKeep(t *testing.T) {
 	if _, err := s.CompareForKeep(matrixTitle(), "deleted", core.KeepCopy{}, core.KeepCopy{}); err != ErrUnknownProfile {
 		t.Fatal(err)
 	}
-	if target, err := s.KeepTargetFor(matrixTitle(), "deleted", ""); err != nil || target.Why != core.KeepWhyUnknownProfile {
+	if target, err := s.KeepTargetFor(matrixTitle(), "deleted", core.KeepCopy{}); err != nil || target.Why != core.KeepWhyUnknownProfile {
 		t.Fatal(target, err)
 	}
 }
@@ -307,7 +321,7 @@ func TestCompareForKeepUnlistedCopy(t *testing.T) {
 			if held.height >= p.stop {
 				target = core.KeepTarget{State: core.KeepTargetReached, Why: core.KeepWhyUnlisted}
 			}
-			if got, err := s.KeepTargetFor(matrixTitle(), "guide", is.Name); err != nil || got != target {
+			if got, err := s.KeepTargetFor(matrixTitle(), "guide", is); err != nil || got != target {
 				t.Errorf("%s: %s is %+v, %v; want %+v", p.name, held.name, got, err, target)
 			}
 			for height, quality := range listed {

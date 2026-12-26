@@ -45,6 +45,51 @@ func nextCheck(t *testing.T, s Sources, set string) keep.NZBCheck {
 	return c
 }
 
+// A post is as old as its last file, for its first check and for that of its copy. A file dated
+// later than the NZB was stored says nothing, and no time helps an article that is damaged.
+func TestPostedByItsLastFile(t *testing.T) {
+	at := func(h int) time.Time { return executionTime.Add(time.Duration(h) * time.Hour) }
+	for _, tc := range []struct {
+		files []time.Time
+		want  time.Time
+	}{{[]time.Time{at(-9), at(-1), at(-5)}, at(-1)}, {[]time.Time{at(-9), at(3)}, at(-9)}, {[]time.Time{at(3), {}}, time.Time{}}} {
+		s, _ := fixture(t)
+		n := usenet(t, &s, nil)
+		var files string
+		for i, f := range tc.files {
+			date := ""
+			if !f.IsZero() {
+				date = fmt.Sprintf(` date="%d"`, f.Unix())
+			}
+			files += fmt.Sprintf(`<file subject="post %d" poster="A"%s><groups><group>test</group></groups><segments><segment bytes="512" number="1">%d@x</segment></segments></file>`, i, date, i)
+		}
+		key := must(s.Vault.Put(t.Context(), vault.PutRequest{Release: nzbRow("a", 1080), NZB: []byte("<nzb>" + files + "</nzb>"), Private: true}))
+		must(dbOf(s.Store).ExecContext(t.Context(), `UPDATE vault_releases SET added=? WHERE key=?`, executionTime.Unix(), string(key)))
+		s.Usenet.Look = func(context.Context, *vault.Record, NZBAsk) (NZBAnswer, error) {
+			return NZBAnswer{CopyResult: core.CopyResult{Verdict: core.CopyOK, Asked: 1, Providers: n.set}}, nil
+		}
+		check(t, s.Vault.SetLayout(t.Context(), key, vault.Layout{Container: "raw", Members: []vault.Member{wholeFile(member, 0)}}))
+		r, _, err := s.CheckNZB(t.Context(), keep.NZBCheck{Key: key, File: member}, n.set)
+		if err != nil || !r.Posted.Equal(tc.want) {
+			t.Errorf("%v: posted %v, want %v: %+v, %v", tc.files, r.Posted, tc.want, r, err)
+		}
+		s.Usenet.Look = func(context.Context, *vault.Record, NZBAsk) (NZBAnswer, error) {
+			return NZBAnswer{CopyResult: core.CopyResult{Verdict: core.CopyMissing, Asked: 1, Damaged: true, Providers: n.set}}, nil
+		}
+		if r, _, err := s.CheckNZB(t.Context(), keep.NZBCheck{Key: key, File: member}, n.set); err != nil || r.Answer != keep.NZBGone || !r.Posted.IsZero() {
+			t.Errorf("%v: what is damaged is no newer post: %+v, %v", tc.files, r, err)
+		}
+		want := time.Time{}
+		if !tc.want.IsZero() {
+			want = tc.want.Add(nzbSpreads)
+		}
+		rec, _, err := vault.ReadRecordFrame(t.Context(), s.Vault, key)
+		if got := s.newPass().spreads(keep.Job{}, nzbRow("a", 1080), rec, executionTime); err != nil || !got.Equal(want) {
+			t.Errorf("%v: at its first check until %v, want %v: %v", tc.files, got, want, err)
+		}
+	}
+}
+
 func TestCheckNZB(t *testing.T) {
 	s, _ := fixture(t)
 	n := usenet(t, &s, nil)

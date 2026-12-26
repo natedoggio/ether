@@ -30,6 +30,8 @@ func leaseJob(t *testing.T, s Sources, j keep.Job) keep.Job {
 func execution(t *testing.T) (Sources, keep.Job) {
 	s, j := fixture(t)
 	s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return executionTime, nil })
+	must(dbOf(s.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET created_at=? WHERE id=?`, executionTime.UnixMilli(), j.ID)) // the fixture made it by another clock
+	j = must(s.Store.Job(t.Context(), j.ID))
 	s.InstallID = "local"
 	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(3), nil }
 	s.Inventories = func(context.Context) []debrid.KeepInventory {

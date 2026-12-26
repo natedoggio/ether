@@ -98,6 +98,19 @@ func TestPubDateSingleDigitDay(t *testing.T) {
 	}
 }
 
+// A zone that a date names by letters is the one mail means, wherever this server is.
+func TestPubDateNamedZone(t *testing.T) {
+	defer func(l *time.Location) { time.Local = l }(time.Local)
+	for _, here := range []*time.Location{time.UTC, time.FixedZone("CST", 8*3600)} {
+		time.Local = here
+		for zone, hour := range map[string]int{"GMT": 10, "EST": 15, "EDT": 14, "CST": 16, "PST": 18, "PDT": 17, "CET": 9, "CEST": 8, "-0800": 18, "+0100": 9} {
+			if got, want := parseDate("Mon, 05 Oct 2026 10:00:00 "+zone), time.Date(2026, 10, 5, hour, 0, 0, 0, time.UTC); !got.Equal(want) {
+				t.Errorf("%s in %s: %v", zone, here, got)
+			}
+		}
+	}
+}
+
 func TestCapsRetriedAfterCredentialsChange(t *testing.T) {
 	var caps atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

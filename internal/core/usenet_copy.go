@@ -5,6 +5,27 @@ import (
 	"errors"
 )
 
+// NZBOffer is the one name of an NZB that an indexer offers, whatever lists it: the indexer's
+// ID and its GUID without any key; "" if one of them is missing. It is no torrent's hash.
+func NZBOffer(indexerID, guid string) string {
+	if indexerID == "" || guid == "" {
+		return ""
+	}
+	return NZBOfferPrefix + indexerID + ":" + guid
+}
+
+// NZBOfferPrefix is what every NZBOffer begins with.
+const NZBOfferPrefix = "nzb:"
+
+// ErrArticleAbsent is the ErrArticleMissing of the providers: they were asked for the article,
+// and none has it. Without it nobody was asked, as for a part that the NZB leaves out.
+var ErrArticleAbsent error = articleAbsent{}
+
+type articleAbsent struct{}
+
+func (articleAbsent) Error() string { return ErrArticleMissing.Error() }
+func (articleAbsent) Unwrap() error { return ErrArticleMissing }
+
 // ErrCopyArticleUncertain leaves a check unclear: the only article found
 // missing may belong to something else in the posting.
 var ErrCopyArticleUncertain = errors.New("a missing article may not belong to this copy")
@@ -89,6 +110,8 @@ type CopyResult struct {
 	// Missing is the index in Articles of the missing one, else -1. Set with
 	// CopyUnclear, it is a doubtful one.
 	Missing int
+	// Damaged says of that one that a provider has it, and nobody can read it: it is not late.
+	Damaged bool
 	// Why says what kept an unclear check from an answer.
 	Why error
 	// Providers is the fingerprint of the providers that were asked.

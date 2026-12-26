@@ -105,7 +105,7 @@ func (a *App) initKeep(installID string) {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader
 			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: a.debridAddsOn, Takers: a.debrid.KeepTakers, Unread: a.debrid.KeepUnread, Pauses: a.debrid.KeepPauses, Indexers: a.indexers.KeepIndexers, Known: a.keptShowsKnown, Feeds: a.keptFeeds, Turns: a.resolver.KeepSeasonTurns,
-				NZBs: a.keepSet, NZBsKnown: a.seasonNZBsKnown,
+				NZBs: a.keepSet, NZBsKnown: a.seasonNZBsKnown, TitleNZBsKnown: a.titleNZBsKnown, Stored: a.indexers.StoredNZBs,
 				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown, BindBetter: held.BetterEpisodes, BindBeside: held.BindBeside, OtherNumbers: a.otherNumbers,
 				One: &keep.AtOne{Service: service, When: a.fedNow, Later: a.keptLater}}
 		}, Updates: a.showUpdates},
@@ -484,6 +484,11 @@ func (a *App) keptRefusalsKnown(ctx context.Context) (bool, error) {
 // keptNZBsKnown is that for kept NZBs.
 func (a *App) keptNZBsKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.NZBCheckStep)
+}
+
+// titleNZBsKnown is that for NZBs of the feeds for a title that is kept by itself.
+func (a *App) titleNZBsKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.TitleNZBStep)
 }
 
 // seasonNZBsKnown is that for a season's jobs with NZBs.

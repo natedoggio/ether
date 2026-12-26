@@ -136,6 +136,9 @@ type seasonRelease struct {
 	GUID  string `json:"guid,omitempty"`
 	Link  string `json:"link,omitempty"`
 	Audio string `json:"audio,omitempty"`
+	// Posted is when an NZB was posted, if its indexer says so beside when it listed it
+	// (Candidate.PublishedAt).
+	Posted int64 `json:"posted,omitempty"`
 }
 
 // seasonReleases is the releases column.
@@ -622,6 +625,7 @@ func (l *seasonLists) add(episodes []seasonEpisode, found []core.KeepSeasonRevie
 		if r.Protocol == core.ProtocolUsenet && l.later != nil {
 			if later, ok := l.later(r); ok {
 				c.GUID, c.Link, c.Audio = later.GUID, later.NZBURL, statedAudio(r)
+				c.Posted = ms(r.UsenetDate)
 			}
 		}
 		if !room.fits(c) {

@@ -25,6 +25,8 @@ type Usenet struct {
 	Known func(context.Context) (bool, error)
 	// SeasonsKnown is Known for the NZBs of a season's job (keep.SeasonNZBStep).
 	SeasonsKnown func(context.Context) (bool, error)
+	// TitlesKnown is Known for NZBs of the feeds that a title's own job is offered (keep.TitleNZBStep).
+	TitlesKnown func(context.Context) (bool, error)
 	// Playing reports that a play on this server needs the Usenet providers.
 	Playing func() bool
 	// SameQuality reports whether the profile holds two releases for the same
@@ -35,6 +37,8 @@ type Usenet struct {
 	Names func(core.Release) (indexer string, names []string)
 	// Stored is the vault key of the release's NZB, "" when it has none.
 	Stored func(context.Context, core.Release) (vault.Key, error)
+	// StoredAll says of each of the releases whether it has one, in one question.
+	StoredAll func(context.Context, []core.Release) ([]bool, error)
 	// Later is a release with its GUID and link as they are written down (keep.Pick);
 	// false if it could not be downloaded later.
 	Later func(core.Release) (core.Release, bool)
@@ -87,6 +91,9 @@ const (
 	// grabSettles is when a download that was cut short has certainly ended:
 	// the indexer client gives one 90 s, and it may still save the NZB.
 	grabSettles = 2 * time.Minute
+	// nzbSpreads is how long a post can take until every server has all of it. An article
+	// that is missing says nothing before that.
+	nzbSpreads = keep.NZBSpreads
 )
 
 // nzbEnd is how the work on one NZB ended without a copy.
@@ -97,6 +104,9 @@ type nzbEnd struct {
 	// put it behind the others, or end it if it was never handed over.
 	undecided bool
 	indexer   bool  // its indexer gives out nothing to Keep until then
+	share     bool  // for that is so for whom this is: nothing is said of the release then
+	never     bool  // on any day
+	saved     bool  // the NZB is there, and needs no indexer then
 	all       bool  // the wait is for every NZB, and no round
 	err       error // the step failed, and nothing is said
 }
@@ -105,11 +115,16 @@ type nzbEnd struct {
 // before all others go first.
 const nzbRounds = 3
 
-// knownFor is the question whether the servers that are up know the NZBs of such a job, nil if
-// nobody need be asked.
-func (n *Usenet) knownFor(kind keep.JobKind) func(context.Context) (bool, error) {
-	if kind == keep.JobSeason {
+// knownFor is the question whether the servers that are up know the NZBs of such a job, by what the
+// job gets, nil if nobody need be asked. What the feeds bring for a title is in the offer of one
+// that waits (Fed), and in the answer of an upgrade that nobody pressed for (Automatic).
+func (n *Usenet) knownFor(j keep.Job) func(context.Context) (bool, error) {
+	_, fed := j.Fed()
+	switch {
+	case j.Kind == keep.JobSeason:
 		return n.SeasonsKnown
+	case fed, j.Automatic():
+		return n.TitlesKnown
 	}
 	return n.Known
 }
@@ -133,23 +148,11 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 		note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: "matched"})
 		r.Verdict, r.Err, r.Found, r.FoundContent = runner.Matched, nil, "", ""
 		r.Release = release
-		check := func() error { return nil }
-		switch {
-		case p.up != nil:
-			check = p.upgradeCheck(d)
-		case j.Kind == keep.JobSeason: // as for its torrent (publicationCheck)
-			check = func() error {
-				if p.Bars != nil && p.Bars(j.TitleKey, rel) {
-					return keep.ErrStale
-				}
-				return nil
-			}
-		}
 		r.Publish = func(ctx context.Context, tx *keep.Store, j keep.Job) error {
-			if p.Usenet.Set() != d.routes[0].AccountFP {
-				return keep.ErrStale // it was checked on other providers
+			if p.Usenet.Set() != d.routes[0].AccountFP || p.mayTake(d.release) != "" {
+				return keep.ErrStale // it was checked on other providers, or the title may not have it now
 			}
-			if err := check(); err != nil {
+			if err := p.stillBetter(d); err != nil {
 				return err
 			}
 			return d.publish(ctx, tx, j)
@@ -163,6 +166,11 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 		w.nzbs = end.until
 		return r, true
 	}
+	if end.share && j.Kind != keep.JobSeason { // whose lead hears of it from its job
+		// Nothing is noted, no time either: the next ordinary look asks anew.
+		w.closed[rel.IndexerID] = closed{end.never}
+		return r, true
+	}
 	r.Verdict, r.Err, r.Found, r.FoundContent = runner.Retry, end.err, rel.ID, ""
 	if end.err != nil {
 		return r, false
@@ -171,7 +179,8 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 	switch rounds := undecided(j, rel); {
 	case end.outcome != "":
 	case !end.undecided:
-		if said = keep.HeldNote(rel.ID, "", end.until); end.indexer {
+		said = keep.HeldNote(rel.ID, "", end.until)
+		if said.Saved = end.saved; end.indexer {
 			said.Indexer = rel.IndexerID
 		}
 	default:
@@ -217,6 +226,32 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 		r.Found = "" // it is not refused, only put behind the others
 	}
 	return r, false
+}
+
+// storedNZBs are the NZBs among the candidates that are in the store.
+func (p *pass) storedNZBs(ctx context.Context, candidates []core.Release) (map[int]bool, error) {
+	if !p.nzbs() || p.Usenet.StoredAll == nil {
+		return nil, nil
+	}
+	var rows []core.Release
+	var at []int
+	for i, rel := range candidates {
+		if rel.Protocol == core.ProtocolUsenet {
+			rows, at = append(rows, rel), append(at, i)
+		}
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	has, err := p.Usenet.StoredAll(ctx, rows)
+	if err != nil {
+		return nil, err
+	}
+	stored := map[int]bool{}
+	for n, i := range at {
+		stored[i] = has[n]
+	}
+	return stored, nil
 }
 
 // handedOver reports whether the NZB of r was ever downloaded: its receipt says so, or the vault
@@ -271,6 +306,15 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 			return decision{}, nil, nzbEnd{until: p.now.Add(p.playWait()), all: true}
 		}
 		return decision{}, nil, nzbEnd{undecided: true}
+	}
+	// missing: the providers were asked for an article, and none has it. Until end one can
+	// still get it: it is asked for once more then, and the title goes on with others. What the
+	// NZB leaves out never comes.
+	missing := func(end time.Time) (decision, func(), nzbEnd) {
+		if !p.now.Before(end) {
+			return ended(keep.NZBIncomplete)
+		}
+		return decision{}, nil, nzbEnd{until: end, saved: true}
 	}
 	u := p.Usenet
 	if p.refuses(t, r) {
@@ -329,6 +373,8 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		switch {
 		case ctx.Err() != nil:
 			return fail(ctx.Err())
+		case outcome == keep.NZBIncomplete && errors.Is(err, core.ErrArticleAbsent):
+			return missing(p.spreads(j, r, full, entry.Added))
 		case outcome != "":
 			return ended(outcome)
 		case err != nil:
@@ -374,6 +420,8 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		return ended(keep.NZBNotMedia)
 	case err != nil:
 		return wait(err)
+	case !got.Damaged && (got.Verdict == core.CopyMissing && got.Asked > 0 || errors.Is(got.Why, core.ErrCopyArticleUncertain)):
+		return missing(p.spreads(j, r, rec, entry.Added))
 	case got.Verdict == core.CopyMissing, neverTold(got.Why) == keep.NZBIncomplete:
 		return ended(keep.NZBIncomplete)
 	case got.Verdict == core.CopyOK:
@@ -404,15 +452,39 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		binding: b,
 		routes: []keep.Route{{ProviderID: keep.UsenetProvider,
 			ItemID: keep.NZBItem(member.Name), AccountFP: set, Origin: keep.OriginServed, Status: keep.RoutePresent, Selection: keep.Selection{Paths: []string{member.Name}},
-			CheckedAt: at, CheckAgain: keep.NextNZBLook(at, posted(rec), 0.9+0.2*rand.Float64())}},
+			CheckedAt: at, CheckAgain: keep.NextNZBLook(at, postedAt(rec, entry.Added), 0.9+0.2*rand.Float64())}},
 	}
 	if !b.Unproven {
 		d.routes[0].SeenAt = at
 	}
-	if p.up != nil {
-		d.release, d.binding.Better, d.binding.Beside = r, p.up.why, p.up.held.Revision
+	if d.release = r; p.up != nil {
+		d.binding.Better, d.binding.Beside = p.up.why, p.up.held.Revision
 	}
 	return d, drop, nzbEnd{}
+}
+
+// spreads is until when a server can still get articles of the post of r (nzbSpreads), whose
+// NZB is rec and was stored at stored: by its files, or else by what its indexer and the feeds
+// say (keep.Pick.Listed). Zero if nobody says.
+func (p *pass) spreads(j keep.Job, r core.Release, rec *vault.Record, stored time.Time) time.Time {
+	listed := keep.PostedBy(stored, r.UsenetDate, r.PubDate)
+	picks, ok := j.Tries()
+	if !ok {
+		picks, _ = j.Answer() // of an upgrade
+	}
+	for _, o := range picks {
+		if at := time.UnixMilli(o.Listed); o.Listed != 0 && o.Source == r.IndexerID && o.Release == r.ID && !at.After(stored) {
+			listed = sooner(listed, at)
+		}
+	}
+	at := postedAt(rec, stored)
+	if at.IsZero() {
+		at = listed
+	}
+	if at.IsZero() {
+		return at
+	}
+	return at.Add(nzbSpreads)
 }
 
 // neverTold is what a copy is to a job that no check can tell about, for why: it would
@@ -508,7 +580,7 @@ func (p *pass) savedNZB(ctx context.Context, r core.Release) (key vault.Key, rec
 // answer that asks to wait lets it leave again.
 func (p *pass) fetchNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Release) (vault.Key, nzbEnd) {
 	g := p.Store.NewGrabFor(j, p.nobody)
-	g.Known = p.Usenet.knownFor(j.Kind)
+	g.Known = p.Usenet.knownFor(j)
 	g.May = func(context.Context, *keep.Store) error {
 		if !p.mayCome(t, r) {
 			return keep.ErrStale // the sources are others since it began to wait
@@ -550,6 +622,7 @@ func (p *pass) fetchNZB(ctx context.Context, j keep.Job, t *core.Title, r core.R
 	end, until := p.Usenet.End(err, sent)
 	// An indexer that names a time is waited for until then. If that is near, or it names none,
 	// it is a round like any other, or one that says so each time would be asked without end.
+	never := false
 	undecided := end == core.KeepFetchLater && !until.After(p.now.Add(nzbAgain))
 	if !until.After(p.now) {
 		until = p.now.Add(nzbAgain)
@@ -568,7 +641,13 @@ func (p *pass) fetchNZB(ctx context.Context, j keep.Job, t *core.Title, r core.R
 	case core.KeepFetchIncomplete:
 		return spent(keep.GrabIncomplete, keep.NZBIncomplete)
 	case core.KeepFetchNever:
-		return "", nzbEnd{outcome: "refused"} // as an account that may not take a torrent
+		var none *core.KeepPolicyError
+		if never = errors.As(err, &none) && j.Reason != keep.ReasonPicked; !never {
+			return "", nzbEnd{outcome: "refused"} // as an account that may not take a torrent
+		}
+		// It has none for whom this is. Somebody else can have some.
+	}
+	switch end {
 	case core.KeepFetchOnceMore:
 		more, err := g.Wait(after, until)
 		if err != nil {
@@ -577,11 +656,11 @@ func (p *pass) fetchNZB(ctx context.Context, j keep.Job, t *core.Title, r core.R
 			return "", nzbEnd{outcome: keep.NZBRefused}
 		}
 		return "", nzbEnd{until: until}
-	case core.KeepFetchDay, core.KeepFetchLater:
+	case core.KeepFetchDay, core.KeepFetchLater, core.KeepFetchNever:
 		if err := g.Forget(after); err != nil {
 			return "", nzbEnd{err: err}
 		}
-		return "", nzbEnd{until: until, undecided: undecided, indexer: !undecided}
+		return "", nzbEnd{until: until, undecided: undecided, indexer: !undecided, share: end != core.KeepFetchLater, never: never}
 	}
 	if ctx.Err() != nil {
 		return "", nzbEnd{err: ctx.Err()} // the receipt stays, and says it for good

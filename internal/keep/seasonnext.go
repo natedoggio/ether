@@ -168,6 +168,8 @@ type seasonFacts struct {
 	heard          map[string]time.Time        // seasonMeans.heard, and what the leads that are over heard
 	busy           kinds                       // those without a place for a lead now
 	listed         map[string]bool             // what the stored list names, by key
+	fedAt          map[string]int64            // when a feed listed an NZB first, by key (Pick.Listed)
+	stored         map[string]bool             // the NZBs of the feeds that are stored, of an indexer that gives nothing now
 	// free is until when its searches so far keep one in the background from
 	// starting (seasonStarts.free).
 	free time.Time
@@ -197,6 +199,12 @@ type seasonMove struct {
 	open []int64
 }
 
+// costless reports whether o costs neither an add nor a download: an account has it, or it is
+// stored.
+func (f seasonFacts) costless(o seasonOffered) bool {
+	return o.onAccount || o.nzb() && (f.sent(o.key()).Saved || f.stored[o.key()])
+}
+
 // can reports whether the household gets anything of o's kind, and from its source.
 func (f seasonFacts) can(o seasonOffered) bool {
 	if !o.nzb() {
@@ -211,7 +219,7 @@ func (f seasonFacts) can(o seasonOffered) bool {
 // Ether finds it by that.
 func (f seasonFacts) gives(o seasonOffered) (until time.Time, ever bool) {
 	of, there := f.indexers[o.pick.Source]
-	switch saved := f.sent(o.key()).Saved; {
+	switch saved := f.sent(o.key()).Saved || f.stored[o.key()]; {
 	case f.indexers != nil && !there:
 		return time.Time{}, false
 	case saved:
@@ -400,9 +408,10 @@ func (l seasonLead) isFor(e missingEpisode) bool {
 	return slices.Contains(l.Keeps, e.KeepID) || l.Version == e.Version && slices.ContainsFunc(e.offers, func(o seasonOffered) bool { return o.key() == l.Content })
 }
 
-// preferTorrents leaves out the NZBs that are no better than a torrent that can be had now:
-// that costs no download from an indexer's daily share.
-func (e *missingEpisode) preferTorrents() {
+// prefer puts what costs nothing before the others of its quality, and leaves out the NZBs to
+// download that are no better than a torrent that can be had now: that costs no download from an
+// indexer's daily share.
+func (f seasonFacts) prefer(e *missingEpisode) {
 	best, some := math.MinInt, false
 	for _, o := range e.offers {
 		if !o.nzb() {
@@ -410,7 +419,17 @@ func (e *missingEpisode) preferTorrents() {
 		}
 	}
 	if some {
-		e.offers = slices.DeleteFunc(e.offers, func(o seasonOffered) bool { return o.nzb() && o.step <= best })
+		e.offers = slices.DeleteFunc(e.offers, func(o seasonOffered) bool { return o.nzb() && o.step <= best && !f.costless(o) })
+	}
+	for rest := e.offers; len(rest) > 0; {
+		n := 1
+		for n < len(rest) && rest[n].step == rest[0].step {
+			n++
+		}
+		slices.SortStableFunc(rest[:n], func(a, b seasonOffered) int {
+			return cmp.Compare(store.BoolInt(f.costless(b)), store.BoolInt(f.costless(a)))
+		})
+		rest = rest[n:]
 	}
 }
 
@@ -554,7 +573,7 @@ func nextStep(f seasonFacts) seasonMove {
 		} else {
 			e.offers = slices.DeleteFunc(e.offers, unproven)
 		}
-		e.preferTorrents()
+		f.prefer(e)
 		if len(e.offers) == 0 && !waits && len(waitsFor[e.KeepID]) == 0 {
 			without = append(without, *e)
 		}
@@ -581,7 +600,7 @@ func nextStep(f seasonFacts) seasonMove {
 		if len(e.offers) == 0 {
 			return true
 		}
-		nzb := slices.ContainsFunc(e.offers, seasonOffered.nzb) // preferTorrents left it because it is better
+		nzb := slices.MaxFunc(e.offers, func(a, b seasonOffered) int { return cmp.Compare(a.step, b.step) }).nzb()
 		line.nzbs, line.torrents = line.nzbs || nzb && f.busy.nzbs, line.torrents || !nzb && f.busy.torrents
 		return f.busy.of(nzb)
 	})
@@ -934,8 +953,9 @@ func (t *seasonSend) round(until, now time.Time) {
 // settleNZBs notes what the lead's job j says of each NZB that it had. That is of every one
 // it came to, also when it found a good one after them. What an indexer said of itself is
 // for all of its NZBs, and written down for none (heard). A round counts for those alone of
-// which the providers were asked. That an NZB is saved is known by a copy of it, until a job
-// has to ask its indexer for it or cannot use it: then it is gone from the store.
+// which the providers were asked. That an NZB is saved is known by a copy of it, or from a job
+// that waits to check it again (Attempt.Saved), until a job has to ask its indexer for it or
+// cannot use it: then it is gone from the store.
 func (st *seasonState) settleNZBs(l seasonLead, j Job, now time.Time) {
 	what, _ := j.SeasonEnd()
 	for _, p := range j.NZBs() {
@@ -991,7 +1011,7 @@ func (st *seasonState) settleNZBs(l seasonLead, j Job, now time.Time) {
 			st.heard[p.Source] = fromMS(max(a.Until, ms(st.heard[p.Source])))
 		case a.Holds(now):
 			t := st.send(p.offerKey())
-			t.Until, t.Waits = a.Until, true
+			t.Until, t.Waits, t.Saved = a.Until, true, t.Saved || a.Saved
 		}
 	}
 }

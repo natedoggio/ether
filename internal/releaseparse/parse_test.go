@@ -536,3 +536,40 @@ func TestTitleTooGenericAndLeadingFragment(t *testing.T) {
 		t.Fatalf("parsed=%+v generic=%v frag=%v", p, TitleTooGeneric(p.Title), TitleLeadingFragment(p.Title, "The Mentalist"))
 	}
 }
+
+// A resolution is no part of a longer number, and an I after it begins no word. Whatever a name
+// joins to a P leaves it one.
+func TestParseHeightNeedsEdges(t *testing.T) {
+	for name, want := range map[string]int{
+		"The.Signal.1999.480p.mkv":                          480,
+		"The.Signal.1999.1480p.mkv":                         0,
+		"The.Signal.1999.480items.mkv":                      0,
+		"The.Signal.1999.720piano.mkv":                      720,
+		"The.Signal.1999.x264-480iNTERNAL.mkv":              0,
+		"The.Signal.1999.1480p.720p.mkv":                    720,
+		"The.Signal.1999.480items.480i.DVD-GRP":             480,
+		"The.Signal.1999.1080p60.HDTV.H264-GRP":             1080,
+		"The.Signal.1999.1080i50.HDTV.H264-GRP":             1080,
+		"The.Signal.1999.1080pWEB.H264-GRP":                 1080,
+		"The.Signal.1999.720pBluRay.x264-GRP":               720,
+		"The.Signal.1999.1080pAMZN.WEB-DL.H264-GRP":         1080,
+		"The.Signal.1999.1080pNF.WEB-DL.H264-GRP":           1080,
+		"The.Signal.1999.1080pSDR.WEB-DL.H265-GRP":          1080,
+		"The.Signal.1999.1080pDoVi.WEB-DL.H265-GRP":         1080,
+		"The.Signal.1999.1080pDDP5.1.WEB-DL.H264-GRP":       1080,
+		"The.Signal.1999.2160pUHD.BluRay-GRP":               2160,
+		"The.Signal.1999.BD1080p.x264-GRP":                  1080,
+		"The Signal (1999) [1080p]":                         1080,
+		"The.Signal.1999.1920x1080p.WEB-DL.H264-GRP":        1080,
+		"The.Signal.1999.1080p":                             1080,
+		"The.Signal.1999.1080P-GRP":                         1080,
+		"The.Signal.1999.1480p.UHD.BluRay.HEVC-GRP":         2160,
+		"The.Signal.1999.360p.WEB-DL.H264-GRP":              360,
+		"The.Signal.1999.360i.WEB-DL.H264-GRP":              0,
+		"The.Signal.1999.720p.1080p.WEB-DL.DDP5.1.H264-GRP": 1080,
+	} {
+		if got := Parse(name).Height; got != want {
+			t.Errorf("%s: %d, want %d", name, got, want)
+		}
+	}
+}

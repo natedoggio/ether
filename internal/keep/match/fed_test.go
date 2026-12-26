@@ -1,8 +1,10 @@
 package match
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 // tryFed is execution with a job that was to search in six hours, and tries these
@@ -116,7 +119,7 @@ func TestFedNZBsAlone(t *testing.T) {
 		out := map[string]upload{}
 		for _, id := range []string{"a", "b"} {
 			up := of[id]
-			up.files = "Paper.Harbour.2025.mkv"
+			up.files = cmp.Or(up.files, "Paper.Harbour.2025.mkv")
 			out[id] = up
 		}
 		return out
@@ -130,7 +133,8 @@ func TestFedNZBsAlone(t *testing.T) {
 		"the best one":         {fetched: "a", bound: "a", said: "a matched"},
 		"the second":           {uploads: map[string]upload{"a": {verdict: core.CopyMissing}}, fetched: "a b", bound: "b", said: "a articles-missing, b matched"},
 		"none":                 {uploads: map[string]upload{"a": {verdict: core.CopyMissing}, "b": bad(core.KeepFetchRefused)}, fetched: "a b", said: "a articles-missing, b no-nzb"},
-		"the day is used up":   {uploads: map[string]upload{"a": spent, "b": spent}, fetched: "a b", said: "a held, b held"},
+		"another film's file":  {uploads: map[string]upload{"a": {files: "Different.Film.1982.1080p.mkv"}}, fetched: "a b", bound: "b", said: "a wrong-file, b matched"},
+		"the day is used up":   {uploads: map[string]upload{"a": spent, "b": spent}, fetched: "a"},
 		"a provider is locked": {uploads: map[string]upload{"a": locked, "b": locked}, fetched: "a b", said: "a held, b held"},
 		"somebody plays":       {set: func(n *news) { n.playing = true }, fetched: "a"}, // its check waits
 	} {
@@ -159,6 +163,110 @@ func TestFedNZBsAlone(t *testing.T) {
 					t.Errorf("%+v", j)
 				}
 			} else if _, fed := j.Fed(); fed || j.Status != keep.JobParked || j.Outcome != before.Outcome || !j.WaitUntil.Equal(before.WaitUntil) || j.ResumeRelease != before.ResumeRelease {
+				t.Errorf("%+v, before %+v", j, before)
+			}
+		})
+	}
+}
+
+// A new post of the feeds that lacks an article holds nothing up: the job goes on with the rest of
+// the offer, and without any it waits as before. A server that does not know such an offer can
+// turn up before a download leaves: then none does.
+func TestFedNewPost(t *testing.T) {
+	for _, alone := range []bool{true, false} {
+		w := newFilmRun(t)
+		w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+			*w.searches++
+			return nil, nil
+		}
+		w.Offered = func(_ context.Context, _ *core.Title, _ core.KeepAsker, r core.Release) ([]core.Release, error) {
+			r.Info = releaseparse.Parse(r.Name)
+			return []core.Release{r}, nil
+		}
+		before := w.look(40 * day)
+		n := usenet(t, &w.Sources, map[string]upload{"a": {verdict: core.CopyMissing, posted: w.now.Add(-44 * time.Minute), files: "Paper.Harbour.2025.mkv"}, "b": {files: "Paper.Harbour.2025.mkv"}})
+		rows := []core.Release{nzbRow("a", 1080), nzbRow("b", 720)}
+		for i := range rows {
+			rows[i].Name, rows[i].Target = fmt.Sprintf("Paper.Harbour.2025.%dp.WEB.H264-%s", rows[i].Info.Height, rows[i].ID), nil
+		}
+		if alone {
+			rows = rows[:1]
+		}
+		asked := 0
+		w.Usenet.TitlesKnown = func(context.Context) (bool, error) { asked++; return asked == 1, nil }
+		w.offers(rows...)
+		if j := w.look(time.Minute); n.learned+n.checked != 0 || tried(j) != "" || !j.WaitUntil.Equal(before.WaitUntil) {
+			t.Fatalf("an older server turned up: %+v", j)
+		}
+		w.Usenet.TitlesKnown, n.fetched = nil, nil
+		w.offers(rows...)
+		j := w.look(0)
+		if _, fed := j.Fed(); alone && (fed || tried(j) != "a held" || strings.Join(n.fetched, " ") != "a" || !j.WaitUntil.Equal(before.WaitUntil)) {
+			t.Errorf("alone: fetched %v, %+v", n.fetched, j)
+		}
+		if !alone && (j.Status != keep.JobDone || strings.Join(n.fetched, " ") != "a b") || *w.searches != 1 {
+			t.Errorf("before a lesser one: fetched %v, %d searches, %+v", n.fetched, *w.searches, j)
+		}
+	}
+}
+
+// An NZB of the feeds that is no good is a try like any: a title with two left ends after two of
+// these. One that does not fit is none, and the title waits as before without being offered it
+// again. If nobody can try them, for a server that does not know them turned up or the last
+// provider went, nothing is said of them.
+func TestFedNZBsAreTries(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set     func(*news)
+		uploads map[string]upload
+		said    string
+		bound   string
+		ends    bool
+	}{
+		"the second is good": {uploads: map[string]upload{"a": {verdict: core.CopyMissing}, "b": {files: "Paper.Harbour.2025.mkv"}}, said: "a articles-missing, b matched", bound: "b"},
+		"none is":            {uploads: map[string]upload{"a": {verdict: core.CopyMissing}, "b": {verdict: core.CopyMissing}}, said: "a articles-missing, b articles-missing", ends: true},
+		"none fits by now": {set: func(n *news) {
+			n.s.Offered = func(context.Context, *core.Title, core.KeepAsker, core.Release) ([]core.Release, error) {
+				return nil, nil
+			}
+		}, said: "a unfit, b unfit"},
+		"an older server": {set: func(n *news) { n.s.Usenet.TitlesKnown = func(context.Context) (bool, error) { return false, nil } }},
+		"no provider":     {set: func(n *news) { n.set = "" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newFilmRun(t)
+			w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				*w.searches++
+				return nil, nil
+			}
+			w.look(40 * day)
+			must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET adds=? WHERE id=?`, keep.FirstTries-2, w.job().ID))
+			before := w.job()
+			for id, up := range tc.uploads {
+				up.files = "Paper.Harbour.2025.mkv"
+				tc.uploads[id] = up
+			}
+			n := usenet(t, &w.Sources, tc.uploads)
+			if tc.set != nil {
+				tc.set(n)
+			}
+			rows := []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}
+			for i := range rows {
+				rows[i].Name, rows[i].Target, rows[i].Info.Episodes = "Paper.Harbour.2025.1080p.WEB.H264-"+rows[i].ID, nil, nil
+			}
+			w.offers(rows...)
+			j := w.look(time.Minute)
+			if tried(j) != tc.said || *w.searches != 1 {
+				t.Errorf("said %q after %d searches", tried(j), *w.searches)
+			}
+			if tc.bound != "" {
+				if j.Status != keep.JobDone || bound(t, w.Sources, j) != tc.bound {
+					t.Errorf("%+v", j)
+				}
+			} else if tc.ends {
+				if j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted {
+					t.Errorf("%+v", j)
+				}
+			} else if _, fed := j.Fed(); fed || j.Status != keep.JobParked || j.Outcome != before.Outcome || !j.WaitUntil.Equal(before.WaitUntil) {
 				t.Errorf("%+v, before %+v", j, before)
 			}
 		})

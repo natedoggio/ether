@@ -88,7 +88,8 @@ type Result struct {
 	StopUntil time.Time
 	Err       error
 	// Source is when a source can be asked that the step's search went without, zero
-	// for none or if nobody knows (lookAgain).
+	// for none or if nobody knows (lookAgain). Or when a title no longer waits for a better
+	// release and takes a lesser one.
 	Source time.Time
 	// Unheard is what the job keeps of its question that no source answered, zero for none.
 	Unheard keep.Unheard
@@ -542,7 +543,8 @@ func lookAtMost(j *keep.Job, last time.Time) {
 
 // rest is resolve for a step that did not search (Result.Rests): the job waits for an account,
 // as before or from now on, and what it found and was told stays. If the rest names no account,
-// the job goes on waiting for what it waited for, until then.
+// the job goes on waiting for what it waited for, until then. An upgrade is over at its
+// time (keep.Job.UpgradeUntil), whatever it rests for.
 func rest(j keep.Job, e event) keep.Job {
 	r := e.result
 	if j.Kind == keep.JobUpgrade && !e.adding && !e.now.Before(j.UpgradeUntil()) {

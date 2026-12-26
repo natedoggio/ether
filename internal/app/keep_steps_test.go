@@ -83,8 +83,8 @@ func TestKeepGatesAskForTheirSteps(t *testing.T) {
 		}
 	}
 	// What changes no table asks for the step it came with.
-	for name, step := range map[string]int{"NZBs of seasons": keep.SeasonNZBStep, "sources of a version": keep.VersionSourcesStep} {
-		known := map[string]func(*App, context.Context) (bool, error){"NZBs of seasons": (*App).seasonNZBsKnown, "sources of a version": (*App).versionSourcesKnown}[name]
+	for name, step := range map[string]int{"NZBs of seasons": keep.SeasonNZBStep, "sources of a version": keep.VersionSourcesStep, "NZBs of the feeds": keep.TitleNZBStep} {
+		known := map[string]func(*App, context.Context) (bool, error){"NZBs of seasons": (*App).seasonNZBsKnown, "sources of a version": (*App).versionSourcesKnown, "NZBs of the feeds": (*App).titleNZBsKnown}[name]
 		for _, at := range []int{step - 1, step} {
 			a := &App{cluster: someNodes{nodes: []cluster.Node{{Live: true, Migrations: map[string]int{"keep": at}}}}}
 			if ok, err := known(a, t.Context()); err != nil || ok != (at == step) || step <= keep.CleanupStep || step > last {

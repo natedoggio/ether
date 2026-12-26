@@ -303,7 +303,7 @@ func (w *seasonShow) arrivesAt(j keep.Job, hash string, at time.Time) keep.Job {
 // that a rule of it does not take any more. That ends the job and says nothing of
 // the torrent: the next episode's job finds it on the account and sends nothing.
 func TestSeasonLeadWithoutItsFile(t *testing.T) {
-	hash := rankedHash(3)
+	hash, onItsWay := rankedHash(3), false
 	for _, tc := range []struct {
 		name  string
 		setup func(w *seasonShow)
@@ -316,7 +316,7 @@ func TestSeasonLeadWithoutItsFile(t *testing.T) {
 				if rel.Name != pack.Name || rel.TorrentInfoHash() != hash {
 					t.Errorf("asked about %+v", rel)
 				}
-				return key == core.EpisodeKey(2, 1, 4)
+				return key == core.EpisodeKey(2, 1, 4) && onItsWay
 			}
 		}, keep.AttemptUnfit},
 	} {
@@ -324,7 +324,9 @@ func TestSeasonLeadWithoutItsFile(t *testing.T) {
 			w := newSeasonShow(t, 6, 6)
 			ctx := t.Context()
 			tc.setup(w)
+			onItsWay = false
 			j := w.sendTo(4, hash)
+			onItsWay = true
 			j = w.run(w.NewPass(), j)
 			last, _ := j.LastAttempt()
 			if end, _ := j.SeasonEnd(); end != keep.EndEpisode || last.Outcome != tc.last || j.Adds != 1 || w.binding(j).HoldID != 0 {

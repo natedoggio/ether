@@ -34,14 +34,20 @@ type Seasons struct {
 	// Pauses is which of Takers take no add for a reason of their own, and until when
 	// (debrid.Service.KeepPauses). It asks nobody.
 	Pauses func(context.Context) map[string]time.Time
-	// Indexers are those that Keep can download NZBs from, and which of them give it none now
-	// (newznab.Manager.KeepIndexers). It asks nobody.
-	Indexers func(context.Context) map[string]core.KeepIndexer
+	// Indexers are those that Keep can download NZBs from, and which of them give none now to
+	// a job, by whether nobody waits for it (newznab.Manager.KeepIndexers). It asks nobody.
+	Indexers func(ctx context.Context, unattended bool) map[string]core.KeepIndexer
 	// NZBs names the Usenet providers that the household saves NZBs from, all in one, ""
 	// without any. NZBsKnown reports whether every live server knows SeasonNZBStep: beside
 	// one that does not no season gets any.
 	NZBs      func() string
 	NZBsKnown func(context.Context) (bool, error)
+	// Stored reports of each of such NZBs whether it is stored here already, so that it costs its
+	// indexer nothing. nil: nobody knows of one.
+	Stored func(context.Context, []core.Release) ([]bool, error)
+	// TitleNZBsKnown is that for TitleNZBStep: beside an older one the titles that are kept by
+	// themselves are offered torrents alone.
+	TitleNZBsKnown func(context.Context) (bool, error)
 	// Sources reports whether some version has a source; nil: yes. While none
 	// has, a term looks at no season for that. What a season may ask is up to its titles'
 	// versions (Store.SetSeasonSources).
@@ -83,25 +89,30 @@ type Seasons struct {
 	// What only this term knows. Without it a lead or a search is tried once more
 	// than needed.
 	begun     bool
-	adds      bool                 // as the last turn found it
-	nzbs      bool                 // and that
-	providers string               // NZBs, as the last turn with them found it
-	unread    time.Time            // since when an account cannot be read (Unread)
-	heard     map[string]time.Time // seasonState.heard of all seasons, for those that Indexers does not know of
-	since     time.Time            // the last edit (SearchesEdited), as a turn found it
-	full      bool                 // no account had room, as the last turn found it
-	line      map[seasonKey]kinds  // what those in line for a lead can use, as their last look left them
-	places    kinds                // those with a place for a lead of the chosen season
-	frozen    []string             // the accounts that were
-	served    map[core.RatingKey]int
-	turns     int
-	upgrades  upgradeTurn
-	packs     packTurns
-	besides   bool // the last turn was a title's whose versions looked at what they have
-	asks      map[seasonKey]seasonAsk
-	near      nearWait
-	sources   map[core.KeepAsker]sourceTurns // as this turn of the loop found them
-	leaving   bool                           // titles are to be let go that have left their lists, as choose saw it
+	adds      bool      // as the last turn found it
+	nzbs      bool      // and that
+	titleNZBs bool      // and that titles which are kept by themselves get
+	room      time.Time // until when no account takes an add, zero if one does, as the last choice found it
+	providers string    // NZBs, as the last turn with them found it
+	unread    time.Time // since when an account cannot be read (Unread)
+	// heard is seasonState.heard of all seasons, for the indexers that Indexers does not know
+	// of. It is what jobs were told that nobody waits for, as any season's is: one that
+	// somebody waits for has more of the day, and may not go by it.
+	heard    map[string]time.Time
+	since    time.Time           // the last edit (SearchesEdited), as a turn found it
+	full     bool                // no account had room, as the last turn found it
+	line     map[seasonKey]kinds // what those in line for a lead can use, as their last look left them
+	places   kinds               // those with a place for a lead of the chosen season
+	frozen   []string            // the accounts that were
+	served   map[core.RatingKey]int
+	turns    int
+	upgrades upgradeTurn
+	packs    packTurns
+	besides  bool // the last turn was a title's whose versions looked at what they have
+	asks     map[seasonKey]seasonAsk
+	near     nearWait
+	sources  map[core.KeepAsker]sourceTurns // as this turn of the loop found them
+	leaving  bool                           // titles are to be let go that have left their lists, as choose saw it
 
 	importing map[core.RatingKey]bool // as choose found them (Store.importing)
 }
@@ -199,6 +210,20 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	if err != nil {
 		return false, 0, err
 	}
+	titles := nzbs
+	if nzbs {
+		if titles, err = s.applied(ctx, "keep", TitleNZBStep); err == nil && titles && t.TitleNZBsKnown != nil {
+			titles, err = t.TitleNZBsKnown(ctx)
+		}
+		if err != nil {
+			return false, 0, err
+		}
+		older = older || !titles
+	}
+	if t.begun && titles && !t.titleNZBs {
+		t.hints.sweepAt, t.hints.swept = now, 0 // no hint so far was at an NZB
+	}
+	t.titleNZBs = titles
 	if !t.begun && (t.Sources == nil || t.Sources()) {
 		if err := s.askSources(ctx, now, nil, kinds{adds, nzbs}); err != nil {
 			return false, 0, err
@@ -289,7 +314,7 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		if at := t.hints.copiesAgain; at.After(now) {
 			next = earliest(next, at)
 		}
-		if at := t.hints.sweepAt; at.After(now) && t.adds && t.feeds() != nil {
+		if at := t.hints.sweepAt; at.After(now) && (t.adds || t.titleNZBs) && t.feeds() != nil {
 			next = earliest(next, at)
 		}
 		if older {
@@ -393,6 +418,7 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 			return nil, "", next, err
 		}
 	}
+	t.room = room
 	if full := !room.IsZero(); full != t.full {
 		t.full = full
 		clear(t.line) // those that wanted a torrent may want an NZB now, and the other way round
@@ -424,22 +450,32 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	}, nil); err != nil {
 		return nil, "", next, err
 	}
-	var tries bool // an add for a title that misses its copy is being tried
+	var tries, people bool // something for a title that misses its copy is being tried, and that a person wants
 	if hints {
 		// A hint can only put a season in line for a lead, or have a job try an add.
 		// While there is no room it stays, and is taken once there is, whatever
-		// makes it. NZBs need none, so with them a season's has its turn.
+		// makes it. NZBs need none, so with them it has its turn.
 		var again time.Time
-		if t.adds {
-			if tries, again, err = t.tries(ctx, room.IsZero(), now); err != nil {
-				return nil, "", next, err
-			}
+		if tries, people, again, err = t.tries(ctx, t.adds && room.IsZero(), now); err != nil {
+			return nil, "", next, err
 		}
-		ofLists, err := t.ofLists(ctx, season)
+		titles := func(ofList bool) bool {
+			return (t.adds && room.IsZero() || t.titleNZBs) && !people && !(ofList && tries)
+		}
+		ofLists, err := t.ofLists(ctx, season, now)
 		if err != nil {
 			return nil, "", next, err
 		}
-		hinted, at := t.hints.hinted(now, ofLists, t.importing, leaving, t.adds && room.IsZero() && !tries)
+		t.hints.joined(ofLists, now)
+		hinted, at := t.hints.hinted(now, ofLists, t.importing, leaving, titles)
+		if hinted == nil && season == nil && t.hints.ranksOld {
+			t.hints.ranks = nil
+			if ofLists, err = t.ofLists(ctx, season, now); err != nil {
+				return nil, "", next, err
+			}
+			t.hints.joined(ofLists, now)
+			hinted, at = t.hints.hinted(now, ofLists, t.importing, leaving, titles)
+		}
 		if at = earliest(at, again); !room.IsZero() && t.nzbs {
 			at = earliest(at, room)
 		} else if !room.IsZero() {
@@ -454,7 +490,8 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	if season == nil {
 		// A title with its copy has its turn once none that misses one waits for its own:
 		// an add of one is being tried, or a season is in line though all leads are taken.
-		if leaving || tries || !t.adds {
+		// One that wants a torrent is not in line while every account is full.
+		if leaving || tries || !t.adds && !t.titleNZBs {
 			return nil, "", next, nil
 		}
 		season, at, err := t.copyHint(ctx, room, now)
@@ -611,7 +648,7 @@ func (t *Seasons) means(ctx context.Context) seasonMeans {
 	}
 	if t.nzbs {
 		if t.Indexers != nil {
-			can.indexers = t.Indexers(ctx)
+			can.indexers = t.Indexers(ctx, true) // as any season's job is (Job.Unattended)
 		}
 		can.heard, can.since = t.heard, t.since
 	}

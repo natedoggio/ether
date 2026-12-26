@@ -195,7 +195,7 @@ type seasonState struct {
 
 	over  bool                 // a lead is over just now
 	since time.Time            // seasonMeans.since
-	heard map[string]time.Time // until when an indexer gives out nothing to Keep, as its job was told
+	heard map[string]time.Time // until when an indexer gives nothing to jobs that nobody waits for, as its own was told
 }
 
 const seasonColumns = `show_key,season,COALESCE(look_at,0),marks,waits,leads,sends,reads,known,misses,rests_until,version_counts,searched_at,newest_at`

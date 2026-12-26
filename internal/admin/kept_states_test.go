@@ -340,7 +340,7 @@ func TestKeptFollows(t *testing.T) {
 // file (title-versions.test.tsx).
 func TestKeptFollowsForThePage(t *testing.T) {
 	f := newKeptFixture(t)
-	f.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+	f.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 		return core.KeepTarget{State: core.KeepTargetBelow, Why: core.KeepWhyQuality}, nil
 	}
 	got := map[string]any{}

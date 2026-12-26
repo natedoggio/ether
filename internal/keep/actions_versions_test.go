@@ -233,7 +233,7 @@ func TestSearchForBetterVersions(t *testing.T) {
 			}
 			last := must(w.s.readIDs(t.Context(), `SELECT COALESCE(MAX(id),0) FROM keep_jobs`))[0]
 			svc, asked := w.upgrades(), 0
-			svc.Target = func(_ *core.Title, profile, _ string) (core.KeepTarget, error) {
+			svc.Target = func(_ *core.Title, profile string, _ core.KeepCopy) (core.KeepTarget, error) {
 				if of, ok := tc.by[profile]; ok {
 					return core.KeepTarget{State: of.target, Why: of.why}, nil
 				}

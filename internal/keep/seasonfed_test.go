@@ -33,6 +33,7 @@ type fedHousehold struct {
 	hidden  bool                                       // the catalogue leaves the shows out
 	gaps    func(what string, e *core.Title) (no bool) // of the stored file list of a pack
 	leaves  func(profile, what string) bool            // the profile takes no such release
+	asked   []int                                      // of how many NZBs the store was asked each time
 	parts   []int                                      // of how many episodes each judgement was
 	reads   struct{ rows, titles, since, loads, hidden int }
 }
@@ -863,5 +864,34 @@ func TestFedPickSays(t *testing.T) {
 	r.PubDate, r.Info.Languages = time.Time{}, releaseparse.Parse(r.Name).Languages
 	if p := fedPick(r, Story{}); p.Audio != "" || p.Posted != 0 {
 		t.Errorf("%+v of a feed that says nothing", p)
+	}
+}
+
+// A season whose tries came to nothing in a row rests for a day, and takes what a feed brought
+// meanwhile after that.
+func TestSeasonAfterItsTriesTakesWhatIsNew(t *testing.T) {
+	w := newFedHousehold(t)
+	(&triesOf{n: 2}).of(w.s)
+	w.ends = func(string) string { return "refused" }
+	w.keep(1, 1)
+	w.settles()
+	for n := range 3 {
+		w.brings(fmt.Sprint("e", n), "one", "Series.Number1.S01E01.1080p.WEB.H264-GRP", 9-n)
+	}
+	for range 5 {
+		w.told()
+		w.later(time.Minute)
+	}
+	if !slices.Equal(w.sent, []string{"e0", "e1"}) {
+		t.Fatalf("sent %v", w.sent)
+	}
+	w.ends = func(string) string { return "" }
+	w.later(23 * time.Hour)
+	if w.told(); len(w.sent) != 2 {
+		t.Errorf("before its day is over it sent %v", w.sent)
+	}
+	w.later(2 * time.Hour)
+	if w.told(); !slices.Equal(w.sent, []string{"e0", "e1", "e2"}) || w.missing() != 0 {
+		t.Errorf("then sent %v, %d missing", w.sent, w.missing())
 	}
 }

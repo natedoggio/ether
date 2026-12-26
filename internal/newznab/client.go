@@ -3393,6 +3393,19 @@ func (c *Client) leaveNZB(id string, f *nzbFlight) {
 	f.cancel()
 }
 
+// nzbFlightKey is what callers that ask for r at once share a fetch by. Keep's are apart from
+// others', and those that nobody waits for from a person's: they pay from another part of the
+// day, and what that one is refused says nothing of the other.
+func (c *Client) nzbFlightKey(ctx context.Context, id string, r core.Release) string {
+	if !keepFlight(ctx) || strings.HasPrefix(r.GUID, PluginSearchNZBRoutePrefix) {
+		return id
+	}
+	if g := core.KeepGrabFrom(ctx); g != nil && g.Unattended() {
+		id = "lists\x00" + id
+	}
+	return keepFlightKey + id
+}
+
 // joinNZBFlight attaches to the in-flight fetch for the pack or release ID, or starts one.
 // The shared fetch keeps ctx's values (budget class, trust) but not its
 // cancellation. Plugin grabs can finish after the last caller leaves.
@@ -3401,9 +3414,7 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 	// Plugin documents use one flight across lanes and finish storing even
 	// when their last caller leaves.
 	pluginDocument := strings.HasPrefix(r.GUID, PluginSearchNZBRoutePrefix)
-	if keepFlight(ctx) && !pluginDocument {
-		id = keepFlightKey + id
-	}
+	id = c.nzbFlightKey(ctx, id, r)
 	c.nzbFlightMu.Lock()
 	defer c.nzbFlightMu.Unlock()
 	if f, ok := c.nzbFlights[id]; ok {

@@ -27,9 +27,12 @@ import (
 // that downloads, itself or for another version, that waits for its account or holds out for
 // something better holds up nobody (Job.AtWork), and a release that is on its way is offered to
 // no second title: once it is there betterByPacks sees to the others that it has. Each tries
-// upgradeTries releases at most. Without room on the accounts there is none, and as long as
-// anything else is due none runs (WalkDueJobs). What was tried or offered is read from the
-// title's own jobs (mayOffer), so a new leader goes on where the last one stopped.
+// upgradeTries releases at most. As long as anything else is due none runs (WalkDueJobs). It is
+// offered torrents and NZBs in one order (inFedOrder), once one of them can be had now
+// (titleMeans): torrents while an account has room, NZBs while the household has Usenet providers.
+// Those that can be had later are offered with it, for the job holds out for the best. What was
+// tried or offered is read from the title's own jobs (mayOffer), so a new leader goes on where the
+// last one stopped.
 
 const (
 	// aCopy is the season of a hint for the titles of a film or show that have their
@@ -285,7 +288,7 @@ func mayOffer(before []Job, p Pick, now time.Time) (from time.Time, ok bool) {
 		if !open {
 			return time.Time{}, false
 		}
-		if offered, _ := j.Answer(); j.Automatic() && slices.ContainsFunc(offered, func(o Pick) bool { return o.Content == p.Content }) {
+		if offered, _ := j.Answer(); j.Automatic() && slices.ContainsFunc(offered, func(o Pick) bool { return o.offerKey() == p.offerKey() }) {
 			if day := j.CreatedAt.Add(upgradeDay); day.After(at) && day.After(now) {
 				at = day
 			}
@@ -386,9 +389,9 @@ func (u *upgradeTurn) readBack(ctx context.Context, s *Store) error {
 }
 
 // upgradeRests is until when no upgrade is begun that nobody pressed for, zero if one
-// may be now. room is when an account has some again.
+// may be now. room is when an account has some again, which NZBs do not wait for.
 func (t *Seasons) upgradeRests(ctx context.Context, room, now time.Time) (until time.Time, err error) {
-	if !room.IsZero() {
+	if !room.IsZero() && !t.titleNZBs {
 		return room, nil
 	}
 	if t.UpgradesKnown != nil {
@@ -545,12 +548,16 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 	if err != nil || rows == nil {
 		return again, false, err
 	}
+	if t.titleNZBs {
+		rows.offered = append(rows.offered, rows.nzbs...)
+	}
+	can := t.titleMeans(ctx, now)
 	// Where the numbers in a name say nothing sure the last fedPart episodes are asked about
 	// whatever these are, for a feed brings mostly those. One before them, of which a long show
 	// has a thousand, is asked about only if the name has its number or none (hasNumber).
-	named := map[string][]core.Release{} // by their torrents
+	named := map[string][]core.Release{} // by their keyOf
 	for _, r := range rows.offered {
-		named[r.TorrentInfoHash()] = append(named[r.TorrentInfoHash()], r)
+		named[keyOf(r)] = append(named[keyOf(r)], r)
 	}
 	coming, err := t.Store.onTheWay(ctx, slices.Collect(maps.Keys(named)), held)
 	if err != nil {
@@ -572,7 +579,7 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 			some, open := false, false // something can be of it, and is not on its way
 			for i := 0; i < len(rows.offered) && !open; i++ {
 				if r := rows.offered[i]; mayHave(r, c.TitleKey, rows.anime, true) {
-					some, open = true, !coming.comes(r.TorrentInfoHash(), c.TitleKey)
+					some, open = true, !coming.comes(keyOf(r), c.TitleKey)
 				}
 			}
 			if !some {
@@ -622,10 +629,10 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 			mine := map[feedName]bool{}
 			var offers []core.Release
 			for _, r := range good {
-				if hash := r.TorrentInfoHash(); hash == c.Content || left[hash] || refusals.Covers(c.KeepID, c.TitleKey, r, time.Time{}) {
+				if hash := r.TorrentInfoHash(); hash != "" && (hash == c.Content || left[hash]) || refusals.Covers(c.KeepID, c.TitleKey, r, time.Time{}) {
 					continue
 				}
-				from, ok := mayOffer(jobs, Pick{Release: r.ID, Content: r.TorrentInfoHash()}, now)
+				from, ok := mayOffer(jobs, FoundPick(r), now)
 				if !ok {
 					continue
 				}
@@ -661,30 +668,43 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 		}
 		found := feeds.rank(ctx, asks, &foundRows{offered: all, private: rows.private, anime: rows.anime}, giveWay)
 		gaps := feeds.gaps(ctx, asks, found)
+		if can.stored, err = t.storedOf(ctx, nzbsOf(found)); err != nil {
+			return again, loading, err
+		}
 		for i, r := range found {
 			loading = loading || errors.Is(r.Err, errLoading)
 			if r.Err != nil {
 				continue
 			}
-			var picks []Pick
-			for _, rel := range r.Eligible {
+			var open []fedOpen
+			ready := map[string]bool{} // those that can be had now
+			for n, rel := range r.Eligible {
 				p := fedPick(rel, StoryOf(asks[i].Title))
-				p.Private = p.Private || rows.private[p.Content]
-				if !better[i][nameOf(rel)] || !p.usable() || slices.Contains(gaps[i], p.Content) || slices.ContainsFunc(picks, func(o Pick) bool { return o.Content == p.Content }) {
+				p.Private, p.Listed = p.Private || rows.private[p.Content], rows.fedAt[p.offerKey()]
+				if !better[i][nameOf(rel)] || !p.usable() || p.Content != "" && slices.Contains(gaps[i], p.Content) || slices.ContainsFunc(open, func(o fedOpen) bool { return o.pick.offerKey() == p.offerKey() }) {
 					continue
 				}
-				if coming.comes(p.Content, copies[i].TitleKey) {
-					if len(picks) == 0 { // the best it could have
+				until, ever := can.has(ctx, p, true) // nobody waits for a better copy
+				if !ever {
+					continue
+				}
+				if coming.comes(p.offerKey(), copies[i].TitleKey) {
+					if len(open) == 0 { // the best it could have
 						again = earliest(again, now.Add(refusedAgain))
 						break
 					}
 					continue
 				}
-				if picks = append(picks, p); len(picks) == offeredMost {
-					break
+				if until.After(now) {
+					if again = earliest(again, until); can.dark && p.Protocol != UsenetProtocol {
+						continue // nobody knows when that ends, and the job would wait for the account with all it has
+					}
 				}
+				ready[p.offerKey()] = !until.After(now)
+				open = append(open, can.open(p, r, n))
 			}
-			if len(picks) == 0 {
+			picks := inFedOrder(open)
+			if picks = picks[:min(len(picks), offeredMost)]; !slices.ContainsFunc(picks, func(p Pick) bool { return ready[p.offerKey()] }) {
 				continue
 			}
 			switch j, no, err := t.Store.upgradeTo(ctx, copies[i], picks); {
@@ -701,8 +721,8 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 	return again, loading, nil
 }
 
-// onTheWay are the torrents that have an open add, by the titles it is for, and those that
-// are offered to an upgrade that is not over.
+// onTheWay are the torrents that have an open add, by the titles it is for, and the releases
+// that are offered to an upgrade that is not over, all by their keyOf.
 type onTheWay struct {
 	adds, offered map[string]map[core.RatingKey]bool
 }
@@ -714,28 +734,28 @@ func (w onTheWay) note(of map[string]map[core.RatingKey]bool, content string, ti
 	of[content][title] = true
 }
 
-// comes reports whether the torrent is on its way for another title: then it is offered to no
+// comes reports whether the release is on its way for another title: then it is offered to no
 // second one. What another version of the title gets is offered, and its job waits for that
 // (OthersUntil). What an upgrade of that is only offered is nobody's yet: that has at most one of
 // these releases, and the others are next choices that nobody may ever add.
-func (w onTheWay) comes(content string, title core.RatingKey) bool {
-	if w.adds[content][title] {
+func (w onTheWay) comes(key string, title core.RatingKey) bool {
+	if w.adds[key][title] {
 		return false
 	}
-	for of := range w.offered[content] {
+	for of := range w.offered[key] {
 		if of != title {
 			return true
 		}
 	}
-	return len(w.adds[content]) > 0
+	return len(w.adds[key]) > 0
 }
 
-// onTheWay are those of the torrents that are on their way already: with an open add
+// onTheWay are those of the releases with these keys that are on their way already: with an open add
 // (openAddSQL), or offered to an upgrade of one of the titles held that is not over.
-func (s *Store) onTheWay(ctx context.Context, contents []string, held []HeldCopy) (onTheWay, error) {
+func (s *Store) onTheWay(ctx context.Context, keys []string, held []HeldCopy) (onTheWay, error) {
 	coming := onTheWay{adds: map[string]map[core.RatingKey]bool{}, offered: map[string]map[core.RatingKey]bool{}}
 	var err error
-	for part := range slices.Chunk(contents, 100) {
+	for part := range slices.Chunk(keys, 100) {
 		err = errors.Join(err, s.each(ctx, `SELECT d.content_key,d.title_key `+openAddSQL+` AND d.content_key IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
 			var content string
 			var title core.RatingKey
@@ -756,25 +776,34 @@ func (s *Store) onTheWay(ctx context.Context, contents []string, held []HeldCopy
 			err := rows.Scan(&j.TitleKey, &j.ResumeRelease)
 			picks, _ := j.Answer()
 			for _, p := range picks {
-				coming.note(coming.offered, p.Content, j.TitleKey)
+				coming.note(coming.offered, p.offerKey(), j.TitleKey)
 			}
 			return err
 		}, args...)
 	}))
 }
 
-// feedName is a torrent by one of the names that feeds call it, at one source. The same
+// keyOf names a release that a feed brought as its Pick does (offerKey), "" for a torrent
+// without a hash.
+func keyOf(r core.Release) string {
+	if r.Protocol != core.ProtocolUsenet {
+		return r.TorrentInfoHash()
+	}
+	return FoundPick(r).offerKey()
+}
+
+// feedName is a release by one of the names that feeds call it, at one source. The same
 // listing at another source is one more: a version may take nothing from the first.
-type feedName struct{ content, name, source string }
+type feedName struct{ key, name, source string }
 
 func nameOf(r core.Release) feedName {
-	return feedName{r.TorrentInfoHash(), r.Name, r.IndexerID}
+	return feedName{keyOf(r), r.Name, r.IndexerID}
 }
 
 // betterRows are those of rows that are better by their names than the copy c. A
-// torrent under several names has to be better by one of them, and none that says what
+// release under several names has to be better by one of them, and none that says what
 // it is may say that it is not: also one that cannot be offered to the title. named has
-// all rows by their torrents.
+// all rows by their keyOf.
 func (t *Seasons) betterRows(title *core.Title, c HeldCopy, rows []core.Release, named map[string][]core.Release) (good []core.Release, _ error) {
 	said := map[string]core.KeepComparison{}
 	says := func(name string) (is core.KeepComparison, err error) {
@@ -786,15 +815,15 @@ func (t *Seasons) betterRows(title *core.Title, c HeldCopy, rows []core.Release,
 		return is, err
 	}
 	for _, r := range rows {
-		hash := r.TorrentInfoHash()
-		if hash == "" {
+		key := keyOf(r)
+		if key == "" {
 			continue
 		}
 		is, err := says(r.Name)
 		if err != nil {
 			return nil, err
 		}
-		for _, o := range named[hash] {
+		for _, o := range named[key] {
 			if !is.Better {
 				break
 			}

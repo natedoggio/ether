@@ -3,6 +3,7 @@ package match
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -144,17 +145,24 @@ func TestTakenBackWhileAPackIsBound(t *testing.T) {
 }
 
 // A block that comes while a release is sent, while its files are selected, or while it
-// waits for that, stops it there.
+// waits for that, stops it there. So does a strict pin of another one.
 func TestRefusedOnItsWay(t *testing.T) {
 	rows := rankedRows(1)
-	for _, when := range []string{"before it is sent", "before its files are selected", "while it waits for that", "never"} {
-		t.Run(when, func(t *testing.T) {
+	for n, when := range slices.Repeat([]string{"before it is sent", "before its files are selected", "while it waits for that", "never"}, 2) {
+		pinned, ends := n >= 4, "refused"
+		if pinned {
+			ends = keep.AttemptUnfit // it says nothing of the release
+		}
+		t.Run(fmt.Sprintf("%s, pinned %t", when, pinned), func(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
 			blocked := false
 			s.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool {
-				return blocked && r.TorrentInfoHash() == rows[0].InfoHash
+				return !pinned && blocked && r.TorrentInfoHash() == rows[0].InfoHash
 			}})
+			s.Bars = func(_ core.RatingKey, r core.Release) bool {
+				return pinned && blocked && r.TorrentInfoHash() == rows[0].InfoHash
+			}
 			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 			var said, selected error
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
@@ -177,7 +185,7 @@ func TestRefusedOnItsWay(t *testing.T) {
 			blocked = when == "while it waits for that"
 			asked := 0
 			s.ResumeSelection = func(context.Context, string, debrid.KeepResume) error { asked++; return nil }
-			if r = s.NewPass().Run(ctx, j); (asked == 0) != blocked || blocked && (r.Settle == nil || r.Settle.Unusable != "refused") {
+			if r = s.NewPass().Run(ctx, j); (asked == 0) != blocked || blocked && (r.Settle == nil || r.Settle.Unusable != ends) {
 				t.Errorf("asked %d times, %+v", asked, r)
 			}
 		})

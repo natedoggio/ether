@@ -306,7 +306,7 @@ func TestSeasonOfAListWithoutAnyToAskFor(t *testing.T) {
 	for n := 1; n <= 2; n++ {
 		must(h.s.AddJob(t.Context(), Job{KeepID: versionRow(t, h.s, core.EpisodeKey(1, 1, n), "uhd").ID, Kind: JobRetry, Status: JobFailed, Reason: ReasonPicked, ResumeRelease: offered.Encode()}))
 	}
-	h.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+	h.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 		return core.KeepTarget{State: core.KeepTargetReached}, nil
 	}
 	l, searches := newSeasonList(h), len(h.searches)
@@ -378,7 +378,7 @@ func TestOnlyWhoIsSearchedForIsAsked(t *testing.T) {
 		{"one has a copy that a person picked, in a list for better ones", map[string]string{"HD": "low:1*", "4K": "pack:2*"}, true, func(h *household) {
 			h.plays()
 			must(h.db.ExecContext(t.Context(), `UPDATE keep_bindings SET bound_by='pick' WHERE keep_id IN (SELECT id FROM keep_titles WHERE slot='uhd')`))
-			h.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+			h.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 				return core.KeepTarget{State: core.KeepTargetBelow}, nil
 			}
 		}},
@@ -474,7 +474,7 @@ func TestSeasonOfAListForBetterCopies(t *testing.T) {
 		for _, n := range tc.picked {
 			must(h.db.ExecContext(t.Context(), `UPDATE keep_bindings SET bound_by='pick' WHERE keep_id=?`, h.of(1, 1, n).ID))
 		}
-		h.svc.Target = func(title *core.Title, _, _ string) (core.KeepTarget, error) {
+		h.svc.Target = func(title *core.Title, _ string, _ core.KeepCopy) (core.KeepTarget, error) {
 			return core.KeepTarget{State: cmp.Or(tc.target[title.Episode], core.KeepTargetBelow)}, nil
 		}
 		h.offers = func(e core.ListedEpisode) string { return fmt.Sprintf("other%d:2 good%d:1", e.Episode, e.Episode) }
@@ -535,7 +535,7 @@ func TestSeasonOfAListBettersVersions(t *testing.T) {
 	h.pass(show)
 	h.work()
 	h.plays()
-	h.svc.Target = func(title *core.Title, profile, _ string) (core.KeepTarget, error) {
+	h.svc.Target = func(title *core.Title, profile string, _ core.KeepCopy) (core.KeepTarget, error) {
 		if title.Episode == 2 && profile == "HD" {
 			return core.KeepTarget{State: core.KeepTargetReached}, nil
 		}
@@ -731,7 +731,7 @@ func TestLongSeasonOfAListIsSmall(t *testing.T) {
 	h.keep(1, 2*seasonPart+10)
 	h.work()
 	h.plays()
-	h.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+	h.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 		return core.KeepTarget{State: core.KeepTargetBelow}, nil
 	}
 	l := newSeasonList(h)

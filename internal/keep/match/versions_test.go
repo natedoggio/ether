@@ -185,7 +185,7 @@ func profileOf(name string) string { return "profile " + name }
 
 func (w *manyVersions) service() keep.Service {
 	return keep.Service{Store: w.Store, StoredTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) { return &core.Title{Key: key}, nil },
-		Target: func(*core.Title, string, string) (core.KeepTarget, error) {
+		Target: func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 			return core.KeepTarget{State: core.KeepTargetBelow}, nil
 		}}
 }

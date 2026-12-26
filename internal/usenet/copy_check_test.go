@@ -232,6 +232,7 @@ func TestCopyCheckVerdict(t *testing.T) {
 		check   []string // default a, b, c; "|" separates reposts
 		every   bool
 		body    bool // the caller wants a body read of b
+		damaged bool // it is there, and nobody can read it
 		ctx     context.Context
 		want    core.CopyVerdict
 		missing int
@@ -251,7 +252,8 @@ func TestCopyCheckVerdict(t *testing.T) {
 
 		{name: "a body only playback's decoder reads", stores: []copyStore{{has: noB, raw: map[string]string{"b@x": uuBody}}}, body: true, want: core.CopyOK},
 		{name: "a body behind a long preamble", stores: []copyStore{{has: noB, raw: map[string]string{"b@x": strings.Repeat("comment\n", 40) + uuBody}}}, body: true, want: core.CopyOK},
-		{name: "a body nobody can read", stores: []copyStore{{has: noB, raw: map[string]string{"b@x": "nothing"}}}, body: true, want: core.CopyMissing, missing: 1, bodies: []int{0}},
+		{name: "a body nobody can read", stores: []copyStore{{has: noB, raw: map[string]string{"b@x": "nothing"}}}, body: true, want: core.CopyMissing, missing: 1, damaged: true, bodies: []int{0}},
+		{name: "one garbles it, and the other lacks it", stores: []copyStore{{has: noB, raw: map[string]string{"b@x": "nothing"}}, {has: noB}}, body: true, want: core.CopyMissing, missing: 1, damaged: true, bodies: []int{0}},
 		{name: "a body only one of two on a backbone garbles", stores: []copyStore{{has: noB, backbone: "one", raw: map[string]string{"b@x": "nothing"}}, {has: all, backbone: "one"}}, body: true, want: core.CopyOK, bodies: []int{0, 1}},
 
 		{name: "locked out, all there", stores: []copyStore{{has: all}, {locked: true}}, want: core.CopyOK},
@@ -294,6 +296,9 @@ func TestCopyCheckVerdict(t *testing.T) {
 			}
 			if got.Verdict != tc.want || got.Missing != want || got.Providers != f.ProviderSet() {
 				t.Fatalf("got %v, article %d (%v), want %v, article %d", got.Verdict, got.Missing, got.Why, tc.want, want)
+			}
+			if got.Damaged != tc.damaged {
+				t.Errorf("damaged: %t", got.Damaged)
 			}
 			if (got.Why != nil) != (tc.want == core.CopyUnclear) || tc.why != nil && !errors.Is(got.Why, tc.why) {
 				t.Fatalf("why = %v, want %v", got.Why, tc.why)

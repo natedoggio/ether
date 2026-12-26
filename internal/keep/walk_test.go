@@ -305,7 +305,7 @@ func TestListPassesOver(t *testing.T) {
 		return WalkTitle{Key: k.TitleKey}
 	}
 	target := map[int64]core.KeepTargetState{10: core.KeepTargetReached, 11: core.KeepTargetOff, 12: core.KeepTargetBelow, 13: core.KeepTargetBelow, 14: core.KeepTargetUnknown}
-	w.svc.Target = func(title *core.Title, _, _ string) (core.KeepTarget, error) {
+	w.svc.Target = func(title *core.Title, _ string, _ core.KeepCopy) (core.KeepTarget, error) {
 		return core.KeepTarget{State: target[title.Key.TMDB()]}, nil
 	}
 	must(w.svc.Keep(ctx, w.one, core.EpisodeKey(7, 1, 1)))
@@ -923,7 +923,7 @@ func TestUpgradeInVainLeavesNoJob(t *testing.T) {
 	w := newWalkWorld(t)
 	k, _ := w.readyFilm(13, "p", "a")
 	w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL WHERE keep_id=?`, k.ID)
-	w.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+	w.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 		return core.KeepTarget{State: core.KeepTargetBelow}, nil
 	}
 	w.term()

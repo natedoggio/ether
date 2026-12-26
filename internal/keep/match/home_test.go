@@ -548,7 +548,9 @@ func fedRecord(j keep.Job, rows ...core.Release) string {
 			p.Target = string(must(json.Marshal(r.Target)))
 		}
 		if r.Protocol == core.ProtocolUsenet || r.InfoHash == "" {
-			p.Protocol, p.GUID, p.Link = keep.UsenetProtocol, r.ID, "https://news.example/"+r.ID
+			if p.Protocol, p.GUID, p.Link = keep.UsenetProtocol, r.GUID, r.NZBURL; p.Link == "" {
+				p.GUID, p.Link = r.ID, "https://news.example/"+r.ID
+			}
 		}
 		picks = append(picks, p)
 	}

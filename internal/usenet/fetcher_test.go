@@ -176,6 +176,26 @@ func TestPriorityAndBackfill(t *testing.T) {
 	}
 }
 
+// The providers lack an article only if each of them says so. One that sends another part under
+// its ID has it, and it is damaged: that does not get better by waiting.
+func TestWrongPartIsNotAbsent(t *testing.T) {
+	wrong := core.WithArticlePartValidator(t.Context(), func([]byte, core.ArticlePart) error { return errors.New("another part") })
+	for name, there := range map[string][]bool{"one lacks it": {false, true}, "both have it": {true, true}, "none has it": {false, false}} {
+		var of []config.UsenetProvider
+		for i, has := range there {
+			s := nntptest.Start(t, nntptest.Options{})
+			if has {
+				addSeg(t, s, "a@x", []byte("alpha"))
+			}
+			of = append(of, s.Provider(string(rune('a'+i)), 1))
+		}
+		_, err := newFetcher(t, of, Options{}).Body(wrong, "a@x", nil, core.PriorityLive)
+		if absent := !there[1]; !errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrArticleAbsent) != absent {
+			t.Errorf("%s: absent %t: %v", name, !absent, err)
+		}
+	}
+}
+
 func TestMissingEverywhere(t *testing.T) {
 	s1 := nntptest.Start(t, nntptest.Options{})
 	s2 := nntptest.Start(t, nntptest.Options{})

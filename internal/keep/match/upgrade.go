@@ -149,24 +149,11 @@ func (p *pass) lookBetter(j keep.Job, l look) look {
 	return l
 }
 
-// barsUpgrade reports whether the title cannot have what an upgrade brings now (Bars).
-func (p *pass) barsUpgrade(key core.RatingKey, r core.Release) bool {
-	return p.up != nil && p.Bars != nil && p.Bars(key, r)
-}
-
-// upgradeCheck is asked under Keep's locks right before the choice d of an upgrade is
-// written: no rule somebody set keeps it from the title since, Keep and the profile
-// still replace copies, and it is still the better one.
-func (p *pass) upgradeCheck(d decision) func() error {
-	t := p.titled
-	return func() error {
-		if p.barsUpgrade(t.Key, d.release) {
-			return keep.ErrStale
-		}
-		ok, err := p.better(t, d.release, debrid.File{Path: d.binding.FilePath, Size: d.binding.FileSize})
-		if err != nil || !ok {
-			return cmp.Or(err, keep.ErrStale)
-		}
-		return nil
+// stillBetter reports ErrStale for the choice d of an upgrade if Keep or the profile replaces no
+// copies any more, or it is not the better one now.
+func (p *pass) stillBetter(d decision) error {
+	if ok, err := p.better(p.titled, d.release, debrid.File{Path: d.binding.FilePath, Size: d.binding.FileSize}); err != nil || !ok {
+		return cmp.Or(err, keep.ErrStale)
 	}
+	return nil
 }

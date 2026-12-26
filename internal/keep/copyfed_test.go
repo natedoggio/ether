@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -110,7 +111,7 @@ func (w *copyHousehold) upgrades() (jobs []Job, offers []string) {
 		picks, _ := j.Answer()
 		var names []string
 		for _, p := range picks {
-			names = append(names, w.names[p.Content])
+			names = append(names, cmp.Or(w.names[p.Content], p.Release))
 		}
 		jobs, offers = append(jobs, j), append(offers, strings.Join(names, " "))
 	}
@@ -570,6 +571,14 @@ func obstacles() []obstacle {
 		{name: "pinned", begin: func(w *copyHousehold, k Keep, _ int) {
 			w.exec(`INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'p','{}',1)`, int64(k.TitleKey))
 		}, end: do(`DELETE FROM resolver_pins`), ever: true},
+		// What an import found in a stored NZB is a copy already, and waits for its check.
+		{name: "from Usenet, and not checked yet", begin: func(w *copyHousehold, _ Keep, copy int) {
+			w.ready.creds[UsenetProvider] = "set"
+			w.exec(`UPDATE vault_releases SET kind='usenet' WHERE key=?`, "bt:"+hashOf(copy))
+			w.exec(`INSERT INTO vault_members(key,member,season,episode,size,file_sum) SELECT key,0,0,0,1024,crc FROM vault_releases WHERE key=?`, "bt:"+hashOf(copy))
+			w.exec(`UPDATE keep_holds SET protocol='usenet',content_key=vault_key WHERE id=(SELECT hold_id FROM keep_routes WHERE item_id=?)`, fmt.Sprint("item", copy))
+			w.exec(`UPDATE keep_routes SET provider_id=?,account_fp=?,origin='served',check_state='{"whole":true}',selection='{"paths":["movie"]}',item_id=? WHERE item_id=?`, UsenetProvider, NZBUnasked, NZBItem("movie"), fmt.Sprint("item", copy))
+		}, end: do(`UPDATE keep_routes SET account_fp='set',checked_set='set',checked_at=1 WHERE provider_id=?`, UsenetProvider)},
 	}
 }
 
@@ -1107,5 +1116,29 @@ func goByIndexes(t *testing.T, db *sql.DB, rows []planRow) {
 				t.Errorf("%s: %s, in\n%s", q.name, bad, plan)
 			}
 		}
+	}
+}
+
+// A copy whose file is of a lower resolution than its release goes with that to whoever says where
+// it is with its target.
+func TestTargetIsAskedWithTheFile(t *testing.T) {
+	w := newCopyHousehold(t)
+	k := w.has(core.MovieKey(1), filmIn(1080))
+	var asked []core.KeepCopy
+	svc := Service{Store: w.s, StoredTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) { return &core.Title{Key: key}, nil },
+		Target: func(_ *core.Title, _ string, held core.KeepCopy) (core.KeepTarget, error) {
+			asked = append(asked, held)
+			return core.KeepTarget{State: core.KeepTargetReached}, nil
+		}}
+	held := must(w.s.BoundCopy(t.Context(), k.ID, k.TitleKey)).Copy()
+	row := must(w.s.Page(t.Context(), 0, 10, Evidence{})).Keeps[0].Rows[0]
+	if _, ok := svc.UpgradeTarget(t.Context(), k, row); !ok || held.File == "" {
+		t.Fatalf("nobody can say it of %+v", held)
+	}
+	if why := svc.passesCopy(t.Context(), HeldCopy{Vacancy: Vacancy{KeepID: k.ID, TitleKey: k.TitleKey}, Copy: held}); why != PassedTarget {
+		t.Errorf("it passes it over for %q", why)
+	}
+	if !slices.Equal(asked, []core.KeepCopy{held, held}) {
+		t.Errorf("asked about %+v, want %+v", asked, held)
 	}
 }

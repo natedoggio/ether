@@ -1551,6 +1551,7 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		// ErrNoSuchArticle for the retry/failover decision, but the code
 		// must stay observable in errors/logs/health reasons.
 		lastMissing error
+		damaged     bool // one sent the article, and it is of no use (meaningOf)
 		prevReason  string
 	)
 	debug := debuggate.Enabled(ctx, f.log)
@@ -1707,6 +1708,7 @@ providers:
 				}
 				return cerr
 			}
+			damaged = damaged || meaningOf(err) == saysDamaged
 			switch {
 			case err == errBodyCapacitySpill:
 				// Keep the primary in the fallback chain if the backup fails.
@@ -1830,10 +1832,14 @@ providers:
 		if blockExcluded {
 			return fmt.Errorf("%s: %w", id, core.ErrUnmeteredArticleUnavailable)
 		}
-		miss := fmt.Errorf("%s: %w", id, core.ErrArticleMissing)
+		why := core.ErrArticleAbsent
+		if damaged {
+			why = core.ErrArticleMissing
+		}
+		miss := fmt.Errorf("%s: %w", id, why)
 		if lastMissing != nil {
 			// Keep the original NNTP reply available through errors.As.
-			miss = fmt.Errorf("%s: %w: %w", id, core.ErrArticleMissing, lastMissing)
+			miss = fmt.Errorf("%s: %w: %w", id, why, lastMissing)
 		}
 		if evidence != nil && directMisses == len(pools) {
 			hosts := evidencePoolHosts(pools)

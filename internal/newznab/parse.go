@@ -42,6 +42,14 @@ func enclosureLength(raw string) int64 {
 	return 0
 }
 
+// mailZones are the zones that dates name by letters, as mail has them, and those of Europe.
+// time.Parse knows no offset of them.
+var mailZones = map[string]time.Duration{
+	"EST": -5 * time.Hour, "EDT": -4 * time.Hour, "CST": -6 * time.Hour, "CDT": -5 * time.Hour,
+	"MST": -7 * time.Hour, "MDT": -6 * time.Hour, "PST": -8 * time.Hour, "PDT": -7 * time.Hour,
+	"CET": time.Hour, "CEST": 2 * time.Hour, "BST": time.Hour, "WEST": time.Hour, "EET": 2 * time.Hour, "EEST": 3 * time.Hour, "MSK": 3 * time.Hour,
+}
+
 func parseDate(s string) time.Time {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -53,7 +61,11 @@ func parseDate(s string) time.Time {
 		// Single-digit days ("Mon, 2 Jan 2006"), which RFC1123 layouts reject.
 		"Mon, 2 Jan 2006 15:04:05 -0700", "Mon, 2 Jan 2006 15:04:05 MST",
 	} {
-		if t, err := time.Parse(layout, s); err == nil {
+		// In UTC, or what an abbreviation means would depend on where this server is.
+		if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+			if name, offset := t.Zone(); offset == 0 {
+				t = t.Add(-mailZones[name])
+			}
 			return t
 		}
 	}

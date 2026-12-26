@@ -104,15 +104,28 @@ func TestRankFollowsReasons(t *testing.T) {
 	must(s.RemoveReason(ctx, lost.ID, Reason{Reason: "request", Source: "7"}))
 	want("and after a change of reasons", back, 1, true)
 
-	// What an open wait is about is not hurried.
-	other := must(s.add(ctx, Keep{TitleKey: core.MovieKey(4), Profile: "HD"}, byList, "b"))
-	full := must(s.Jobs(ctx, other.ID))[0]
-	full.Status, full.Outcome, full.WaitUntil = JobParked, JobWaiting, testEpoch.Add(time.Hour)
-	full = must(s.UpdateJob(ctx, full))
-	must(svc.Keep(ctx, one, other.TitleKey))
-	want("a wait for an account", full, 0, false)
-	if got := must(s.Job(ctx, full.ID)); !got.WaitUntil.Equal(full.WaitUntil) || got.Outcome != full.Outcome {
-		t.Errorf("its job is another one now: %+v", got)
+	// Whatever it waits for, it can be something that there is for people: a part of an
+	// indexer's day. What it waits for with an add of its own, or for its date, is not hurried.
+	for i, tc := range []struct {
+		name    string
+		outcome JobOutcome
+		reason  string
+		due     bool
+	}{
+		{"its next try", JobWaiting, "", true},
+		{"after all it had", JobExhausted, "", true},
+		{"for its title to be out", JobUnreleased, "", false}, // that is so for everybody
+		{"for its add", JobWaiting, ReasonAwaitingAdd, false},
+	} {
+		other := must(s.add(ctx, Keep{TitleKey: core.MovieKey(40 + int64(i)), Profile: "HD"}, byList, "b"))
+		j := must(s.Jobs(ctx, other.ID))[0]
+		j.Status, j.Outcome, j.Reason, j.WaitUntil, j.RetryAt = JobParked, tc.outcome, tc.reason, testEpoch.Add(time.Hour), testEpoch.Add(time.Hour)
+		j = must(s.UpdateJob(ctx, j))
+		must(svc.Keep(ctx, one, other.TitleKey))
+		want(tc.name, j, 0, tc.due)
+		if got := must(s.Job(ctx, j.ID)); got.WaitUntil.IsZero() != tc.due || got.Outcome != j.Outcome {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
 	}
 
 	// But the last download place is for this title from now on.
@@ -472,7 +485,7 @@ func TestRanksBeforeImportsAreMarked(t *testing.T) {
 	}
 	must(s.listWork(ctx, false, testEpoch))
 	must(s.allWork(ctx, true, testEpoch))
-	for name, query := range map[string]string{"shows": keptShowRankSQL, "titles": titleRankSQL} {
+	for name, query := range map[string]string{"shows": keptShowRankSQL, "titles": titleRankSQL, "hints": hintRankSQL} {
 		query, err := s.ranked(ctx, query+` IN (1)`)
 		check(t, err)
 		if _, err := db.ExecContext(ctx, query); err != nil {

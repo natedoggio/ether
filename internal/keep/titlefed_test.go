@@ -436,7 +436,7 @@ func TestTryThatWaitsForAVersion(t *testing.T) {
 	waits.Outcome, waits.Status, waits.WaitUntil, waits.OthersUntil = JobDownloading, JobParked, w.clock.db.Add(5*time.Minute), w.clock.db.Add(OthersWait)
 	waits = must(w.s.UpdateJob(t.Context(), waits))
 	for range 3 {
-		on, _, err := w.seasons.tries(t.Context(), true, w.clock.db)
+		on, _, _, err := w.seasons.tries(t.Context(), true, w.clock.db)
 		if err != nil || on || len(w.seasons.hints.tries) != 1 || w.trying() != 0 {
 			t.Fatalf("the others wait %t, tries %+v, %v", on, w.seasons.hints.tries, err)
 		}
@@ -447,7 +447,7 @@ func TestTryThatWaitsForAVersion(t *testing.T) {
 		t.Errorf("its offer is gone: %+v", waits)
 	}
 	w.cannotNow(waits)
-	if on, _, err := w.seasons.tries(t.Context(), true, w.clock.db); err != nil || on || len(w.seasons.hints.tries) != 0 {
+	if on, _, _, err := w.seasons.tries(t.Context(), true, w.clock.db); err != nil || on || len(w.seasons.hints.tries) != 0 {
 		t.Errorf("then tries %+v, %v", w.seasons.hints.tries, err)
 	}
 	if _, again := w.seasons.hints.due[seasonKey{film.TitleKey, aTitle}]; !again {
@@ -650,8 +650,7 @@ func TestFedEndsALongWait(t *testing.T) {
 }
 
 // Whoever wants a title now does not wait as the list did, also if it was just trying
-// what the feeds brought. Else a try changes nothing of how a list's title waits, nor
-// a press of a wait that is not for a search.
+// what the feeds brought. Else a try changes nothing of how a list's title waits.
 func TestPressDuringTry(t *testing.T) {
 	for _, now := range []struct {
 		name string
@@ -670,7 +669,7 @@ func TestPressDuringTry(t *testing.T) {
 		for _, tc := range []struct {
 			outcome        JobOutcome
 			press, hurried bool
-		}{{JobNoRelease, true, true}, {JobNoRelease, false, false}, {JobWaiting, true, false}} {
+		}{{JobNoRelease, true, true}, {JobNoRelease, false, false}, {JobWaiting, true, true}} {
 			w := newFedHousehold(t)
 			film := w.waitingFor(byList, core.MovieKey(1), func(j *Job) {
 				j.Outcome, j.WaitUntil, j.WaitingSince = tc.outcome, w.clock.db.Add(48*time.Hour), w.clock.db.Add(-42*time.Hour)
@@ -696,7 +695,10 @@ func TestPressDuringTry(t *testing.T) {
 			got := must(w.s.Job(t.Context(), film.ID))
 			want := film
 			if tc.hurried {
-				want.WaitUntil, want.WaitingSince = time.Time{}, time.Time{}
+				want.WaitUntil = time.Time{}
+			}
+			if tc.hurried && tc.outcome == JobNoRelease {
+				want.WaitingSince = time.Time{}
 			}
 			if _, due := w.s.rankNow(t, got); due != tc.hurried || got.Outcome != tc.outcome || !got.WaitUntil.Equal(want.WaitUntil) || !got.WaitingSince.Equal(want.WaitingSince) {
 				t.Errorf("%s, %+v: due %t, %+v", now.name, tc, due, got)
@@ -768,7 +770,7 @@ func TestWaitingPlans(t *testing.T) {
 		for _, q := range []planRow{
 			{"a part of the titles", "keep_jobs_active", waitingTitlesSQL + limit(sweepPart), []any{now, film}},
 			{"the jobs of a title", "keep_jobs_active", waitingJobsSQL, []any{now, int64(core.MovieKey(film)), int64(core.MovieKey(film))}},
-			{"the ranks of titles", "keep_titles_title_key|sqlite_autoindex_keep_titles", titleRankSQL + ` IN (?,?)`, []any{int64(core.MovieKey(film)), int64(core.MovieKey(film + 2))}},
+			{"the ranks of titles", "keep_titles_title_key|sqlite_autoindex_keep_titles", hintRankSQL + ` IN (?,?)`, []any{int64(core.MovieKey(film)), int64(core.MovieKey(film + 2))}},
 			{"those of a batch that wait", "keep_jobs_active|keep_jobs_latest", theyWaitSQL + ` IN (?,?)`, []any{now, film, film + 2}},
 			{"an offer", "keep_jobs_pkey|INTEGER PRIMARY KEY", offerFedSQL, []any{"", now, job[0].ID, 1, now}},
 		} {
@@ -777,7 +779,7 @@ func TestWaitingPlans(t *testing.T) {
 				plans = append(plans, genericPlan(t, db, q.query))
 			}
 			for _, plan := range plans {
-				if strings.HasPrefix(q.query, titleRankSQL) { // the few reasons are read as the database likes
+				if strings.HasPrefix(q.query, hintRankSQL) { // the few reasons are read as the database likes
 					plan = reasons.ReplaceAllString(plan, "")
 				}
 				if q.name == "a part of the titles" && strings.Contains(plan, "Hash Anti Join") { // PostgreSQL reads all sends once for the part

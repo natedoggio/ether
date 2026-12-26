@@ -222,10 +222,10 @@ func (s *Store) ListOnly(ctx context.Context, id int64) (bool, error) {
 // rerank gives the active jobs of the keeps where selects (a condition on
 // keep_id) the rank their titles have now. It follows every change of reasons, in
 // its transaction, which has the titles, or the show, locked. A title that a
-// person wants from now on is due at once if it waits for its next search or for
-// an account, which may have a place for a person; one that stands in line for an
+// person wants from now on is due at once, whatever it waits for: an account may have a
+// place for a person, and an indexer more of its day. One that stands in line for an
 // account goes among those of people by its rank alone, and one that waits for an add, a
-// file selection or a source's own time goes on as it was. The revision goes up,
+// file selection or the rest of a new post goes on as it was. The revision goes up,
 // so that nobody claims the job by what it was. One at work is taken from its step, which
 // began for a list (press); one that is a list's by now keeps it, and its lease. up reports whether
 // some job is a person's now that was not before, which is a change to notify of.
@@ -269,6 +269,13 @@ func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool,
 	}
 	return len(moved[true]) > 0, nil
 }
+
+// waitsItself is a job that waits for its own time alone: for no account, no add, no person,
+// nothing that it names, and not for its title to be out, which is so for everybody.
+const waitsItself = `status='waiting' AND park='' AND reason='' AND selection_stop='' AND wait_account_fp='' AND outcome IN ('no-release','exhausted','waiting')`
+
+// wakeForPeople ends that wait.
+const wakeForPeople = `UPDATE keep_jobs SET wait_until=0,retry_at=0,due_at=0,revision=revision+1,updated_at=? WHERE ` + waitsItself + ` AND NOT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=keep_jobs.keep_id) AND id`
 
 // openWithin are the open jobs of the title of keep id, in whatever version, that a person's
 // press on it changes: behind are those that look for a copy and that nobody waits for, as only a
@@ -339,7 +346,10 @@ func (s *Store) hurry(ctx context.Context, jobs []int64, at time.Time) error {
 	if _, err := s.byIDs(ctx, wakeForAccount, jobs); err != nil {
 		return err
 	}
-	return s.hurryOffers(ctx, `id IN (`+marks(len(jobs))+`)`, anys(jobs)...)
+	if _, err := s.byIDs(ctx, wakeForPeople, jobs); err != nil {
+		return err
+	}
+	return s.hurryOffers(ctx, true, `id IN (`+marks(len(jobs))+`)`, anys(jobs)...)
 }
 
 // hurrySQL ends the wait for the next search, and with it the count of those

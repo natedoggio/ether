@@ -67,7 +67,7 @@ func TestBoundCopyKeepsItsName(t *testing.T) {
 // upgrades is the API's service for titles whose profile replaces copies.
 func (w *readyWorld) upgrades() Service {
 	return Service{Store: w.s, StoredTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) { return &core.Title{Key: key}, nil },
-		Target: func(*core.Title, string, string) (core.KeepTarget, error) {
+		Target: func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 			return core.KeepTarget{State: core.KeepTargetReached}, nil
 		}}
 }
@@ -125,7 +125,7 @@ func (w *readyWorld) lose(n int) {
 func TestSearchOfATitleWithItsCopy(t *testing.T) {
 	says := func(state core.KeepTargetState, why core.KeepWhy) func(*readyWorld, *Service) {
 		return func(_ *readyWorld, s *Service) {
-			s.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+			s.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 				return core.KeepTarget{State: state, Why: why}, nil
 			}
 		}

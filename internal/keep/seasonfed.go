@@ -77,10 +77,14 @@ type seasonHints struct {
 	loading map[seasonKey]time.Time // when something of one was not loaded
 	turn    bool                    // the last turn was a hint's, not a search's
 
-	rounds  map[core.RatingKey]*fedRound // of titles in several versions, while some have still to have their turn
-	tries   []fedTry
-	sweepAt time.Time // when the titles that wait are gone through next, or on
-	swept   int64     // the keep of the last of them
+	ranks    map[core.RatingKey]bool      // which of the hinted only lists want (ofLists)
+	ranksAt  time.Time                    // when these were read
+	ranksOld bool                         // and that was before this turn
+	kept     map[core.RatingKey]bool      // the titles whose hint stays while their job is at work (keep)
+	rounds   map[core.RatingKey]*fedRound // of titles in several versions, while some have still to have their turn
+	tries    []fedTry
+	sweepAt  time.Time // when the titles that wait are gone through next, or on
+	swept    int64     // the keep of the last of them
 }
 
 // rootNames are the names of films and shows.
@@ -117,7 +121,7 @@ func (t *Seasons) withFed(ctx context.Context, st seasonState, show showRow, f *
 	if !show.policy.Feeds {
 		feeds = nil
 	}
-	if len(step.open) == 0 || feeds == nil && !found {
+	if len(step.open) == 0 {
 		return step, false, nil
 	}
 	var at []int
@@ -126,36 +130,88 @@ func (t *Seasons) withFed(ctx context.Context, st seasonState, show showRow, f *
 			at = append(at, i)
 		}
 	}
-	h.looks(st.seasonKey, f.now)
-	if t.One.joinTo(f, st.seasonKey, at) {
-		step = nextStep(*f)
+	if feeds != nil || found {
+		h.looks(st.seasonKey, f.now)
 	}
-	if feeds == nil {
-		return step, true, nil
+	t.One.joinTo(f, st.seasonKey, at)
+	var rows *foundRows
+	var loading bool
+	if feeds != nil {
+		rows, err = feeds.find(ctx, st.show, f.now, func() bool { return ctx.Err() != nil })
+		loading = errors.Is(err, errLoading)
 	}
-	loading, err := feeds.joinTo(ctx, f, st.show, at)
+	// What is stored is had whatever its indexer gives out and whether feeds are read or not.
+	if serr := t.storedFor(ctx, f, at, rows); serr != nil {
+		return step, true, serr
+	}
+	if rows != nil && err == nil {
+		loading, err = feeds.joinTo(ctx, f, st.show, at, rows)
+	}
 	if loading {
 		h.loads(st.seasonKey, f.now)
 	}
 	switch {
 	case errors.Is(err, core.ErrSourceUnavailable), errors.Is(err, core.ErrNotFound):
-		return step, true, nil // nobody can tell, and the next look asks again
+		return nextStep(*f), true, nil // nobody can tell, and the next look asks again
 	case err != nil:
 		return step, true, err
 	}
-	return nextStep(*f), true, nil
+	return nextStep(*f), feeds != nil || found, nil
 }
 
-// joinTo joins what feeds brought of a show to the missing episodes at these
-// places of its season's facts. The rows are read once and judged for a part of
-// the episodes at a time. loading says that something of an anime is not known yet.
-func (f *Feeds) joinTo(ctx context.Context, facts *seasonFacts, show core.RatingKey, at []int) (loading bool, err error) {
-	giveWay := func() bool { return ctx.Err() != nil }
-	rows, err := f.find(ctx, show, facts.now, giveWay)
-	if err != nil || rows == nil {
-		return errors.Is(err, errLoading), err
+// storedFor asks once which NZBs are stored of those that the episodes at these places have in
+// their lists, and of the rows of the feeds.
+func (t *Seasons) storedFor(ctx context.Context, f *seasonFacts, at []int, rows *foundRows) (err error) {
+	if !f.nzbs {
+		return nil
 	}
+	picks := map[string]Pick{}
+	if rows != nil {
+		for _, r := range rows.nzbs {
+			p := FoundPick(r)
+			picks[p.offerKey()] = p
+		}
+	}
+	for _, i := range at {
+		for _, o := range f.missing[i].offers {
+			if o.nzb() {
+				picks[o.key()] = o.pick
+			}
+		}
+	}
+	f.stored, err = t.storedOf(ctx, picks)
+	return err
+}
+
+// storedOf are those of the NZBs picked that are stored, by their offerKey. The store is asked
+// once for all of them.
+func (t *Seasons) storedOf(ctx context.Context, picks map[string]Pick) (map[string]bool, error) {
+	if t.Stored == nil || len(picks) == 0 {
+		return nil, nil
+	}
+	keys := slices.Sorted(maps.Keys(picks))
+	rows := make([]core.Release, len(keys))
+	for i, key := range keys {
+		rows[i] = picks[key].release()
+	}
+	has, err := t.Stored(ctx, rows)
+	if err != nil {
+		return nil, err
+	}
+	stored := map[string]bool{}
+	for i, key := range keys {
+		stored[key] = has[i]
+	}
+	return stored, nil
+}
+
+// joinTo joins the rows that feeds brought of a show to the missing episodes at these
+// places of its season's facts. They are judged for a part of
+// the episodes at a time. loading says that something of an anime is not known yet.
+func (f *Feeds) joinTo(ctx context.Context, facts *seasonFacts, show core.RatingKey, at []int, rows *foundRows) (loading bool, err error) {
+	giveWay := func() bool { return ctx.Err() != nil }
 	facts.knowPrivate(rows.private)
+	facts.fedAt = rows.fedAt
 	if facts.nzbs {
 		both := *rows
 		both.offered, rows = slices.Concat(rows.offered, rows.nzbs), &both
@@ -324,6 +380,9 @@ func (f *seasonFacts) join(at []int, found []core.KeepSeasonReview) {
 		for k := range f.missing[i].offers {
 			p := &f.missing[i].offers[k].pick
 			p.Private = p.Private || f.private[p.Content]
+			if at := f.fedAt[p.offerKey()]; at != 0 {
+				p.Listed = at
+			}
 		}
 	}
 }
@@ -337,8 +396,9 @@ func fedPick(rel core.Release, about Story) Pick {
 // FoundPick is a release that a search or a feed found, as a job that ranks it without its
 // source keeps it: with all that this said of it. An NZB comes as Service.Later gives it.
 func FoundPick(rel core.Release) Pick {
+	posted, published := postedBeside(ms(rel.UsenetDate), ms(rel.PubDate))
 	p := Pick{Version: 1, Source: rel.IndexerID, Release: rel.ID, Content: rel.TorrentInfoHash(), Name: rel.Name, Size: rel.Size, Private: rel.Private,
-		Language: rel.SourceLanguage, Audio: statedAudio(rel), Posted: ms(rel.PubDate)}
+		Language: rel.SourceLanguage, Audio: statedAudio(rel), Posted: posted, Published: published}
 	if rel.Protocol == core.ProtocolUsenet {
 		p.Protocol, p.GUID, p.Link = UsenetProtocol, rel.GUID, rel.NZBURL
 		if p.GUID == "" && p.Link == "" {
@@ -359,6 +419,15 @@ func FoundPick(rel core.Release) Pick {
 		p.Target = string(b)
 	}
 	return p
+}
+
+// postedBeside is when a release was posted, as its source says, or else when it was listed,
+// which is said as well only if both are and differ.
+func postedBeside(posted, listed int64) (at, published int64) {
+	if posted == 0 || posted == listed {
+		return listed, 0
+	}
+	return posted, listed
 }
 
 // statedAudio are the languages of a release that its source says and its name does not
@@ -476,10 +545,10 @@ func (h *seasonHints) loads(season seasonKey, now time.Time) {
 
 // hinted is the season, or the title, whose hint is due longest, or when the next one
 // is. Those that people want come before those only lists want (ofLists), and then
-// seasons before titles; without titles it is of seasons alone. While titles leave
+// seasons before titles; titles says which of those have their turn. While titles leave
 // their lists what only lists want is passed over, as a show is that an import brings in,
 // and nobody waits for a time of it.
-func (h *seasonHints) hinted(now time.Time, ofLists, importing map[core.RatingKey]bool, leaving, titles bool) (due *seasonKey, next time.Time) {
+func (h *seasonHints) hinted(now time.Time, ofLists, importing map[core.RatingKey]bool, leaving bool, titles func(ofList bool) bool) (due *seasonKey, next time.Time) {
 	var at time.Time
 	before := func(a, b seasonKey, at, bt time.Time) bool {
 		return cmp.Or(cmp.Compare(store.BoolInt(ofLists[a.show]), store.BoolInt(ofLists[b.show])), cmp.Compare(store.BoolInt(a.season == aTitle), store.BoolInt(b.season == aTitle)),
@@ -487,7 +556,7 @@ func (h *seasonHints) hinted(now time.Time, ofLists, importing map[core.RatingKe
 	}
 	for key, when := range h.due {
 		switch {
-		case key.season == aCopy || key.season == aTitle && !titles || leaving && ofLists[key.show] || importing[key.show]:
+		case key.season == aCopy || key.season == aTitle && !titles(ofLists[key.show]) || leaving && ofLists[key.show] || importing[key.show]:
 		case when.After(now):
 			next = earliest(next, when)
 		case due == nil || before(key, *due, when, at):
@@ -497,11 +566,23 @@ func (h *seasonHints) hinted(now time.Time, ofLists, importing map[core.RatingKe
 	return due, next
 }
 
+// ranksAnew is how long the ranks of what is hinted at count while one turn follows the other.
+// With thousands of hints each would else read them all again. A turn that finds nothing to do
+// by such ranks reads them itself: nothing may come after it for long (choose).
+const ranksAnew = time.Minute
+
 // ofLists says of the shows and titles with a hint, and of the show of a season, if
-// there is one, which only lists want.
-func (t *Seasons) ofLists(ctx context.Context, season *seasonKey) (map[core.RatingKey]bool, error) {
-	shows, titles, out := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
+// there is one, which only lists want. Of a hint that is so for ranksAnew after it was read.
+func (t *Seasons) ofLists(ctx context.Context, season *seasonKey, now time.Time) (map[core.RatingKey]bool, error) {
+	h := &t.hints
+	if h.ranksOld = h.ranks != nil && now.Sub(h.ranksAt) < ranksAnew && !now.Before(h.ranksAt); !h.ranksOld {
+		h.ranks, h.ranksAt = map[core.RatingKey]bool{}, now
+	}
+	shows, titles, out := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}, t.hints.ranks
 	for key := range t.hints.due {
+		if _, known := out[key.show]; known {
+			continue
+		}
 		switch key.season {
 		case aCopy:
 		case aTitle:
@@ -518,7 +599,7 @@ func (t *Seasons) ofLists(ctx context.Context, season *seasonKey) (map[core.Rati
 		query string
 	}{
 		{shows, `SELECT DISTINCT show_key,` + seasonRankSQL + ` FROM keep_seasons WHERE show_key`},
-		{titles, titleRankSQL},
+		{titles, hintRankSQL},
 	} {
 		if len(of.keys) == 0 {
 			continue
@@ -539,6 +620,11 @@ func (t *Seasons) ofLists(ctx context.Context, season *seasonKey) (map[core.Rati
 			}, args...)
 		}); err != nil {
 			return nil, err
+		}
+		for key := range of.keys {
+			if _, kept := out[key]; !kept {
+				out[key] = false
+			}
 		}
 	}
 	return out, nil

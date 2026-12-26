@@ -33,6 +33,15 @@ func TestNextStepWithNZBs(t *testing.T) {
 			}}
 		}
 	}
+	busy := func(torrents, nzbs bool) func(*seasonFacts) {
+		return func(f *seasonFacts) { f.busy = kinds{torrents, nzbs} }
+	}
+	held := func(d time.Duration) seasonSend {
+		return seasonSend{Content: key("nzb1"), Until: in(d), Waits: true, Saved: true}
+	}
+	stored := func(name string) func(*seasonFacts) {
+		return func(f *seasonFacts) { f.stored = map[string]bool{key(name): true} }
+	}
 	for _, tc := range []struct {
 		name string
 		c    *seasonCase
@@ -94,6 +103,18 @@ func TestNextStepWithNZBs(t *testing.T) {
 
 		// What a person refuses one episode is still for the others, and each version rests by itself.
 		{"refused", of().missing(1, 1, "nzb1:3 nzb2:1").also(refuse(1, "nzb1")), "get nzb2 by 1 for 1"},
+		{"stored, and as good as a torrent", of().missing(1, 1, "a:2 nzb1:2").also(stored("nzb1")), "get nzb1 by 1 for 1"},
+		{"stored, and its limits leave Keep nothing", of().missing(1, 1, "nzb1:3").also(stored("nzb1")).also(func(f *seasonFacts) { f.indexers = map[string]core.KeepIndexer{"news": {Never: true}} }), "get nzb1 by 1 for 1"},
+
+		// A new post that lacks an article.
+		{"a lesser one meanwhile", of().missing(1, 1, "nzb1:3 nzb2:2 a:1").sent(held(90 * time.Minute)), "get nzb2 by 1 for 1"},
+		{"a lesser torrent meanwhile", of().missing(1, 1, "nzb1:3 a:1").sent(held(90 * time.Minute)), "get a by 1 for 1"},
+		{"nothing else", of().missing(1, 1, "nzb1:3").sent(held(90 * time.Minute)), "wait 1h30m0s for due"},
+		{"once it is old", of().missing(1, 1, "nzb1:3 nzb2:2 a:1").sent(held(0)), "get nzb1 or nzb2 by 1 for 1"},
+
+		// A place goes by the best that an episode can have.
+		{"no place for a torrent that is better than a stored one", of().missing(1, 1, "a:3 nzb1:2").also(stored("nzb1")).also(busy(true, false)), "in line {true false}"},
+		{"no place for an NZB, and a torrent is better", of().missing(1, 1, "a:3 nzb1:2").also(stored("nzb1")).also(busy(false, true)), "get a by 1 for 1"},
 		{"a pack at work, refused one of them since", of().missing(1, 2, "nzbs:2* nzb#:1").also(refuse(2, "nzbs")).also(func(f *seasonFacts) { f.leads = []seasonLead{{Content: key("nzbs"), Keeps: []int64{1, 2}}} }), "get nzb2 by 2 for 2"},
 		{"a version that rests", of().missing(1, 1, "nzb1:3").version(2, 1, 1, "nzb2:1").also(rested("", 5*time.Hour)), "get nzb2 by 101 for 101"},
 		{"every version rests", of().missing(1, 1, "nzb1:3").version(2, 1, 1, "nzb2:1").also(rested("", 5*time.Hour)).also(rested("v2", 3*time.Hour)), "wait 3h0m0s for sends"},
@@ -322,6 +343,8 @@ func TestSettleNZBLeads(t *testing.T) {
 			sends: map[string]seasonSend{"a": {Refused: true}}, miss: 1},
 		{name: "one may be asked for again tomorrow", end: EndAccount, until: morning, said: NZBRefused + " " + attemptHeld, also: ms(morning),
 			sends: map[string]seasonSend{"a": {Refused: true}, "b": {Until: ms(morning), Waits: true}}, miss: 1},
+		{name: "one is new and lacks an article", end: EndAccount, until: morning, said: attemptHeld + " ", also: ms(morning), of: Attempt{Saved: true},
+			sends: map[string]seasonSend{"a": {Until: ms(morning), Waits: true, Saved: true}}},
 		{name: "the providers say nothing", end: EndAccount, until: now.Add(NZBAgain), said: attemptHeld + " " + attemptHeld, also: ms(now.Add(NZBAgain)), of: Attempt{Account: UsenetProvider},
 			sends: map[string]seasonSend{"a": {Until: ms(now.Add(NZBAgain)), Waits: true, Rounds: 1}, "b": {Until: ms(now.Add(NZBAgain)), Waits: true, Rounds: 1}}},
 		{name: "it waited too long for a play", before: 2, end: EndAccount, until: morning, said: " ", sends: map[string]seasonSend{"a": {Until: ms(morning), Waits: true, Rounds: 2}, "b": {Until: ms(morning), Waits: true, Rounds: 2}}},
@@ -343,7 +366,7 @@ func TestSettleNZBLeads(t *testing.T) {
 			if outcome != "" {
 				a := Attempt{ReleaseID: id + "@1", Outcome: outcome}
 				if outcome == attemptHeld {
-					a.Until, a.Account, a.Indexer = tc.also, tc.of.Account, tc.of.Indexer
+					a.Until, a.Account, a.Indexer, a.Saved = tc.also, tc.of.Account, tc.of.Indexer, tc.of.Saved
 				}
 				j.Attempts = append(j.Attempts, a)
 			}

@@ -206,6 +206,19 @@ func TestUpgradeGoesOnWithinItsDay(t *testing.T) {
 	}
 }
 
+// An upgrade that has its turn after others waits for that no longer than its day, as for
+// anything else.
+func TestUpgradeRestsWithinItsDay(t *testing.T) {
+	now := time.Unix(1000000, 0)
+	for _, account := range []string{"", "acct"} {
+		j := keep.Job{ID: 1, Kind: keep.JobUpgrade, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), CreatedAt: now.Add(time.Hour - keep.SeasonJobWait)}
+		r := Result{Rests: true, WaitAccountFP: account, Err: &core.SourceCooldownError{Until: now.Add(6 * time.Hour), Cause: core.ErrSourceUnavailable}}
+		if got, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: r}); !ok || !got.WaitUntil.Equal(now.Add(time.Hour)) {
+			t.Errorf("account %q: %+v", account, got)
+		}
+	}
+}
+
 // For its day an upgrade goes on whatever keeps something better from it, also for room, and is
 // looked at when it holds out no more. The answer that it was lent goes with the add that it
 // waited for, whatever the step says beside that.

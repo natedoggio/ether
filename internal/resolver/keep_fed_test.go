@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/animemap"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -133,6 +136,80 @@ func TestRankFedForKeep(t *testing.T) {
 	}
 	if len(idx.asked) != 0 {
 		t.Errorf("asked %+v", idx.asked)
+	}
+}
+
+// A strict pin of an NZB leaves that one alone, as a pin of a torrent does. It is asked for as
+// the feed lists it, and what the feed says of it counts: nothing of how it was pinned is
+// written down.
+func TestRankFedPinnedNZB(t *testing.T) {
+	first := lanternEpisode(2, 1)
+	posting := func(guid string, on string) core.Release {
+		r := rel(guid, "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", 2000)
+		r.Protocol, r.IndexerID, r.NZBURL = core.ProtocolUsenet, on, "https://"+on+".example/get?id="+guid
+		r.PubDate = time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+		return r
+	}
+	one, two, elsewhere := posting("one", "news"), posting("two", "news"), posting("one", "other")
+	torrent := lanternRow("torrent", one.Name, 2000)
+	pinned := one
+	pinned.ID, pinned.NZBURL, pinned.PubDate = "as pinned", one.NZBURL+"&apikey=secret", time.Time{}
+	one.UsenetDate = one.PubDate.Add(-time.Hour)
+	inGUID := pinned
+	inGUID.GUID += "?apikey=secret"
+	nameless := pinned
+	nameless.GUID = ""
+	nowhere := nameless
+	nowhere.NZBURL = ""
+	unnamed := torrent
+	unnamed.InfoHash, unnamed.GUID = "", ""
+	for name, tc := range map[string]struct {
+		pin  core.Release
+		rows []core.Release
+		want string // the GUID, or the hash of a torrent
+	}{
+		"among others":                  {pinned, []core.Release{two, elsewhere, one, torrent}, "one"},
+		"with a key in its GUID":        {inGUID, []core.Release{two, elsewhere, one, torrent}, "one"},
+		"by its address alone":          {nameless, []core.Release{two, one, unnamed}, ""}, // that has a GUID
+		"without a name":                {nowhere, []core.Release{one, unnamed}, ""},
+		"a torrent without a hash":      {unnamed, []core.Release{one, unnamed}, ""},
+		"not listed":                    {pinned, []core.Release{two, torrent}, ""},
+		"as another indexer's calls it": {pinned, []core.Release{elsewhere}, ""},
+		"a torrent is pinned":           {torrent, []core.Release{one, two, torrent}, torrent.TorrentInfoHash()},
+		"and not listed":                {torrent, []core.Release{one, two}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, idx := seasonService(t)
+			s.keepUsenet, s.keepMayFetch = func() bool { return true }, func(core.Release) bool { return true }
+			s.nzbOffer = func(r core.Release) (string, string) {
+				guid, _, _ := strings.Cut(r.GUID, "?")
+				link, _, _ := strings.Cut(r.NZBURL, "&apikey")
+				return r.IndexerID, cmp.Or(guid, link, r.ID)
+			}
+			if _, err := s.PinWithFallback(t.Context(), first.Key, "", tc.pin, "", false); err != nil {
+				t.Fatal(err)
+			}
+			got := s.RankFedForKeep(t.Context(), asked("1080p", first), tc.rows, never)
+			for _, r := range tc.rows {
+				if bars := s.KeepBars(first.Key, r); bars == (tc.want == "one" && r.GUID == one.GUID && r.IndexerID == one.IndexerID || tc.want == r.TorrentInfoHash() && tc.want != "") {
+					t.Errorf("barred %v: %+v", bars, r)
+				}
+			}
+			if len(got) != 1 || got[0].Err != nil || !got[0].Strict || len(got[0].Eligible) != len(got[0].Steps) || (len(got[0].Eligible) == 1) != (tc.want != "") || len(idx.asked) != 0 {
+				t.Fatalf("%+v", got)
+			}
+			if tc.want == "" {
+				return
+			}
+			switch r := got[0].Eligible[0]; {
+			case tc.want != "one":
+				if r.TorrentInfoHash() != tc.want {
+					t.Errorf("%+v", r)
+				}
+			case r.GUID != one.GUID || r.IndexerID != one.IndexerID || r.NZBURL != one.NZBURL || !r.PubDate.Equal(one.PubDate) || !r.UsenetDate.Equal(one.UsenetDate):
+				t.Errorf("not as the feed lists it: %+v", r)
+			}
+		})
 	}
 }
 
@@ -512,5 +589,113 @@ func TestOfferIsJudgedByWhatTheFeedSaid(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Whether a release is the one that a strict pin chooses is one question, whoever asks it: a
+// search, the feeds, a look at an old answer and the last look before it is had (KeepBars). The
+// name is the one that the indexers' manager gives.
+func TestThePinnedReleaseIsOne(t *testing.T) {
+	title := matrixTitle()
+	cfg := config.Indexer{ID: "news", Name: "News", URL: "https://news.example", APIKey: "secret", Enabled: true}
+	m := newznab.NewManager(store.OpenTest(t), []config.Indexer{cfg}, newznab.Options{})
+	t.Cleanup(m.Close)
+	nzb := func(change func(r *core.Release)) core.Release {
+		r := rel("id", signal+"1080p.WEB-DL.H264-GRP", 2000)
+		r.Protocol, r.IndexerID, r.Indexer, r.GUID, r.NZBURL = core.ProtocolUsenet, "news", "News", "https://news.example/details/a", "https://news.example/api?t=get&id=a"
+		r.TitleIDs, r.Info = title.IDs, releaseparse.Parse(r.Name) // as a pin has it stored
+		change(&r)
+		return r
+	}
+	listed := nzb(func(*core.Release) {})
+	torrent := lanternRow("torrent", listed.Name, 2000)
+	torrent.TitleIDs, torrent.Info = title.IDs, listed.Info
+	for name, tc := range map[string]struct {
+		pin, row core.Release
+		same     bool
+	}{
+		"as it was pinned":                                {listed, listed, true},
+		"with a key in both":                              {nzb(func(r *core.Release) { r.GUID += "?apikey=secret"; r.NZBURL += "&apikey=secret" }), listed, true},
+		"by its address alone":                            {nzb(func(r *core.Release) { r.GUID = "" }), nzb(func(r *core.Release) { r.GUID = "" }), true},
+		"by its address, under another ID and with a key": {nzb(func(r *core.Release) { r.GUID = "" }), nzb(func(r *core.Release) { r.GUID, r.ID = "", "again"; r.NZBURL += "&apikey=secret" }), true},
+		"by the same number at another address":           {nzb(func(r *core.Release) { r.GUID = "" }), nzb(func(r *core.Release) { r.GUID, r.NZBURL = "", "https://news.example/b/api?t=get&id=a" }), false},
+		"pinned without the GUID":                         {nzb(func(r *core.Release) { r.GUID, r.ID = "", "pinned" }), listed, false},
+		"listed again without the GUID":                   {listed, nzb(func(r *core.Release) { r.GUID, r.ID = "", "again" }), false},
+		"listed again under another ID":                   {listed, nzb(func(r *core.Release) { r.ID = "again" }), true},
+		"listed again at another address":                 {listed, nzb(func(r *core.Release) { r.ID, r.NZBURL = "again", "https://news.example/api?t=get&id=b" }), true},
+		"another one": {listed, nzb(func(r *core.Release) {
+			r.ID, r.GUID, r.NZBURL = "b", "https://news.example/details/b", "https://news.example/api?t=get&id=b"
+		}), false},
+		"another one at the same address":        {listed, nzb(func(r *core.Release) { r.ID, r.GUID = "b", "https://news.example/details/b" }), false},
+		"another one, both by the address alone": {nzb(func(r *core.Release) { r.GUID = "" }), nzb(func(r *core.Release) { r.ID, r.GUID, r.NZBURL = "b", "", "https://news.example/api?t=get&id=b" }), false},
+		"another indexer's":                      {listed, nzb(func(r *core.Release) { r.IndexerID, r.Indexer = "other", "Other" }), false},
+		"a torrent":                              {torrent, torrent, true},
+		"the same torrent elsewhere":             {torrent, func() core.Release { r := torrent; r.ID, r.GUID, r.IndexerID = "b", "b", "other"; return r }(), true},
+		"a torrent for an NZB":                   {torrent, listed, false},
+		"an NZB for a torrent":                   {listed, torrent, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := seasonService(t)
+			s.keepUsenet, s.keepMayFetch, s.nzbOffer = func() bool { return true }, func(core.Release) bool { return true }, m.OfferOf
+			if _, err := s.PinWithFallback(t.Context(), title.Key, "", tc.pin, "", false); err != nil {
+				t.Fatal(err)
+			}
+			as := core.KeepAsker{Profile: "1080p"}
+			fed := s.RankFedForKeep(t.Context(), asked("1080p", title), []core.Release{tc.row}, never)
+			old, err := s.OfferedForKeep(t.Context(), title, as, tc.row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(fed[0].Eligible) == 1; got != tc.same || (len(old) == 1) != tc.same || s.KeepBars(title.Key, tc.row) == tc.same {
+				t.Fatalf("same %t: by the feeds %t, by an old answer %d, barred %t", tc.same, got, len(old), s.KeepBars(title.Key, tc.row))
+			}
+			// What the search for a pinned title brings is had too.
+			found, err := s.SearchForKeep(t.Context(), title, as)
+			if err != nil || len(found) != 1 || s.KeepBars(title.Key, found[0]) || !s.KeepMayCome(title.Key, as, found[0]) {
+				t.Errorf("it bars what it found: %v %+v", err, found)
+			}
+		})
+	}
+}
+
+// What a listing says of a release is said of that one alone: a post at the same address with
+// another GUID, or with one where the other has none, gives it neither its privacy nor its date.
+func TestOffersAreOfTheRelease(t *testing.T) {
+	s := &Service{}
+	nzb := func(id, guid string, private bool) core.Release {
+		return core.Release{Protocol: core.ProtocolUsenet, IndexerID: "news", ID: id, GUID: guid, NZBURL: "https://news.example/get", Private: private, PubDate: time.Unix(int64(len(id)), 0)}
+	}
+	a, b, bare := nzb("a", "guid-a", false), nzb("bb", "guid-b", true), nzb("ccc", "", true)
+	for _, tc := range []struct {
+		name   string
+		listed []core.Release
+		of     core.Release
+		want   string // its ID
+	}{
+		{"by its GUID", []core.Release{a, b}, nzb("x", "guid-b", false), "bb"},
+		{"another GUID at the address", []core.Release{a, b}, nzb("x", "guid-c", false), ""},
+		{"another one that is private is not it", []core.Release{b, a}, nzb("x", "guid-a", false), "a"},
+		{"one without a GUID is another", []core.Release{a, bare}, nzb("x", "guid-c", false), ""},
+		{"and says nothing of it", []core.Release{bare, a}, nzb("x", "guid-a", false), "a"},
+		{"without a GUID, by its address", []core.Release{a, b, bare}, nzb("x", "", false), "ccc"},
+		{"it has no GUID itself", []core.Release{a, b}, nzb("x", "", false), ""},
+		{"listed twice, the second as private", []core.Release{a, nzb("dddd", "guid-a", true)}, nzb("x", "guid-a", false), "dddd"},
+		{"listed twice, the first as private", []core.Release{nzb("dddd", "guid-a", true), a}, nzb("x", "guid-a", false), "dddd"},
+		{"nobody lists it", nil, a, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := offers{}
+			for _, r := range tc.listed {
+				o.add(s, r)
+			}
+			is, ok := o[s.offerName(tc.of)]
+			if ok != (tc.want != "") || is.ID != tc.want {
+				t.Fatalf("it is %q, want %q", is.ID, tc.want)
+			}
+			said := s.withSaid(tc.of, o)
+			if said.Private != (ok && is.Private) || !said.PubDate.Equal(map[bool]time.Time{true: is.PubDate, false: tc.of.PubDate}[ok]) {
+				t.Errorf("private %t, dated %s, by %+v", said.Private, said.PubDate, is)
+			}
+		})
 	}
 }

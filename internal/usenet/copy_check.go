@@ -183,7 +183,7 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 		}
 		complete, rest = complete && a.present, rest && (a.present || a.denied)
 		if c.settles(a) && res.Missing < 0 {
-			res.Missing = i
+			res.Missing, res.Damaged = i, c.damaged(a)
 		} else if hole < 0 && c.lost(a) {
 			hole = i
 		}
@@ -191,13 +191,15 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 	_, now := f.providerSet()
 	switch {
 	case now != set:
-		res.Missing, res.Why = -1, ErrPoolClosed
+		res.Missing, res.Damaged, res.Why = -1, false, ErrPoolClosed
 	case res.Missing >= 0:
 		res.Verdict = core.CopyMissing
 	case complete:
 		res.Verdict = core.CopyOK
 	default:
-		res.Missing = hole
+		if res.Missing = hole; hole >= 0 {
+			res.Damaged = c.damaged(arts[hole])
+		}
 		switch {
 		case ctx.Err() != nil:
 			res.Why = ctx.Err()
@@ -314,6 +316,13 @@ func (c *copyCheck) absent(a *copyArticle, proven bool) bool {
 // lost reports whether a is proven gone.
 func (c *copyCheck) lost(a *copyArticle) bool { return c.absent(a, true) }
 
+// damaged reports whether some provider has a, and nobody can read it.
+func (c *copyCheck) damaged(a *copyArticle) bool {
+	return slices.ContainsFunc(a.listings, func(l *copyListing) bool {
+		return slices.ContainsFunc(c.pools, func(p *pool) bool { return !c.down[p] && l.no[p] != nil && l.no[p].broken })
+	})
+}
+
 // settles reports whether a decides the whole check, may whether it will if
 // each "no" holds when tried by body.
 func (c *copyCheck) settles(a *copyArticle) bool { return !a.doubtful && c.lost(a) }
@@ -429,8 +438,8 @@ func (c *copyCheck) prove(ctx context.Context, a *copyArticle) {
 				c.served[p]++
 				c.found(a)
 				return
-			case errors.Is(err, ErrNoSuchArticle), errors.Is(err, ErrCorrupt):
-				c.refused(l, p, copyNo{proven: true, broken: errors.Is(err, ErrCorrupt)})
+			case meaningOf(err) != saysNothing:
+				c.refused(l, p, copyNo{proven: true, broken: meaningOf(err) == saysDamaged})
 			default:
 				c.fail(p, err)
 				return
@@ -585,8 +594,8 @@ func (c *copyCheck) confirm(ctx context.Context, p *pool, arts []copyAsk, all bo
 			case err == nil:
 				c.found(q.a)
 				c.held[p]++
-			case errors.Is(err, ErrNoSuchArticle), errors.Is(err, ErrCorrupt):
-				c.refused(q.l, p, copyNo{proven: true, broken: errors.Is(err, ErrCorrupt)})
+			case meaningOf(err) != saysNothing:
+				c.refused(q.l, p, copyNo{proven: true, broken: meaningOf(err) == saysDamaged})
 				c.caught(p)
 			default:
 				c.fail(p, err)

@@ -264,6 +264,14 @@ func TestKeepGrabShareOfWhatNobodyWaitsFor(t *testing.T) {
 		if err := list("b"); !errors.As(err, &share) || !share.Until.After(h.now()) {
 			t.Fatalf("beyond its share: %v", err)
 		}
+		// Two that ask at once are one request only if they pay from the same.
+		for lists := range 2 {
+			ctx := core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrabFor(keep.Job{}, true))
+			other := core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrabFor(keep.Job{}, lists == 1))
+			if one, two := c.nzbFlightKey(ctx, "b", h.release("b")), c.nzbFlightKey(other, "b", h.release("b")); (one == two) != (lists == 1) {
+				t.Errorf("%q and %q", one, two)
+			}
+		}
 		if _, err := c.FetchNZB(core.WithListSearch(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrab())), h.release("b")); err != nil {
 			t.Fatalf("a person's has the rest, however its search was marked: %v", err)
 		}

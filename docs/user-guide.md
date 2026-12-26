@@ -1198,6 +1198,16 @@ one NZB at a time, and gives way to whoever is watching, so a long show without 
 account takes a while. It uses at most half of what an indexer allows in a day. When that
 is spent, the season goes on with other releases, or waits for the next day.
 
+What your indexers' feeds bring counts for every kept title that still waits for a copy, a
+movie or a single episode as much as a show, torrents and NZBs alike. Ether searches nowhere
+for that, and tries what fits in the order of the quality profile. What was posted to Usenet less
+than two hours ago can still lack a part on some servers. Ether then goes on with the next release,
+and looks at that post once more when it is two hours old, without another download.
+
+A title that has its copy gets a better one from the feeds too, by its quality profile and
+without your doing anything. It is replaced only once the better one is there.
+A copy that you picked yourself stays.
+
 **Keep takes copies from** narrows, for kept titles only, what their quality profile
 allows. With one 4K profile you can keep debrid copies alone and still play from Usenet
 on demand.

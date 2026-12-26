@@ -150,8 +150,8 @@ type Service struct {
 	ReviewSeason   func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error
 	EpisodeNumbers func(ctx context.Context, show core.RatingKey) (map[core.RatingKey]core.EpisodeNumber, error)
 	PackEpisodes   func(ctx context.Context, rows []core.Release, titles []*core.Title) (has []bool, known bool, err error)
-	// Target is where a copy with that release name is with what its profile upgrades to; optional.
-	Target func(t *core.Title, profile string, release string) (core.KeepTarget, error)
+	// Target is where that copy is with what its profile upgrades to; optional.
+	Target func(t *core.Title, profile string, held core.KeepCopy) (core.KeepTarget, error)
 	// Work admits a review to the server's lifetime work: shutdown cancels
 	// it and waits for it, and admits none after it begins. Nil runs a
 	// review detached (tests).

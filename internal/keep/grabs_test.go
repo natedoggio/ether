@@ -295,6 +295,36 @@ func TestGrabIsForItsJob(t *testing.T) {
 	}
 }
 
+// Who pays for a download is who waits for the title when it leaves, whoever did when the job
+// began: the last one can have left. Somebody who comes to it takes the job from its step, and
+// the download does not leave for that: it does in his.
+func TestGrabPaysByWhoWaitsNow(t *testing.T) {
+	for _, joins := range []bool{true, false} {
+		s, db, clock := newTestStore(t)
+		ctx := t.Context()
+		k := must(s.add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "HD"}, byList, "b"))
+		if !joins {
+			must(s.Add(ctx, k, owner))
+		}
+		j := must(s.Jobs(ctx, k.ID))[0]
+		j.Status, j.OwnerNode, j.LeaseUntil = JobRunning, "a", clock.db.Add(time.Minute)
+		j = must(s.UpdateJob(ctx, j))
+		g := s.NewGrabFor(j, joins)
+		if joins {
+			must(s.Add(ctx, k, owner))
+		} else {
+			must(s.RemoveReason(ctx, k.ID, owner))
+		}
+		if err := departGrab(t, db, g, "ix", "a"); joins {
+			if !errors.Is(err, ErrStale) {
+				t.Errorf("somebody joins: %v", err)
+			}
+		} else if check(t, err); !g.Unattended() {
+			t.Error("the last one left: it pays as if somebody waited")
+		}
+	}
+}
+
 // A receipt found by one name learns the others, on every server, whatever
 // became of the download. A name that another receipt has stays with it.
 func TestGrabLearnsNames(t *testing.T) {

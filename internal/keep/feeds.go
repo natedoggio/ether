@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -72,9 +73,10 @@ func (f *Feeds) FedReleases(ctx context.Context, asks []core.KeepSeasonEpisode, 
 
 // foundRows are the rows that can be of one film or show.
 type foundRows struct {
-	offered []core.Release  // torrents
-	nzbs    []core.Release  // as Later gives them: a season takes them (joinTo)
-	private map[string]bool // the torrents that any row says are private, however old it is
+	offered []core.Release   // torrents
+	nzbs    []core.Release   // as Later gives them: a season takes them (joinTo)
+	private map[string]bool  // the torrents that any row says are private, however old it is
+	fedAt   map[string]int64 // since when each of nzbs is known to be there (Pick.Listed), by its offerKey
 	anime   bool
 }
 
@@ -107,19 +109,42 @@ func (f *Feeds) find(ctx context.Context, root core.RatingKey, now time.Time, gi
 			return nil, nil
 		}
 	}
-	found := &foundRows{private: map[string]bool{}, anime: titles[0].IsAnime()}
+	found := &foundRows{private: map[string]bool{}, fedAt: map[string]int64{}, anime: titles[0].IsAnime()}
 	for _, r := range rows {
 		if hash := r.TorrentInfoHash(); hash != "" && r.Private {
 			found.private[hash] = true
 		}
 	}
-	for _, r := range stillOffered(rows, now) {
-		if r.Protocol != core.ProtocolUsenet {
-			found.offered = append(found.offered, r)
-		} else if f.Later != nil {
-			if r, ok := f.Later(r); ok {
-				found.nzbs = append(found.nzbs, r)
-			}
+	// An NZB is as old as the first of its rows, also of those that are offered no more, and as
+	// any of them says.
+	nzbs, usable := make([]string, len(rows)), make([]bool, len(rows)) // their offerKey, and whether they are NZBs that can be had later
+	for i, r := range rows {
+		if r.Protocol != core.ProtocolUsenet || f.Later == nil {
+			continue
+		}
+		later, ok := f.Later(r.Release)
+		if !ok {
+			continue
+		}
+		rows[i].Release, nzbs[i], usable[i] = later, FoundPick(later).offerKey(), true
+		at := ms(PostedBy(now, later.UsenetDate, later.PubDate, r.First))
+		if had := found.fedAt[nzbs[i]]; had == 0 || at < had {
+			found.fedAt[nzbs[i]] = at
+		}
+	}
+	over := map[string]bool{}
+	for i, r := range rows {
+		if key := cmp.Or(nzbs[i], r.TorrentInfoHash()); key != "" && now.Sub(r.First) >= fedFor {
+			over[key] = true
+		}
+	}
+	for i, r := range rows {
+		switch usenet := r.Protocol == core.ProtocolUsenet; {
+		case now.Sub(r.First) >= fedFor, over[cmp.Or(nzbs[i], r.TorrentInfoHash())], usenet && !usable[i]:
+		case usenet:
+			found.nzbs = append(found.nzbs, r.Release)
+		default:
+			found.offered = append(found.offered, r.Release)
 		}
 	}
 	return found, nil
@@ -146,20 +171,15 @@ func (f *Feeds) load(t *core.Title) {
 	}
 }
 
-// stillOffered are the rows of releases that no feed listed longer than fedFor ago.
-func stillOffered(found []core.FedRelease, now time.Time) (rows []core.Release) {
-	over := map[string]bool{}
-	for _, r := range found {
-		if hash := r.TorrentInfoHash(); hash != "" && now.Sub(r.First) >= fedFor {
-			over[hash] = true
+// PostedBy is when a post was made that was there at then, by one listing of it: the first of what
+// it says that can be so. A time after that says nothing. Zero if none of them can.
+func PostedBy(then time.Time, said ...time.Time) time.Time {
+	for _, t := range said {
+		if !t.IsZero() && !t.After(then) {
+			return t
 		}
 	}
-	for _, r := range found {
-		if now.Sub(r.First) < fedFor && !over[r.TorrentInfoHash()] {
-			rows = append(rows, r.Release)
-		}
-	}
-	return rows
+	return time.Time{}
 }
 
 // feedRoot is the title whose names a release of t has.

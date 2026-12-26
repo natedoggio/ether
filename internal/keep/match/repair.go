@@ -149,8 +149,11 @@ func (p *pass) refuses(t *core.Title, r core.Release) bool {
 // mayCome reports whether r may still be got for the job's version by the settings of now,
 // which can be others than those it was searched for with. It is the last question before a
 // torrent is added or an NZB is got. What the title has lost was there already: only its kind
-// counts then, wherever it was listed.
+// counts then, wherever it was listed. What the title may not have (mayTake) does not come.
 func (p *pass) mayCome(t *core.Title, r core.Release) bool {
+	if p.mayTake(r) != "" {
+		return false
+	}
 	if hash := r.TorrentInfoHash(); p.repairs || hash != "" && hash == p.lost.Content {
 		r.IndexerID = ""
 	}

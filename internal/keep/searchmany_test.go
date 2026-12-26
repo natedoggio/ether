@@ -81,7 +81,7 @@ func TestSearchOfAListIsThePress(t *testing.T) {
 				tc.change(w, k)
 			}
 			svc, want, kind := w.upgrades(), tc.press, tc.kind
-			svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) { return tc.target, nil }
+			svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) { return tc.target, nil }
 			if list {
 				want = tc.list
 			}

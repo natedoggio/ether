@@ -54,7 +54,7 @@ func TestPressWhileAListIsAtATitle(t *testing.T) {
 		c.exec(`UPDATE keep_bindings SET payload_crc=1 WHERE hold_id IS NOT NULL`)
 		c.exec(`UPDATE keep_routes SET selection='{"all":true}'`)
 		c.service.StoredTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) { return crowdTitle(key), nil }
-		c.service.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+		c.service.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 			return core.KeepTarget{State: core.KeepTargetBelow}, nil
 		}
 		c.matches.Better = func(*core.Title, string, core.KeepCopy, core.KeepCopy) (core.KeepComparison, error) {

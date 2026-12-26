@@ -341,8 +341,9 @@ func offersStill(listed int64, now time.Time) bool {
 
 // nzb is the NZB r as an episode's list has it, for a season's job.
 func (r seasonRelease) nzb(row seasonRow, c seasonChoice, episode string) Pick {
+	posted, published := postedBeside(r.Posted, ms(r.PublishedAt))
 	return Pick{Version: 1, Protocol: UsenetProtocol, Source: r.Indexer, Release: row.Release, Target: c.Target, Name: cmp.Or(r.Raw, r.Name), Size: r.Size, Private: r.Private,
-		Episode: episode, Language: r.Language, Audio: r.Audio, GUID: r.GUID, Link: r.Link}
+		Episode: episode, Language: r.Language, Audio: r.Audio, Posted: posted, Published: published, GUID: r.GUID, Link: r.Link}
 }
 
 // readOffers gives each missing episode the releases of its list from the

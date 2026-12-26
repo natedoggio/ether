@@ -2022,7 +2022,8 @@ func (b *builder) identifyObfuscated(ctx context.Context) error {
 		return ctx.Err()
 	}
 	if len(wave) < len(unknown) {
-		named, unreadable, err := b.probeObfuscated(ctx, wave, set, nil)
+		missing := map[*postedFile]bool{} // at the providers
+		named, unreadable, err := b.probeObfuscated(ctx, wave, set, missing)
 		if err != nil {
 			return err
 		}
@@ -2056,7 +2057,11 @@ func (b *builder) identifyObfuscated(ctx context.Context) error {
 		if leadingUnknown &&
 			!unreadable[wave[0]] && !unreadable[wave[1]] && len(cands) == 0 {
 			if !wave[0].SizeKnown() && !wave[1].SizeKnown() {
-				return incompleteError("leading files %s and %s are missing", wave[0].Name(), wave[1].Name())
+				err := incompleteError("leading files %s and %s are missing", wave[0].Name(), wave[1].Name())
+				if missing[wave[0]] && missing[wave[1]] {
+					err = fmt.Errorf("%w: %w", err, core.ErrArticleAbsent)
+				}
+				return err
 			}
 			return nil
 		}

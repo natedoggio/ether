@@ -982,16 +982,22 @@ three days for another version. A title that gets another profile, also because 
 was removed, is searched for anew if it misses its copy; a search for a better one is over.
 
 What the feeds bring does the same without anybody's Search, and without a search of the
-indexers: of the rows of a feed those are taken that are better than the copy by their
-name, best first. That is for a title that somebody keeps by itself, and for an episode of
-a show whose policy has `auto` and `feeds`. They follow each other: the next one begins once
-an account has taken the release of the one before, or that waits for something or is over. These are upgrades, not
-adds: each makes at most three adds or checks. They come after everything else that Keep has
-to do, and none begins while every account is full. A release that such an upgrade tried in vain is not
-tried again by itself for that title; Search is not bound by that. While an add of one is
-open, Search and a pick for the title answer HTTP 409 with code `busy`, and no other such
-upgrade of the title begins. A row whose name has no season, and any row of an anime, is tried
-for the newest 50 episodes, and for an older one if it has that one's number or none.
+indexers: of the rows of a feed, torrents and NZBs alike, those are taken that are better than
+the copy by their name, best first. Of one quality an NZB that is stored already comes before a
+torrent, and a torrent before an NZB that costs a download. That is for a title that somebody
+keeps by itself, and for an episode of a show whose policy has `auto` and `feeds`. They follow
+each other: the next one begins once an account has taken the release of the one before, or
+that waits for something or is over. These are upgrades, not adds: each makes at most three
+adds or checks. They come after everything else that Keep has to do. None begins before one of
+these releases can be had: a torrent while an account has room, an NZB while its indexer hands
+out some to work that nobody waits for. Then it holds out for the best of all, as above. Beside
+a server of an older version it is torrents alone. A title that took a lesser release of the
+feeds, because the best could not be had just then, gets that one later in the same way. A
+release that such an upgrade tried in vain is not tried again by itself for that title; Search
+is not bound by that. While an add of one is open, Search and a pick for the title answer HTTP
+409 with code `busy`, and no other such upgrade of the title begins. A row whose name has no
+season, and any row of an anime, is tried for the newest 50 episodes, and for an older one if
+it has that one's number or none.
 
 When an episode gets a season pack, the other episodes of the show that have a copy get
 their own files of it where these are better, if the policy has `auto`. Nothing is added

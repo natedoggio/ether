@@ -811,7 +811,7 @@ func (b *builder) archiveGap(c candidate) error {
 	if c.set != nil && len(c.set.Missing) > 0 {
 		if c.kind == nzb.KindRAR {
 			if b.missingOpaqueHeadSet != "" && c.set.Name == b.missingOpaqueHeadSet {
-				return fmt.Errorf("%w: %s set %q lacks volumes %v; an opaque posted file head was also missing on all providers: %w: %w", ErrIncomplete, c.kind, c.set.Name, c.set.Missing, core.ErrArticleMissing, core.ErrReleaseRejected)
+				return fmt.Errorf("%w: %s set %q lacks volumes %v; an opaque posted file head was also missing on all providers: %w: %w", ErrIncomplete, c.kind, c.set.Name, c.set.Missing, core.ErrArticleAbsent, core.ErrReleaseRejected)
 			}
 			return fmt.Errorf("%w: %s set %q lacks volumes %v: %w", ErrIncomplete, c.kind, c.set.Name, c.set.Missing, core.ErrReleaseRejected)
 		}

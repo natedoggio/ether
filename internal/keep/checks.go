@@ -53,6 +53,9 @@ const (
 	// nzbMissAgain is how long after an article was found missing it is asked for
 	// once more. Missing again, the copy is lost.
 	nzbMissAgain = time.Hour
+	// NZBSpreads is how long a post can take until every server has all of it. What it lacks
+	// until then can still come.
+	NZBSpreads = 2 * time.Hour
 	// nzbTrouble is how long the providers can be the reason, because other posts
 	// are missing too.
 	nzbTrouble = 24 * time.Hour
@@ -291,8 +294,12 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 	// gone: the file is missing for certain, for the first time or again.
 	gone := func(why string, again bool) nzbNext {
 		n.state.Whole, n.state.Why, n.state.Waits = true, why, 0
+		sure := n.missed.Add(nzbMissAgain)
+		if spread := r.Posted.Add(NZBSpreads); !r.Posted.After(n.missed) {
+			sure = latest(sure, spread)
+		}
 		switch {
-		case c.Status == RouteGone, again, !n.missed.IsZero() && !now.Before(n.missed.Add(nzbMissAgain)):
+		case c.Status == RouteGone, again, !n.missed.IsZero() && !now.Before(sure):
 			on()
 			n.status, n.due = RouteGone, now.Add(nzbLostAgain)
 			if n.missed.IsZero() {
@@ -301,7 +308,7 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 		case n.missed.IsZero() || n.missed.After(now): // a clock went back
 			n.missed, n.due = now, now.Add(nzbMissAgain)
 		default:
-			n.due = n.missed.Add(nzbMissAgain)
+			n.due = sure
 		}
 		return n
 	}

@@ -120,7 +120,8 @@ func TestSeasonOfAnEpisodeAfterItsImport(t *testing.T) {
 		h.seasons.hints.hint(seasonKey{show, season}, h.clock.db)
 		return err
 	}))
-	lists := must(h.seasons.ofLists(ctx, nil))
+	h.seasons.hints.ranks = nil
+	lists := must(h.seasons.ofLists(ctx, nil, h.clock.db))
 	for n, want := range map[int64]bool{1: true, 2: false, 3: true, 4: true} {
 		if lists[core.ShowKey(n)] != want {
 			t.Errorf("offers for show %d are a list's %t", n, !want)

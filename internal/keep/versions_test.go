@@ -1958,7 +1958,7 @@ func TestStatementsOfPressesOnOneVersion(t *testing.T) {
 		}},
 		{"a search for a better copy", []string{`DELETE FROM keep_losses`, `UPDATE keep_jobs SET status='done',due_at=NULL`}, [2]int{41, 41}, func(ctx context.Context, s Service) error {
 			s.StoredTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) { return &core.Title{Key: key}, nil }
-			s.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+			s.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 				return core.KeepTarget{State: core.KeepTargetBelow}, nil
 			}
 			_, err := s.Act(ctx, keeper, ep(1), ActionSearch)

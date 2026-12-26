@@ -33,7 +33,7 @@ func TestWhatIsSearchedFor(t *testing.T) {
 	must(h.db.ExecContext(t.Context(), `UPDATE keep_bindings SET hold_id=NULL WHERE title_key=?`, int64(core.EpisodeKey(1, 2, 1))))
 	must(h.db.ExecContext(t.Context(), `UPDATE keep_bindings SET bound_by='pick' WHERE title_key=?`, int64(core.EpisodeKey(2, 1, 1))))
 	target := map[int]core.KeepTargetState{}
-	h.svc.Target = func(title *core.Title, _, _ string) (core.KeepTarget, error) {
+	h.svc.Target = func(title *core.Title, _ string, _ core.KeepCopy) (core.KeepTarget, error) {
 		return core.KeepTarget{State: cmp.Or(target[title.Episode], core.KeepTargetReached)}, nil
 	}
 	special := core.EpisodeKey(1, 0, 1)

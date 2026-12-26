@@ -811,7 +811,7 @@ func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error)
 			return err
 		}
 		if len(fed) > 0 {
-			if err := s.WithTx(tx).hurryOffers(ctx, `id IN (`+marks(len(fed))+`)`, anys(fed)...); err != nil {
+			if err := s.WithTx(tx).hurryOffers(ctx, false, `id IN (`+marks(len(fed))+`)`, anys(fed)...); err != nil {
 				return err
 			}
 		}

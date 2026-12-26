@@ -61,10 +61,12 @@ func (t *NZBTurn) choose(ctx context.Context) (done func(), err error) {
 
 func (t *NZBTurn) wanted() bool { return t != nil && t.wants.Load() > 0 }
 
-// posted is when an NZB's post was made, zero if it does not say.
-func posted(rec *vault.Record) (at time.Time) {
+// postedAt is when the post of an NZB was made, which was stored at stored: once its last file
+// was, zero if the NZB does not say. What is dated later than it was stored says nothing,
+// whenever that is asked: the time does not move.
+func postedAt(rec *vault.Record, stored time.Time) (at time.Time) {
 	for _, f := range rec.NZB.Files {
-		if f != nil && !f.Date.IsZero() && (at.IsZero() || f.Date.Before(at)) {
+		if f != nil && f.Date.After(at) && !f.Date.After(stored) {
 			at = f.Date
 		}
 	}
@@ -135,7 +137,11 @@ func (s Sources) lookAtNZB(ctx context.Context, c keep.NZBCheck, set string) (r 
 			return keep.NZBResult{Answer: keep.NZBUnread}, nil
 		}
 	}
-	r.Posted = posted(rec)
+	entry, err := s.Vault.Entry(ctx, c.Key)
+	if err != nil {
+		return r, err
+	}
+	r.Posted = postedAt(rec, entry.Added)
 	same := b.DescribedBy(c.Sum)
 	if !same || !c.Described {
 		r.Proof = &b
@@ -148,6 +154,9 @@ func (s Sources) lookAtNZB(ctx context.Context, c keep.NZBCheck, set string) (r 
 			return r, err
 		}
 		r.Whole, r.Article = ask.Whole, got.Article
+		if got.Damaged {
+			r.Posted = time.Time{} // no time makes it better
+		}
 		if ask.Whole || r.Answer != keep.NZBGone && (r.Answer != keep.NZBUnsure || c.Set == set) {
 			break
 		}

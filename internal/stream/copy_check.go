@@ -46,6 +46,8 @@ type MemberResult struct {
 	// Missing is the article that is gone, with CopyMissing. With CopyUnclear
 	// it is one that is gone but may belong to something else.
 	Missing *MissingArticle
+	// Damaged says of it that a provider has it, and nobody can read it.
+	Damaged bool
 	// Why says what kept an unclear check from an answer.
 	Why error
 	// Providers is the fingerprint of the providers that were asked; empty
@@ -149,7 +151,7 @@ func (e *Engine) CheckMember(ctx context.Context, rec *vault.Record, check Membe
 		articles[i] = core.CopyArticle{IDs: append([]string{s.msgID}, s.alts...), Groups: ref.pf.groups, Doubtful: !at[ref].sure, Body: body[i]}
 	}
 	got := checker.CheckCopy(ctx, core.CopyCheck{Articles: articles, EveryProvider: check.EveryProvider, Playing: check.Playing})
-	res := MemberResult{Verdict: got.Verdict, Asked: got.Asked, Why: got.Why, Providers: got.Providers}
+	res := MemberResult{Verdict: got.Verdict, Asked: got.Asked, Damaged: got.Damaged, Why: got.Why, Providers: got.Providers}
 	if got.Missing >= 0 {
 		ref := refs[got.Missing]
 		res.Missing = &MissingArticle{File: ref.pf.idx, Part: at[ref].part, ID: ref.pf.slots[ref.slot].msgID}

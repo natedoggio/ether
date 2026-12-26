@@ -313,7 +313,7 @@ func (s Service) passesCopy(ctx context.Context, c HeldCopy) Passed {
 	if err != nil || t == nil {
 		return PassedUnknown
 	}
-	target, err := s.Target(t, c.Profile, c.Copy.Name)
+	target, err := s.Target(t, c.Profile, c.Copy)
 	switch {
 	case err != nil || target.State == core.KeepTargetUnknown:
 		return PassedUnknown

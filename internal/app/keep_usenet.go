@@ -26,9 +26,9 @@ func (a *App) keepUsenet() *match.Usenet {
 		return nil
 	}
 	return &match.Usenet{
-		Set: a.keepSet, Known: a.keptNZBsKnown, SeasonsKnown: a.seasonNZBsKnown, Playing: a.usenetPlays,
+		Set: a.keepSet, Known: a.keptNZBsKnown, SeasonsKnown: a.seasonNZBsKnown, TitlesKnown: a.titleNZBsKnown, Playing: a.usenetPlays,
 		SameQuality: a.resolver.KeepSameQuality,
-		Names:       a.indexers.KeepNames, Stored: a.indexers.StoredNZB, Fetch: a.indexers.FetchForKeep, End: a.indexers.KeepFetchEnd, Later: a.keepLater,
+		Names:       a.indexers.KeepNames, Stored: a.indexers.StoredNZB, StoredAll: a.indexers.StoredNZBs, Fetch: a.indexers.FetchForKeep, End: a.indexers.KeepFetchEnd, Later: a.keepLater,
 		Layout: a.keepLayout, Check: a.keepCheck, Look: a.keepLook, Turn: a.keepNZBTurn, Serves: a.fetcher.AnyProviderServes, Find: a.keepFind,
 	}
 }
@@ -57,7 +57,7 @@ func (a *App) keepCheck(ctx context.Context, rec *vault.Record, m vault.Member) 
 	if errors.Is(err, stream.ErrNoSavedLayout) {
 		err = errors.Join(core.ErrNotMediaFile, err)
 	}
-	return core.CopyResult{Verdict: got.Verdict, Asked: got.Asked, Why: got.Why, Providers: got.Providers}, err
+	return core.CopyResult{Verdict: got.Verdict, Asked: got.Asked, Damaged: got.Damaged, Why: got.Why, Providers: got.Providers}, err
 }
 
 // keepLook asks for a file that is kept already. Where that can end with the copy
@@ -71,7 +71,7 @@ func (a *App) keepLook(ctx context.Context, rec *vault.Record, ask match.NZBAsk)
 	if errors.Is(err, stream.ErrNoSavedLayout) {
 		err = errors.Join(core.ErrNotMediaFile, err)
 	}
-	out.CopyResult = core.CopyResult{Verdict: got.Verdict, Asked: got.Asked, Why: got.Why, Providers: got.Providers}
+	out.CopyResult = core.CopyResult{Verdict: got.Verdict, Asked: got.Asked, Damaged: got.Damaged, Why: got.Why, Providers: got.Providers}
 	if m := got.Missing; m != nil {
 		out.Article = &keep.NZBArticle{File: m.File, Part: m.Part, ID: m.ID}
 	}

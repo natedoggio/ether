@@ -216,12 +216,14 @@ type Resume struct {
 	Episode  string `json:"episode,omitempty"` // of a pick (keep.Pick)
 	Season   bool   `json:"season,omitempty"`
 	// What the source of an offered release says beside its name (keep.Pick).
-	Language string `json:"language,omitempty"`
-	Audio    string `json:"audio,omitempty"`
-	Posted   int64  `json:"posted,omitempty"`
-	GUID     string `json:"guid,omitempty"` // of an NZB found earlier (keep.Pick)
-	Link     string `json:"link,omitempty"`
-	Saved    string `json:"saved,omitempty"`
+	Language  string `json:"language,omitempty"`
+	Audio     string `json:"audio,omitempty"`
+	Posted    int64  `json:"posted,omitempty"`
+	Published int64  `json:"published,omitempty"`
+	Listed    int64  `json:"listed,omitempty"`
+	GUID      string `json:"guid,omitempty"` // of an NZB found earlier (keep.Pick)
+	Link      string `json:"link,omitempty"`
+	Saved     string `json:"saved,omitempty"`
 	// Of a release that is put back (keep.Pick).
 	By        keep.BoundBy `json:"by,omitempty"`
 	FileSize  int64        `json:"file_size,omitempty"`
@@ -277,7 +279,7 @@ type decision struct {
 	// decides it); uncached marks a decision that depends on this job's own
 	// add or on the title's binding. Neither is cached.
 	gone, uncached bool
-	release        core.Release // what is bound: of a torrent always (addItem), of an NZB for an upgrade
+	release        core.Release // what is bound: said by addItem and getNZB
 	// offers are the copies of the title in torrents that only other versions have
 	// (versions.go), by the torrent, while something better may still be got.
 	offers map[string]decision
@@ -437,7 +439,7 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 	p.older = false
 	if p.nzbs() {
 		knows := true
-		if known := p.Usenet.knownFor(j.Kind); known != nil {
+		if known := p.Usenet.knownFor(j); known != nil {
 			if knows, err = known(ctx); err != nil {
 				return runner.Result{Err: err}
 			}
@@ -599,6 +601,9 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 		}
 		if tries && sending {
 			return p.follow(ctx, j) // whatever its dates or the rules are by now
+		}
+		if j.FedNZBs() && !p.nzbs() {
+			return runner.Result{Err: core.ErrSourceUnavailable} // that says nothing of them, and it waits as before
 		}
 		if p.up != nil && sending {
 			return p.follow(ctx, j) // it has its one release now, whatever becomes of that
@@ -848,42 +853,29 @@ func (p *pass) verified(ctx context.Context, d *decision) bool {
 	return d.binding.Verify(ctx, p.Vault, vault.Key(d.hold.VaultKey)) && p.privacyHolds(ctx, *d)
 }
 
-// publicationCheck is the decision's, and whether the title may have the torrent by the settings
-// of that moment (mayTake), however it was found; what was blocked is asked with the binding. An
-// upgrade has more to ask (upgradeCheck).
+// publicationCheck is the decision's, and whether the title may still have what is bound
+// (mayTake), however it was found. What was blocked is asked with the binding. An upgrade also has
+// to be the better one still.
 func (p *pass) publicationCheck(d decision) func() error {
 	check := d.publicationCheck(p.accounts)
-	may := func() error {
+	return func() error {
 		if p.mayTake(d.release) != "" {
 			return keep.ErrStale
 		}
-		return check()
+		return cmp.Or(check(), p.stillBetter(d))
 	}
-	if p.up == nil {
-		return may
-	}
-	still := p.upgradeCheck(d)
-	return func() error { return cmp.Or(may(), still()) }
 }
 
-// mayTake is mayHave for the title of the job. What a person picked is theirs to choose: only
-// Keep has to be on. A season's job and a repair have one release, by the job's record.
+// mayTake is the one rule for whether the title of the job may have r now (mayHave), a torrent or
+// an NZB, whatever the job is. It is asked where something leaves (mayCome), where the files of a
+// torrent are selected, and under Keep's locks where it is bound. What a person picked is theirs to
+// choose: only Keep has to be on.
 func (p *pass) mayTake(r core.Release) keep.Filled {
 	no := p.mayHave(p.job.TitleKey, p.as, r)
 	if no == keep.FilledSkipped && p.job.Reason == keep.ReasonPicked {
 		return ""
 	}
-	if no == "" && (p.job.Kind == keep.JobSeason || p.repairs) && p.barred(p.job.TitleKey, p.job.ResumeRelease) {
-		return keep.FilledSkipped
-	}
 	return no
-}
-
-// barred reports whether a rule of the title keeps the release of its season's
-// job, by the job's record, from it now.
-func (p *pass) barred(key core.RatingKey, record string) bool {
-	var r Resume
-	return p.Bars != nil && json.Unmarshal([]byte(record), &r) == nil && p.Bars(key, r.release())
 }
 
 func (d decision) publicationCheck(accounts []debrid.KeepInventory) func() error {
@@ -1079,10 +1071,19 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, as cor
 			return decision{result: runner.Result{Err: err}}
 		}
 	}
-	// What only another version has waits for its turn in the walk (next), unless nothing
-	// is before it.
+	// Torrents before the first NZB that an upgrade can still try. It takes the best there is, so
+	// what an account has of the others waits for its turn in the walk (next). A title that misses
+	// its copy takes that at once.
+	first := all
+	if p.Add != nil && p.hunts(p.job, now) != misses {
+		if i := slices.IndexFunc(all, func(r core.Release) bool { return r.Protocol == core.ProtocolUsenet && p.job.MayTry(r.ID, "") }); i >= 0 {
+			first = all[:i]
+		}
+	}
+	// So does what only another version has, unless nothing is before it.
 	offer := func(r core.Release) bool {
-		return p.others[r.TorrentInfoHash()] && r.TorrentInfoHash() != all[0].TorrentInfoHash()
+		hash := r.TorrentInfoHash()
+		return p.others[hash] && hash != all[0].TorrentInfoHash() || !slices.ContainsFunc(first, func(o core.Release) bool { return o.TorrentInfoHash() == hash })
 	}
 	offers := map[string]decision{}
 	matched := func(d decision, r core.Release) decision {
@@ -1161,7 +1162,7 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, as cor
 			p.loading[r.TorrentInfoHash()] = true
 			continue // and it was waited for long enough
 		} else if outcome == "pending" && offer(r) {
-			continue // its add is another version's (OpenAdds)
+			continue // its add is another version's (OpenAdds), or an NZB goes before it
 		}
 		attempts = append(attempts, keep.Attempt{ReleaseID: r.ID, Outcome: outcome, Content: r.TorrentInfoHash()})
 		if outcome == "pending" || outcome == "missing" || outcome == "unreadable" || p.isUnlisted(r.TorrentInfoHash()) {
@@ -1713,7 +1714,7 @@ func (p *pass) describe(ctx context.Context, d *decision, r core.Release, files 
 
 // pick is r's pick identity without its probe cursor.
 func (r Resume) pick() Resume {
-	return Resume{Version: r.Version, Protocol: r.Protocol, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode, Season: r.Season, Language: r.Language, Audio: r.Audio, Posted: r.Posted, GUID: r.GUID, Link: r.Link, By: r.By, FileSize: r.FileSize, Account: r.Account}
+	return Resume{Version: r.Version, Protocol: r.Protocol, Source: r.Source, Release: r.Release, Content: r.Content, Target: r.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: r.Episode, Season: r.Season, Language: r.Language, Audio: r.Audio, Posted: r.Posted, Published: r.Published, Listed: r.Listed, GUID: r.GUID, Link: r.Link, By: r.By, FileSize: r.FileSize, Account: r.Account}
 }
 
 // exact keeps the rows of the picked release (picks) and makes each one the
@@ -1775,6 +1776,9 @@ func (r Resume) release() core.Release {
 	}
 	if r.Posted != 0 {
 		rel.PubDate = time.UnixMilli(r.Posted)
+	}
+	if r.Published != 0 {
+		rel.UsenetDate, rel.PubDate = rel.PubDate, time.UnixMilli(r.Published)
 	}
 	if r.Audio != "" {
 		rel.Info = releaseparse.Parse(r.Name)

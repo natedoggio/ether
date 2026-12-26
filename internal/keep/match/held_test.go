@@ -197,6 +197,9 @@ func TestDueEpisodeTakesTheHeldPack(t *testing.T) {
 		{name: "being removed", setup: func(w *packShow) {
 			w.RemovalStarted = func(context.Context, string, string, string) (bool, error) { return true, nil }
 		}, asked: 1},
+		{name: "the one that a strict pin chooses", setup: func(w *packShow) {
+			w.Bars = func(_ core.RatingKey, r core.Release) bool { return r.TorrentInfoHash() != fixtureHash }
+		}, found: true, asked: 1},
 		{name: "a hand pick", job: func(j *keep.Job) {
 			r := pack
 			r.ID, r.InfoHash = "picked", rankedHash(4)

@@ -169,7 +169,7 @@ func (w *upWorld) binding() keep.Binding {
 
 // service is the API's, whose Search starts the upgrade.
 func (w *upWorld) service() keep.Service {
-	return keep.Service{Store: w.Store, StoredTitle: w.Title, Target: func(*core.Title, string, string) (core.KeepTarget, error) {
+	return keep.Service{Store: w.Store, StoredTitle: w.Title, Target: func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 		return core.KeepTarget{State: core.KeepTargetReached}, nil // a search all the same
 	}}
 }
@@ -190,7 +190,10 @@ func (w *upWorld) offer(rows ...core.Release) keep.Job {
 	w.Helper()
 	var picks []keep.Pick
 	for _, r := range rows {
-		picks = append(picks, keep.Pick{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.TorrentInfoHash(), Name: r.Name, Size: r.Size})
+		if r.Protocol == core.ProtocolUsenet {
+			r, _ = w.Usenet.Later(r)
+		}
+		picks = append(picks, keep.FoundPick(r))
 	}
 	w.exec(`UPDATE keep_jobs SET batch='',rank=1,resume_release=? WHERE id=?`, string(must(json.Marshal(map[string][]keep.Pick{"answer": picks}))), w.press().ID)
 	jobs := must(w.Store.Jobs(w.Context(), w.keep))
@@ -322,6 +325,214 @@ func (w *upWorld) run(j keep.Job) keep.Job {
 	return j
 }
 
+// What is best goes first, whatever it is: a torrent that is on the account does not go before a
+// better NZB that is stored, nor before one that has only to be downloaded.
+func TestUpgradeTakesTheBestOfBothKinds(t *testing.T) {
+	for _, fed := range []bool{false, true} {
+		for _, stored := range []bool{true, false} {
+			lesser, best := upTorrent(1, 1080), upNZB("a", 2160)
+			w := newUpWorld(t, best, lesser)
+			w.account.Items[lesser.InfoHash] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
+			if stored {
+				w.put(best)
+			}
+			begin := w.press
+			if fed {
+				begin = func() keep.Job { return w.offer(best, lesser) }
+			}
+			w.run(begin())
+			if got := must(w.Store.BoundCopy(t.Context(), w.keep, w.title.Key)).Hold.Name; got != best.Name {
+				t.Errorf("from a feed %t, stored %t: bound to %s", fed, stored, got)
+			}
+		}
+	}
+}
+
+// An NZB of the feeds needs no account: a better one is taken while all are full, or none takes adds.
+func TestUpgradeToAnNZBWithoutAnAccount(t *testing.T) {
+	for _, full := range []bool{true, false} {
+		w := newUpWorld(t, upNZB("a", 2160), upTorrent(1, 1080))
+		if full {
+			w.exec(`INSERT INTO keep_account_full(credential_fp,until) VALUES('cred',?)`, w.clock.Add(48*time.Hour).UnixMilli())
+		} else {
+			w.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrKeepAddsOff
+			}
+		}
+		if j := w.run(w.offer(upNZB("a", 2160), upTorrent(1, 1080))); w.binding().ReleaseID != "a" || j.Status != keep.JobDone {
+			t.Errorf("full %t: bound to %s: %+v", full, w.binding().ReleaseID, j)
+		}
+	}
+}
+
+// The lesser torrent that is on the account has its turn after a better NZB that comes to nothing,
+// in the same step, and without an add. One that is still loading there holds up no better NZB.
+func TestUpgradeTakesWhatIsThereNext(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rows    []core.Release
+		up      upload
+		loading bool
+		want    string
+	}{
+		{"the NZB is incomplete", []core.Release{upNZB("a", 2160), upTorrent(1, 1080)}, upload{verdict: core.CopyMissing}, false, "r001"},
+		{"it is the lesser one", []core.Release{upTorrent(1, 2160), upNZB("a", 1080)}, upload{}, false, "r001"},
+		{"the torrent is loading", []core.Release{upNZB("a", 2160), upTorrent(1, 1080)}, upload{}, true, "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newUpWorld(t, tc.rows...)
+			w.uploads["a"] = tc.up
+			state := debrid.ObservedFinished
+			if tc.loading {
+				state = debrid.ObservedTransfer
+			}
+			w.account.Items[rankedHash(1)] = []debrid.KeepItem{{ID: "item", State: state}}
+			j := w.run(w.offer(tc.rows...))
+			if got := w.binding().ReleaseID; got != tc.want || j.Status != keep.JobDone || j.Adds != 0 {
+				t.Errorf("bound to %s: %+v", got, j)
+			}
+		})
+	}
+}
+
+// While every account is full an upgrade holds out for the best torrent beside a lesser NZB that it
+// could have now: it makes one add and no download if there is room soon, and takes the NZB when it
+// has held out for long enough.
+func TestUpgradeHoldsOutForRoom(t *testing.T) {
+	for _, tc := range []struct {
+		full        time.Duration
+		want, tries string
+		from, to    time.Duration
+	}{{10 * time.Minute, "r001", "r001", 0, time.Hour}, {48 * time.Hour, "a", "a", 20 * time.Hour, 21 * time.Hour}} {
+		rows := []core.Release{upTorrent(1, 2160), upNZB("a", 1080)}
+		w := newUpWorld(t, rows...)
+		w.exec(`INSERT INTO keep_account_full(credential_fp,until) VALUES('cred',?)`, w.clock.Add(tc.full).UnixMilli())
+		began := w.clock
+		j := w.run(w.offer(rows...))
+		for ; j.Status == keep.JobParked && w.clock.Sub(began) < 25*time.Hour; j = w.run(j) {
+			w.clock = w.clock.Add(10 * time.Minute)
+		}
+		after := w.clock.Sub(began)
+		if got := w.binding().ReleaseID; got != tc.want || strings.Join(slices.Concat(w.adds, w.fetched), " ") != tc.tries || after < tc.from || after > tc.to {
+			t.Errorf("full for %v: after %v bound to %s, adds %v, fetched %v: %+v", tc.full, after, got, w.adds, w.fetched, j)
+		}
+	}
+}
+
+// A torrent that an account still loads is left to whom it is for. The upgrade that takes a better
+// NZB has no add of it, and the add of another title stays as it was. An upgrade with an add of its
+// own open follows that to its end, whatever else can be had meanwhile.
+func TestUpgradeBesideATorrentThatLoads(t *testing.T) {
+	best, lesser := upNZB("a", 2160), upTorrent(1, 1080)
+	t.Run("another title's", func(t *testing.T) {
+		w := newUpWorld(t, best, lesser)
+		w.account.Items[lesser.InfoHash] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedTransfer}}
+		w.exec(`INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,authorized_at,read_at,updated_at)
+ VALUES('other','one','k','account','cred',?,'keep',99,99,?,'','','','sent',?,0,0)`, lesser.InfoHash, int64(core.EpisodeKey(1, 1, 3)), w.clock.UnixMilli())
+		j := w.run(w.offer(best, lesser))
+		var state string
+		check(t, dbOf(w.Store).QueryRowContext(t.Context(), `SELECT state FROM keep_dispatches WHERE dispatch_id='other'`).Scan(&state))
+		if w.binding().ReleaseID != "a" || j.Status != keep.JobDone || len(w.adds) != 0 || len(w.open()) != 0 || state != "sent" {
+			t.Errorf("bound to %s, adds %v, open %v, the other add is %s: %+v", w.binding().ReleaseID, w.adds, w.open(), state, j)
+		}
+	})
+	t.Run("its own", func(t *testing.T) {
+		w := newUpWorld(t, best, lesser)
+		w.takes(debrid.KeepPending)
+		w.uploads["a"] = upload{refuse: fetchError{end: core.KeepFetchDay, until: w.clock.Add(48 * time.Hour)}}
+		j := w.run(w.offer(best, lesser))
+		for began := w.clock; len(w.open()) == 0 && w.clock.Sub(began) < 25*time.Hour; j = w.run(j) {
+			w.clock = w.clock.Add(30 * time.Minute)
+		}
+		w.uploads["a"], w.fetched = upload{}, nil
+		w.account.Items[lesser.InfoHash] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedTransfer}}
+		w.clock = w.clock.Add(time.Hour)
+		if j = w.run(j); len(w.open()) != 1 || j.Status != keep.JobParked {
+			t.Fatalf("open %v: %+v", w.open(), j)
+		}
+		w.account.Items[lesser.InfoHash] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
+		w.read(keep.ItemUsable)
+		if j = w.run(j); w.binding().ReleaseID != "r001" || j.Status != keep.JobDone || len(w.open()) != 0 || len(w.adds) != 1 || len(w.fetched) != 0 {
+			t.Errorf("bound to %s, adds %v, fetched %v, open %v: %+v", w.binding().ReleaseID, w.adds, w.fetched, w.open(), j)
+		}
+	})
+}
+
+// An upgrade holds out for the best NZB while its indexer hands out none to it today, and looks
+// again at least each half hour, for nobody knows when that changes. It holds out for none of an
+// indexer that never gives it any. A new post that lacks an article is held out for as well.
+func TestUpgradeBesideAClosedIndexer(t *testing.T) {
+	day, never := upload{refuse: fetchError{end: core.KeepFetchDay, until: executionTime.Add(9 * time.Hour)}}, upload{refuse: fetchError{end: core.KeepFetchNever, none: true}}
+	lesser := upNZB("b", 1080)
+	lesser.IndexerID = "other"
+	for name, tc := range map[string]struct {
+		rows  []core.Release
+		up    upload
+		held  bool          // the torrent among them was refused for some hours
+		opens time.Duration // when it can be had, if it can
+		want  string
+		at    time.Duration // when it is over, at the latest
+	}{
+		"today":                     {rows: []core.Release{upNZB("a", 2160), lesser}, up: day, want: "b", at: 21 * time.Hour},
+		"today, and it opens":       {rows: []core.Release{upNZB("a", 2160), lesser}, up: day, opens: 8 * time.Hour, want: "a", at: 9 * time.Hour},
+		"today, and nothing lesser": {rows: []core.Release{upNZB("a", 2160)}, up: day, want: "old", at: 24 * time.Hour},
+		"never":                     {rows: []core.Release{upNZB("a", 2160), lesser}, up: never, want: "b"},
+		"never, and nothing lesser": {rows: []core.Release{upNZB("a", 2160)}, up: never, want: "old"},
+		"a new post":                {rows: []core.Release{upNZB("a", 2160), lesser}, up: upload{verdict: core.CopyMissing, posted: executionTime}, opens: time.Hour, want: "a", at: 2 * time.Hour},
+		"a new post, and a torrent that was refused": {rows: []core.Release{upNZB("a", 2160), upTorrent(1, 1080)}, up: upload{verdict: core.CopyMissing, posted: executionTime}, held: true, opens: time.Hour, want: "a", at: 2 * time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newUpWorld(t, tc.rows...)
+			w.uploads["a"] = tc.up
+			j := w.offer(tc.rows...)
+			if tc.held {
+				w.exec(`UPDATE keep_jobs SET attempts=? WHERE id=?`, string(must(json.Marshal([]keep.Attempt{keep.HeldNote(tc.rows[1].ID, tc.rows[1].TorrentInfoHash(), w.clock.Add(15*time.Hour))}))), j.ID)
+			}
+			for j = w.run(j); j.Status == keep.JobParked; j = w.run(j) {
+				if w.clock.Sub(executionTime) > 25*time.Hour {
+					t.Fatalf("no end: %+v", j)
+				}
+				w.clock = w.clock.Add(30 * time.Minute)
+				if tc.opens != 0 && w.clock.Sub(executionTime) == tc.opens {
+					w.uploads["a"] = upload{}
+				}
+			}
+			if tc.opens != 0 && slices.Contains(w.fetched, "b") {
+				t.Errorf("fetched %v", w.fetched)
+			}
+			if got := must(w.Store.BoundCopy(t.Context(), w.keep, w.title.Key)).Hold.ReleaseID; got != tc.want || w.clock.Sub(executionTime) > tc.at {
+				t.Errorf("after %v it has %s: %+v", w.clock.Sub(executionTime), got, j)
+			}
+		})
+	}
+}
+
+// If neither the NZB nor its indexer says how old a post is, the feed that brought it does, for an
+// upgrade as for a title that misses its copy.
+func TestUpgradeToANewPostByItsFeed(t *testing.T) {
+	for _, tc := range []struct {
+		listed time.Duration // before now; 0: no feed says
+		want   string
+	}{{time.Hour, "a"}, {3 * time.Hour, "b"}, {0, "b"}} {
+		best, lesser := upNZB("a", 2160), upNZB("b", 1080)
+		w := newUpWorld(t, best, lesser)
+		w.uploads["a"] = upload{verdict: core.CopyMissing}
+		j := w.offer(best, lesser)
+		picks, _ := j.Answer()
+		if tc.listed != 0 {
+			picks[0].Listed = w.clock.Add(-tc.listed).UnixMilli()
+		}
+		w.exec(`UPDATE keep_jobs SET resume_release=? WHERE id=?`, keep.WithAnswer("", picks, false), j.ID)
+		if j = w.run(j); j.Status == keep.JobParked {
+			w.uploads["a"], w.clock = upload{}, w.clock.Add(time.Hour)
+			j = w.run(j)
+		}
+		if got := w.binding().ReleaseID; got != tc.want || strings.Count(strings.Join(w.fetched, " "), "a") != 1 {
+			t.Errorf("listed %v ago: bound to %s, fetched %v: %+v", tc.listed, got, w.fetched, j)
+		}
+	}
+}
+
 // Whichever way a copy comes to the title, it is compared with what the title has,
 // and only a better one replaces that. An add that loses is closed, and what it
 // brought stays on the account.
@@ -394,9 +605,6 @@ func TestUpgradeBindsOnlyTheBetter(t *testing.T) {
 			by, fed, name := ways[i%len(ways)], i >= len(ways), "/for a person"
 			if fed {
 				name = "/for nobody"
-			}
-			if fed && by.row.Protocol == core.ProtocolUsenet {
-				continue // the feeds bring torrents
 			}
 			t.Run(tc.name+"/"+by.name+name, func(t *testing.T) {
 				w := newUpWorld(t, by.row)

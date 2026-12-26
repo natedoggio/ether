@@ -69,17 +69,21 @@ var (
 
 // keepGrabRequest is the download a receipt is for.
 type keepGrabRequest struct {
-	receipt  core.KeepGrab // nil when it is only asked whether one could leave
-	release  core.Release
-	ids      []string // every name of the release at this indexer
-	departed bool
+	receipt    core.KeepGrab // nil when it is only asked whether one could leave (keepClosed)
+	unattended bool          // then: nobody waits for what it would get
+	release    core.Release
+	ids        []string // every name of the release at this indexer
+	departed   bool
 }
 
 // share is what of Keep's share of the day the download may use, as its receipt says. If Keep has
-// one download a day, that is for what people wait for. Only what nobody waits for asks beforehand
-// (KeepIndexers).
+// one download a day, that is for what people wait for.
 func (g *keepGrabRequest) share(half int) int {
-	if g.receipt == nil || g.receipt.Unattended() {
+	unattended := g.unattended
+	if g.receipt != nil {
+		unattended = g.receipt.Unattended()
+	}
+	if unattended {
 		return core.UnattendedShare(half)
 	}
 	return half

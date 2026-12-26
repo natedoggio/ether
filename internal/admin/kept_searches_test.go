@@ -17,7 +17,7 @@ import (
 func TestKeptSearches(t *testing.T) {
 	f := newKeptFixture(t)
 	f.svc.StoredTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) { return &core.Title{Key: key}, nil }
-	f.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+	f.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 		return core.KeepTarget{State: core.KeepTargetReached}, nil
 	}
 	f.svc.ListShares = func(context.Context, ...core.KeepAsker) ([]keep.SourceShare, error) {

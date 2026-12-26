@@ -196,7 +196,7 @@ func seasonRows(rows []core.Release) []core.Release {
 
 // rankSeasonRows ranks what found gives, a season's rows (seasonRows) and why they
 // are not all, for one episode of it. normalize and said are as in rankForKeep.
-func (s *Service) rankSeasonRows(ctx context.Context, e *core.Title, as core.KeepAsker, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, said map[string]core.Release, found func() ([]core.Release, error)) ([]core.Release, error) {
+func (s *Service) rankSeasonRows(ctx context.Context, e *core.Title, as core.KeepAsker, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, said offers, found func() ([]core.Release, error)) ([]core.Release, error) {
 	// The episode's own record: what is not known of one episode says nothing
 	// about the next.
 	ctx, own := core.WithSearchCoverage(ctx)

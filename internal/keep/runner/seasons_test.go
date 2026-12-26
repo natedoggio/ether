@@ -171,7 +171,8 @@ func TestLeadThatNobodyTook(t *testing.T) {
 				must(h.db.ExecContext(ctx, `UPDATE keep_jobs SET created_at=created_at-?,retry_at=0,wait_until=0,due_at=0,revision=revision+1 WHERE kind='season'`, keep.SeasonJobWait.Milliseconds()))
 				h.s.Changed(ctx)
 			}
-			until("it is not over", `SELECT EXISTS(SELECT 1 FROM keep_jobs WHERE kind='season' AND status='failed') AND NOT EXISTS(SELECT 1 FROM keep_seasons WHERE leads<>'')`)
+			// The season can have its next lead at once.
+			until("it is not over", `SELECT EXISTS(SELECT 1 FROM keep_jobs WHERE id=1 AND kind='season' AND status='failed') AND NOT EXISTS(SELECT 1 FROM keep_seasons WHERE leads LIKE '%"job":1,%')`)
 			var misses int
 			if err := h.db.QueryRowContext(ctx, `SELECT misses FROM keep_seasons`).Scan(&misses); err != nil || misses != tc.misses {
 				t.Errorf("%d misses, want %d: %v", misses, tc.misses, err)

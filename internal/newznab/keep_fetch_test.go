@@ -127,8 +127,9 @@ func TestKeepFetchEnd(t *testing.T) {
 	}
 }
 
-// What an indexer is closed for is what a download that nobody waits for would be refused for,
-// until the same time, and nobody is asked for either.
+// What an indexer is closed for is what a download would be refused for, until the same time,
+// and nobody is asked for either: one that somebody waits for, who has all of Keep's half, and
+// one that nobody does.
 func TestKeepIndexers(t *testing.T) {
 	limited := func(until string) func(*testing.T, *grabHouse, *Client) {
 		return func(t *testing.T, _ *grabHouse, c *Client) {
@@ -142,46 +143,54 @@ func TestKeepIndexers(t *testing.T) {
 		name   string
 		cfg    func(*config.Indexer)
 		before func(*testing.T, *grabHouse, *Client)
-		want   core.KeepFetchEnd
-		none   bool // it is not among those asked about
+		want   core.KeepFetchEnd // for one that nobody waits for
+		person bool              // somebody's is saved all the same
+		none   bool              // it is not among those asked about
 	}{
 		{name: "open", want: core.KeepFetchSaved},
 		{name: "no limit is known", before: spent(400, 49), want: core.KeepFetchSaved},
-		{name: "four fifths of half of a day that nobody states", before: spent(config.AssumedDailyLimit*2/5, config.AssumedDailyLimit*2/5), want: core.KeepFetchDay},
-		{name: "its part of Keep's half", cfg: func(c *config.Indexer) { c.DailyGrabs = 20 }, before: spent(8, 8), want: core.KeepFetchDay},
+		{name: "four fifths of half of a day that nobody states", before: spent(config.AssumedDailyLimit*2/5, config.AssumedDailyLimit*2/5), want: core.KeepFetchDay, person: true},
+		{name: "its part of Keep's half", cfg: func(c *config.Indexer) { c.DailyGrabs = 20 }, before: spent(8, 8), want: core.KeepFetchDay, person: true},
+		{name: "all of Keep's half", cfg: func(c *config.Indexer) { c.DailyGrabs = 20 }, before: spent(10, 10), want: core.KeepFetchDay},
 		{name: "all but one of it", cfg: func(c *config.Indexer) { c.DailyGrabs = 20 }, before: spent(7, 7), want: core.KeepFetchSaved},
 		{name: "people spent the day", cfg: func(c *config.Indexer) { c.DailyGrabs = 20 }, before: spent(20, 0), want: core.KeepFetchDay},
-		{name: "a limit for all requests", cfg: func(c *config.Indexer) { c.DailyLimit = 20 }, before: spent(8, 8), want: core.KeepFetchDay},
+		{name: "a limit for all requests", cfg: func(c *config.Indexer) { c.DailyLimit = 20 }, before: spent(8, 8), want: core.KeepFetchDay, person: true},
 		{name: "without a limit", cfg: func(c *config.Indexer) { c.UnlimitedDailyLimit = true }, before: spent(900, 900), want: core.KeepFetchSaved},
-		{name: "without one, but the owner's for Keep", cfg: func(c *config.Indexer) { c.UnlimitedDailyLimit, c.KeepDailyGrabs = true, 5 }, before: spent(4, 4), want: core.KeepFetchDay},
-		{name: "one for Keep, which is for people", cfg: func(c *config.Indexer) { c.DailyGrabs = 3 }, want: core.KeepFetchNever},
+		{name: "without one, but the owner's for Keep", cfg: func(c *config.Indexer) { c.UnlimitedDailyLimit, c.KeepDailyGrabs = true, 5 }, before: spent(4, 4), want: core.KeepFetchDay, person: true},
+		{name: "one for Keep, which is for people", cfg: func(c *config.Indexer) { c.DailyGrabs = 3 }, want: core.KeepFetchNever, person: true},
 		{name: "two for Keep", cfg: func(c *config.Indexer) { c.DailyGrabs = 4 }, want: core.KeepFetchSaved},
 		{name: "one download a day", cfg: func(c *config.Indexer) { c.DailyGrabs = 1 }, want: core.KeepFetchNever},
 		{name: "it asked to wait", before: limited("7200"), want: core.KeepFetchLater},
 		{name: "it turned the key away", before: func(_ *testing.T, _ *grabHouse, c *Client) { c.pauseKeep() }, want: core.KeepFetchDay},
 		{name: "switched off", cfg: func(c *config.Indexer) { c.Enabled = false }, want: core.KeepFetchNever, none: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newGrabHouse(t, "sqlite")
-			if tc.cfg != nil {
-				tc.cfg(&h.cfg)
-			}
-			h.serve(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, playableNZB) })
-			m := NewManager(h.db, []config.Indexer{h.cfg}, Options{Vault: h.vault(), Now: h.now})
-			t.Cleanup(m.Close)
-			if tc.before != nil {
-				tc.before(t, h, m.clients[0])
-			}
-			of, there := m.KeepIndexers(t.Context())["idx1"]
-			_, err := m.FetchForKeep(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrabFor(keep.Job{}, true)), h.release("a"))
-			end, at := m.KeepFetchEnd(err, h.receipted(m.clients[0], h.release("a")))
-			if end != tc.want || there == tc.none || of.Never != (end == core.KeepFetchNever && there) || !of.Until.Equal(at) {
-				t.Errorf("there %t, %+v; a download ended with %v until %s: %v", there, of, end, at, err)
-			}
-			if saved := end == core.KeepFetchSaved; (h.requests.Load() == 1) != saved {
-				t.Errorf("%d requests", h.requests.Load())
-			}
-		})
+		for _, unattended := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, unattended %t", tc.name, unattended), func(t *testing.T) {
+				want := tc.want
+				if tc.person && !unattended {
+					want = core.KeepFetchSaved
+				}
+				h := newGrabHouse(t, "sqlite")
+				if tc.cfg != nil {
+					tc.cfg(&h.cfg)
+				}
+				h.serve(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, playableNZB) })
+				m := NewManager(h.db, []config.Indexer{h.cfg}, Options{Vault: h.vault(), Now: h.now})
+				t.Cleanup(m.Close)
+				if tc.before != nil {
+					tc.before(t, h, m.clients[0])
+				}
+				of, there := m.KeepIndexers(t.Context(), unattended)["idx1"]
+				_, err := m.FetchForKeep(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrabFor(keep.Job{}, unattended)), h.release("a"))
+				end, at := m.KeepFetchEnd(err, h.receipted(m.clients[0], h.release("a")))
+				if end != want || there == tc.none || of.Never != (end == core.KeepFetchNever && there) || !of.Until.Equal(at) {
+					t.Errorf("there %t, %+v; a download ended with %v until %s: %v", there, of, end, at, err)
+				}
+				if saved := end == core.KeepFetchSaved; (h.requests.Load() == 1) != saved {
+					t.Errorf("%d requests", h.requests.Load())
+				}
+			})
+		}
 	}
 }
 
@@ -266,6 +275,46 @@ func TestKeepLater(t *testing.T) {
 	later, ok := m.KeepLater(r)
 	if !ok || later.ID != r.ID || later.GUID == "" || later.NZBURL == "" || strings.Contains(later.GUID+later.NZBURL, h.cfg.APIKey) {
 		t.Fatalf("%v %q %q", ok, later.GUID, later.NZBURL)
+	}
+	// One name, whoever lists it, also as an old row without its indexer has it.
+	unbound := r
+	unbound.IndexerID, unbound.Indexer = "", h.cfg.Name
+	for name, r := range map[string]core.Release{"as found": r, "as written down": later, "without an indexer": unbound} {
+		if indexer, guid := m.OfferOf(r); indexer != later.IndexerID || guid != later.GUID {
+			t.Errorf("%s: %q of %q", name, guid, indexer)
+		}
+	}
+	// Without a GUID it is called by its address, and without that by its ID.
+	called := func(change func(r *core.Release)) string {
+		r := r
+		change(&r)
+		_, name := m.OfferOf(r)
+		return name
+	}
+	link := h.cfg.URL + "/api?t=get&id=77"
+	address := called(func(r *core.Release) { r.GUID, r.NZBURL = "", keyed(link) })
+	for name, tc := range map[string]struct {
+		change func(r *core.Release)
+		same   bool
+	}{
+		"as written down":            {func(r *core.Release) { r.GUID, r.NZBURL = "", m.clients[0].StripLinkAuth(keyed(link)) }, true},
+		"without a key, as asked":    {func(r *core.Release) { r.GUID, r.NZBURL = "", link }, true},
+		"with a key, in another way": {func(r *core.Release) { r.GUID, r.NZBURL = "", h.cfg.URL+"/api?id=77&apikey="+h.cfg.APIKey+"&t=get" }, true},
+		"at another path":            {func(r *core.Release) { r.GUID, r.NZBURL = "", h.cfg.URL+"/b/api?t=get&id=77" }, false},
+		"another post":               {func(r *core.Release) { r.GUID, r.NZBURL = "", h.cfg.URL+"/api?t=get&id=78" }, false},
+		"by its GUID":                {func(*core.Release) {}, false},
+		"without an address":         {func(r *core.Release) { r.GUID, r.NZBURL = "", "" }, false},
+	} {
+		if got := called(tc.change); got == "" || (got == address) != tc.same || strings.Contains(got, h.cfg.APIKey) {
+			t.Errorf("%s: %q, and by its address %q", name, got, address)
+		}
+	}
+	of := func(episode int) core.Release {
+		target := core.ReleaseTarget{Season: 1, Episode: episode, PackID: r.ID}
+		return core.Release{Protocol: core.ProtocolUsenet, IndexerID: r.IndexerID, ID: core.TargetReleaseID(r.ID, target), Target: &target}
+	}
+	if _, one := m.OfferOf(of(1)); one != r.ID {
+		t.Errorf("an episode of a pack is called %q", one)
 	}
 	back := core.Release{Protocol: core.ProtocolUsenet, IndexerID: r.IndexerID, ID: r.ID, GUID: later.GUID, NZBURL: later.NZBURL, Name: r.Name, Size: r.Size}
 	key, err := m.FetchForKeep(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrab()), back)

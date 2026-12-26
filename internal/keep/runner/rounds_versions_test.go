@@ -196,7 +196,7 @@ func withCopies(t *testing.T, better func(name string) bool) (c *crowd, key core
 	c.exec(`UPDATE keep_bindings SET payload_crc=1 WHERE hold_id IS NOT NULL`)
 	c.exec(`UPDATE keep_routes SET selection='{"all":true}'`)
 	c.service.StoredTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) { return crowdTitle(key), nil }
-	c.service.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+	c.service.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 		return core.KeepTarget{State: core.KeepTargetBelow}, nil
 	}
 	c.matches.Better = func(_ *core.Title, _ string, _, candidate core.KeepCopy) (core.KeepComparison, error) {

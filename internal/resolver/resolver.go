@@ -161,6 +161,9 @@ type Options struct {
 	// KeepUsenet reports whether this server has Usenet providers now: without any
 	// Keep neither asks for NZBs nor lists them. Nil for none.
 	KeepUsenet func() bool
+	// NZBOffer is the indexer that lists an NZB and what it is called there without any key, by
+	// which Keep knows it again (offerName); nil: as the release has them.
+	NZBOffer func(core.Release) (indexerID, name string)
 	// KeepMayFetch reports whether Keep may download a release's NZB from
 	// where it was found; nil: from nowhere.
 	KeepMayFetch func(core.Release) bool
@@ -465,6 +468,7 @@ type Service struct {
 	keepUsenet                func() bool                              // Options.KeepUsenet
 	plays                     playStarts                               // for Keep, which gives way to them
 	keepRounds                keepRounds                               // of the titles kept in several versions
+	nzbOffer                  func(core.Release) (string, string)      // Options.NZBOffer
 	keepMayFetch              func(core.Release) bool                  // Options.KeepMayFetch
 	keepPrivate               func(context.Context, core.Release) bool // Options.KeepPrivate
 	forgetRejected            func(context.Context, string) (int, error)
@@ -729,6 +733,7 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		keptMissing:          opts.KeptMissing,
 		keptCredentials:      opts.KeptCredentials,
 		keepUsenet:           opts.KeepUsenet,
+		nzbOffer:             opts.NZBOffer,
 		keepMayFetch:         opts.KeepMayFetch,
 		keepPrivate:          opts.KeepPrivate,
 		fetchHeld:            opts.FetchHeld,

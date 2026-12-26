@@ -245,6 +245,30 @@ func vaultEntry(t *testing.T, v vault.Store, key vault.Key) vault.Entry {
 	return e
 }
 
+// A post whose first articles are not on the servers has no layout for want of an article, and
+// says so: a new one can have it soon.
+func TestLayoutLacksAnArticle(t *testing.T) {
+	srv := nntptest.Start(t, nntptest.Options{})
+	const name = "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP"
+	posting, err := srv.Post(map[string][]byte{name + ".mkv": append([]byte{0x1a, 0x45, 0xdf, 0xa3}, make([]byte, 50_000)...)}, 5000, nntptest.PostOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.SetFault(func(string, string) nntptest.Fault { return nntptest.Fault{Code: 430, Text: "no such article"} })
+	a := usenetApp(t, srv.Provider("p", 4))
+	key, err := a.vault.Put(t.Context(), vault.PutRequest{NZB: posting.NZB, Release: core.Release{ID: "new", IndexerID: "news", Name: name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := a.vault.Get(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, outcome, err := a.keepLayout(t.Context(), rec, core.Release{Name: name}, "", a.usenetPlays); outcome != keep.NZBIncomplete || !errors.Is(err, core.ErrArticleAbsent) {
+		t.Errorf("%q, %v", outcome, err)
+	}
+}
+
 // What a posting that has no layout is to a title.
 func TestLayoutSays(t *testing.T) {
 	for _, tc := range []struct {

@@ -35,6 +35,8 @@ func TestNZBCheckNext(t *testing.T) {
 	}
 	there, sample := NZBResult{Answer: NZBThere, Whole: true}, NZBResult{Answer: NZBThere}
 	gone := NZBResult{Answer: NZBGone, Whole: true, Article: &NZBArticle{File: 1, Part: 2, ID: "x"}}
+	fresh, ahead := gone, gone
+	fresh.Posted, ahead.Posted = testEpoch, testEpoch.Add(2*day)
 	troubled := gone
 	troubled.Answer = NZBTroubled
 	unsure, unread := NZBResult{Answer: NZBUnsure, Whole: true}, NZBResult{Answer: NZBUnread}
@@ -61,12 +63,15 @@ func TestNZBCheckNext(t *testing.T) {
 			{after: time.Hour, result: troubled, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
 		"others were missing, and are there now": {trouble(day, 30*time.Minute), {after: 30 * time.Hour, result: gone, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyMissing}, loss},
 		"trouble at the second look":             {first, {after: time.Hour, result: troubled, on: "s", status: present, missed: true, due: 30 * time.Minute, whole: true, why: NZBWhyTrouble}, {after: 30 * time.Minute, result: gone, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
-		"trouble that was over begins anew":      {trouble(day, 30*time.Minute), good, trouble(25*time.Hour, 30*time.Minute)},
-		"a missing article on another set":       {first, {after: time.Hour, set: "o", result: gone, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyMissing}, {after: time.Hour, set: "o", result: gone, on: "o", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
-		"trouble on another set":                 {trouble(day, 30*time.Minute), {after: 25 * time.Hour, set: "o", result: troubled, on: "s", status: present, due: 30 * time.Minute, whole: true, why: NZBWhyTrouble}},
-		"found on another set":                   {{after: day, set: "o", result: sample, on: "o", status: present, seen: true, due: 30 * day}},
-		"no answer on another set":               {{after: day, set: "o", on: "s", status: present, due: 30 * time.Minute, why: NZBWhySilent}},
-		"not to be proven":                       {{after: day, result: unsure, on: "s", status: present, due: 30 * day, why: NZBWhyUnproven}, {after: day, result: sample, on: "s", status: present, seen: true, due: 30 * day, why: NZBWhyUnproven}, good},
+		"a new post, until every server has it": {{after: 15 * time.Minute, result: fresh, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyMissing},
+			{after: time.Hour, result: fresh, on: "s", status: present, missed: true, due: 45 * time.Minute, whole: true, why: NZBWhyMissing}, {after: 45 * time.Minute, result: fresh, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
+		"a post dated ahead":                {{after: day, result: ahead, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyMissing}, {after: time.Hour, result: ahead, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
+		"trouble that was over begins anew": {trouble(day, 30*time.Minute), good, trouble(25*time.Hour, 30*time.Minute)},
+		"a missing article on another set":  {first, {after: time.Hour, set: "o", result: gone, on: "s", status: present, missed: true, due: time.Hour, whole: true, why: NZBWhyMissing}, {after: time.Hour, set: "o", result: gone, on: "o", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
+		"trouble on another set":            {trouble(day, 30*time.Minute), {after: 25 * time.Hour, set: "o", result: troubled, on: "s", status: present, due: 30 * time.Minute, whole: true, why: NZBWhyTrouble}},
+		"found on another set":              {{after: day, set: "o", result: sample, on: "o", status: present, seen: true, due: 30 * day}},
+		"no answer on another set":          {{after: day, set: "o", on: "s", status: present, due: 30 * time.Minute, why: NZBWhySilent}},
+		"not to be proven":                  {{after: day, result: unsure, on: "s", status: present, due: 30 * day, why: NZBWhyUnproven}, {after: day, result: sample, on: "s", status: present, seen: true, due: 30 * day, why: NZBWhyUnproven}, good},
 		"not to be proven after a missing article": {first, {after: time.Hour, result: unsure, on: "s", status: present, missed: true, due: 30 * time.Minute, whole: true, why: NZBWhyUnproven},
 			{after: 30 * time.Minute, result: gone, on: "s", status: lost, missed: true, due: 7 * day, whole: true, why: NZBWhyMissing}},
 		"cannot be read": {{after: day, result: unread, on: "s", status: present, due: 30 * time.Minute, why: NZBWhyUnread}, {after: 7*day - 20*time.Minute, result: unread, on: "s", status: present, due: 20 * time.Minute, why: NZBWhyUnread},

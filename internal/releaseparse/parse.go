@@ -1724,22 +1724,42 @@ func tokenIndex(s, kw string) int {
 	return -1
 }
 
+// scanHeights are the resolutions that a name says by their lines, highest first.
+var scanHeights = []struct {
+	lines  string
+	height int
+	scans  string // progressive, interlaced
+}{{"2160", 2160, "PI"}, {"1080", 1080, "PI"}, {"720", 720, "PI"}, {"576", 576, "PI"}, {"480", 480, "PI"}, {"360", 360, "P"}}
+
+// saysLines reports whether upper has these lines as a resolution, with one of the letters of
+// scans: not as the end of another number ("1480p"), nor with an I that begins a word
+// ("480items", "x264-480iNTERNAL"). Names join all kinds of words to a P ("1080pWEB").
+func saysLines(upper, lines, scans string) bool {
+	for at := 0; ; at++ {
+		i := strings.Index(upper[at:], lines)
+		if i < 0 {
+			return false
+		}
+		at += i
+		end := at + len(lines)
+		if end == len(upper) || strings.IndexByte(scans, upper[end]) < 0 || at > 0 && '0' <= upper[at-1] && upper[at-1] <= '9' {
+			continue
+		}
+		if upper[end] == 'P' || end+1 == len(upper) || upper[end+1] < 'A' || upper[end+1] > 'Z' {
+			return true
+		}
+	}
+}
+
 func parseHeight(upper string) int {
 	// An explicit resolution wins over a source hint: "1080p.UHD.BluRay"
 	// is a 1080p encode of a UHD disc.
+	for _, h := range scanHeights {
+		if saysLines(upper, h.lines, h.scans) {
+			return h.height
+		}
+	}
 	switch {
-	case strings.Contains(upper, "2160P") || strings.Contains(upper, "2160I"):
-		return 2160
-	case strings.Contains(upper, "1080P") || strings.Contains(upper, "1080I"):
-		return 1080
-	case strings.Contains(upper, "720P") || strings.Contains(upper, "720I"):
-		return 720
-	case strings.Contains(upper, "576P") || strings.Contains(upper, "576I"):
-		return 576
-	case strings.Contains(upper, "480P") || strings.Contains(upper, "480I"):
-		return 480
-	case strings.Contains(upper, "360P"):
-		return 360
 	case strings.Contains(upper, " 4K ") || strings.Contains(upper, " 4K-") || strings.Contains(upper, " UHD ") || strings.HasSuffix(strings.TrimSpace(upper), "UHD") || strings.Contains(upper, "UHD ") || containsAny(upper, "FULLUHD", "4KFULLUHD", "UHDREMUX", "UHDRIP", "UHD-RIP"):
 		return 2160
 	}

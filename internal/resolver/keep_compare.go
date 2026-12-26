@@ -148,14 +148,20 @@ func (c keepStanding) fallsBackMore(held keepStanding) bool {
 	return c.hardSubs && !held.hardSubs || c.hardSubs == held.hardSubs && n > 0
 }
 
-// keepRelease reads a copy's name as every ranking does. Its size is that of
-// one episode: the title's own file, divided if it has several.
+// keepRelease reads a copy's name as every ranking does. Where its file names a lower
+// resolution than that, the file's counts: a copy is as good as the worse of the two says. That
+// only ever lowers one: of a name that says none the resolution stays unknown. Its size is that
+// of one episode: the title's own file, divided if it has several.
 func keepRelease(c core.KeepCopy) core.Release {
 	rel := core.Release{Name: c.Name, Size: c.Size, Info: releaseparse.Parse(c.Name)}
 	episodes := len(rel.Info.Episodes)
 	if c.File != "" {
-		if n := len(releaseparse.Parse(path.Base(strings.ReplaceAll(c.File, "\\", "/"))).Episodes); n > 0 {
+		file := releaseparse.Parse(path.Base(strings.ReplaceAll(c.File, "\\", "/")))
+		if n := len(file.Episodes); n > 0 {
 			episodes = n
+		}
+		if file.Height > 0 && file.Height < rel.Info.Height {
+			rel.Info.Height = file.Height
 		}
 	}
 	rel.Size /= int64(max(1, episodes))
@@ -457,8 +463,8 @@ func (k keepScale) both(held, candidate core.KeepCopy, sized bool) (h, c keepSta
 	return h, c, err
 }
 
-// KeepTargetFor is where a kept copy is with its profile's target.
-func (s *Service) KeepTargetFor(t *core.Title, profile, release string) (core.KeepTarget, error) {
+// KeepTargetFor is where a kept copy is with its profile's target, as a comparison says it (Held).
+func (s *Service) KeepTargetFor(t *core.Title, profile string, held core.KeepCopy) (core.KeepTarget, error) {
 	k, err := s.keepScale(t, profile)
 	if errors.Is(err, ErrUnknownProfile) {
 		return core.KeepTarget{State: core.KeepTargetUnknown, Why: core.KeepWhyUnknownProfile}, nil
@@ -466,7 +472,7 @@ func (s *Service) KeepTargetFor(t *core.Title, profile, release string) (core.Ke
 	if err != nil {
 		return core.KeepTarget{}, err
 	}
-	st, err := k.stand(keepRelease(core.KeepCopy{Name: release}), false)
+	st, err := k.stand(keepRelease(held), false)
 	if err != nil {
 		return core.KeepTarget{}, err
 	}

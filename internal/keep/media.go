@@ -112,7 +112,7 @@ func (s Service) UpgradeTarget(ctx context.Context, k Keep, row TitleRow) (core.
 	if err != nil || t == nil {
 		return core.KeepTarget{}, false
 	}
-	target, err := s.Target(t, cmp.Or(row.Profile, k.Profile), held.Name)
+	target, err := s.Target(t, cmp.Or(row.Profile, k.Profile), held.Copy())
 	return target, err == nil
 }
 

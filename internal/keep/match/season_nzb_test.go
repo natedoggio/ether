@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -47,7 +49,14 @@ func byGUID(t *testing.T, s *Sources, uploads map[string]upload) *news {
 		return r
 	}
 	s.Usenet.Names = func(r core.Release) (string, []string) { return r.IndexerID, []string{r.GUID} }
-	stored, fetch, layout := s.Usenet.Stored, s.Usenet.Fetch, s.Usenet.Layout
+	stored, all, fetch, layout := s.Usenet.Stored, s.Usenet.StoredAll, s.Usenet.Fetch, s.Usenet.Layout
+	s.Usenet.StoredAll = func(ctx context.Context, rows []core.Release) ([]bool, error) {
+		rows = slices.Clone(rows)
+		for i := range rows {
+			rows[i] = posting(rows[i])
+		}
+		return all(ctx, rows)
+	}
 	s.Usenet.Stored = func(ctx context.Context, r core.Release) (vault.Key, error) { return stored(ctx, posting(r)) }
 	s.Usenet.Fetch = func(ctx context.Context, r core.Release) (vault.Key, error) { return fetch(ctx, posting(r)) }
 	s.Usenet.Layout = func(ctx context.Context, rec *vault.Record, r core.Release, file string, yield func() bool) (*vault.Layout, string, error) {
@@ -74,6 +83,24 @@ func (w *newsShow) giveNZBs(ep int, names ...string) keep.Job {
 	j := must(w.Store.AddJob(w.t.Context(), keep.Job{KeepID: w.of(ep).ID, Kind: keep.JobAdd}))
 	must(dbOf(w.Store).ExecContext(w.t.Context(), `UPDATE keep_jobs SET kind=?,resume_release=? WHERE id=?`, keep.JobSeason, p.Encode(), j.ID))
 	return must(w.Store.Job(w.t.Context(), j.ID))
+}
+
+// A season's download is one that nobody waits for, also if the pass reads the accounts anew
+// as its job begins.
+func TestSeasonNZBPaysAsNobody(t *testing.T) {
+	w := newNewsShow(t, map[string]upload{"a": {}})
+	asked, fetch := 0, w.Usenet.Fetch
+	w.Usenet.Fetch = func(ctx context.Context, r core.Release) (vault.Key, error) {
+		if asked++; !core.KeepGrabFrom(ctx).Unattended() {
+			t.Error("a person pays")
+		}
+		return fetch(ctx, r)
+	}
+	p := w.Sources.newPass()
+	p.accounts = []debrid.KeepInventory{{Current: func() bool { return false }}}
+	if r := p.Run(t.Context(), leaseJob(t, w.Sources, w.giveNZBs(2, "1080 a"))); asked != 1 || r.Err != nil {
+		t.Errorf("%d downloads, %+v", asked, r)
+	}
 }
 
 func (w *seasonShow) at(now time.Time) {
@@ -417,12 +444,12 @@ func (w *newsTurning) perDay(most int, told bool) {
 		return fetch(ctx, r)
 	}
 	if told {
-		w.seasons.Indexers = func(ctx context.Context) map[string]core.KeepIndexer {
+		w.seasons.Indexers = func(ctx context.Context, unattended bool) map[string]core.KeepIndexer {
 			at := morning(now())
 			if spent[at.Unix()] < most {
 				at = time.Time{}
 			}
-			return closedUntil(at)(ctx)
+			return closedUntil(at)(ctx, unattended)
 		}
 	}
 }
@@ -564,8 +591,11 @@ func TestSeasonBesideAPausedAccount(t *testing.T) {
 }
 
 // closedUntil is an indexer that is there and gives Keep nothing until then.
-func closedUntil(at time.Time) func(context.Context) map[string]core.KeepIndexer {
-	return func(context.Context) map[string]core.KeepIndexer {
+func closedUntil(at time.Time) func(context.Context, bool) map[string]core.KeepIndexer {
+	return func(_ context.Context, unattended bool) map[string]core.KeepIndexer {
+		if !unattended {
+			panic("nobody waits for a season's NZBs")
+		}
 		return map[string]core.KeepIndexer{"news": {Until: at}}
 	}
 }
@@ -605,11 +635,11 @@ func TestSeasonWaitsForWhatIsThere(t *testing.T) {
 			func(w *newsTurning) { w.seasons.AddsOn = func() bool { return true } }, keep.SeasonWaitsIndexer, "", 1},
 		"other limits, after a download was refused": {"nzb:e1=1", func(w *newsTurning) {
 			w.uploads["e1"] = upload{refuse: fetchError{end: core.KeepFetchDay, until: day}}
-			w.seasons.Indexers = func(ctx context.Context) map[string]core.KeepIndexer {
+			w.seasons.Indexers = func(ctx context.Context, unattended bool) map[string]core.KeepIndexer {
 				if len(w.fetched) == 0 {
-					return closedUntil(time.Time{})(ctx)
+					return closedUntil(time.Time{})(ctx, unattended)
 				}
-				return closedUntil(day)(ctx)
+				return closedUntil(day)(ctx, unattended)
 			}
 		}, func(w *newsTurning) {
 			w.uploads["e1"] = upload{files: epFile(1)}
@@ -624,7 +654,7 @@ func TestSeasonWaitsForWhatIsThere(t *testing.T) {
 			w.edited()
 		}, keep.SeasonWaitsIndexer, "", 1},
 		"the indexer is switched off": {"nzb:e1=1", closed, func(w *newsTurning) {
-			w.seasons.Indexers = func(context.Context) map[string]core.KeepIndexer { return map[string]core.KeepIndexer{} }
+			w.seasons.Indexers = func(context.Context, bool) map[string]core.KeepIndexer { return map[string]core.KeepIndexer{} }
 			w.edited()
 		}, keep.SeasonWaitsIndexer, keep.SeasonWaitsDue, 0},
 		"other limits": {"nzb:e1=1", closed, func(w *newsTurning) {
@@ -675,6 +705,65 @@ func TestSeasonNZBSavedNeedsNoIndexer(t *testing.T) {
 	}
 }
 
+// A new post that took the day's last download and is not on all servers yet is checked again
+// when it is two hours old, and does not wait for its indexer.
+func TestSeasonNewPost(t *testing.T) {
+	for name, set := range map[string]func(up *upload, r *core.Release){
+		"its NZB says when it was posted": func(up *upload, _ *core.Release) { up.posted = executionTime.Add(-time.Minute) },
+		"its indexer lists it":            func(_ *upload, r *core.Release) { r.PubDate = executionTime.Add(-time.Minute) },
+		"its indexer says when it was posted": func(_ *upload, r *core.Release) {
+			r.PubDate, r.UsenetDate = executionTime.Add(-9*time.Hour), executionTime.Add(-time.Minute)
+		},
+	} {
+		w := newNewsTurning(t, 1, map[string]upload{}, single("e"))
+		found, up := w.found, upload{files: epFile(1), verdict: core.CopyMissing}
+		w.found = func(ep int) ([]core.Release, []int) {
+			rows, steps := found(ep)
+			for i := range rows {
+				set(&up, &rows[i])
+			}
+			return rows, steps
+		}
+		w.found(1)
+		w.uploads["e1"] = up
+		w.perDay(1, true)
+		if wait := w.turns(); len(w.holding()) != 0 || wait != 119*time.Minute || w.waits() != keep.SeasonWaitsDue || w.count(`SELECT COUNT(*) FROM keep_jobs WHERE status='waiting'`) != 0 {
+			t.Errorf("%s: holds %v, waits %s for %q", name, w.holding(), wait, w.waits())
+			continue
+		}
+		w.uploads["e1"] = upload{files: epFile(1)}
+		w.at(executionTime.Add(119 * time.Minute))
+		if w.turns(); len(w.holding()) != 1 || len(w.fetched) != 1 || w.searches != 1 {
+			t.Errorf("%s: then holds %v after %v and %d searches, waits for %q", name, w.holding(), w.fetched, w.searches, w.waits())
+		}
+	}
+}
+
+// Where neither the NZB nor its indexer has a date, a post is as old as the first time that a
+// feed listed it.
+func TestNewPostByItsFeed(t *testing.T) {
+	ago := func(d time.Duration) int64 { return executionTime.Add(-d).UnixMilli() }
+	for name, tc := range map[string]struct {
+		posted, listed int64
+		tried          string
+	}{
+		"listed just now":                     {listed: ago(time.Hour), tried: "a held"},
+		"listed long ago":                     {listed: ago(3 * time.Hour), tried: "a articles-missing"},
+		"posted long ago, listed just now":    {posted: ago(3 * time.Hour), listed: ago(time.Hour), tried: "a articles-missing"},
+		"posted tomorrow, listed just now":    {posted: ago(-time.Hour), listed: ago(time.Hour), tried: "a held"},
+		"posted tomorrow, and nobody says so": {posted: ago(-time.Hour), tried: "a articles-missing"},
+	} {
+		w := newNewsShow(t, map[string]upload{"a": {verdict: core.CopyMissing}})
+		j := w.giveNZBs(2, "1080 a")
+		p := nzbPick(2, "1080 a")
+		p.Posted, p.Listed = tc.posted, tc.listed
+		must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET resume_release=? WHERE id=?`, p.Encode(), j.ID))
+		if j = follow(t, w.Sources, must(w.Store.Job(t.Context(), j.ID))); strings.ReplaceAll(tried(j), "@2", "") != tc.tried {
+			t.Errorf("%s: tried %q", name, tried(j))
+		}
+	}
+}
+
 // If a saved NZB is gone from the store, that is found out once: then it waits for its
 // indexer like any other.
 func TestSeasonNZBSavedAndGone(t *testing.T) {
@@ -682,14 +771,14 @@ func TestSeasonNZBSavedAndGone(t *testing.T) {
 	w.uploads["pack"] = upload{files: w.all()}
 	w.perDay(1, true)
 	indexers, gone := w.seasons.Indexers, false
-	w.seasons.Indexers = func(ctx context.Context) map[string]core.KeepIndexer {
+	w.seasons.Indexers = func(ctx context.Context, unattended bool) map[string]core.KeepIndexer {
 		if !gone && len(w.holding()) == 1 {
 			gone = true
 			for _, table := range []string{"vault_aliases", "vault_releases", "keep_grabs"} {
 				must(dbOf(w.Store).ExecContext(ctx, `DELETE FROM `+table))
 			}
 		}
-		return indexers(ctx)
+		return indexers(ctx, unattended)
 	}
 	w.turns()
 	if jobs := w.count(`SELECT COUNT(*) FROM keep_jobs WHERE kind='season'`); !gone || len(w.holding()) != 1 || jobs != 2 || w.waits() != keep.SeasonWaitsIndexer {
@@ -713,7 +802,9 @@ func TestSeasonNZBOfNoIndexer(t *testing.T) {
 		if tc.searches > 0 {
 			must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_season_candidates SET searches=?`, tc.searches))
 		}
-		w.seasons.Indexers = func(context.Context) map[string]core.KeepIndexer { return map[string]core.KeepIndexer{"other": {}} }
+		w.seasons.Indexers = func(context.Context, bool) map[string]core.KeepIndexer {
+			return map[string]core.KeepIndexer{"other": {}}
+		}
 		held := 0
 		for day := range 30 {
 			w.at(executionTime.Add(time.Duration(day) * 24 * time.Hour))
@@ -818,6 +909,11 @@ func TestSeasonNZBWaitsForAnUnreadAccount(t *testing.T) {
 // The feeds bring the NZB of a new episode: it is had without a search, at once also while
 // the accounts are full, and not in a home that saves none.
 func TestSeasonNZBFromAFeed(t *testing.T) {
+	late := func(w *newsTurning) {
+		for ep := range 2 {
+			w.uploads[fmt.Sprint("e", ep+1)] = upload{files: epFile(ep + 1), verdict: core.CopyMissing}
+		}
+	}
 	for name, tc := range map[string]struct {
 		change func(w *newsTurning)
 		holds  int
@@ -831,7 +927,12 @@ func TestSeasonNZBFromAFeed(t *testing.T) {
 			w.seasons.Takers = func() []string { return []string{"one cred"} }
 			must(dbOf(w.Store).ExecContext(t.Context(), `INSERT INTO keep_account_full(credential_fp,until) VALUES('one cred',?)`, executionTime.Add(6*time.Hour).UnixMilli()))
 		}, 2, nil},
-		"no provider": {func(w *newsTurning) { w.set = "" }, 0, nil},
+		"no provider":                     {func(w *newsTurning) { w.set = "" }, 0, nil},
+		"a server does not have them yet": {late, 0, nil},
+		"nor before their indexer's day is over": {func(w *newsTurning) {
+			late(w)
+			w.perDay(2, true)
+		}, 0, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			uploads := map[string]upload{"e1": {files: epFile(1), why: tc.why}, "e2": {files: epFile(2)}}
@@ -880,9 +981,18 @@ func TestSeasonNZBFromAFeed(t *testing.T) {
 					return r, true
 				},
 			}
+			w.seasons.Stored = w.Usenet.StoredAll
 			w.seasons.Feeds = func() *keep.Feeds { return feeds }
 			w.seasons.FeedsRead()
 			w.turns()
+			if uploads["e1"].verdict == core.CopyMissing { // by when the feed listed them, for nobody says when they were posted
+				if len(w.fetched) != 2 || len(w.holding()) != 0 {
+					t.Fatalf("fetched %v, holds %v", w.fetched, w.holding())
+				}
+				tc.holds, uploads["e1"], uploads["e2"] = 2, upload{files: epFile(1)}, upload{files: epFile(2)}
+				w.at(executionTime.Add(2 * time.Hour))
+				w.turns()
+			}
 			if got := w.holding(); len(got) != tc.holds || w.searches != searches || len(w.fetched) != tc.holds || len(w.sent) != 0 {
 				t.Errorf("holds %v after %d searches more, fetched %v", got, w.searches-searches, w.fetched)
 			}
@@ -890,6 +1000,19 @@ func TestSeasonNZBFromAFeed(t *testing.T) {
 				t.Errorf("%d checks", w.checked)
 			}
 		})
+	}
+}
+
+// An NZB of the season's list that is stored is had although its indexer gives out nothing, also
+// in a home that reads no feeds.
+func TestSeasonStoredWithoutFeeds(t *testing.T) {
+	w := newNewsTurning(t, 1, map[string]upload{"e1": {files: epFile(1)}}, single("e"))
+	w.seasons.Stored = w.Usenet.StoredAll
+	rows, _ := w.found(1)
+	w.put(rows[0])
+	w.perDay(0, true)
+	if w.turns(); len(w.holding()) != 1 || len(w.fetched) != 0 || w.searches != 1 {
+		t.Errorf("holds %v, fetched %v, %d searches, waits for %q", w.holding(), w.fetched, w.searches, w.waits())
 	}
 }
 

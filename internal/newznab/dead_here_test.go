@@ -56,6 +56,19 @@ func TestDeadHereKeyNamesTheStoredRecord(t *testing.T) {
 				if want := map[bool]vault.Key{true: stored, false: ""}[tc.found]; k != want {
 					t.Fatalf("key %q, want %q", k, want)
 				}
+				// Asked with others, it is told to be stored as when it is asked alone.
+				m.opts.Vault = run.lib
+				if _, once := run.lib.(vault.AliasPage); !once {
+					t.Error("the store is asked for each release alone")
+				}
+				alone, err := m.StoredNZB(t.Context(), rel)
+				if err != nil {
+					t.Fatal(err)
+				}
+				has, err := m.StoredNZBs(t.Context(), []core.Release{run.release("idx1", "none", "none"), rel, run.release("idx2", "g1", "l1"), {Protocol: core.ProtocolTorrent, InfoHash: "a"}})
+				if err != nil || fmt.Sprint(has) != fmt.Sprint([]bool{false, alone != "", false, false}) || (alone != "") == tc.found {
+					t.Errorf("stored %v, alone %q: %v", has, alone, err)
+				}
 				if run.grabs.Load() != grabs {
 					t.Fatal("the lookup downloaded")
 				}

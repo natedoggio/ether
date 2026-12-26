@@ -89,16 +89,22 @@ func (l *offers) better(w wanted, c core.KeepCopy) (core.KeepComparison, error) 
 	return l.Better(w.title, has.Profile, has.Copy, c)
 }
 
-// mayHave is the one rule for whether a version may be bound now to a torrent, by the settings as
-// they are: "" if it may, FilledUnclear while Keep is off, which says nothing of the torrent, and
-// FilledSkipped if the version takes no torrents, or a pin or what Ether found of the release forbids
-// it. It does not wait, for it is asked under Keep's locks.
+// mayHave is the one rule for whether a version may have a release now, by the settings as they are:
+// "" if it may, FilledUnclear while Keep is off, which says nothing of the release, and
+// FilledSkipped if the version takes none of its kind, or a pin or what Ether found of the release
+// forbids it. Whether its indexer is in use is not asked (mayCome), for it can be there already. It
+// does not wait, for it is asked under Keep's locks.
 func (p *pass) mayHave(key core.RatingKey, as core.KeepAsker, r core.Release) keep.Filled {
-	r.IndexerID = "" // it is there, wherever it was listed
+	there := r
+	there.IndexerID = ""
 	switch {
 	case p.On != nil && !p.On():
 		return keep.FilledUnclear
-	case p.Bars != nil && p.Bars(key, r), p.MayCome != nil && !p.MayCome(key, as, r):
+	case p.Bars != nil && p.Bars(key, r):
+		return keep.FilledSkipped
+	case p.MayCome == nil || p.MayCome(key, as, there):
+		return ""
+	case r.Protocol != core.ProtocolUsenet || !p.MayCome(key, as, r): // a pinned NZB is known by its indexer, a torrent by its hash
 		return keep.FilledSkipped
 	}
 	return ""

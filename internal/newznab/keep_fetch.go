@@ -1,11 +1,13 @@
 package newznab
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -53,6 +55,27 @@ func (m *Manager) KeepLater(r core.Release) (_ core.Release, ok bool) {
 	return r, true
 }
 
+// OfferOf is the indexer that lists the NZB r and the one name that it has there, without any key:
+// its GUID as KeepLater writes it down, or if it has none its whole address, or its ID (of the
+// pack that it is out of). What none of the indexers here lists is called as it says.
+func (m *Manager) OfferOf(r core.Release) (indexerID, name string) {
+	cl, bound, err := m.boundClient(r)
+	if err != nil {
+		return r.IndexerID, cmp.Or(r.GUID, r.NZBURL, nzbFlightKey(r))
+	}
+	if name = cl.StripLinkAuth(bound.GUID); name != "" {
+		return bound.IndexerID, name
+	}
+	name = cl.StripLinkAuth(bound.NZBURL)
+	if u, err := url.Parse(name); err == nil {
+		if q, err := url.ParseQuery(u.RawQuery); err == nil {
+			u.RawQuery = q.Encode() // in one order, with and without the key that was in it
+			name = u.String()
+		}
+	}
+	return bound.IndexerID, cmp.Or(name, nzbFlightKey(bound))
+}
+
 // KeepNames is the indexer r comes from and every name its receipts go by
 // there; "" for a release Keep may not download.
 func (m *Manager) KeepNames(r core.Release) (indexerID string, names []string) {
@@ -94,6 +117,45 @@ func (m *Manager) storedOf(ctx context.Context, cl *Client, r core.Release) (vau
 	return "", nil
 }
 
+// StoredNZBs says of each of the releases whether StoredNZB would find its NZB. It asks the vault
+// for all of them together.
+func (m *Manager) StoredNZBs(ctx context.Context, rels []core.Release) ([]bool, error) {
+	out := make([]bool, len(rels))
+	known, ok := m.opts.Vault.(vault.AliasPage)
+	if !ok {
+		for i, r := range rels {
+			key, err := m.StoredNZB(ctx, r)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = key != ""
+		}
+		return out, nil
+	}
+	var asks []vault.Alias
+	of := make([][]vault.Alias, len(rels))
+	for i, r := range rels {
+		if out[i] = vault.KeyOf(r) != ""; out[i] {
+			continue
+		}
+		if cl, r, ok := m.indexerUsenetRelease(r); ok {
+			of[i] = cl.releaseAliases(r, cl.legacyNZBIDs(nzbReleaseIDs(r)))
+			asks = append(asks, of[i]...)
+		}
+	}
+	if len(asks) == 0 {
+		return out, nil
+	}
+	stored, err := known.PlayableUnder(ctx, asks)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i] = out[i] || slices.ContainsFunc(of[i], func(a vault.Alias) bool { return stored[a] != "" })
+	}
+	return out, nil
+}
+
 // FetchForKeep downloads r's NZB into the vault. ctx carries the receipt
 // (core.WithKeepGrab) in a Keep lane.
 func (m *Manager) FetchForKeep(ctx context.Context, r core.Release) (vault.Key, error) {
@@ -129,24 +191,25 @@ func (m *Manager) FetchForKeep(ctx context.Context, r core.Release) (vault.Key, 
 	return key, err
 }
 
-// KeepIndexers is the indexers that Keep can download NZBs from, and which of them give it
-// none now. It asks none of them: it is what FetchForKeep would be refused for here, but for
-// what is about one release.
-func (m *Manager) KeepIndexers(ctx context.Context) map[string]core.KeepIndexer {
+// KeepIndexers is the indexers that Keep can download NZBs from, and which of them give none
+// now to a job that somebody waits for, or to one that nobody does (keep.Job.Unattended),
+// whose part of the day is the smaller one. It asks none of them: it is what FetchForKeep
+// would be refused for here, but for what is about one release.
+func (m *Manager) KeepIndexers(ctx context.Context, unattended bool) map[string]core.KeepIndexer {
 	of := map[string]core.KeepIndexer{}
 	for _, cl := range m.Clients() {
 		if cfg := cl.Config(); cfg.Enabled && listsNZBs(cfg) {
-			until, never := cl.keepClosed(ctx)
+			until, never := cl.keepClosed(ctx, unattended)
 			of[cl.indexerID()] = core.KeepIndexer{Until: until, Never: never}
 		}
 	}
 	return of
 }
 
-// keepClosed is until when c gives Keep nothing, zero for now, and whether its limits leave
-// such a download nothing on any day. What cannot be read is left to the download.
-func (c *Client) keepClosed(ctx context.Context) (until time.Time, never bool) {
-	asks := &keepGrabRequest{}
+// keepClosed is until when c gives such a job nothing, zero for now, and whether its limits leave
+// it nothing on any day. What cannot be read is left to the download.
+func (c *Client) keepClosed(ctx context.Context, unattended bool) (until time.Time, never bool) {
+	asks := &keepGrabRequest{unattended: unattended}
 	ctx = context.WithValue(keepGrabContext(ctx), keepGrabRequestKey{}, asks)
 	now := c.now()
 	until = c.keepPausedUntil()

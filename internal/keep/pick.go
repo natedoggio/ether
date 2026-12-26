@@ -71,6 +71,13 @@ type Pick struct {
 	Language string `json:"language,omitempty"`
 	Audio    string `json:"audio,omitempty"`
 	Posted   int64  `json:"posted,omitempty"`
+	// Published is when its source says it listed the release, if it says that beside when it
+	// was posted: one of the two can be a time to come.
+	Published int64 `json:"published,omitempty"`
+	// Listed is the first time at which an NZB is known to have been there, in milliseconds:
+	// when a feed listed it first, or the earliest that any of its listings says (foundRows). No
+	// rule about a film's dates may go by it.
+	Listed int64 `json:"listed,omitempty"`
 	// GUID and Link are how an NZB is asked for that an earlier search found: Link
 	// is at the indexer's own address, without what gives access to it. A pick is
 	// looked for again and has neither.
@@ -147,7 +154,7 @@ func (p Pick) release() core.Release {
 }
 
 // offerKey names what a season's lead gets, for every episode that it can be for: a torrent
-// by its hash, an NZB by what its indexer calls it.
+// by its hash, an NZB by what its indexer calls it (core.NZBOffer).
 func (p Pick) offerKey() string {
 	if p.Protocol != UsenetProtocol {
 		return p.Content
@@ -158,10 +165,10 @@ func (p Pick) offerKey() string {
 		_ = json.Unmarshal([]byte(p.Target), &t)
 		id = cmp.Or(t.PackID, p.Release)
 	}
-	return nzbKey + p.Source + ":" + id
+	return core.NZBOffer(p.Source, id)
 }
 
-const nzbKey = "nzb:"
+const nzbKey = core.NZBOfferPrefix
 
 // isNZB reports whether an offerKey is that of an NZB.
 func isNZB(key string) bool { return strings.HasPrefix(key, nzbKey) }

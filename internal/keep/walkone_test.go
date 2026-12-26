@@ -1109,3 +1109,20 @@ func TestEpisodesAtOneSourceCountOnce(t *testing.T) {
 		t.Errorf("%v, want %v", got, want)
 	}
 }
+
+// In a search at one source for all that misses a copy a person's title goes before a list's, also
+// one that has stopped: who waits for what is so for the feeds alone.
+func TestSearchAtOneSourceHasAPersonsStoppedTitleFirst(t *testing.T) {
+	w := newOneWorld(t, false)
+	nameTables(t, w.db)
+	w.s.IndexList(func() ListAccounts { return ListAccounts{Configured: w.inUse()} })
+	lists, persons := core.MovieKey(1), core.MovieKey(2)
+	w.waitingFor(byList, lists, nil)
+	j := w.waiting(persons, nil)
+	w.stops(j)
+	check(t, newListWorker().read(t.Context(), w.s))
+	asked, _, _, err := w.svc.missing(t.Context(), *w.of, time.Time{})
+	if err != nil || len(asked) != 2 || asked[0].Key != persons {
+		t.Errorf("%v, %+v", err, asked)
+	}
+}

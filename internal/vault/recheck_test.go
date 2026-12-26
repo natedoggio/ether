@@ -387,6 +387,28 @@ func TestRecheckDropsAResultWhenALockoutBegins(t *testing.T) {
 	run.expect("after", run.state("a"), deadOn("S1"))
 }
 
+// Whoever asks for many names at once has each of them looked up, in whatever order the names
+// come, and nothing else read: the store can have a hundred thousand NZBs.
+func TestPlayableUnderReadsNoWholeStore(t *testing.T) {
+	db, err := store.OpenMemory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	plan := explainListPlan(t, t.Context(), db, playableUnderSQL(2), "a", "1", "b", "2", "S1")
+	if store.DialectOf(db) == store.Postgres { // sequential scans are off here, so one means that no index would do
+		names, nzbs := strings.Index(plan, "(release_id = "), strings.Index(plan, "(key = a.key)")
+		if names < 0 || nzbs < names || strings.Contains(plan, "Seq Scan") {
+			t.Errorf("it goes by %s", plan)
+		}
+		return
+	}
+	names, nzbs := strings.Index(plan, "SEARCH a "), strings.Index(plan, "SEARCH r ")
+	if names < 0 || nzbs < names || !strings.Contains(plan[names:nzbs], "indexer_id=? AND release_id=?") || !strings.Contains(plan[nzbs:], "key=?") {
+		t.Errorf("it goes by %s", plan)
+	}
+}
+
 // The listing walks the primary key: no sort, whatever the table holds.
 func TestStaleListingNeedsNoSort(t *testing.T) {
 	run := newRecheckRun(t)

@@ -11,9 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/lane"
+	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -102,9 +106,8 @@ type postedFile struct {
 	size int64
 }
 
-// post has an NZB in the vault with these files.
-func (w *postWorld) post(name string, files ...postedFile) string {
-	w.Helper()
+// nzb is an NZB with these files, and its key once it is stored.
+func (w *postWorld) nzb(name string, files ...postedFile) (string, vault.Key) {
 	var doc strings.Builder
 	doc.WriteString(`<nzb>`)
 	var members []vault.Member
@@ -113,9 +116,16 @@ func (w *postWorld) post(name string, files ...postedFile) string {
 		members = append(members, vault.Member{Name: f.name, Size: f.size, Stored: true, Extents: []vault.Extent{{File: i, Size: f.size}}})
 	}
 	doc.WriteString(`</nzb>`)
-	key := must(w.Vault.Put(w.Context(), vault.PutRequest{Release: core.Release{ID: name, IndexerID: "news", Name: name}, NZB: []byte(doc.String()), Private: true}))
+	key := vault.ContentKey(must(nzb.Parse([]byte(doc.String()))))
 	w.files[key] = members
-	return string(key)
+	return doc.String(), key
+}
+
+// post has an NZB in the vault with these files.
+func (w *postWorld) post(name string, files ...postedFile) string {
+	w.Helper()
+	doc, _ := w.nzb(name, files...)
+	return string(must(w.Vault.Put(w.Context(), vault.PutRequest{Release: core.Release{ID: name, IndexerID: "news", Name: name}, NZB: []byte(doc), Private: true})))
 }
 
 // packed is post with the files in one archive, the first posted file.
@@ -224,6 +234,76 @@ func TestImportFindsTheNZB(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A strict pin on what an indexer lists stands above what an import has from another one: the
+// title gets the pinned one, with no download if that listing's NZB is stored, and one if not.
+func TestImportUnderAStrictPin(t *testing.T) {
+	theFilm := postedFile{"a.film.mkv", 9}
+	cfg := config.Defaults(t.TempDir())
+	cfg.Quality.Profiles = []core.QualityProfile{{Name: "HD"}}
+	for _, tc := range []struct {
+		name      string
+		same      bool // both indexers have one and the same NZB
+		stored    bool // under the name of the pinned listing
+		downloads int
+	}{
+		{"one NZB, stored under both names", true, true, 0},
+		{"one NZB, stored under the other name alone", true, false, 1},
+		{"another NZB, which is stored too", false, true, 0},
+		{"another NZB, which is not stored", false, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newPostWorld(t)
+			indexers := newznab.NewManager(dbOf(w.Store), []config.Indexer{{ID: "listed", Name: "Listed", URL: "https://listed.example", APIKey: "secret", Enabled: true}, {ID: "news", Name: "News", URL: "https://news.example", APIKey: "secret", Enabled: true}}, newznab.Options{Vault: w.Vault})
+			t.Cleanup(indexers.Close)
+			pins := resolver.New(nil, nil, dbOf(w.Store), cfg, resolver.Options{NZBOffer: indexers.OfferOf})
+			t.Cleanup(func() { _ = pins.Close() })
+			pinned := core.Release{ID: "p", IndexerID: "listed", Name: "A.Film.2020.1080p", Private: true, GUID: "https://listed.example/details/p", NZBURL: "https://listed.example/api?t=get&id=p"}
+			must(pins.Pin(t.Context(), film, "", pinned, ""))
+			w.Bars, w.MayCome = pins.KeepBars, pins.KeepMayCome
+			w.known = func(_ context.Context, title *core.Title, r core.Release) (core.Release, bool, error) {
+				return r, !pins.KeepBars(title.Key, r), nil
+			}
+			w.term()
+
+			key := w.post("one", theFilm)
+			doc, want := w.nzb(map[bool]string{true: "one", false: "two"}[tc.same], theFilm)
+			if (string(want) == key) != tc.same {
+				t.Fatalf("the NZBs are %s and %s", key, want)
+			}
+			put := func() vault.Key {
+				return must(w.Vault.Put(t.Context(), vault.PutRequest{Release: pinned, NZB: []byte(doc), Private: true}))
+			}
+			if tc.stored {
+				put()
+			}
+			w.came[3] = fromUsenet(keep.ImportNZB{Key: key})
+			w.begin("radarr", arrFilm(7, 70, true, keep.ImportCopy{File: 3, Size: theFilm.size}))
+			w.confirm("radarr", keep.ImportConfirm{Usenet: true})
+			if got := w.of(film); got != "missing" {
+				t.Fatalf("after the import it has %s", got)
+			}
+
+			downloads := 0
+			w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return []core.Release{pinned}, nil
+			}
+			w.Usenet.Names, w.Usenet.Stored, w.Usenet.StoredAll = indexers.KeepNames, indexers.StoredNZB, indexers.StoredNZBs
+			w.Usenet.Fetch = func(context.Context, core.Release) (vault.Key, error) { downloads++; return put(), nil }
+			w.Usenet.Check = func(context.Context, *vault.Record, vault.Member) (core.CopyResult, error) {
+				return core.CopyResult{Verdict: core.CopyOK, Asked: 1, Providers: w.set}, nil
+			}
+			j := must(w.Store.Jobs(t.Context(), must(w.Store.Find(t.Context(), film, keep.ScopeTitle, keep.AutoSlot)).ID))[0]
+			if j = follow(t, w.Sources, j); j.Status != keep.JobDone || downloads != tc.downloads {
+				t.Fatalf("%d downloads, want %d: %+v", downloads, tc.downloads, j)
+			}
+			b := must(w.Store.Bindings(t.Context(), j.KeepID))[0]
+			if got := must(w.Store.Hold(t.Context(), b.HoldID)).ContentKey; got != string(want) || b.ReleaseID != pinned.ID {
+				t.Errorf("it has %s of the release %s, want %s", got, b.ReleaseID, want)
+			}
+		})
 	}
 }
 

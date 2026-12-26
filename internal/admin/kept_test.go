@@ -105,7 +105,7 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 		},
 		Configured:  func() map[string]string { return map[string]string{"deb-1": "cred-k1", "deb-2": "cred-k2"} },
 		StoredTitle: func(_ context.Context, k core.RatingKey) (*core.Title, error) { return &core.Title{Key: k}, nil },
-		Target: func(*core.Title, string, string) (core.KeepTarget, error) {
+		Target: func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 			return core.KeepTarget{State: core.KeepTargetReached}, nil
 		},
 		Titles: func(_ context.Context, keys []core.RatingKey) ([]core.Title, error) {
@@ -375,7 +375,7 @@ func TestKeptSearchForABetterCopy(t *testing.T) {
 		t.Fatal(was)
 	}
 	target := func(state core.KeepTargetState, why core.KeepWhy) {
-		f.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+		f.svc.Target = func(*core.Title, string, core.KeepCopy) (core.KeepTarget, error) {
 			return core.KeepTarget{State: state, Why: why}, nil
 		}
 	}
@@ -898,11 +898,11 @@ func TestKeptUpgradeTarget(t *testing.T) {
 	asked := ""
 	answer := core.KeepTarget{State: core.KeepTargetBelow, Why: core.KeepWhyQuality}
 	f.svc.StoredTitle = func(_ context.Context, k core.RatingKey) (*core.Title, error) { return &core.Title{Key: k}, nil }
-	f.svc.Target = func(title *core.Title, _, name string) (core.KeepTarget, error) {
+	f.svc.Target = func(title *core.Title, _ string, held core.KeepCopy) (core.KeepTarget, error) {
 		if title.Key != f.film {
 			t.Errorf("asked about %s", title.Key)
 		}
-		asked = name
+		asked = held.Name
 		return answer, nil
 	}
 	if got := upgrade("/" + f.film.String()); fmt.Sprint(got) != "map[state:below why:quality]" || asked != "Film.2021.1080p" {

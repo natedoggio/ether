@@ -48,7 +48,10 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	if err != nil {
 		return runner.Result{Err: err}
 	}
-	w := walk{stopped: stopped, open: open, offers: d.offers, rooms: rooms, released: t.Released, profile: profile, put: d.put, learned: map[int]time.Time{}, no: map[int]bool{}, left: d.unread, unread: d.unread != nil, any: p.hunts(j, now) == takesAny}
+	w := walk{stopped: stopped, open: open, offers: d.offers, rooms: rooms, released: t.Released, profile: profile, put: d.put, learned: map[int]time.Time{}, no: map[int]bool{}, left: d.unread, unread: d.unread != nil, closed: map[string]closed{}, any: p.hunts(j, now) == takesAny}
+	if w.stored, err = p.storedNZBs(ctx, d.candidates); err != nil {
+		return runner.Result{Err: err}
+	}
 	w.there = w.unread && !w.any && !p.readLong()
 	p.stood = p.takeNow(ctx, j)
 	defer func() {
@@ -163,6 +166,8 @@ type walk struct {
 	unasked  bool                 // there is a torrent that no account said no to
 	unread   bool                 // an account the title waits for cannot be read: only NZBs are left
 	nzbs     time.Time            // until when no NZB at all is tried
+	stored   map[int]bool         // the candidates that are NZBs in the store
+	closed   map[string]closed    // the indexers that hand out no NZB today to whom it is for
 	released time.Time            // the title
 	more     bool                 // there are torrents that no account was asked for
 	ends     time.Time            // when something ends that is no wait for an account
@@ -172,6 +177,16 @@ type walk struct {
 	sent     map[string]bool      // and whether it said so to an add
 	put      string               // decision.put: it can go to an account, but nothing was found with it
 	met      []string             // the torrents that an account said it has or gets, though no list showed it (Resume.Waits)
+}
+
+// mayOpen reports whether an indexer that hands out no NZB now can do so another day.
+func (w *walk) mayOpen() bool {
+	for _, c := range w.closed {
+		if !c.never {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Sources) jitter() float64 {
@@ -325,21 +340,31 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		return r, false
 	}
 	if i < 0 && holds && behind == nil {
-		if r.Verdict, r.Found = runner.Retry, ""; again.IsZero() {
+		if r.Verdict, r.Found = runner.Retry, ""; again.IsZero() && w.mayOpen() {
+			return r, false // nobody knows when: it is asked at each look
+		} else if again.IsZero() {
 			again = j.UpgradeLook(now)
 		}
 		r.Err = &core.SourceCooldownError{Until: again, Cause: errPassedOver}
 		return r, false
 	}
-	if i < 0 && !held.IsZero() {
+	if i < 0 && !held.IsZero() && !holds {
 		return stopHeld(), false
 	}
 	if behind != nil {
 		return p.waitFor(r, behind, again), false
 	}
 	if i < 0 {
+		_, fed := j.Fed()
 		r.Verdict, r.ResumeRelease = runner.NoRelease, keep.OnlyWaits(r.ResumeRelease)
-		if eligible || !j.TriesLeft(0) {
+		switch {
+		case len(w.closed) > 0 && (fed || j.Reason == keep.ReasonPicked) || p.up != nil && w.mayOpen():
+			r.Verdict = runner.Retry // it does not search, and what it has is still good
+		case len(w.closed) > 0 && p.up == nil: // it searches again as after any search
+			if slices.ContainsFunc(all, func(c choice) bool { return c.state == canGo || c.state == unproven }) {
+				r.Source = sooner(r.Source, j.CreatedAt.Add(waitsBetter)) // that is held up no longer
+			}
+		case eligible || !j.TriesLeft(0):
 			r.Verdict = runner.Exhausted
 		}
 		if r.Search != nil { // it chose nothing
@@ -370,7 +395,10 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	}
 	if usenet {
 		delete(w.learned, i)
-		return p.tryNZB(long, j, t, rel, r, w, all[i].state == unproven)
+		if r, on = p.tryNZB(long, j, t, rel, r, w, all[i].state == unproven); on {
+			delete(w.stored, i) // it is not, or cannot be used now
+		}
+		return r, on
 	}
 	r.Verdict, r.FoundContent = runner.AddsOff, rel.InfoHash
 	pass := func(until time.Time, why error) {
@@ -861,8 +889,8 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		return decision{uncached: true, result: runner.Result{Err: err, Coverage: j.Coverage}}, true
 	}
 	season := j.Kind == keep.JobSeason || p.repairs
-	barred := p.mayTake(rel) == keep.FilledSkipped || p.barsUpgrade(j.TitleKey, rel) // as when it is bound (publicationCheck)
-	refused := p.refuses(t, rel)                                                     // since it was sent
+	barred := p.mayTake(rel) == keep.FilledSkipped // as when it is bound (publicationCheck)
+	refused := p.refuses(t, rel)                   // since it was sent
 	if barred || refused {
 		d, took = decision{uncached: true}, false
 	}
@@ -1067,7 +1095,7 @@ func (p *pass) bindSelection(ctx context.Context, j keep.Job, t *core.Title, rel
 	if err != nil {
 		return err
 	}
-	if live.OwnerNode != j.OwnerNode || !current(p.accounts) || (j.Kind == keep.JobSeason || p.repairs) && p.barred(j.TitleKey, j.ResumeRelease) || p.refuses(t, rel) {
+	if live.OwnerNode != j.OwnerNode || !current(p.accounts) || p.mayTake(rel) == keep.FilledSkipped || p.refuses(t, rel) {
 		return keep.ErrStale
 	}
 	if err = p.Store.CheckLease(ctx, live); err != nil {
@@ -1100,8 +1128,12 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, as core.
 		}
 		return r
 	}
-	if season && p.barred(j.TitleKey, j.ResumeRelease) {
-		return unfit()
+	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, Size: d.ReleaseSize, InfoHash: d.ContentKey, Private: d.Private}
+	if p.mayTake(rel) == keep.FilledSkipped {
+		if r = unfit(); r.Settle != nil {
+			r.Settle.Unusable = keep.AttemptUnfit // of this title alone, whatever the job
+		}
+		return r
 	}
 	stop := func(reason string) runner.Result {
 		at, err := p.Store.DatabaseTime(ctx)
@@ -1130,7 +1162,6 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, as core.
 	case d.SelectCount >= keep.MaxSelections:
 		return stop(keep.StopSelectionsSpent)
 	}
-	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, Size: d.ReleaseSize, InfoHash: d.ContentKey, Private: d.Private}
 	var pick Resume
 	if (season || j.Reason == keep.ReasonPicked) && json.Unmarshal([]byte(j.ResumeRelease), &pick) == nil {
 		rel.Private = rel.Private || pick.Private
@@ -1140,9 +1171,6 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, as core.
 			r.Err = runner.Permanent(errors.New("keep: invalid stored file target"))
 			return stop(keep.StopTarget)
 		}
-	}
-	if p.barsUpgrade(j.TitleKey, rel) {
-		return unfit()
 	}
 	t, untitled := p.title(ctx, j.TitleKey)
 	if t == nil {

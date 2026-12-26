@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -1648,34 +1647,39 @@ func (v *library) ByNZBName(ctx context.Context, name string, size int64) (Key, 
 	return key, err == nil && matches == 1, err
 }
 
+// aliasesAtOnce is how many identities one statement asks for.
+const aliasesAtOnce = 5000
+
+// playableUnderSQL goes by the n names it is asked for, one after the other: with CROSS JOIN SQLite
+// keeps to that order, and does not read the whole store for each of them.
+func playableUnderSQL(n int) string {
+	return `WITH asked(idx,id) AS (VALUES ` + strings.TrimSuffix(strings.Repeat("(CAST(? AS TEXT),CAST(? AS TEXT)),", n), ",") + `)
+ SELECT a.indexer_id,a.release_id,r.key FROM asked c CROSS JOIN vault_aliases a CROSS JOIN vault_releases r
+ WHERE a.indexer_id=c.idx AND a.release_id=c.id AND r.key=a.key AND r.dead=0 AND r.kind='usenet' AND NOT (r.health=` + strconv.Itoa(int(HealthDead)) + ` AND r.outcome_scope<>'' AND r.outcome_scope=?)`
+}
+
 func (v *library) PlayableUnder(ctx context.Context, aliases []Alias) (map[Alias]Key, error) {
-	of, out := map[string][]string{}, map[Alias]Key{}
-	for _, a := range aliases {
-		of[a.Indexer] = append(of[a.Indexer], a.ID)
-	}
-	for _, indexer := range slices.Sorted(maps.Keys(of)) {
-		for ids := range slices.Chunk(of[indexer], 200) {
-			args := []any{indexer}
-			for _, id := range ids {
-				args = append(args, id)
-			}
-			rows, err := v.DB.QueryContext(ctx, `SELECT a.release_id,r.key FROM vault_aliases a JOIN vault_releases r ON a.key=r.key
- WHERE a.indexer_id=? AND a.release_id IN (?`+strings.Repeat(",?", len(ids)-1)+`) AND r.dead=0 AND r.kind='usenet' AND NOT (r.health=`+strconv.Itoa(int(HealthDead))+` AND r.outcome_scope<>'' AND r.outcome_scope=?)`, append(args, v.providerScope())...)
-			if err != nil {
+	out := map[Alias]Key{}
+	for part := range slices.Chunk(aliases, aliasesAtOnce) {
+		args := make([]any, 0, 2*len(part)+1)
+		for _, a := range part {
+			args = append(args, a.Indexer, a.ID)
+		}
+		rows, err := v.DB.QueryContext(ctx, playableUnderSQL(len(part)), append(args, v.providerScope())...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var a Alias
+			var key Key
+			if err := rows.Scan(&a.Indexer, &a.ID, &key); err != nil {
+				rows.Close()
 				return nil, err
 			}
-			for rows.Next() {
-				var id string
-				var key Key
-				if err := rows.Scan(&id, &key); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				out[Alias{Indexer: indexer, ID: id}] = key
-			}
-			if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-				return nil, err
-			}
+			out[a] = key
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil

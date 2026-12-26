@@ -54,8 +54,8 @@ type GrabReceipt struct {
 type Grab struct {
 	ID    string
 	store *Store
-	job   Job  // the claimed job it is for; none in tests
-	alone bool // nobody waits for it (Unattended), as its departure finds
+	job   Job         // the claimed job it is for; none in tests
+	alone atomic.Bool // nobody waits for it (Unattended), as its departure finds
 	used  atomic.Bool
 	last  bool // it left after a GrabWaits: there is no other
 	// Known, if it is there, reports whether every server that is up knows what the download
@@ -81,12 +81,13 @@ func (s *Store) NewGrab() *Grab { return &Grab{ID: rand.Text(), store: s} }
 // Store.Unattended said of j, and holds until Depart reads it again.
 func (s *Store) NewGrabFor(j Job, unattended bool) *Grab {
 	g := s.NewGrab()
-	g.job, g.alone = j, unattended
+	g.job = j
+	g.alone.Store(unattended)
 	return g
 }
 
 // Unattended implements core.KeepGrab.
-func (g *Grab) Unattended() bool { return g.alone }
+func (g *Grab) Unattended() bool { return g.alone.Load() }
 
 // Depart implements core.KeepGrab. Like any add it is fenced by its job and
 // by the leadership, and it waits for another download of the same release
@@ -154,7 +155,7 @@ func (g *Grab) Depart(ctx context.Context, tx *sql.Tx, indexerID string, release
 	if err != nil || !stands {
 		return cmp.Or(err, ErrStale)
 	}
-	g.alone = nobody
+	g.alone.Store(nobody)
 	if g.May != nil {
 		return g.May(ctx, st)
 	}

@@ -12,6 +12,7 @@ const (
 	sharedStep     = 65 // the versions of a title look at the copies of one another
 	importIntoStep = 66 // imports into a version, their marks, and lists that name versions
 	checkLineStep  = 67 // the index of the line in which kept NZBs are checked
+	feedNZBStep    = 68 // changes no table: NZBs of the feeds
 )
 
 func init() {

@@ -14,7 +14,7 @@ type state int
 
 const (
 	canGo    state = iota
-	there          // another version of the title has it, or gets it: no add of its own
+	there          // another version of the title has it, or gets it, or it is an NZB that is stored: it costs nothing
 	busy           // as every NZB until a known time: somebody plays, or no provider answers
 	waits          // until a known time, and its quality is worth the wait, but for what is there
 	unproven       // only without a proof that it is whole, and so after all others
@@ -59,10 +59,11 @@ func (p *pass) hunts(j keep.Job, now time.Time) hunt {
 // What nobody can prove comes after all that is there, can go or is waited for, of
 // whatever quality: a lesser copy that is whole can still be upgraded.
 //
-// What another version has goes before the others of its quality, for it costs no add. A title
-// that misses its copy takes it once none of a higher one can go now, also while one of those
-// is waited for: a better one can come by an upgrade. But not while a better one is busy: that
-// is soon over. holding: an upgrade takes nothing because it holds out for a better one.
+// What is there goes before the others of its quality, for it costs neither an add nor a
+// download. A title that misses its copy takes it once none of a higher one can go now, also
+// while one of those is waited for: a better one can come by an upgrade. But not while a better
+// one is busy: that is soon over. holding: an upgrade takes nothing because it holds out for a
+// better one.
 func next(all []choice, h hunt) (take int, again time.Time, holding bool) {
 	for _, c := range all {
 		if (c.state == busy || c.state == waits || c.state == notNow || c.state == theirs) && !c.until.IsZero() {
@@ -188,11 +189,19 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 			continue
 		}
 		w.unasked = w.unasked || !usenet && !j.Refused(rel.ID, hash) && !keep.Spent(j.Attempts, rel.ID, hash)
+		shut, isShut := w.closed[rel.IndexerID]
+		isShut = isShut && usenet && !w.stored[i]
 		switch {
-		case !held.IsZero() && usenet && !behind:
+		case !held.IsZero() && usenet && !behind && !young(j, rel, now):
 			c.state, c.until = waits, held
 		case !held.IsZero():
 			c.until = held
+		case isShut && !behind && !shut.never && now.Before(j.CreatedAt.Add(waitsBetter)):
+			c.state = waits // nobody knows when it can be had by whom it is for then
+		case isShut:
+			if shut.never {
+				c.state = spent // nobody holds out for that
+			}
 		case known:
 			if c.until = learned; w.no[i] || !usenet && addsOff {
 				c.state = spent
@@ -210,9 +219,26 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 			c.state, c.until = busy, w.nzbs
 		case behind, usenet && slices.ContainsFunc(j.NZBs(), func(p keep.Pick) bool { return p.Unproven && p.Release == rel.ID }):
 			c.state = unproven
+		case w.stored[i]:
+			c.state = there
 		default:
 			c.state = canGo
 		}
 	}
 	return all, nzbs, eligible
+}
+
+// waitsBetter is how long after its job was made a title takes nothing lesser because the indexer
+// of something better hands out no NZB: one can have none left whenever it is asked. The better
+// one can come by an upgrade then.
+const waitsBetter = 24 * time.Hour
+
+// closed says of an indexer that it hands out no NZB today to whom it is for, and whether that is
+// so on any day. It is known for one step, and never noted: who waits for a title changes.
+type closed struct{ never bool }
+
+// young reports whether rel is held as a new post that lacks an article (nzbSpreads). It is
+// looked at once more then, and nothing waits for it: a better one can come by an upgrade.
+func young(j keep.Job, rel core.Release, now time.Time) bool {
+	return slices.ContainsFunc(j.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == rel.ID && a.Saved && a.Holds(now) })
 }
