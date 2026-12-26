@@ -974,7 +974,15 @@ func TestLostNZBIsNotTakenWithoutProof(t *testing.T) {
 // A file that the NZB describes otherwise than when a title got it is not taken for another
 // one without proof either. With it that title has it, and the first one is looked at.
 func TestNZBDescribedOtherwiseIsNotTakenWithoutProof(t *testing.T) {
-	for why, want := range map[error]string{core.ErrCopyProviderContradicts: "a articles-missing", nil: "a matched"} {
+	for _, tc := range []struct {
+		why  error
+		want string
+		size int64 // that the NZB says then
+	}{
+		{core.ErrCopyProviderContradicts, "a articles-missing", 1 << 30}, {nil, "a matched", 1 << 30},
+		{core.ErrCopyProviderContradicts, "a articles-missing", 2 << 30}, {nil, "a matched", 2 << 30},
+	} {
+		why, want := tc.why, tc.want
 		ctx := t.Context()
 		s, j := execution(t)
 		n := usenet(t, &s, map[string]upload{})
@@ -988,7 +996,7 @@ func TestNZBDescribedOtherwiseIsNotTakenWithoutProof(t *testing.T) {
 		key := n.put(nzbRow("a", 1080))
 		l := must(s.Vault.Get(ctx, key)).Layout
 		for i := range l.Members {
-			l.Members[i].Extents = []vault.Extent{{Offset: 7, Size: l.Members[i].Size}}
+			l.Members[i].Size, l.Members[i].Extents = tc.size, []vault.Extent{{Offset: 7, Size: tc.size}}
 		}
 		check(t, s.Vault.SetLayout(ctx, key, *l))
 		n.uploads["a"] = upload{why: why}
@@ -1001,8 +1009,23 @@ func TestNZBDescribedOtherwiseIsNotTakenWithoutProof(t *testing.T) {
 			t.Errorf("%v: the first title: %s", why, got)
 		}
 		if why == nil {
-			if c := nextCheck(t, s, n.set); c.Described {
+			c := nextCheck(t, s, n.set)
+			if c.Described {
 				t.Errorf("not looked at for the first title: %+v", c)
+			}
+			s.Usenet.Look = func(context.Context, *vault.Record, NZBAsk) (NZBAnswer, error) {
+				return NZBAnswer{CopyResult: core.CopyResult{Verdict: core.CopyOK, Providers: n.set}}, nil
+			}
+			r, counts, err := s.CheckNZB(ctx, c, n.set)
+			if err != nil || !counts || r.Answer != keep.NZBThere {
+				t.Fatalf("%d bytes: %+v, %v, %v", tc.size, r, counts, err)
+			}
+			check(t, s.Store.WriteNZBCheck(ctx, c, n.set, r, 1))
+			page := must(s.Store.Page(ctx, 0, 9, keep.Evidence{Configured: map[string]string{keep.UsenetProvider: n.set}}))
+			for _, k := range page.Keeps {
+				if row := k.Rows[0]; row.State.Kind != keep.Ready || row.FileSize != tc.size {
+					t.Errorf("%d bytes: %s with %d", tc.size, row.State, row.FileSize)
+				}
 			}
 		}
 	}

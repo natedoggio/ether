@@ -111,6 +111,22 @@ func (b *Binding) Prove(rec *vault.Record, crc int64, key vault.Key) bool {
 	return true
 }
 
+// ProveNZB is the file of a kept NZB as the record rec, crc its checksum, has it now,
+// proven by that. Its size is a part of the description, as where its bytes are is
+// (vault.FileSum): no title's own says which file it is, only the name does. ok is false
+// if the record has no such file.
+func ProveNZB(rec *vault.Record, crc int64, key vault.Key, file string) (b Binding, ok bool) {
+	b.FilePath = file
+	if rec != nil && rec.Layout != nil {
+		for _, m := range rec.Layout.Members {
+			if m.Name == file {
+				b.FileSize = m.Size
+			}
+		}
+	}
+	return b, b.Prove(rec, crc, key)
+}
+
 // Verify is Binding.Verify for files of one record, which it reads once. All
 // of them have to be in it.
 func Verify(ctx context.Context, v vault.Store, key vault.Key, bs ...*Binding) bool {
