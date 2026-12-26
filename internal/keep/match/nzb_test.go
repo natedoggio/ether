@@ -935,12 +935,13 @@ func TestUnprovenIsTold(t *testing.T) {
 // A file that was lost is not taken for another title without proof, also on providers that
 // it was never asked of, and the title that lost it does not get it back by that.
 func TestLostNZBIsNotTakenWithoutProof(t *testing.T) {
-	for why, want := range map[error]string{core.ErrCopyProviderContradicts: "b", nil: "a"} {
+	for why, want := range map[error]string{core.ErrCopyProviderContradicts: "a articles-missing", nil: "a matched"} {
 		ctx := t.Context()
 		s, j := execution(t)
 		n := usenet(t, &s, map[string]upload{})
-		rows := []core.Release{nzbRow("a", 1080)}
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			return []core.Release{nzbRow("a", 1080)}, nil // there is no other
+		}
 		first := follow(t, s, j)
 		state := func(at int) keep.State {
 			page := must(s.Store.Page(ctx, 0, 9, keep.Evidence{Configured: map[string]string{keep.UsenetProvider: n.set}}))
@@ -960,10 +961,9 @@ func TestLostNZBIsNotTakenWithoutProof(t *testing.T) {
 		}
 		n.set, n.uploads["a"] = "new", upload{why: why}
 		lost := state(0)
-		rows = append(rows, nzbRow("b", 720))
 		second := follow(t, s, sibling(t, &s))
-		if got := bound(t, s, second); got != want {
-			t.Errorf("%v: bound to %q, want %q: %+v", why, got, want, second)
+		if got := tried(second); got != want || (bound(t, s, second) == "a") != (why == nil) {
+			t.Errorf("%v: tried %q, want %q: %+v", why, got, want, second)
 		}
 		if got := state(0); why != nil && got != lost || why == nil && got.Kind != keep.Ready {
 			t.Errorf("%v: the first title: %s, was %s", why, got, lost)
