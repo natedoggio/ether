@@ -276,7 +276,7 @@ func (s *Service) communityTitles(ctx context.Context, token, id string) ([]core
 
 func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core.WatchlistSnapshot, int, error) {
 	var snapshot core.WatchlistSnapshot
-	unmatched := 0
+	unmatched, other := 0, 0 // other: of these, what is said to be neither a film nor a show
 	cursor := ""
 	var count core.ListCount
 	seen := map[string]bool{}
@@ -297,6 +297,9 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 			}
 			itemType := strings.ToLower(strings.TrimSpace(item.Type))
 			if itemType != "movie" && itemType != "show" {
+				if itemType != "" {
+					other++
+				}
 				unmatched++
 				continue
 			}
@@ -336,6 +339,7 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 		snapshot.Observed = total
 		count.Page(len(page.Nodes), blank, page.PageInfo.HasNextPage)
 		if !page.PageInfo.HasNextPage {
+			count.Left = unmatched - other
 			return snapshot, unmatched, snapshot.Finish("Plex community watchlist", &count)
 		}
 		next := page.PageInfo.EndCursor

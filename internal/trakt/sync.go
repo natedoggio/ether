@@ -1181,6 +1181,9 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 			if (kind != "" || it.Type == "") && (title == nil || title.Title == "" && title.IDs == (traktIDs{})) {
 				blank++
 			}
+			if kind != "" && (title == nil || title.IDs.TMDB == 0) {
+				count.Left++ // no title comes of it (watchlistTitles)
+			}
 			if title == nil || title.IDs == (traktIDs{}) {
 				continue
 			}

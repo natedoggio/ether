@@ -51,4 +51,24 @@ func TestListCount(t *testing.T) {
 			t.Errorf("%s: %d, %q", c.name, end, why)
 		}
 	}
+	// What came of the entries counts where all of them did.
+	for _, c := range []struct {
+		name                         string
+		entries, blank, titles, left int
+		end                          ListEnd
+	}{
+		{"titles of all", 2, 0, 2, 0, ListWhole},
+		{"a title of one", 2, 0, 1, 1, ListWhole},
+		{"of none", 2, 0, 0, 2, ListSilent},
+		{"of none, and something else", 2, 0, 0, 1, ListSilent},
+		{"nothing that is a title", 2, 0, 0, 0, ListWhole},
+		{"of none, and one says nothing", 2, 1, 0, 2, ListGaps},
+		{"none says anything", 2, 2, 0, 2, ListUnsure},
+	} {
+		count := ListCount{Titles: c.titles, Left: c.left, Total: &c.entries}
+		count.Page(c.entries, c.blank, false)
+		if end, _ := count.End(); end != c.end {
+			t.Errorf("%s: %d, want %d", c.name, end, c.end)
+		}
+	}
 }

@@ -88,6 +88,8 @@ func (tmdbUserListKind) Gather(g *Gather) {
 				g.Res.keys = append(g.Res.keys, core.MovieKey(it.ID))
 			case "tv":
 				g.Res.keys = append(g.Res.keys, core.ShowKey(it.ID))
+			default:
+				count.Left++
 			}
 			limit := maxMembers
 			if g.Strict && g.Want > 0 {
@@ -106,6 +108,7 @@ func (tmdbUserListKind) Gather(g *Gather) {
 			break
 		}
 	}
+	count.Titles = len(g.Res.keys)
 	switch end, why := count.End(); {
 	case end == core.ListGaps && len(g.Res.keys) > 0:
 		g.gaps(gapsWarning("TMDB", why))
@@ -113,5 +116,7 @@ func (tmdbUserListKind) Gather(g *Gather) {
 		g.SourceError("TMDB list is incomplete: %s", why)
 	case count.Entries() == 0:
 		g.nothing(sourceName(g.Src)+" is empty", end == core.ListWhole)
+	case end == core.ListSilent:
+		g.nothing(fmt.Sprintf("None of the %d items in %s can be used", count.Entries(), sourceName(g.Src)), false)
 	}
 }

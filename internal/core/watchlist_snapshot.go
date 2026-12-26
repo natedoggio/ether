@@ -8,8 +8,9 @@ type WatchlistSnapshot struct {
 	Titles   []Title
 	Observed int
 	Complete bool
-	// Unsaid: it is empty, and the source did not say that it is, with a count of none.
-	// That can be a fault, so only a person who asks for it empties a list by it.
+	// Unsaid: it is empty, or nothing on it can be used, and the source did not say that it
+	// is empty, with a count of none. That can be a fault, so only a person who asks for it
+	// empties a list by it.
 	Unsaid bool
 	// Capped marks a valid prefix that can refresh observed titles.
 	Capped bool
@@ -19,6 +20,7 @@ type WatchlistSnapshot struct {
 // (ListCount). One with gaps can add titles and takes none away, as a prefix does. name
 // is what an error calls it.
 func (s *WatchlistSnapshot) Finish(name string, count *ListCount) error {
+	count.Titles = len(s.Titles)
 	end, why := count.End()
 	if end == ListUnsure {
 		return errors.New(name + " could not be read in full: " + why)

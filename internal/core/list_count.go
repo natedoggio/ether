@@ -7,7 +7,7 @@ type ListEnd uint8
 
 const (
 	ListWhole  ListEnd = iota // it was read to its end
-	ListSilent                // nothing came, and its service does not say that it is empty
+	ListSilent                // nothing came that can be used, and its service does not say that it is empty
 	ListGaps                  // it came to its end, but something on it did not come
 	ListUnsure                // it was cut off, or nothing on it can be used
 )
@@ -19,6 +19,10 @@ const (
 type ListCount struct {
 	Total *int // how many entries the service counts, nil if it does not say
 	Pages int  // how many pages it announces, 0 if it does not say
+	// Titles is how many titles came of the entries, and Left how many films and shows were
+	// left out because none came of them (NothingUsable). A reader whose titles are looked
+	// up afterwards sets neither, and asks then.
+	Titles, Left int
 
 	page    int
 	entries int // that came, whatever they are
@@ -63,9 +67,16 @@ func (c *ListCount) End() (end ListEnd, why string) {
 		return ListGaps, fmt.Sprintf("its last page, %d, is empty", c.last)
 	case c.blank > 0:
 		return ListGaps, fmt.Sprintf("%d of its %d entries have neither a title nor an id", c.blank, c.entries)
+	case NothingUsable(c.Titles, c.Left):
+		return ListSilent, ""
 	}
 	return ListWhole, ""
 }
+
+// NothingUsable reports whether a list that has entries tells no more than one that
+// answers with nothing: there are films and shows on it, and no title came of any. What is
+// neither (a person, a season) was never one of its titles, and is none of those left out.
+func NothingUsable(titles, left int) bool { return titles == 0 && left > 0 }
 
 // Broken is why what came cannot be relied on, wherever the reading stopped, or empty.
 func (c *ListCount) Broken() string {
