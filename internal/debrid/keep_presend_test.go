@@ -37,6 +37,7 @@ var keepPreSendSentinels = []struct {
 	{"errItemEnded", errItemEnded, KeepPreSendRefused},
 	{"errKeepNoSelection", errKeepNoSelection, KeepPreSendRefused},
 	{"errKeepNotChosen", errKeepNotChosen, KeepPreSendRefused},
+	{"errKeepOtherShow", errKeepOtherShow, KeepPreSendRefused},
 	{"errKeepDead", errKeepDead, KeepPreSendRefused},
 	{"errKeepPrivateSelect", errKeepPrivateSelect, KeepPreSendRefused},
 	{"errKeepPrivate", errKeepPrivate, KeepPreSendAbort}, // the next pass builds the add as private
