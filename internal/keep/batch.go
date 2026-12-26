@@ -363,12 +363,6 @@ func jobOutcome(j *Job, revision int64) (active *Job, out JobOutcome) {
 	return nil, JobNone
 }
 
-// rests reports whether the latest job of a title that is marked is a pick for the episode
-// that the title is about. It does not see to the mark: the owner has to.
-func (j *Job) rests(of Story) bool {
-	return j != nil && j.active() && j.Reason == ReasonPicked && of.picked(j.ResumeRelease)
-}
-
 // latestJobsSQL reads columns of the active job, else the newest, of each
 // binding where (on keep_bindings b) selects. PostgreSQL keeps the key lookup lateral: a
 // generic plan can hash the whole history for IN.
@@ -749,9 +743,6 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		}
 		row.Active, in.Job = jobOutcome(latest[key{b.KeepID, b.TitleKey}], b.Revision)
 		row.Loss = loss
-		if in.Renumbered && latest[key{b.KeepID, b.TitleKey}].rests(row.Story) {
-			in.Job = JobNone
-		}
 		if !in.Rests {
 			row.warn(latest[key{b.KeepID, b.TitleKey}], in.Job)
 		}
@@ -940,7 +931,7 @@ func (s *Store) refreshJobs(ctx context.Context, ids []int64) error {
 // needColumns is what jobOutcome reads of a job, all from keep/1. A column
 // a later step adds must not come in here: it would stop the seed, and with
 // it the upgrade, of a database that has not reached that step.
-const needColumns = `keep_id,title_key,binding_revision,kind,status,outcome,reason,resume_release`
+const needColumns = `keep_id,title_key,binding_revision,kind,status,outcome,resume_release`
 
 // fillNeeds locks the bindings in key order and, once ready says the job
 // index and the column exist, stores what each one warns, wherever that
@@ -964,11 +955,11 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 	} else if ok {
 		noted = pickOpenFailed
 	}
-	renumbered := `0,''`
+	renumbered := `0`
 	if ok, err := marked(); err != nil {
 		return false, err
 	} else if ok {
-		renumbered = `CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END,b.story`
+		renumbered = `CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END`
 	}
 	lost := `''`
 	if ok, err := losses(); err != nil {
@@ -989,7 +980,6 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 		need              JobOutcome
 		noted             bool
 		moved             bool
-		story             Story
 		lost              JobOutcome
 		rests             bool
 		further, everHeld bool
@@ -999,9 +989,7 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 		var k [2]int64
 		var b binding
 		var note, moved, rests int64
-		var story string
-		err := rows.Scan(&k[0], &k[1], &b.revision, &b.need, &note, &moved, &story, &b.lost, &rests, &b.further, &b.everHeld)
-		b.story = parseStory(story, "")
+		err := rows.Scan(&k[0], &k[1], &b.revision, &b.need, &note, &moved, &b.lost, &rests, &b.further, &b.everHeld)
 		b.noted, b.moved, b.rests = note == 1, moved == 1, rests == 1
 		bindings[k] = b
 		return err
@@ -1012,15 +1000,12 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 	latest := map[[2]int64]*Job{}
 	err = st.each(ctx, latestJobsSQL(d, needColumns, where), func(rows *sql.Rows) error {
 		var j Job
-		err := rows.Scan(&j.KeepID, &j.TitleKey, &j.BindingRevision, &j.Kind, &j.Status, &j.Outcome, &j.Reason, &j.ResumeRelease)
+		err := rows.Scan(&j.KeepID, &j.TitleKey, &j.BindingRevision, &j.Kind, &j.Status, &j.Outcome, &j.ResumeRelease)
 		latest[[2]int64{j.KeepID, int64(j.TitleKey)}] = &j
 		return err
 	}, args...)
 	for k, b := range bindings {
 		_, need := jobOutcome(latest[k], b.revision)
-		if b.moved && latest[k].rests(b.story) {
-			need = JobNone
-		}
 		idle := need == JobNone
 		if need != JobWaitedTooLong && need != JobSelectionStopped && need != JobExhausted || bonus(need, b.further, b.everHeld) {
 			need = JobNone

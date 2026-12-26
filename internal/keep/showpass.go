@@ -144,7 +144,6 @@ type showKeep struct {
 	listed  bool  // somebody else keeps it too
 	held    bool  // it has or had a copy, in any version
 	working bool  // a job is active, for any version
-	picked  bool  // a person picked a release for the episode it is about, and that is still waited for
 	further []Version
 	none    bool // it does not stand for its profile's version
 }
@@ -249,8 +248,6 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 		case sh.anew, !sh.left && certain && sh.narrowed != nil && e.wants(*sh.narrowed, r):
 			p.end = append(p.end, k.id)
 			stays = false
-		case !k.held && k.picked && !there && k.about.By != p.by:
-			// Nobody can tell who it is in this order: what a person picked for it waits.
 		case !k.held && (there || e.all || k.about.By == p.by):
 			p.endUnheld = append(p.endUnheld, k.id)
 			stays = false
@@ -436,8 +433,7 @@ const missesSQL = `(NOT ` + everHeldSQL + ` OR EXISTS(SELECT 1 FROM keep_losses 
 var keepsSQL = `SELECT k.id,k.title_key,k.profile,k.has_version=0,` + titleListedSQL("k.id") + `,` + titleHeldSQL("k.id") + `,
  COALESCE((SELECT b.story FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key),''),
  EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key AND ` + currentRenumbered + `),
- EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id IN (` + rowsSQL("k.id") + `) AND j.status IN ('queued','running','waiting')),
- ` + pickedSQL + `
+ EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id IN (` + rowsSQL("k.id") + `) AND j.status IN ('queued','running','waiting'))
  FROM keep_titles k WHERE `
 
 var showKeepsSQL = keepsSQL + `k.id IN (` + showEpisodesSQL + `) ORDER BY k.id`
@@ -449,10 +445,9 @@ func (s *Store) readShowKeeps(ctx context.Context, show int64) (out []showKeep, 
 func (s *Store) showKeeps(ctx context.Context, query string, args ...any) (out []showKeep, err error) {
 	err = s.each(ctx, query, func(rows *sql.Rows) error {
 		var k showKeep
-		var story, record string
-		err := rows.Scan(&k.id, &k.key, &k.profile, &k.none, &k.listed, &k.held, &story, &k.marked, &k.working, &record)
+		var story string
+		err := rows.Scan(&k.id, &k.key, &k.profile, &k.none, &k.listed, &k.held, &story, &k.marked, &k.working)
 		k.about = parseStory(story, "")
-		k.picked = k.about.picked(record)
 		out = append(out, k)
 		return err
 	}, args...)

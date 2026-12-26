@@ -152,15 +152,12 @@ func (e *showEpisodes) choice(r memberRow) *bool {
 
 // works reports whether there is work for a keep: for a marked one the episode
 // at its key now (About), if that is its first place and no other title is kept
-// for it, or a pick that rests (Story.picked), for any other its own. One with a copy that nobody can tell the
+// for it, for any other its own. One with a copy that nobody can tell the
 // episode of gets none; where nobody has ids the key tells it. While a show goes over to
 // another order, its list is the one before and what it wants goes by that, also for a
 // keep that has its new id already: until the list is written each is at its old key.
 func (e *showEpisodes) works(p Policy, k showKeep, elsewhere func(Story) (bool, error)) (bool, error) {
 	if k.marked {
-		if k.picked {
-			return true, nil // its job does nothing for now, and does not end
-		}
 		r, there := e.members[k.key]
 		if !there || e.places[r.who()].key != r.key || !e.wants(p, r) {
 			return false, nil
@@ -427,14 +424,13 @@ func (s *Store) unwantedNow(ctx context.Context, ids []int64) (not []int64, same
 	for part := range slices.Chunk(ids, membersPage) {
 		if err := s.each(ctx, `SELECT k.id,k.title_key,r.source,COALESCE((SELECT b.story FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key),''),
  EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key AND `+currentRenumbered+`),
- `+titleHeldSQL("r.keep_id")+`,COALESCE((SELECT looks FROM keep_titles WHERE id=CAST(r.source AS BIGINT)),0),`+pickedSQL+`
+ `+titleHeldSQL("r.keep_id")+`,COALESCE((SELECT looks FROM keep_titles WHERE id=CAST(r.source AS BIGINT)),0)
  FROM keep_titles k JOIN keep_reasons r ON r.keep_id=COALESCE(k.version_of,k.id) WHERE k.id IN (`+marks(len(part))+`) AND `+showOnlySQL, func(rows *sql.Rows) error {
 			var k showKeep
-			var source, story, record string
+			var source, story string
 			var at int64
-			err := rows.Scan(&k.id, &k.key, &source, &story, &k.marked, &k.held, &at, &record)
+			err := rows.Scan(&k.id, &k.key, &source, &story, &k.marked, &k.held, &at)
 			k.about = parseStory(story, "")
-			k.picked = k.about.picked(record)
 			show := ShowOf([]Reason{{ReasonMonitor, source}})
 			if keeps[show] = append(keeps[show], k); len(keeps[show]) == 1 {
 				looks[show] = at

@@ -23,8 +23,7 @@ import (
 // episodes are now: each by an id that is there once. Nothing is ever deleted
 // or put together. A row that is not right where it is, and cannot go, is
 // marked, with a copy or without: it waits for the owner, and Play does not take
-// its copy, until a later look finds it right or the owner searches for it anew. A
-// release that a person picked for its episode waits with it (Story.picked).
+// its copy, until a later look finds it right or the owner searches for it anew.
 func init() {
 	// story is the episode the row is kept for (Story.id), story_number the
 	// number that goes with it (Story.number). While the row's binding revision
@@ -626,24 +625,21 @@ const busySQL = `SELECT keep_id FROM keep_jobs WHERE status='running' AND lease_
 
 // stayForWork keeps the marked rows with a job where they are, with the others of their
 // titles. The job is the owner's, for the episode at the key now, and would go along to
-// another one's. A pick that rests is for the row's own, and goes along.
+// another one's.
 // Once it has ended the next comparison decides.
 func (s *Store) stayForWork(ctx context.Context, steps []step) error {
-	of, works := map[int64]step{}, map[int64]bool{}
+	titles, works := map[int64]int64{}, map[int64]bool{}
 	var keeps []int64
 	for _, m := range steps {
 		if m.leavesWork() {
-			of[m.keep], keeps = m, append(keeps, m.keep)
+			titles[m.keep], keeps = m.title, append(keeps, m.keep)
 		}
 	}
 	err := inChunks(keeps, func(in string, args []any) error {
 		return s.each(ctx, workingSQL+in, func(rows *sql.Rows) error {
-			var id, keep int64
-			var record string
-			err := rows.Scan(&id, &keep, &record)
-			if m := of[keep]; !m.story.picked(record) {
-				works[m.title] = true
-			}
+			var keep int64
+			err := rows.Scan(&keep)
+			works[titles[keep]] = true
 			return err
 		}, args...)
 	})
@@ -846,7 +842,7 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 		return nil
 	}
 	slices.SortFunc(steps, func(a, b step) int { return cmp.Compare(a.keep, b.keep) })
-	var moved, renamed, loud, marked, settled, found []step
+	var moved, renamed, loud, marked, found []step
 	for _, m := range steps {
 		if m.to != m.key {
 			moved = append(moved, m)
@@ -859,9 +855,6 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 		}
 		if m.marked() {
 			marked = append(marked, m)
-		}
-		if m.to != m.key || m.renames() || m.seen > 0 && m.at == 0 {
-			settled = append(settled, m)
 		}
 		if m.found() {
 			found = append(found, m)
@@ -899,7 +892,7 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 				return err
 			}
 		}
-		if err := st.settleWork(ctx, settled, moved, marked); err != nil {
+		if err := st.settleWork(ctx, moved, renamed, marked); err != nil {
 			return err
 		}
 		var keys []string
@@ -1000,7 +993,7 @@ func addsSQL(steps []step) (string, []any) {
 
 // lockSteps locks what steps change, in the order of locks.go, and finds
 // every row as it was read. A running job has the old key at hand: it ends
-// first, and so does any job of a row that must not take it along (stayForWork).
+// first, and so does any job of a row that must not take it along.
 func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 	lock := store.ForUpdate(store.DialectOf(s.pool))
 	rows := make(map[int64]step, len(steps))
@@ -1045,10 +1038,10 @@ func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 		return err
 	}
 	if err := inChunks(jobs, func(in string, args []any) error {
-		return s.each(ctx, `SELECT keep_id,status,`+pickOnly+` FROM keep_jobs WHERE id`+in+` ORDER BY id`+lock, func(r *sql.Rows) error {
+		return s.each(ctx, `SELECT keep_id,status FROM keep_jobs WHERE id`+in+` ORDER BY id`+lock, func(r *sql.Rows) error {
 			var j Job
-			err := r.Scan(&j.KeepID, &j.Status, &j.ResumeRelease)
-			if m := rows[j.KeepID]; err == nil && (j.Status == JobRunning || j.active() && m.leavesWork() && !m.story.picked(j.ResumeRelease)) {
+			err := r.Scan(&j.KeepID, &j.Status)
+			if err == nil && (j.Status == JobRunning || j.active() && rows[j.KeepID].leavesWork()) {
 				err = ErrStale
 			}
 			return err
@@ -1112,52 +1105,30 @@ func (s *Store) renameWritten(ctx context.Context, m step) error {
 }
 
 // settleWork makes the jobs due that waited because their title's key was
-// another episode's, or nobody's, once that is settled, and ends the work of what
-// is marked. But a release that a person picked for the episode of a marked title does
-// not end with that: it rests until it is settled, or a person says otherwise. All other
-// work goes on under the new number. The choices offered for what moved or is marked, in
-// their own lists and in their season's, are taken back: they are for files of the old
-// number.
-func (s *Store) settleWork(ctx context.Context, settled, moved, marked []step) error {
-	var due, ends, rests []int64
-	if err := inChunks(keepsOf(settled), func(in string, args []any) error {
-		return s.each(ctx, waitingSQL+in, func(rows *sql.Rows) error {
-			var id int64
-			err := rows.Scan(&id)
-			due = append(due, id)
-			return err
-		}, args...)
-	}); err != nil {
-		return err
-	}
-	of := map[int64]Story{}
-	for _, m := range marked {
-		of[m.keep] = m.story
-	}
-	if err := inChunks(keepsOf(marked), func(in string, args []any) error {
-		return s.each(ctx, workingSQL+in, func(rows *sql.Rows) error {
-			var id, keep int64
-			var record string
-			err := rows.Scan(&id, &keep, &record)
-			if of[keep].picked(record) {
-				rests = append(rests, id)
-			} else {
-				ends = append(ends, id)
-			}
-			return err
-		}, args...)
-	}); err != nil {
-		return err
-	}
-	for _, do := range []struct {
-		update string
-		ids    []int64
+// another episode's, or nobody's, also where that got the id of the one there,
+// and ends the work of what is marked. All other work goes on under the new
+// number. The choices offered for what moved or is marked, in their own lists
+// and in their season's, are taken back: they are for files of the old number.
+func (s *Store) settleWork(ctx context.Context, moved, renamed, marked []step) error {
+	for _, end := range []struct {
+		steps         []step
+		which, update string
 	}{
-		{releaseSet + `revision=revision+1,updated_at=? WHERE status='waiting' AND id`, due},
-		{cancelActiveSQL, ends},
-		{`UPDATE keep_jobs SET ` + releaseBinding + `revision=revision+1,updated_at=? WHERE id`, rests}, // it is of the marked binding from here on
+		{slices.Concat(moved, renamed), waitingSQL, releaseSet + `revision=revision+1,updated_at=? WHERE status='waiting' AND id`},
+		{marked, activeSQL, cancelActiveSQL},
 	} {
-		if _, err := s.byIDs(ctx, do.update, do.ids); err != nil {
+		var ids []int64
+		if err := inChunks(keepsOf(end.steps), func(in string, args []any) error {
+			return s.each(ctx, end.which+in, func(rows *sql.Rows) error {
+				var id int64
+				err := rows.Scan(&id)
+				ids = append(ids, id)
+				return err
+			}, args...)
+		}); err != nil {
+			return err
+		}
+		if _, err := s.byIDs(ctx, end.update, ids); err != nil {
 			return err
 		}
 	}
@@ -1201,8 +1172,8 @@ func (s *Store) searchFound(ctx context.Context, found []step) error {
 // an account refused without a send.
 const (
 	waitingSQL      = `SELECT id FROM keep_jobs WHERE status='waiting' AND (park='permanent' OR park='' AND outcome='waiting' AND waiting_since=0 AND found=0 AND reason IN ('','` + ReasonPicked + `')) AND keep_id`
-	pickOnly        = `CASE WHEN reason='` + ReasonPicked + `' THEN resume_release ELSE '' END` // for Story.picked
-	workingSQL      = `SELECT id,keep_id,` + pickOnly + ` FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id`
+	activeSQL       = `SELECT id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id`
+	workingSQL      = `SELECT keep_id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id`
 	cancelActiveSQL = `UPDATE keep_jobs SET status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?
  WHERE status IN ('queued','running','waiting') AND id`
 )

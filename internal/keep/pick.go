@@ -112,18 +112,6 @@ func (p Pick) Same(o Pick) bool {
 	return okA && okB && p.Protocol == o.Protocol && p.Source == o.Source && p.Release == o.Release && p.Content == o.Content && a == b
 }
 
-// picked reports whether a record is of a release that was picked for the episode s. The
-// pick of a marked title rests (settleWork): it is still for the episode the title is about,
-// and not for the one at its key now, as a job is that was begun since.
-func (s Story) picked(record string) bool {
-	p, _ := ParsePick(record)
-	same, _ := EpisodeOf(p.Episode).Same(s)
-	return same
-}
-
-// pickedSQL is the record of the active pick of a keep k, empty for none.
-const pickedSQL = `COALESCE((SELECT j.resume_release FROM keep_jobs j WHERE j.keep_id=k.id AND j.title_key=k.title_key AND j.status IN ('queued','running','waiting') AND j.reason='` + ReasonPicked + `'),'')`
-
 // SamePick is Same on two encoded resume records.
 func SamePick(old, next string) bool {
 	var a, b Pick
