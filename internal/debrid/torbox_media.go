@@ -621,8 +621,14 @@ func (f *remoteFile) askPausedTorBox(ctx context.Context) error {
 	if !f.e.torBoxHostPaused(p.Provider, p.URL) {
 		return nil
 	}
+	// The episodes of a pack share the release and its block numbers on the disk, and
+	// present does not tell them apart. The first block says whose they are.
+	f.bmu.Lock()
+	own := f.inMemoryLocked(0)
+	f.bmu.Unlock()
+	own = own || f.diskHas(ctx, 0)
 	missing := int64(0)
-	for missing < f.nblocks && f.present(missing) {
+	for own && missing < f.nblocks && f.present(missing) {
 		missing++
 	}
 	if missing == f.nblocks {

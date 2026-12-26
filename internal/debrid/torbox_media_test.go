@@ -3,11 +3,13 @@ package debrid
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -375,6 +377,103 @@ func TestPlayFromDiskAsksPausedTorBox(t *testing.T) {
 	eng.torBoxMedia.mu.Unlock()
 	play("the whole film is on the disk", 0, true)
 	src.Close()
+}
+
+// The episodes of a pack share the release and its block numbers on the disk.
+// While TorBox refuses, Play of one is not taken in by the blocks of another.
+func TestPlayAsksPausedTorBoxPastAnotherEpisode(t *testing.T) {
+	const own, other, none = 'o', 'x', '-'
+	for name, tc := range map[string]struct {
+		disk  func(idx, blocks int64) rune
+		named bool  // a minute's pause, with 70 s of the film in its first half
+		asks  int64 // the block, -1: none, and it starts, -2: none, and it does not
+	}{
+		"only the other episode": {disk: func(int64, int64) rune { return other }},
+		"the beginning, then nothing": {disk: func(idx, _ int64) rune {
+			if idx < 5 {
+				return own
+			}
+			return none
+		}, asks: 5},
+		"the whole film": {disk: func(int64, int64) rune { return own }, asks: -1},
+		"half the film outlasts the pause": {disk: func(idx, n int64) rune {
+			if idx < n/2 {
+				return own
+			}
+			return none
+		}, named: true, asks: -1},
+		"half of the other episode does not": {disk: func(idx, n int64) rune {
+			if idx < n/2 {
+				return other
+			}
+			return none
+		}, named: true, asks: -2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := newClock()
+			h := newHarnessWithClock(t, 4<<20, clock.now, "torbox")
+			h.cacheEverywhere(testHash)
+			rel := torrentRelease("rel-pack")
+			raw, err := h.svc.Acquire(t.Context(), rel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			var asked []string
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				mu.Lock()
+				asked = append(asked, req.Header.Get("Range"))
+				mu.Unlock()
+				return &http.Response{Request: req, StatusCode: http.StatusTooManyRequests, Header: http.Header{}, Body: http.NoBody}, nil
+			})}
+			cache := newMemCache()
+			eng := newFixtureEngine(h.svc, EngineOptions{HTTPClient: client, Inner: &fakeInner{}, Cache: cache, Now: clock.now, HedgeDelay: -1, BlockSize: testBlock, Logger: h.svc.log})
+			defer eng.Close()
+			src, err := eng.Open(core.WithUnattendedMedia(t.Context()), rel.ID, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			f := src.(*httpSource).f
+			for idx := range f.nblocks {
+				tag := f.tag
+				switch tc.disk(idx, f.nblocks) {
+				case none:
+					continue
+				case other:
+					tag = [8]byte{1}
+				}
+				_ = cache.Put(rel.ID, int(idx), append(tag[:], make([]byte, f.blockLen(idx))...))
+			}
+			p, _ := f.payload()
+			u, _ := url.Parse(p.URL)
+			host := &torBoxMediaHost{pausedUntil: clock.now().Add(time.Hour), retryAt: clock.now().Add(-time.Second), changed: make(chan struct{})}
+			if tc.named {
+				host.pausedUntil, host.retryAt = clock.now().Add(time.Minute), time.Time{}
+				src.(*httpSource).SetPlaybackRate(f.nblocks / 2 * testBlock / 70)
+			}
+			eng.torBoxMedia.mu.Lock()
+			eng.torBoxMedia.hosts = map[string]*torBoxMediaHost{torBoxMediaHostKey(u): host}
+			eng.torBoxMedia.mu.Unlock()
+
+			film, err := eng.Open(core.WithExplicitPlay(t.Context()), rel.ID, raw)
+			if err == nil {
+				film.Close()
+			}
+			if starts := tc.asks == -1; (err == nil) != starts {
+				t.Errorf("starts %v (%v), want %v", err == nil, err, starts)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.asks < 0 {
+				if len(asked) != 0 {
+					t.Errorf("asked for %v", asked)
+				}
+			} else if want := fmt.Sprintf("bytes=%d-", tc.asks*testBlock); len(asked) != 1 || !strings.HasPrefix(asked[0], want) {
+				t.Errorf("asked for %v, want %s once", asked, want)
+			}
+		})
+	}
 }
 
 // A Play begins with two reads of the same place: the check of the copy and work
