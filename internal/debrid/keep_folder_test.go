@@ -73,13 +73,15 @@ func TestOfAnotherShow(t *testing.T) {
 		{"Harbour Lights/Staffel 2/S01E04.mkv", []string{"Signal/Staffel 2/S01E03.mkv"}, true},
 		{"Harbour Lights/Specials/S01E04.mkv", []string{"Signal/Specials/S01E03.mkv"}, true},
 		{"Harbour Lights/Volume One/S01E04.mkv", []string{"Signal/Volume One/S01E03.mkv"}, true},
+		{"Harbour Lights/Disc 1/S01E04.mkv", []string{"Signal/Disc 1/S01E03.mkv"}, true},
 	}
 	// What the catalogue calls the season changes nothing of that: "Season 1" is no name of
 	// the show, and neither is what the release is called if that says none.
-	for _, season := range []string{"", "Season 1", "Staffel 2", "Specials", "Volume One", "The Long Winter"} {
-		for _, name := range []string{rel.Name, "Season 1 1080p WEB-DL-GRP"} {
+	for _, season := range []string{"", "Season 1", "Staffel 2", "Specials", "Volume One", "Disc 1", "The Long Winter"} {
+		for name, alias := range map[string]string{rel.Name: "Signal", "Season 1 1080p WEB-DL-GRP": "Season 1", "Disc 1 1080p WEB-DL-GRP": "Disc 1"} {
 			rel, title := rel, title
 			rel.Name, title.SeasonTitle = name, season
+			rel.Target = &core.ReleaseTarget{Season: 1, Episode: 4, ShowTitles: []string{"Signal", alias}} // the search takes that from the release too
 			for _, tc := range rows {
 				files := []File{{Path: tc.file, Size: 1 << 30}}
 				for _, f := range tc.beside {

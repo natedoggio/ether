@@ -209,8 +209,11 @@ func TestFolderOverBoth(t *testing.T) {
 		rel := core.Release{Name: "Pack.1080p.WEB-DL-GRP", Target: &core.ReleaseTarget{Season: 1, Episode: 4}}
 		title := &core.Title{Type: core.TypeEpisode, Season: 1, Episode: 4, ShowTitle: tc.show}
 		file := tc.folder + "/The Harbour/S01E04.mkv"
-		if got := ofAnotherShow(file, []File{{Path: tc.folder + "/" + tc.show + "/S01E03.mkv", Size: 1 << 30}, {Path: file, Size: 1 << 30}}, rel, title); got == tc.mine {
-			t.Errorf("%s over both, for %s: refused %t", tc.folder, tc.show, got)
+		for _, alias := range []string{"", releaseparse.Parse(tc.folder).Title} { // the search takes that from the release
+			rel.Target.ShowTitles = []string{tc.show, alias}
+			if got := ofAnotherShow(file, []File{{Path: tc.folder + "/" + tc.show + "/S01E03.mkv", Size: 1 << 30}, {Path: file, Size: 1 << 30}}, rel, title); got == tc.mine {
+				t.Errorf("%s over both, for %s, also called %q: refused %t", tc.folder, tc.show, alias, got)
+			}
 		}
 	}
 }
