@@ -226,9 +226,8 @@ type compared struct {
 	wait time.Duration // when to look again; 0 for never
 	// open: a row has the id of another provider's order, and is neither proven to be an
 	// episode of this one nor marked yet.
-	open bool
-	by   core.MetadataSourceID // Layout.By
-	same []core.SameEpisode    // Layout.proven
+	open   bool
+	layout Layout // that it went by
 }
 
 // ReconcileShow is Store.ReconcileShow, which has what is kept of the show compared
@@ -610,7 +609,7 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (c compared, 
 	} else if err != nil {
 		return c, err
 	}
-	c = compared{wait, open, l.By, l.proven()}
+	c = compared{wait, open, l}
 	if held && !f.passes || slices.ContainsFunc(steps, func(m step) bool { return m.touches() || m.at != m.seen }) {
 		// Some have made room for others the show wants, or one is not right
 		// that the show may let go of: before a second look marks any.

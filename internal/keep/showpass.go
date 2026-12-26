@@ -516,16 +516,22 @@ func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]me
 	return false
 }
 
-// outdated reports whether a show's list, read after the comparison, is of another order
-// than was compared, or has another episode where one is proven to be that something was
-// said of: that would wait for the next change of the list then (toCompare).
-func (c compared) outdated(list *core.EpisodeList, choices map[string]saying) bool {
-	by, at := list.Order.Normalized().Source, map[core.RatingKey]string{}
-	for _, e := range list.Episodes {
-		at[e.Key] = listedID(e, list.Order)
+// differs reports whether a show's list, read after the comparison, is of another order
+// than was compared, or has an episode that something was said of where the comparison did
+// not find it: what was said would not be heard then. The catalogue was written in between.
+// It does not last: both are read from the same rows, and the list leaves some of them out.
+func (c compared) differs(list *core.EpisodeList, choices map[string]saying) bool {
+	if by := list.Order.Normalized().Source; c.layout.By != by {
+		return c.layout.By != ""
 	}
-	return c.by != "" && c.by != by || slices.ContainsFunc(c.same, func(e core.SameEpisode) bool {
-		return choices[cmp.Or(Story{By: e.By, ID: e.ID}.id(), keyed(e.Was))].choice != "" && !parseStory(at[e.Key], "").is(e)
+	said := map[int64]bool{}
+	for _, e := range c.layout.Same {
+		who := cmp.Or(Story{By: e.By, ID: e.ID}.id(), keyed(e.Was))
+		said[e.Is] = said[e.Is] || choices[who].choice != ""
+	}
+	return slices.ContainsFunc(list.Episodes, func(e core.ListedEpisode) bool {
+		at := parseStory(listedID(e, list.Order), "")
+		return at.Known() && at.By == c.layout.By && said[at.ID] && c.layout.Episodes[e.Key].ID != at.ID
 	})
 }
 
@@ -538,7 +544,8 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 	var now time.Time
 	var list *core.EpisodeList
 	var last compared
-	for {
+	differs := false
+	for asked := 0; ; asked++ {
 		stored, choices, list = map[core.RatingKey]memberRow{}, map[string]saying{}, nil
 		if err := s.snapshot(ctx, func(st *Store) (err error) {
 			if sh, err = st.readShow(ctx, id); err != nil {
@@ -553,7 +560,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			if err := st.readVersions(ctx, &sh, keeps); err != nil {
 				return err
 			}
-			if compare != nil && sh.kept {
+			if asked == 0 && compare != nil && sh.kept {
 				if rows, err = st.rowsOf(ctx, sh.key, Layout{}); err != nil {
 					return err
 				}
@@ -574,26 +581,29 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		if err == nil {
 			list = sh.today(&l)
 		}
-		if compare == nil {
-			if list != nil && last.outdated(list, choices) {
-				return 0, false, ErrStale // the catalogue has changed since: it is compared anew
+		if asked > 0 {
+			differs = list != nil && last.differs(list, choices)
+			l.Same = append(l.Same, last.layout.proven()...)
+			if !differs || asked == 2 {
+				break
 			}
-			l.Same = append(l.Same, last.same...)
-			break
-		}
-		if err != nil || l.Show != sh.key || !sh.toCompare(&l, stored, choices, rows) {
+		} else if compare == nil || err != nil || l.Show != sh.key || !sh.toCompare(&l, stored, choices, rows) {
 			break
 		}
 		if last, err = compare(ctx, sh.key); err != nil {
 			return 0, false, err
 		}
-		compare = nil // and all is read again
+		// And all is read again. If the two differ it is compared once more, not without end.
 	}
-	if last.open && sh.kept {
+	if (last.open || differs) && sh.kept {
 		// Nobody knows yet who an episode is in this order. All stays as it is: what the
-		// pass would do by the new list could be to that one.
+		// pass would do by the new list could be to that one. As nothing is written, the
+		// next look compares again.
 		return 0, true, s.showTx(ctx, sh, func(st *Store) error {
 			at := now.Add(cmp.Or(last.wait, showLookEvery))
+			if differs {
+				at = now.Add(ShowRetry)
+			}
 			return changed(st.db.ExecContext(ctx, `UPDATE keep_titles SET look_at=? WHERE id=? AND looks=?`, ms(at), sh.id, sh.looks))
 		})
 	}

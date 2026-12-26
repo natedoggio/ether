@@ -1004,7 +1004,7 @@ func TestLatestChoiceHolds(t *testing.T) {
 }
 
 // A proof is about two episodes, not about a key: when the one there is another by the
-// time the pass writes, nothing that was said goes to it. It is compared anew.
+// time the pass writes, nothing that was said goes to it.
 func TestProofOfAnEpisodeThatChanged(t *testing.T) {
 	w := newShowWorld(t, Policy{All: true}, 2)
 	w.firstOff(sxe(1, 1))
@@ -1012,34 +1012,98 @@ func TestProofOfAnEpisodeThatChanged(t *testing.T) {
 	w.reading = func() { // the list before the comparison, and then the one after it
 		w.reading = func() { w.at(sxe(1, 1)).IDs.TVDB = 9999 }
 	}
-	stale := 0
-	pass := func() {
-		plain := func(ctx context.Context, key core.RatingKey) (core.EpisodeList, error) {
-			l, err := w.episodes(ctx, key)
-			l.Same = nil
-			return l, err
-		}
-		for range 5 {
-			switch _, done, err := w.follower().ReconcileShow(t.Context(), w.show.ID, plain, 20); {
-			case errors.Is(err, ErrStale):
-				stale++
-			case err != nil:
-				t.Fatal(err)
-			case done:
-				return
-			}
-		}
-		t.Fatal("the pass does not end")
-	}
-	pass()
-	if said := w.said(); !maps.Equal(said, map[string]string{"tmdb:1001": choiceOff}) || stale != 1 || w.keptFor("tvdb:9999") != 1 {
-		t.Errorf("said %v, kept %s, %d times stale", said, w.byTheShow(), stale)
+	w.pass(20)
+	if said := w.said(); !maps.Equal(said, map[string]string{"tmdb:1001": choiceOff}) || w.keptFor("tvdb:9999") != 1 {
+		t.Errorf("said %v, kept %s", said, w.byTheShow())
 	}
 	w.at(sxe(1, 1)).IDs.TVDB = 9001
 	check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
-	pass()
+	w.pass(20)
 	if said := w.said(); !maps.Equal(said, map[string]string{"tvdb:9001": choiceOff}) {
 		t.Errorf("corrected, and said %v", said)
+	}
+}
+
+// The comparison and the list are read one after the other. Where the list has an episode
+// that is off at a place where the comparison did not find it, one pass asks once more. If
+// they still differ the show waits as it is, and its next look asks again: the off is
+// neither lost nor passed over, and no turn asks for the next one at once.
+func TestComparisonDiffersFromTheList(t *testing.T) {
+	first, second := sxe(1, 1), sxe(1, 2)
+	at := func(key core.RatingKey, id int64) func(*Layout) {
+		return func(l *Layout) {
+			l.Episodes[key] = Story{By: core.MetadataTVDB, ID: id, Season: 1, Episode: key.Episode()}
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		layout   func(*Layout)
+		times    int  // it says so
+		waits    bool // the show does
+		compared int
+	}{
+		{"another one was there, once", at(first, 9999), 1, false, 2},
+		{"another one was there, always", at(first, 9999), 99, true, 2},
+		{"it was at another place", func(l *Layout) {
+			at(first, 9999)(l)
+			at(second, 9001)(l)
+			for i := range l.Same {
+				l.Same[i].Key = second
+			}
+		}, 99, true, 2},
+		{"another order", func(l *Layout) {
+			*l = Layout{By: core.MetadataTMDB, Episodes: map[core.RatingKey]Story{first: {By: core.MetadataTMDB, ID: 1001}}}
+		}, 99, true, 2},
+		{"of an order without ids", func(l *Layout) { at(first, 0)(l); l.Same = nil }, 99, false, 1},
+		{"nothing was said of that one", at(second, 9999), 99, false, 1},
+	} {
+		w := newShowWorld(t, Policy{All: true}, 2)
+		w.firstOff(first)
+		w.exec(`DELETE FROM keep_titles WHERE scope='title'`) // no row waits: it is about the list alone
+		before := w.members()
+		w.tvdb(numbered(1, 2), true)
+		left := tc.times
+		w.layout = func(l *Layout) {
+			if left--; left >= 0 {
+				tc.layout(l)
+			}
+		}
+		due := func() time.Duration {
+			var at int64
+			check(t, w.db.QueryRowContext(t.Context(), `SELECT look_at FROM keep_titles WHERE id=?`, w.show.ID).Scan(&at))
+			return time.Duration(at-ms(w.clock.db)) * time.Millisecond
+		}
+		w.compared = 0
+		w.pass(20)
+		waited := maps.Equal(w.members(), before) && w.said()["tmdb:1001"] == choiceOff && due() == ShowRetry
+		if waited != tc.waits || w.compared != tc.compared || w.keptFor("tvdb:9001") != 0 && tc.name != "of an order without ids" {
+			t.Errorf("%s: waited %t, compared %d times, due in %v, said %v, kept %s", tc.name, waited, w.compared, due(), w.said(), w.byTheShow())
+		}
+		if !tc.waits {
+			continue
+		}
+		w.layout, w.compared = nil, 0
+		w.clock.db = w.clock.db.Add(ShowRetry)
+		w.pass(20)
+		if said := w.said(); !maps.Equal(said, map[string]string{"tvdb:9001": choiceOff}) || w.compared != 1 || w.keptFor("tvdb:9001") != 0 || w.keptFor("tvdb:9002") != 1 {
+			t.Errorf("%s: at the next look said %v, compared %d times, kept %s", tc.name, said, w.compared, w.byTheShow())
+		}
+	}
+}
+
+// An episode that the list leaves out, and the comparison has, holds nothing up: what was
+// said of it stays written down.
+func TestListWithoutAProvenEpisode(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	w.firstOff(sxe(1, 1))
+	w.tvdb(numbered(1, 2), true)
+	same, all := w.same(), Story{By: core.MetadataTVDB, ID: 9001, Season: 1, Episode: 1}
+	w.layout = func(l *Layout) { l.Episodes[sxe(1, 1)], l.Same = all, same }
+	w.list.Episodes = w.list.Episodes[1:]
+	w.compared = 0
+	w.pass(20)
+	if said := w.said(); !maps.Equal(said, map[string]string{"tmdb:1001": choiceOff}) || w.compared != 1 || w.keptFor("tvdb:9002") != 1 {
+		t.Errorf("said %v, compared %d times, kept %s", said, w.compared, w.byTheShow())
 	}
 }
 
