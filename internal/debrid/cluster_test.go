@@ -40,8 +40,9 @@ func sharedDB(t *testing.T) *sql.DB {
 
 // testClock is a settable clock.
 type testClock struct {
-	mu sync.Mutex
-	t  time.Time
+	mu   sync.Mutex
+	t    time.Time
+	step time.Duration // how far it moves on at each question
 }
 
 func newClock() *testClock { return &testClock{t: time.Now()} }
@@ -49,6 +50,7 @@ func newClock() *testClock { return &testClock{t: time.Now()} }
 func (c *testClock) now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.t = c.t.Add(c.step)
 	return c.t
 }
 

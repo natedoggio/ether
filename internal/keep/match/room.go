@@ -132,7 +132,7 @@ const searchForPlace = 24 * time.Hour
 // that a download of the title has failed on already is not one of them. It goes on waiting
 // for the account it has waited for, or the first in the owner's order, which is warned of
 // in time.
-func (p *pass) waitsForPlace(ctx context.Context, j keep.Job, now time.Time) (r runner.Result, waits bool, err error) {
+func (p *pass) waitsForPlace(ctx context.Context, j keep.Job, released, now time.Time) (r runner.Result, waits bool, err error) {
 	waited := j.Outcome == keep.JobWaiting && j.Reason == keep.ReasonWaitingForSlot || j.Outcome == keep.JobWaitedTooLong
 	if p.Place == nil || !waited || !p.downloads() {
 		return r, false, nil
@@ -165,7 +165,7 @@ func (p *pass) waitsForPlace(ctx context.Context, j keep.Job, now time.Time) (r 
 		}
 		until = sooner(until, at)
 		if r.WaitAccountFP == "" || a.Fingerprint == j.WaitAccountFP {
-			r.WaitProviderID, r.WaitAccountFP = a.ProviderID, a.Fingerprint
+			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, released
 		}
 	}
 	r.NoPlace = true
