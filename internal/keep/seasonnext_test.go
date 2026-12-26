@@ -740,6 +740,41 @@ func TestSettleRefused(t *testing.T) {
 	}
 }
 
+// What is known of an NZB goes with it, whether the stored list names it or a feed brought it.
+// Of a torrent that was tried only the list's still says that.
+func TestForgetSends(t *testing.T) {
+	for name, tc := range map[string]struct {
+		send          seasonSend
+		listed, other bool // it stays when the list names it, or does not
+	}{
+		"nothing":                 {seasonSend{}, false, false},
+		"refused":                 {seasonSend{Refused: true}, true, true},
+		"it still waits":          {seasonSend{Until: ms(testEpoch.Add(time.Hour)), Waits: true}, true, true},
+		"it waited":               {seasonSend{Until: ms(testEpoch), Waits: true}, false, false},
+		"it was tried":            {seasonSend{Until: ms(testEpoch)}, true, false},
+		"it is saved":             {seasonSend{Saved: true}, true, true},
+		"nobody can prove it":     {seasonSend{Saved: true, Unproven: []core.RatingKey{ep(1)}}, true, true},
+		"it was of no use before": {seasonSend{KeepsUntil: ms(testEpoch)}, true, false},
+	} {
+		tc.send.Content = "one"
+		for listed, stays := range map[bool]bool{true: tc.listed, false: tc.other} {
+			st := seasonState{sends: []seasonSend{tc.send}}
+			st.forget(map[string]bool{"one": listed}, testEpoch)
+			if got := len(st.sends) == 1; got != stays {
+				t.Errorf("%s, listed %t: it stays %t", name, listed, got)
+			}
+		}
+	}
+	st, listed := seasonState{}, map[string]bool{"0": true}
+	for i := range maxSaved + 3 {
+		st.send(fmt.Sprint(i)).Saved = true
+	}
+	st.forget(listed, testEpoch)
+	if n := len(st.sends); n != maxSaved+1 || st.sends[0].Content != "0" || st.sends[1].Content != "3" {
+		t.Errorf("%d stay, from %s and %s", n, st.sends[0].Content, st.sends[1].Content)
+	}
+}
+
 // A lead that waited its whole time for an account is no try of the season's, but one that
 // an account had said no to before is, once.
 func TestLeadsThatWaitedOut(t *testing.T) {

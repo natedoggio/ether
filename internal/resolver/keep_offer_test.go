@@ -177,7 +177,12 @@ func TestOfferedNZBForKeep(t *testing.T) {
 	}
 	offered("no providers", false)
 	s.keepUsenet = func() bool { return true }
-	ranked := offered("found", true)
+	ranked, addressed := offered("found", true), offer
+	offer.GUID, offer.NZBURL, offer.ContentID = "", "", "nzb:saved"
+	if row := offered("saved, without its address", true); row.ContentID != offer.ContentID || row.ID != offer.ID {
+		t.Errorf("saved: %+v", row)
+	}
+	offer = addressed
 	pin := func(r core.Release) {
 		t.Helper()
 		if _, err := s.PinWithFallback(t.Context(), title.Key, "", r, "", false); err != nil {

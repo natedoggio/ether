@@ -649,6 +649,56 @@ func TestLooksAgain(t *testing.T) {
 	}
 }
 
+// A question that no source answered is asked again by the job itself only once the turn of its
+// list is over for the others (keep.Unheard). In that turn the job waits as ever, but for an upgrade,
+// which would end; after it, each silence is followed by the next question. That ends with an
+// answer, and an upgrade with its day.
+func TestAsksAgainAfterASilence(t *testing.T) {
+	const h = time.Hour
+	now := time.Unix(1_900_000_000, 0)
+	upgrade := keep.Job{Kind: keep.JobUpgrade, CreatedAt: now}
+	late := keep.Job{Kind: keep.JobUpgrade, CreatedAt: now.Add(-20 * h)}
+	asked := keep.Unheard{At: now, Silent: 1}
+	for _, tc := range []struct {
+		name  string
+		job   keep.Job
+		asked bool // by itself, before
+		in    time.Duration
+		at    time.Duration // when it is due; zero: as without a silence
+		ends  bool
+	}{
+		{"in the turn", keep.Job{Kind: keep.JobAdd}, false, h, 0, false},
+		{"by itself", keep.Job{Kind: keep.JobAdd}, true, h, h, false},
+		{"answered", keep.Job{Kind: keep.JobAdd}, true, 0, 0, false},
+		{"a better copy, in the turn", upgrade, false, 6 * h, 6 * h, false},
+		{"a better copy, by itself", upgrade, true, 6 * h, 6 * h, false},
+		{"a better copy, answered", upgrade, true, 0, 0, true},
+		{"a better copy, after its day", late, true, 6 * h, 0, true},
+	} {
+		j := tc.job
+		j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "n", now.Add(time.Minute)
+		plain, _ := transition(j, event{action: finish, node: "n", now: now, current: true, result: Result{Verdict: NoRelease}})
+		if tc.asked {
+			j.ResumeRelease = keep.WithUnheard("", asked)
+		}
+		r := Result{Verdict: NoRelease}
+		if tc.in > 0 {
+			r.Unheard = keep.Unheard{At: now.Add(tc.in), Silent: 2}
+		}
+		got, ok := transition(j, event{action: finish, node: "n", now: now, current: true, result: r})
+		want := later(plain.RetryAt, plain.WaitUntil)
+		if tc.at > 0 {
+			want = now.Add(tc.at)
+		}
+		if ends := got.Status == keep.JobFailed; !ok || ends != tc.ends || !ends && !later(got.RetryAt, got.WaitUntil).Equal(want) {
+			t.Errorf("%s: due at %v, want %v, ended %t: %+v", tc.name, later(got.RetryAt, got.WaitUntil).Sub(now), want.Sub(now), ends, got)
+		}
+		if u := got.Unheard(); !tc.ends && (u.At.IsZero() != (tc.in == 0) || tc.in > 0 && u.Silent != 2) {
+			t.Errorf("%s: it keeps %+v", tc.name, u)
+		}
+	}
+}
+
 // The look belongs to a round: it is remembered while the job goes on, which does not wait
 // for it any more, with nothing else of its record changed, and forgotten with the next wait.
 func TestLookedAgainEndsWithTheRound(t *testing.T) {

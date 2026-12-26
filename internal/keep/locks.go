@@ -134,6 +134,7 @@ func (s *Store) lockChoice(ctx context.Context, keepID int64, title core.RatingK
 type choice struct {
 	hold, revision int64
 	several        bool
+	beside         []int64 // the holds of the others, 0 for none
 }
 
 // lockChoices is lockChoice for who gives the row a copy or takes it away, for all rows of
@@ -152,12 +153,18 @@ func (s *Store) lockChoices(ctx context.Context, keepID int64, title core.Rating
 
 // choicesOf are the choices of rows, which are all of their titles, by row.
 func choicesOf(rows []storyRow) map[int64]choice {
-	of, out := map[int64]int{}, map[int64]choice{}
+	of, out := map[int64][]storyRow{}, map[int64]choice{}
 	for _, r := range rows {
-		of[r.title]++
+		of[r.title] = append(of[r.title], r)
 	}
 	for _, r := range rows {
-		out[r.keep] = choice{r.hold, r.revision, of[r.title] > 1}
+		c := choice{hold: r.hold, revision: r.revision, several: len(of[r.title]) > 1}
+		for _, o := range of[r.title] {
+			if o.keep != r.keep {
+				c.beside = append(c.beside, o.hold)
+			}
+		}
+		out[r.keep] = c
 	}
 	return out
 }

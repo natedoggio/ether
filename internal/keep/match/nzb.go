@@ -434,41 +434,22 @@ func chooseNZB(t *core.Title, r core.Release, l *vault.Layout, picked bool) (vau
 // findNZB is the vault key of r's NZB, downloaded when neither its receipt nor
 // the vault has it and the job has a try left; "" with how that ended.
 func (p *pass) findNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Release) (vault.Key, nzbEnd) {
-	u := p.Usenet
-	indexer, names := u.Names(r)
-	receipt, err := keep.GrabReceipt{}, error(keep.ErrNotFound)
-	if indexer != "" {
-		receipt, err = p.Store.KnownGrab(ctx, indexer, names)
-	}
-	had := err == nil
-	if err != nil && !errors.Is(err, keep.ErrNotFound) {
-		return "", nzbEnd{err: err}
-	}
-	// What was downloaded is known by its content. The indexer may have given
-	// the release other names since.
-	if key := vault.Key(receipt.ContentKey); key != "" {
-		if _, err := p.Vault.Entry(ctx, key); err == nil {
-			return key, nzbEnd{}
-		} else if !errors.Is(err, vault.ErrNotFound) {
-			return "", nzbEnd{err: err}
-		}
-	}
-	key, err := u.Stored(ctx, r)
+	key, receipt, err := p.savedNZB(ctx, r)
 	if err != nil {
 		return "", nzbEnd{err: err}
 	}
 	if key != "" {
-		if had && receipt.Outcome == keep.GrabUnclear { // it was cut short here, and arrived
+		if receipt.Outcome == keep.GrabUnclear { // it was cut short here, and arrived
 			if err := p.Store.SettleGrab(ctx, receipt.ID, keep.GrabSaved, string(key)); err != nil && !errors.Is(err, keep.ErrStale) {
 				return "", nzbEnd{err: err}
 			}
 		}
 		return key, nzbEnd{}
 	}
-	switch {
+	switch indexer, _ := p.Usenet.Names(r); {
 	case indexer == "":
 		return "", nzbEnd{outcome: "refused"}
-	case !had:
+	case receipt.ID == "":
 	case receipt.Outcome == keep.GrabUnclear && p.now.Before(receipt.SentAt.Add(grabSettles)):
 		return "", nzbEnd{until: receipt.SentAt.Add(grabSettles)}
 	case receipt.Outcome != keep.GrabWaits:
@@ -476,10 +457,35 @@ func (p *pass) findNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Re
 	case p.now.Before(receipt.SettledAt):
 		return "", nzbEnd{until: receipt.SettledAt}
 	}
-	if p.up == nil && !j.TriesLeft(0) {
-		return "", nzbEnd{outcome: keep.NZBUnclear} // it is not saved any more, and a new download were a try
+	if p.up == nil && !j.TriesLeft(0) || r.NZBURL == "" && r.ContentID != "" {
+		// It is not saved any more. A new download were a try, or nobody knows its address.
+		return "", nzbEnd{outcome: keep.NZBUnclear}
 	}
 	return p.fetchNZB(ctx, j, t, r)
+}
+
+// savedNZB is the vault key of r's NZB, "" if it is not saved, and the receipt of its download,
+// if there is one.
+func (p *pass) savedNZB(ctx context.Context, r core.Release) (key vault.Key, receipt keep.GrabReceipt, err error) {
+	if indexer, names := p.Usenet.Names(r); indexer != "" {
+		if receipt, err = p.Store.KnownGrab(ctx, indexer, names); err != nil && !errors.Is(err, keep.ErrNotFound) {
+			return "", receipt, err
+		}
+	}
+	// What was downloaded is known by its content. The indexer may have given
+	// the release other names since.
+	for _, content := range []string{receipt.ContentKey, r.ContentID} {
+		if content == "" {
+			continue
+		}
+		if _, err := p.Vault.Entry(ctx, vault.Key(content)); err == nil {
+			return vault.Key(content), receipt, nil
+		} else if !errors.Is(err, vault.ErrNotFound) {
+			return "", receipt, err
+		}
+	}
+	key, err = p.Usenet.Stored(ctx, r)
+	return key, receipt, err
 }
 
 // fetchNZB downloads the NZB of r once: its receipt is written with the charge

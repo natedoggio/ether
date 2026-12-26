@@ -1191,7 +1191,8 @@ func (w worker) changed() func() bool {
 // notes the round that it makes. walks hears of those of the title
 // that has its turn. If no source answered one, the job does not look again for the source:
 // its title waits in the list, and while that goes on the list has it searched for
-// (keep.Walks.PutsOff).
+// (keep.Walks.PutsOff). A job that no source of its version answered keeps its question
+// (keep.Unheard), also when it asks by itself later.
 type notingStep struct {
 	Step
 	store *keep.Store
@@ -1202,14 +1203,18 @@ type notingStep struct {
 }
 
 func (s notingStep) Run(ctx context.Context, j keep.Job) Result {
-	if s.walks == nil {
+	if s.walks == nil && j.Unheard().At.IsZero() {
 		return s.step(ctx, j)
 	}
 	ctx, answers := core.WithSourceAnswers(ctx)
 	r := s.step(ctx, j)
 	did := r.Settle != nil || r.Verdict == Matched || r.Verdict == Downloading
-	if s.walks.Stepped(j, answers, did, unasked(j, r)); !did && answers.Noted() && !answers.Answered() {
+	if s.walks != nil {
+		s.walks.Stepped(j, answers, did, unasked(j, r))
+	}
+	if !did && answers.Noted() && !answers.Answered() {
 		r.Source, r.Holds = time.Time{}, false
+		r.Unheard = j.AsksAgain(answers, j.LeaseUntil.Add(-lease)) // it was claimed then
 	}
 	return r
 }

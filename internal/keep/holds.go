@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -427,8 +428,9 @@ func (s *Store) bindLocked(ctx context.Context, k Keep, b Binding, former choice
 	return s.replaceChoice(ctx, b, former, parked)
 }
 
-// setChoice writes the choice, and tells the title's other rows whom it is for. With
-// ErrStale it wrote nothing: the title is another episode's, or a person refuses the copy
+// setChoice writes the choice, and tells the title's other rows whom it is for, and that there is
+// a torrent to look at (markBeside), also if this row had it before: it can have been put back.
+// With ErrStale it wrote nothing: the title is another episode's, or a person refuses the copy
 // (refusesChoice).
 func (s *Store) setChoice(ctx context.Context, b Binding, former choice) error {
 	var crc any
@@ -496,8 +498,16 @@ func (s *Store) setChoice(ctx context.Context, b Binding, former choice) error {
 		set += `chosen_at=?,chosen_hold=?,`
 		args = append(args, chosen, hold)
 	}
-	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(CAST(? AS BIGINT),0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,`+set+`revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, append(args, b.KeepID, b.TitleKey, b.Revision)...)); err != nil || !stories || !former.several {
+	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(CAST(? AS BIGINT),0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,`+set+`revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, append(args, b.KeepID, b.TitleKey, b.Revision)...)); err != nil {
 		return err
+	}
+	if b.HoldID != 0 && slices.ContainsFunc(former.beside, func(hold int64) bool { return hold != b.HoldID }) {
+		if err := s.markBeside(ctx, []int64{b.KeepID}); err != nil {
+			return err
+		}
+	}
+	if !stories || !former.several {
+		return nil
 	}
 	return s.tellStories(ctx, its)
 }

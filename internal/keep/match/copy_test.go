@@ -18,7 +18,7 @@ import (
 // closes it once its item is known, with the binding unchanged and nothing
 // removed. An automatic job takes any release it accepts. A pick takes only
 // its own: here a second item of the same content. An item that can be the
-// add's own is left to the add.
+// add's own is left to the add. No source is asked for either.
 func TestCopyBindsWhileAddOpen(t *testing.T) {
 	const transfer, uncertain, unreadable = "own add in transfer", "own add's item not known", "own add's row unreadable"
 	const noAccount = "own add's account not readable"
@@ -68,6 +68,13 @@ func TestCopyBindsWhileAddOpen(t *testing.T) {
 					if own == noAccount {
 						must(dbOf(s.Store).ExecContext(ctx, `UPDATE keep_dispatches SET selected='x',account_fp='',item_id=''`))
 					}
+
+					// From now on no source is asked: it goes by its pick, or by what the library has.
+					s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+						t.Error("a source is asked while the add is open")
+						return rows, nil
+					}
+					s.Stored = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 
 					// A finished copy: another release, or a pick's own content.
 					content := rows[1].TorrentInfoHash()
@@ -204,7 +211,8 @@ func TestDiscReleaseBinding(t *testing.T) {
 
 // Before a title's file selection goes out again it takes a finished copy
 // it finds, on whatever account: no selection is sent then. Without one, and
-// whatever else the search or the accounts answer, the selection goes on.
+// whatever else the library or the accounts answer, the selection goes on. It goes by what is
+// known already: no source is asked.
 func TestCopyBeforeResumedSelection(t *testing.T) {
 	const same, other = "same account", "other account"
 	for _, picked := range []bool{false, true} {
@@ -212,13 +220,13 @@ func TestCopyBeforeResumedSelection(t *testing.T) {
 			name string
 			copy string
 			own  debrid.ObservedState // the state of the add's own item
-			err  error                // of the search
+			err  error                // of the look at the library
 		}{
 			{"a copy on the other account", other, debrid.ObservedAwaitSelection, nil},
 			{"a copy on the same account", same, debrid.ObservedAwaitSelection, nil},
 			{"no copy", "", debrid.ObservedAwaitSelection, nil},
 			{"only the own item, finished", "", debrid.ObservedFinished, nil},
-			{"the search fails", "", debrid.ObservedAwaitSelection, errors.New("down")},
+			{"the library cannot be read", "", debrid.ObservedAwaitSelection, errors.New("down")},
 		} {
 			t.Run(fmt.Sprint(tc.name, "/picked ", picked), func(t *testing.T) {
 				ctx := t.Context()
@@ -255,8 +263,15 @@ func TestCopyBeforeResumedSelection(t *testing.T) {
 					two.Items[content] = []debrid.KeepItem{{ID: "copy", State: debrid.ObservedFinished}}
 				}
 				s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{one, two} }
-				if tc.err != nil {
-					s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return nil, tc.err }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+					t.Error("a source is asked while the add is open")
+					return rows, nil
+				}
+				s.Stored = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+					if tc.err != nil {
+						return nil, tc.err
+					}
+					return rows, nil
 				}
 				resumed := 0
 				s.ResumeSelection = func(context.Context, string, debrid.KeepResume) error { resumed++; return nil }

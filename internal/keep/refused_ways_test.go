@@ -238,7 +238,9 @@ func TestWhoAsksForBlocks(t *testing.T) {
 		"Unbind":              "takes a copy away",
 		"Publish":             "setChoice",
 		"SettleDispatch":      "setChoice",
-		"BindHeld":            "bindPage",
+		"BindHeld":            "bindAll",
+		"BindVersions":        "bindAll",
+		"bindAll":             "bindPage",
 		"bindFound":           "bindPage",
 		"bring":               "bindPage",
 		"bringShow":           "bindPage",
@@ -248,7 +250,8 @@ func TestWhoAsksForBlocks(t *testing.T) {
 		"upgradeTo":           "offerCopies",
 		"offerCopies":         asks,
 		"onTheWay":            "offerCopies",
-		"upgradeEach":         asks,
+		"upgradeEach":         "betterThan",
+		"betterThan":          asks,
 		"act":                 "a person presses, and the job searches",
 		"offerFed":            "offerTitle",
 		"offerTitle":          asks,
@@ -275,7 +278,7 @@ func TestWhoAsksForBlocks(t *testing.T) {
 		"match.addsClosed":  "match", // which goes by what it was lent
 		"match.execute":     "match",
 	}
-	does := map[string]bool{"setChoice": true, "bindPage": true, "bindLocked": true, "replaceChoice": true, "bindFound": true, "BindHeld": true, "startSeasonJob": true, "upgradeTo": true,
+	does := map[string]bool{"setChoice": true, "bindPage": true, "bindLocked": true, "replaceChoice": true, "bindFound": true, "BindHeld": true, "BindVersions": true, "bindAll": true, "startSeasonJob": true, "upgradeTo": true,
 		"startUpgrade": true, "offerFed": true, "BeginDispatch": true, "BindSelection": true, "BindJobSelection": true, "ResumeSelection": true, "standUp": true, "Fetch": true, "isFor": true, "OpenAdds": true}
 	question := map[string]bool{"refuses": true, "refusesRelease": true, "Covers": true, "refusesChoice": true, "formerAllowed": true}
 	found := map[string]bool{}

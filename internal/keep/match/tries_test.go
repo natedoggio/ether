@@ -199,12 +199,14 @@ func TestUnprovenWithNoTryLeft(t *testing.T) {
 		before   []keep.Attempt // what the job knows of it already
 		gone     bool           // it is not saved any more
 		plays    bool           // somebody plays for an hour, once it is known
+		secret   bool           // its address cannot be written down
 		want     string
 		searches int
 		fetched  int
 	}{
 		{name: "the last try", rows: []core.Release{nzbRow("a", 1080)}, upload: denies, want: "a", searches: 1, fetched: 1},
 		{name: "somebody plays then", rows: []core.Release{nzbRow("a", 1080)}, upload: denies, plays: true, want: "a", searches: 1, fetched: 1},
+		{name: "its address cannot be written down", rows: []core.Release{nzbRow("a", 1080)}, upload: denies, secret: true, want: "a", searches: 1, fetched: 1},
 		{name: "known before the last try", rows: []core.Release{nzbRow("a", 1080), torrentRow(1, 720)}, upload: denies,
 			before: []keep.Attempt{{ReleaseID: "a", Outcome: keep.NZBUnproven}}, want: "a", searches: 1},
 		{name: "not saved any more", rows: []core.Release{nzbRow("a", 1080), torrentRow(1, 720)}, upload: denies,
@@ -219,8 +221,11 @@ func TestUnprovenWithNoTryLeft(t *testing.T) {
 			if tc.before != nil && !tc.gone {
 				n.put(nzbRow("a", 1080))
 			}
-			s.Usenet.Later = func(r core.Release) (core.Release, bool) { return r, true }
+			s.Usenet.Later = func(r core.Release) (core.Release, bool) { return r, !tc.secret }
 			s.Offered = func(_ context.Context, _ *core.Title, _ core.KeepAsker, r core.Release) ([]core.Release, error) {
+				if tc.secret && r.GUID+r.NZBURL != "" {
+					t.Errorf("its address was written down: %q, %q", r.GUID, r.NZBURL)
+				}
 				return []core.Release{r}, nil
 			}
 			searches := 0

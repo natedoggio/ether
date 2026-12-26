@@ -364,8 +364,9 @@ func (b Binding) release(h Hold) core.Release {
 	return keptCopy{title: b.TitleKey, release: b.ReleaseID, protocol: h.Protocol, content: h.ContentKey, name: h.Name, story: b.Story.number(), size: h.Size}.asRelease()
 }
 
-// formerAllowed are those of the first rows ids whose former copy nobody refuses. Nobody
-// compared it with the blocks while the row was bound to nothing.
+// formerAllowed are those of the first rows ids that may have their former copy now, as for any
+// other binding: nobody refuses it, and neither a strict pin nor what Ether found of it bars it
+// (RepairEnv.Bars), unless a person picked it. Nobody asked while the row was bound to nothing.
 func (s *Store) formerAllowed(ctx context.Context, back map[int64]formerCopy, ids []int64) (map[int64]bool, error) {
 	out := map[int64]bool{}
 	for _, id := range ids {
@@ -387,7 +388,8 @@ func (s *Store) formerAllowed(ctx context.Context, back map[int64]formerCopy, id
 		return nil, err
 	}
 	for _, c := range was {
-		out[c.keep] = !r.Covers(c.keep, c.title, c.asRelease(), c.chosen())
+		rel, bars := c.asRelease(), s.changes.repairs.Bars
+		out[c.keep] = !r.Covers(c.keep, c.title, rel, c.chosen()) && (c.chosenAt != 0 || bars == nil || !bars(c.title, rel))
 	}
 	return out, nil
 }

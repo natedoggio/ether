@@ -2075,7 +2075,7 @@ var workOfFilm = map[string]func(w *listsWorld, k Keep){
 	"no work": func(w *listsWorld, k Keep) { w.exec(`DELETE FROM keep_jobs WHERE keep_id=?`, k.ID) },
 	"queued":  func(*listsWorld, Keep) {},
 	"running": func(w *listsWorld, k Keep) {
-		w.exec(`UPDATE keep_jobs SET status='running',owner_node='n',lease_until=?,due_at=NULL WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, ms(testEpoch.Add(time.Hour)), k.ID)
+		w.exec(`UPDATE keep_jobs SET status='running',owner_node='n',lease_until=?,due_at=NULL,adds=3,tried=4 WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, ms(testEpoch.Add(time.Hour)), k.ID)
 	},
 	"waiting for days": func(w *listsWorld, k Keep) {
 		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='no-release',adds=3,tried=4,wait_until=?,due_at=?,waiting_since=1 WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, ms(testEpoch.Add(72*time.Hour)), ms(testEpoch.Add(72*time.Hour)), k.ID)
@@ -2258,11 +2258,11 @@ func TestWhileLeaving(t *testing.T) {
 						busy(w, k)
 						look := func() string {
 							var out string
-							check(t, w.s.each(ctx, `SELECT status,outcome,adds,tried FROM keep_jobs WHERE keep_id=? ORDER BY id`, func(r *sql.Rows) error {
+							check(t, w.s.each(ctx, `SELECT id,status,outcome,adds,tried FROM keep_jobs WHERE keep_id=? ORDER BY id`, func(r *sql.Rows) error {
+								var id, adds, tried int
 								var status, outcome string
-								var adds, tried int
-								err := r.Scan(&status, &outcome, &adds, &tried)
-								out += fmt.Sprintln(status, outcome, adds, tried)
+								err := r.Scan(&id, &status, &outcome, &adds, &tried)
+								out += fmt.Sprintln(id, status, outcome, adds, tried)
 								return err
 							}, k.ID))
 							return out
@@ -2273,8 +2273,13 @@ func TestWhileLeaving(t *testing.T) {
 						if !must(w.s.Departures(ctx)) || look() != before {
 							t.Fatal("the title was seen to already")
 						}
-						if name == "a press" && kind == "waiting for days" {
-							before = "" // hurried, as by a press on any list's title
+						if name == "a press" {
+							switch kind {
+							case "waiting for days":
+								before = "" // hurried, as by a press on any list's title
+							case "running": // taken from its step, which began for a list
+								before = strings.Replace(before, "running", "queued", 1)
+							}
 						}
 						c.do(w)
 						w.feed()
@@ -2295,6 +2300,13 @@ func TestWhileLeaving(t *testing.T) {
 						}
 						if c.end.same && before != "" && look() != before {
 							t.Errorf("its work was\n%sand is\n%s", before, look())
+						}
+						if c.end.people {
+							var of int
+							check(t, w.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_jobs WHERE status IN ('queued','running','waiting') AND rank<>0 AND keep_id=?`, k.ID).Scan(&of))
+							if of != 0 {
+								t.Error("its job is not that person's")
+							}
 						}
 						if kept && must(w.s.wanted(ctx, now.ID)) != c.end.same {
 							t.Error("wanted:", !c.end.same)

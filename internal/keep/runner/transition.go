@@ -90,6 +90,8 @@ type Result struct {
 	// Source is when a source can be asked that the step's search went without, zero
 	// for none or if nobody knows (lookAgain).
 	Source time.Time
+	// Unheard is what the job keeps of its question that no source answered, zero for none.
+	Unheard keep.Unheard
 	// Holds is set when the step did nothing with what it found: that source only waits
 	// for its turn, which is near.
 	Holds bool
@@ -335,6 +337,14 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 		j.ResumeRelease = keep.WithAgainAt(keep.KeepAnswer(record, j.ResumeRelease), keep.AgainAt(record))
 	}
+	if !r.Unheard.At.IsZero() {
+		var end time.Time
+		if j.Kind == keep.JobUpgrade {
+			end = j.UpgradeUntil()
+		}
+		r.Unheard.At = spread(r.Unheard.At, end, e)
+	}
+	j.ResumeRelease = keep.WithUnheard(j.ResumeRelease, r.Unheard)
 	if r.Others && j.OthersUntil.IsZero() {
 		j.OthersUntil = e.now.Add(keep.OthersWait)
 	}
@@ -475,6 +485,15 @@ func resolve(j keep.Job, e event) keep.Job {
 		if what, until, over := seasonEnd(j, e); over {
 			j.EndSeason(what, until)
 			return j
+		}
+	}
+	if at := r.Unheard.At; !at.IsZero() {
+		switch asked := !before.Unheard().At.IsZero(); { // by itself: a turn of the list says at its end
+		case upgrade && upgradeEnds(j, e) && at.Before(j.UpgradeUntil()):
+			j.Outcome, j.WaitingSince, j.RetryAt, j.WaitUntil, j.Park = keep.JobWaiting, time.Time{}, time.Time{}, at, ""
+			return j
+		case asked && j.Outcome == keep.JobNoRelease && j.Status == keep.JobParked:
+			j.RetryAt, j.WaitUntil = time.Time{}, at
 		}
 	}
 	if upgrade && upgradeEnds(j, e) {
@@ -667,19 +686,14 @@ func nzbsEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over bo
 
 // lookAgain is the one rule for a source that was missing when a step ended with nothing
 // to go on with, for a job that is looked at next at that time. It has j wait for the one
-// look of its round (keep.Job.MayLook), spread a little so that titles do not wake
-// together. Without a look to come the round is over, and the record says no more of it.
+// look of its round (keep.Job.MayLook), spread a little. Without a look to come the round is over, and the record says no more of it.
 // It is not over for a title that waits for room, for adds or for an account: that can be
 // woken before its time, and has found something.
 func lookAgain(j *keep.Job, e event, next time.Time) bool {
 	at := e.result.Source
 	switch {
 	case j.Status == keep.JobParked && j.Park == "" && j.MayLook(at, next, e.now):
-		d := max(0, at.Sub(e.now))
-		at = e.now.Add(d + time.Duration(e.jitter*float64(min(d/32, 5*time.Minute)+time.Second)))
-		if at.After(next) {
-			at = next
-		}
+		at = spread(at, next, e)
 		j.RetryAt, j.WaitUntil = time.Time{}, at
 	case j.Park == "" && (e.result.Verdict == Retry || e.result.Verdict == AddsOff):
 		return false
@@ -688,6 +702,17 @@ func lookAgain(j *keep.Job, e event, next time.Time) bool {
 	}
 	j.ResumeRelease = keep.WithAgainAt(j.ResumeRelease, at)
 	return !at.IsZero()
+}
+
+// spread is at, or now, and a little more, so that jobs that wait for one source do not wake
+// together, but never the end of what the job waits in, if it has one: at itself is before that.
+func spread(at, end time.Time, e event) time.Time {
+	d := max(0, at.Sub(e.now))
+	later := e.now.Add(d + time.Duration(e.jitter*float64(min(d/32, 5*time.Minute)+time.Second)))
+	if at = e.now.Add(d); !end.IsZero() && !later.Before(end) {
+		return at
+	}
+	return later
 }
 
 func later(a, b time.Time) time.Time {

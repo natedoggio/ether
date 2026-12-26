@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -489,17 +488,18 @@ func (s *Store) lookAgain(ctx context.Context, keeps ...int64) error {
 }
 
 // lockLosses locks the open losses a publication can make due: those of its
-// titles, those of the torrent, and those of the titles bound to it, which can be
+// titles, those of the torrents, and those of the titles bound to them, which can be
 // of the torrent they had before.
-func (s *Store) lockLosses(ctx context.Context, content string, keeps ...int64) error {
+func (s *Store) lockLosses(ctx context.Context, contents []string, keeps ...int64) error {
 	if store.DialectOf(s.pool) != store.Postgres {
 		return nil
 	}
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
 		return err
 	}
-	_, err := s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND (keep_id IN (`+marks(len(keeps))+`) OR hold_id IN (SELECT id FROM keep_holds WHERE protocol=? AND content_key=?)
- OR keep_id IN (SELECT b.keep_id FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE h.protocol=? AND h.content_key=?))`, append(anys(keeps), core.ProtocolTorrent, content, core.ProtocolTorrent, content)...)
+	in, args := ` IN (`+marks(len(contents))+`)`, anys(contents)
+	_, err := s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND (keep_id IN (`+marks(len(keeps))+`) OR hold_id IN (SELECT id FROM keep_holds WHERE protocol='torrent' AND content_key`+in+`)
+ OR keep_id IN (SELECT b.keep_id FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE h.protocol='torrent' AND h.content_key`+in+`))`, slices.Concat(anys(keeps), args, args)...)
 	return err
 }
 

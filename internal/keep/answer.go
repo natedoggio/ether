@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // A person's Search for a film that is not out at home yet is one search. Once a
@@ -183,6 +186,64 @@ func WithUnanswered(record string, nobody bool) string {
 func (j Job) LooksAgain() bool {
 	at := AgainAt(j.ResumeRelease)
 	return j.Status == JobParked && !at.IsZero() && at.UnixMilli() == j.WaitUntil.UnixMilli()
+}
+
+// Unheard is what a job knows of its question that a list of titles asked and no source of its
+// version has answered: when it is asked again, and in how many turns nobody answered that said
+// no time (silentUntil). The resume record has it from the end of such a step to the end of the
+// next one. In the turn of a list the list has the title searched for once more, in
+// all its versions, unless one of them was heard: then each of the others goes on by itself
+// (Walks.overTurn, putsOff).
+type Unheard struct {
+	At     time.Time
+	Silent int
+}
+
+type unheardField struct {
+	At     int64 `json:"at"`
+	Silent int   `json:"silent"`
+}
+
+// Unheard is that of the job, zero for none.
+func (j Job) Unheard() Unheard {
+	var r struct {
+		Unheard unheardField `json:"unheard"`
+	}
+	if j.ResumeRelease == "" || json.Unmarshal([]byte(j.ResumeRelease), &r) != nil {
+		return Unheard{}
+	}
+	return Unheard{fromMS(r.Unheard.At), r.Unheard.Silent}
+}
+
+// WithUnheard is the record with that, or without it.
+func WithUnheard(record string, u Unheard) string {
+	if !u.At.IsZero() {
+		b, _ := json.Marshal(unheardField{u.At.UnixMilli(), u.Silent})
+		return withField(record, "unheard", b)
+	} else if strings.Contains(record, `"unheard"`) {
+		return withField(record, "unheard", nil)
+	}
+	return record
+}
+
+// AsksAgain is what the job, whose step at now asked and heard of no source what a records, keeps
+// of its question: nothing once nobody is to be asked, or was silent as often as a list bears.
+func (j Job) AsksAgain(a *core.SourceAnswers, now time.Time) Unheard {
+	if unasked, held, _ := a.Unasked(); unasked && !held {
+		return Unheard{}
+	}
+	had := j.Unheard().Silent
+	until, silent, over := silentUntil(a, had, now)
+	if over {
+		return Unheard{}
+	}
+	return Unheard{turnAt(until, now), silent}
+}
+
+// asksOn reports whether j waits to ask that question by itself.
+func (j Job) asksOn() bool {
+	u := j.Unheard()
+	return j.Status == JobParked && !u.At.IsZero() && u.At.UnixMilli() == j.WaitUntil.UnixMilli()
 }
 
 // OnlyWaits is record without what a search found, "" if it waits for nothing: it names the

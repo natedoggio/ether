@@ -329,6 +329,7 @@
 {"name":"keep_ask_titles_key","table":"keep_ask_titles","def":"ON keep_ask_titles(title_key)"},
 {"name":"keep_ask_titles_waiting","table":"keep_ask_titles","def":"ON keep_ask_titles(list_id,place) WHERE state='waiting'"},
 {"name":"keep_bindings_attention","table":"keep_bindings","def":"ON keep_bindings(keep_id,title_key) WHERE job_need\u003c\u003e''"},
+{"name":"keep_bindings_beside","table":"keep_bindings","def":"ON keep_bindings(beside_at,title_key) WHERE beside_at\u003e0"},
 {"name":"keep_bindings_hold","table":"keep_bindings","def":"ON keep_bindings(hold_id)"},
 {"name":"keep_bindings_story","table":"keep_bindings","def":"ON keep_bindings(story) WHERE story\u003c\u003e''"},
 {"name":"keep_bindings_title","table":"keep_bindings","def":"ON keep_bindings(title_key)"},

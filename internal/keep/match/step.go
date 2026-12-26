@@ -55,7 +55,9 @@ type Sources struct {
 	WithinLimits func(t *core.Title, as core.KeepAsker, rel core.Release) (bool, error) // resolver.KeepWithinLimits; nil allows every release
 	// MayCome reports whether a release may still be got for the version from where it was
 	// listed: resolver.KeepMayCome. It is asked right before anything is sent for it. Nil: it may.
-	MayCome     func(title core.RatingKey, as core.KeepAsker, rel core.Release) bool
+	MayCome func(title core.RatingKey, as core.KeepAsker, rel core.Release) bool
+	// On reports whether Keep is switched on; nil: it is.
+	On          func() bool
 	Inventories func(context.Context) []debrid.KeepInventory
 	// An episode's job looks at the torrents its show's kept episodes hold
 	// before it searches (fromHeld): RankHeld is resolver.RankHeldForKeep, and
@@ -175,11 +177,13 @@ type pass struct {
 	several bool
 	slot    string
 	as      core.KeepAsker
+	beside  []keep.HeldFile           // what its other versions are bound to, nil if nobody asked (takeItem); per run
 	others  map[string]bool           // keep.OthersHave; per run
 	pending []core.Release            // that are on their way on an account, best first; per run
 	rows    []core.Release            // what the search of this run found, best first
 	loading map[string]bool           // of them, what an account loads that the job waits for no more (keep.Job.OthersUntil)
 	sending bool                      // the job has an add open; per run
+	sent    []core.Release            // what the open adds of its title are of; per run
 	took    *decision                 // the offer that the walk through the candidates ended with
 	steps   map[string]int            // the quality of what the search of this run found, by sameRelease
 	stood   map[string][]accountStand // which accounts took adds when the walk began (takeNow); per run
@@ -217,6 +221,7 @@ type Resume struct {
 	Posted   int64  `json:"posted,omitempty"`
 	GUID     string `json:"guid,omitempty"` // of an NZB found earlier (keep.Pick)
 	Link     string `json:"link,omitempty"`
+	Saved    string `json:"saved,omitempty"`
 	// Of a release that is put back (keep.Pick).
 	By        keep.BoundBy `json:"by,omitempty"`
 	FileSize  int64        `json:"file_size,omitempty"`
@@ -272,7 +277,7 @@ type decision struct {
 	// decides it); uncached marks a decision that depends on this job's own
 	// add or on the title's binding. Neither is cached.
 	gone, uncached bool
-	release        core.Release // what is bound, of an upgrade alone
+	release        core.Release // what is bound: of a torrent always (addItem), of an NZB for an upgrade
 	// offers are the copies of the title in torrents that only other versions have
 	// (versions.go), by the torrent, while something better may still be got.
 	offers map[string]decision
@@ -506,7 +511,8 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 	// unless the title finds a finished copy it can bind. A
 	// picked job selects only on its pick's add, with the pick's target.
 	var own, selecting *keep.Dispatch
-	sending := false
+	sending, mine := false, false // an add of the title is open; one of this job
+	p.sent = nil
 	if p.Add != nil || p.ResumeSelection != nil {
 		open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 		if err != nil {
@@ -514,8 +520,12 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 		}
 		sending = len(open) != 0
 		for i, d := range open {
+			mine = mine || d.JobID == j.ID
 			if d.Unreadable {
 				continue
+			}
+			if rel, ok := sentRelease(d); ok {
+				p.sent = append(p.sent, rel)
 			}
 			if d.JobID == j.ID {
 				own = &open[i]
@@ -536,7 +546,7 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 	}
 	p.marked = key.marked
 	p.own, p.unlisted, p.wrong = own, map[keep.OpenContent]bool{}, map[string]bool{}
-	p.others, p.pending, p.took, p.steps, p.rows, p.loading, p.sending, p.spared = nil, nil, nil, nil, nil, map[string]bool{}, sending, false
+	p.beside, p.others, p.pending, p.took, p.steps, p.rows, p.loading, p.sending, p.spared = nil, nil, nil, nil, nil, nil, map[string]bool{}, sending, false
 	p.job, p.excluded = j, map[keep.OpenContent]keep.Exclusion{}
 	// Picking the copy the title is bound to republishes that hold as it
 	// is (descriptor), on every path of this run.
@@ -572,7 +582,7 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 		return p.resume(stepCtx, j, *selecting, p.as)
 	}
 	if selecting != nil {
-		d, ok = p.copyOf(ctx, j, p.as, prior, exact, now)
+		d, ok = p.copyOf(ctx, j, prior, exact, now)
 		sawPrivate = exact && d.result.PickPrivate
 		if !ok {
 			return p.resume(stepCtx, j, *selecting, p.as)
@@ -605,6 +615,9 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 		if err != nil {
 			return runner.Result{Err: err}
 		}
+		// It asks nobody while its add is open, whatever its tries: that is its release now. The
+		// one of a season's job and of a repair is in the record as it is.
+		follows := sending && !p.repairs && j.Kind != keep.JobSeason && (!picked || mine)
 		if _, takes := l.film.Fed(t); l.fed && takes == nil {
 			return runner.Result{Verdict: runner.Unreleased, ResumeRelease: keep.OnlyWaits(prior.encode())} // its date is another now
 		}
@@ -626,7 +639,18 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 				stepCtx, ctx, stop = again, reads(again), stopAgain
 			}
 		}
+		if follows {
+			if d, found = p.has(ctx, j, t, l.film, prior, picked, now); !found && d.result.Verdict == runner.AccountUnreadable {
+				return d.result
+			} else if !found {
+				return p.follow(ctx, j)
+			}
+		}
 		asks := !found && !l.waits && !l.fed && !lent && !sending
+		if asks && p.waitedInVain(j) { // what has come since for another version is had without a search
+			d, found = p.spare(ctx, t, now)
+			asks = !found
+		}
 		if asks && p.up == nil && !j.TriesLeft(0) { // it could try nothing that a search finds
 			if d, found = p.spare(ctx, t, now); !found {
 				return runner.Result{Verdict: runner.Exhausted, Coverage: j.Coverage}
@@ -740,7 +764,7 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 // with its file selection, which may start a download. It leaves the
 // selection its share of the step's time; anything but a copy found is
 // false, and the selection goes on.
-func (p *pass) copyOf(ctx context.Context, j keep.Job, as core.KeepAsker, prior Resume, exact bool, now time.Time) (decision, bool) {
+func (p *pass) copyOf(ctx context.Context, j keep.Job, prior Resume, exact bool, now time.Time) (decision, bool) {
 	t, _ := p.title(ctx, j.TitleKey)
 	if t == nil || t.IsFutureRelease(now) {
 		return decision{}, false
@@ -754,11 +778,45 @@ func (p *pass) copyOf(ctx context.Context, j keep.Job, as core.KeepAsker, prior 
 	if err != nil {
 		return decision{}, false
 	}
-	mctx, coverage := core.WithSearchCoverage(ctx)
-	d := p.match(mctx, l.search, t, as, prior, j.Reason == keep.ReasonPicked, now)
-	if l.waits || l.fed || l.told {
-		d.result.Search = nil
+	return p.has(ctx, j, t, l.film, prior, j.Reason == keep.ReasonPicked, now)
+}
+
+// has is the copy that an account has by now of what is known for the job j, whose add is open:
+// of its pick, or of what is on its way and of the answer that it has already, or else of what
+// Ether's library has for its title. The step goes by that as by the answer of a round, so no
+// source is asked.
+func (p *pass) has(ctx context.Context, j keep.Job, t *core.Title, film Film, prior Resume, picked bool, now time.Time) (decision, bool) {
+	own := p.sent
+	if picked {
+		own = []core.Release{prior.release()}
 	}
+	own = slices.DeleteFunc(slices.Clone(own), func(r core.Release) bool { return p.Bars != nil && p.Bars(t.Key, r) })
+	more := p.Stored
+	if found, ok := j.Answer(); picked {
+		more = nil
+	} else if ok {
+		more = p.again(found)
+	}
+	known := func(ctx context.Context, t *core.Title, as core.KeepAsker) (core.KeepReview, error) {
+		if more == nil {
+			return core.KeepReview{Eligible: own}, nil
+		}
+		rows, err := more(ctx, t, as)
+		rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool {
+			return slices.ContainsFunc(own, func(o core.Release) bool { return sameRelease(o) == sameRelease(r) })
+		})
+		return core.KeepReview{Eligible: append(slices.Clone(own), rows...)}, err
+	}
+	all, joins := p.Sources, p.joins
+	defer func() { p.Sources, p.joins = all, joins }()
+	p.Sources, p.joins = all.answeredBy(&runner.Round{Read: known}), true
+	mctx, coverage := core.WithSearchCoverage(ctx)
+	search := p.search
+	if !picked {
+		search = film.home(search)
+	}
+	d := p.match(mctx, search, t, p.as, prior, picked, now)
+	d.uncached, d.result.Search = true, nil
 	d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
 	return d, len(d.routes) > 0 && ctx.Err() == nil && current(p.accounts)
 }
@@ -789,25 +847,35 @@ func (p *pass) verified(ctx context.Context, d *decision) bool {
 	return d.binding.Verify(ctx, p.Vault, vault.Key(d.hold.VaultKey)) && p.privacyHolds(ctx, *d)
 }
 
-// publicationCheck is the decision's, and for a season's job and a repair also that nothing
-// was pinned for the title since; what was blocked is asked with the binding. An upgrade has
-// more to ask (upgradeCheck).
+// publicationCheck is the decision's, and whether the title may have the torrent by the settings
+// of that moment (mayTake), however it was found; what was blocked is asked with the binding. An
+// upgrade has more to ask (upgradeCheck).
 func (p *pass) publicationCheck(d decision) func() error {
 	check := d.publicationCheck(p.accounts)
-	if p.up != nil {
-		still := p.upgradeCheck(d)
-		return func() error { return cmp.Or(check(), still()) }
-	}
-	if p.job.Kind != keep.JobSeason && !p.repairs {
-		return check
-	}
-	key, rel := p.job.TitleKey, p.job.ResumeRelease
-	return func() error {
-		if p.barred(key, rel) {
+	may := func() error {
+		if p.mayTake(d.release) != "" {
 			return keep.ErrStale
 		}
 		return check()
 	}
+	if p.up == nil {
+		return may
+	}
+	still := p.upgradeCheck(d)
+	return func() error { return cmp.Or(may(), still()) }
+}
+
+// mayTake is mayHave for the title of the job. What a person picked is theirs to choose: only
+// Keep has to be on. A season's job and a repair have one release, by the job's record.
+func (p *pass) mayTake(r core.Release) keep.Filled {
+	no := p.mayHave(p.job.TitleKey, p.as, r)
+	if no == keep.FilledSkipped && p.job.Reason == keep.ReasonPicked {
+		return ""
+	}
+	if no == "" && (p.job.Kind == keep.JobSeason || p.repairs) && p.barred(p.job.TitleKey, p.job.ResumeRelease) {
+		return keep.FilledSkipped
+	}
+	return no
 }
 
 // barred reports whether a rule of the title keeps the release of its season's
@@ -1537,7 +1605,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				}
 				r = named
 			}
-			why, err := p.unfit(t, r, files)
+			why, took, err := p.takeItem(ctx, &d, t, r, a, it.ID, files, now)
 			if err != nil {
 				return decision{}, "missing", err // nothing else is taken in its place
 			}
@@ -1548,7 +1616,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				}
 				continue
 			}
-			if d.addItem(t, r, a, it.ID, files, now, p.marked, p.picked) && len(d.routes) == 1 {
+			if took && len(d.routes) == 1 {
 				payload = files
 			}
 		}
@@ -1599,6 +1667,8 @@ func (p *pass) owns(a debrid.KeepInventory, hash, id string) bool {
 	return p.own != nil && p.own.Owns(keep.Claim{}, item, queue) && p.own.ContentKey == hash && p.own.ProviderID == a.ProviderID && p.own.AccountFP == a.Fingerprint
 }
 
+// addItem takes the copy of t in the item id of the account a for d, a file of the torrent r. No
+// torrent is bound but by this, so what is bound (release) is said here.
 func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time, marked keep.Marked, picked bool) bool {
 	if len(files) == 0 {
 		return false
@@ -1614,6 +1684,7 @@ func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory
 		return false
 	}
 	d.routes = append(d.routes, keep.Route{ProviderID: a.ProviderID, AccountFP: a.Fingerprint, ItemID: id, Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: selection, SeenAt: now})
+	d.release = r
 	return true
 }
 
@@ -1699,7 +1770,7 @@ func offered(p keep.Pick) (r Resume) {
 func (r Resume) release() core.Release {
 	rel := core.Release{Protocol: core.ProtocolTorrent, IndexerID: r.Source, ID: r.Release, InfoHash: r.Content, Name: r.Name, Size: r.Size, Private: r.Private, SourceLanguage: r.Language, Target: r.target()}
 	if r.Protocol == keep.UsenetProtocol {
-		rel.Protocol, rel.InfoHash, rel.GUID, rel.NZBURL = core.ProtocolUsenet, "", r.GUID, r.Link
+		rel.Protocol, rel.InfoHash, rel.GUID, rel.NZBURL, rel.ContentID = core.ProtocolUsenet, "", r.GUID, r.Link, r.Saved
 	}
 	if r.Posted != 0 {
 		rel.PubDate = time.UnixMilli(r.Posted)

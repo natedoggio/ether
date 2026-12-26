@@ -81,6 +81,7 @@ func TestJobAfterAnotherProfile(t *testing.T) {
 			h.settle()
 			if tc.bound {
 				bind()
+				h.settle() // else the sleep after this could be taken for the one after the change
 			}
 			switch {
 			case tc.gone: // its first row stands for no version any more

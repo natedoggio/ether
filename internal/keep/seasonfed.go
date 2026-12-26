@@ -341,6 +341,9 @@ func FoundPick(rel core.Release) Pick {
 		Language: rel.SourceLanguage, Audio: statedAudio(rel), Posted: ms(rel.PubDate)}
 	if rel.Protocol == core.ProtocolUsenet {
 		p.Protocol, p.GUID, p.Link = UsenetProtocol, rel.GUID, rel.NZBURL
+		if p.GUID == "" && p.Link == "" {
+			p.Saved = rel.ContentID
+		}
 	}
 	target := core.ReleaseTarget{}
 	if rel.Target != nil {

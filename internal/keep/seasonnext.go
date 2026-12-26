@@ -43,6 +43,9 @@ const (
 	lostFor    = 7 * 24 * time.Hour
 	// maxRefused is how many refused releases are remembered, the newest.
 	maxRefused = 200
+	// maxSaved is how many saved NZBs are remembered that the stored list does not name, the
+	// newest: those that feeds brought.
+	maxSaved = 200
 )
 
 // What a season waits for, or why it rests (keep_seasons.waits).
@@ -900,10 +903,22 @@ func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 	})
 }
 
-// forget removes what says nothing any more: of a release that the stored list names, that
-// it was tried still does (seasonOffered.old), and that its NZB is saved.
+// forget removes what says nothing any more. Of a release that the stored list names, that it was
+// tried still does (seasonOffered.old). That an NZB is saved, and that nobody can prove it, goes
+// with the NZB, wherever the season has it from: of those that the list does not name the newest
+// maxSaved are remembered.
 func (st *seasonState) forget(listed map[string]bool, now time.Time) {
-	st.sends = slices.DeleteFunc(st.sends, func(t seasonSend) bool { return !t.says(now) && !((t.tried() || t.Saved) && listed[t.Content]) })
+	saved := 0
+	for i := len(st.sends) - 1; i >= 0; i-- {
+		t := st.sends[i]
+		if t.says(now) || listed[t.Content] && (t.tried() || t.Saved) {
+			continue
+		}
+		if saved++; !t.Saved || saved > maxSaved {
+			st.sends = slices.Delete(st.sends, i, i+1)
+			saved--
+		}
+	}
 }
 
 // round notes that a round said nothing of the NZB, which may be tried again at until. Each

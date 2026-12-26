@@ -2124,46 +2124,122 @@ func (w *manyVersions) accounts(as func(*debrid.KeepInventory)) {
 	}
 }
 
-// The very file that another version of an episode has is this one's too, wherever it lies in its
-// torrent: whose it is was judged when that one was bound. Any other file has to lie in a folder
-// that can be the show's.
+// The very file that another version of an episode is bound to is this one's too, whatever show
+// its folder names: whose it is was judged when the other one got it. That goes for a binding that
+// is the episode's by the order that the show has now, whatever way the version takes and whatever
+// the account has room for. Any other file goes by its folder and its name.
 func TestVersionTakesTheFileOfAnother(t *testing.T) {
 	const theirs, size = "Harbour Lights/S01E02.mkv", int64(1 << 30)
+	in := func(d time.Duration) func(*manyVersions) {
+		return func(w *manyVersions) {
+			w.AddIn = func(context.Context, string, debrid.KeepNeed) time.Duration { return d }
+		}
+	}
+	accounts := map[string]func(*manyVersions){"free": in(0), "paused": in(5 * time.Hour), "full": func(w *manyVersions) {
+		in(0)(w)
+		must(dbOf(w.Store).ExecContext(w.Context(), `INSERT INTO keep_account_full(credential_fp,until) VALUES('cred',?)`, w.now.Add(48*time.Hour).UnixMilli()))
+	}}
 	for _, tc := range []struct {
 		name, path string
 		size       int64
-		has        string
+		set        string // of the other version's binding
+		has        bool
 	}{
-		{"the same file", theirs, size, "1, 1"},
-		{"another file", "Signal/S01E02.mkv", size, "1, waiting waiting"},
-		{"one of another size", theirs, size + 1, "1, waiting waiting"},
+		{"the same file", theirs, size, "", true},
+		{"another file", "Signal/S01E02.mkv", size, "", false},
+		{"one of another size", theirs, size + 1, "", false},
+		{"marked as another episode's", theirs, size, "story='tvdb:22',renumbered_revision=revision,renumbered_at=1", false},
+		{"it waits for its second look", theirs, size, "renumbered_revision=revision,renumbered_at=-1", false},
+		{"bound for another episode", theirs, size, "story='tmdb:22'", false},
+		{"bound for this one", theirs, size, "story='tmdb:99'", true},
+		{"marked before it was bound anew", theirs, size, "renumbered_revision=revision-1,renumbered_at=1", true},
 	} {
-		w := newVersions(t, keep.AutoSlot)
-		w.lists = map[string][]ranked{profileOf(keep.AutoSlot): {{1, 1}}, profileOf("uhd"): {{1, 1}}}
-		w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
-			return []core.Release{w.release(1)}, nil
-		}
-		turn(t, w.Sources, w.job(keep.AutoSlot))
-		must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_bindings SET file_path=?,file_size=?`, tc.path, tc.size))
-		w.Title = func(_ context.Context, key core.RatingKey) (*core.Title, error) { return epTitle(key), nil }
-		inventories := w.Inventories
-		w.Inventories = func(ctx context.Context) []debrid.KeepInventory {
-			all := inventories(ctx)
-			for i := range all {
-				all[i].Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
-					return []debrid.KeepFile{file("Signal/S01E04.mkv"), file(theirs)}, nil
+		for account, has := range accounts {
+			for _, way := range []string{"its search", "a press", "a look"} {
+				w := newVersions(t, keep.AutoSlot)
+				w.lists = map[string][]ranked{profileOf(keep.AutoSlot): {{1, 1}}, profileOf("uhd"): {{1, 1}}}
+				w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+					return []core.Release{w.release(1)}, nil
 				}
-				a := all[i]
-				all[i].Refresh = func(context.Context) debrid.KeepInventory { return a }
+				turn(t, w.Sources, w.job(keep.AutoSlot))
+				db := dbOf(w.Store)
+				must(db.ExecContext(t.Context(), `UPDATE keep_bindings SET bound_by='pick',file_path=?,file_size=?`, tc.path, tc.size))
+				w.Title = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+					ep := epTitle(key)
+					ep.IDs.TMDB, ep.ShowTitle = 99, "Signal"
+					return ep, nil
+				}
+				w.itemsHave(file("Signal/S01E04.mkv"), file(theirs))
+				has(w)
+				w.names = append(w.names, "uhd")
+				check(t, w.service().SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, episode.Key, []keep.Version{{ID: keep.AutoSlot, Profile: profileOf(keep.AutoSlot)}, {ID: "uhd", Profile: profileOf("uhd")}}, nil))
+				if tc.set != "" {
+					must(db.ExecContext(t.Context(), `UPDATE keep_bindings SET `+tc.set+` WHERE hold_id IS NOT NULL`))
+				}
+				switch way {
+				case "its search":
+					w.work()
+				case "a press":
+					must(db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='cancelled',due_at=NULL WHERE status='queued'`))
+					service := w.service().OfVersion("uhd")
+					service.StoredTitle = w.Title
+					if _, err := service.Act(t.Context(), keep.Principal{ID: 1, Owner: true}, episode.Key, keep.ActionSearch); tc.has {
+						check(t, err)
+					}
+					w.work()
+				case "a look":
+					must(db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='failed',outcome='exhausted',due_at=NULL WHERE id=?`, w.job("uhd").ID))
+					must(db.ExecContext(t.Context(), `UPDATE keep_bindings SET beside_at=1 WHERE keep_id=?`, w.row("uhd").ID))
+					w.looks()
+				}
+				if b := must(w.Store.Bindings(t.Context(), w.row("uhd").ID))[0]; (b.HoldID != 0) != tc.has || tc.has && b.FilePath != theirs {
+					t.Errorf("%s, by %s, the account is %s: it has %q, they have %s", tc.name, way, account, b.FilePath, w.has())
+				}
 			}
-			return all
 		}
-		w.AddIn = func(context.Context, string, debrid.KeepNeed) time.Duration { return 5 * time.Hour }
-		w.names = append(w.names, "uhd")
-		check(t, w.service().SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, episode.Key, []keep.Version{{ID: keep.AutoSlot, Profile: profileOf(keep.AutoSlot)}, {ID: "uhd", Profile: profileOf("uhd")}}, nil))
-		w.work()
-		if got := w.has(); got != tc.has {
-			t.Errorf("%s: they have %s", tc.name, got)
+	}
+}
+
+// itemsHave has the items of every account list these files.
+func (w *manyVersions) itemsHave(files ...debrid.KeepFile) {
+	inventories := w.Inventories
+	w.Inventories = func(ctx context.Context) []debrid.KeepInventory {
+		all := inventories(ctx)
+		for i := range all {
+			all[i].Files = func(context.Context, string, string) ([]debrid.KeepFile, error) { return files, nil }
+			a := all[i]
+			all[i].Refresh = func(context.Context) debrid.KeepInventory { return a }
+		}
+		return all
+	}
+}
+
+// A torrent that another version is bound to for an episode of the old order is no offer for the
+// one that has the number now, also when the file is named by that number.
+func TestNoLookAtTheOldNumber(t *testing.T) {
+	const named = "Signal/S01E02.mkv"
+	for set, want := range map[string]string{
+		"revision=revision": "1, 1",
+		"story='tvdb:22',renumbered_revision=revision,renumbered_at=1": "1, failed exhausted",
+		"story='tmdb:22'": "1, failed exhausted",
+	} {
+		w := newVersions(t, keep.AutoSlot, "uhd")
+		first, uhd := profileOf(keep.AutoSlot), profileOf("uhd")
+		w.lists = map[string][]ranked{first: {{1, 3}}}
+		w.runs(w.job(keep.AutoSlot))
+		w.lists[uhd] = []ranked{{1, 3}}
+		w.Title = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+			ep := epTitle(key)
+			ep.IDs.TMDB, ep.ShowTitle = 99, "Signal"
+			return ep, nil
+		}
+		w.itemsHave(file("Signal/S01E04.mkv"), file(named))
+		db := dbOf(w.Store)
+		must(db.ExecContext(t.Context(), `UPDATE keep_bindings SET file_path=?,`+set+` WHERE hold_id IS NOT NULL`, named))
+		must(db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='failed',outcome='exhausted',adds=10,due_at=NULL WHERE id=?`, w.job("uhd").ID))
+		must(db.ExecContext(t.Context(), `UPDATE keep_bindings SET beside_at=1 WHERE keep_id=?`, w.row("uhd").ID))
+		if w.looks(); w.has() != want {
+			t.Errorf("%s: they have %s", set, w.has())
 		}
 	}
 }

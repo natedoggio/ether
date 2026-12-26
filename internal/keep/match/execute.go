@@ -839,12 +839,12 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	if o.JobID != j.ID || !o.Followed() || !o.Charged || o.ItemID == "" || p.Claim == nil || exact && !prior.dispatched(o) {
 		return decision{}, false
 	}
-	rel := core.Release{Protocol: core.ProtocolTorrent, ID: o.ReleaseID, Name: o.ReleaseName, Size: o.ReleaseSize, InfoHash: o.ContentKey, Private: o.Private}
+	rel, ok := sentRelease(o)
+	if !ok {
+		return decision{}, false
+	}
 	if exact {
 		rel.IndexerID, rel.Private = prior.Source, o.Private || prior.Private
-	}
-	if o.Target != "" && json.Unmarshal([]byte(o.Target), &rel.Target) != nil {
-		return decision{}, false
 	}
 	t, _ := p.title(ctx, j.TitleKey)
 	if t == nil || t.IsFutureRelease(now) {
@@ -856,14 +856,17 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	}
 	d := decision{uncached: true}
 	dead := false
-	why, err := p.unfit(t, rel, files)
+	why, took, err := p.takeItem(ctx, &d, t, rel, a, o.ItemID, files, now)
 	if err != nil {
 		return decision{uncached: true, result: runner.Result{Err: err, Coverage: j.Coverage}}, true
 	}
 	season := j.Kind == keep.JobSeason || p.repairs
-	barred := season && p.barred(j.TitleKey, j.ResumeRelease) || p.barsUpgrade(j.TitleKey, rel)
-	refused := p.refuses(t, rel) // since it was sent
-	if why == "" && !barred && !refused && d.addItem(t, rel, a, o.ItemID, files, now, p.marked, p.picked) {
+	barred := p.mayTake(rel) == keep.FilledSkipped || p.barsUpgrade(j.TitleKey, rel) // as when it is bound (publicationCheck)
+	refused := p.refuses(t, rel)                                                     // since it was sent
+	if barred || refused {
+		d, took = decision{uncached: true}, false
+	}
+	if took {
 		d.binding.Story = chosenBy(d.binding.Story, rel.Target)
 		err := p.describe(ctx, &d, rel, files, now)
 		if dead = errors.Is(err, vault.ErrDead); err != nil && !dead {
@@ -893,6 +896,12 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		}
 	}
 	return d, true
+}
+
+// sentRelease is the release that the add o is of; false if its target cannot be read.
+func sentRelease(o keep.Dispatch) (core.Release, bool) {
+	rel := core.Release{Protocol: core.ProtocolTorrent, ID: o.ReleaseID, Name: o.ReleaseName, Size: o.ReleaseSize, InfoHash: o.ContentKey, Private: o.Private}
+	return rel, o.Target == "" || json.Unmarshal([]byte(o.Target), &rel.Target) == nil
 }
 
 // ownFiles reads the files of the finished item of j's own add o by its id; not
@@ -1253,11 +1262,11 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 			files, err = p.asBound(ctx, rel.InfoHash, files)
 		}
 		var d decision
-		why := ""
+		why, took := "", false
 		if err == nil {
-			why, err = p.unfit(t, rel, files)
+			why, took, err = p.takeItem(ctx, &d, t, rel, a, rc.ItemID, files, now)
 		}
-		if err != nil || why != "" || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked, p.picked) {
+		if !took || p.mayTake(rel) == keep.FilledSkipped {
 			if err == nil && p.up != nil && why != "" {
 				in.Unusable = keep.AttemptUnfit // proven: the add is over
 			}

@@ -821,17 +821,20 @@ func TestSeasonNZBFromAFeed(t *testing.T) {
 	for name, tc := range map[string]struct {
 		change func(w *newsTurning)
 		holds  int
+		why    error // the first one cannot be proven
 	}{
-		"Usenet alone":      {func(w *newsTurning) { w.seasons.AddsOn = func() bool { return false } }, 2},
-		"beside an account": {func(*newsTurning) {}, 2},
+		"Usenet alone":      {func(w *newsTurning) { w.seasons.AddsOn = func() bool { return false } }, 2, nil},
+		"beside an account": {func(*newsTurning) {}, 2, nil},
+		// It is taken after all else, and no search lists it.
+		"nobody can prove one": {func(*newsTurning) {}, 2, core.ErrCopyProviderContradicts},
 		"the accounts are full": {func(w *newsTurning) {
 			w.seasons.Takers = func() []string { return []string{"one cred"} }
 			must(dbOf(w.Store).ExecContext(t.Context(), `INSERT INTO keep_account_full(credential_fp,until) VALUES('one cred',?)`, executionTime.Add(6*time.Hour).UnixMilli()))
-		}, 2},
-		"no provider": {func(w *newsTurning) { w.set = "" }, 0},
+		}, 2, nil},
+		"no provider": {func(w *newsTurning) { w.set = "" }, 0, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			uploads := map[string]upload{"e1": {files: epFile(1)}, "e2": {files: epFile(2)}}
+			uploads := map[string]upload{"e1": {files: epFile(1), why: tc.why}, "e2": {files: epFile(2)}}
 			lists := func(int) string { return "" }
 			w := newNewsTurning(t, 2, uploads, func(ep int) string { return lists(ep) })
 			tc.change(w)
@@ -882,6 +885,9 @@ func TestSeasonNZBFromAFeed(t *testing.T) {
 			w.turns()
 			if got := w.holding(); len(got) != tc.holds || w.searches != searches || len(w.fetched) != tc.holds || len(w.sent) != 0 {
 				t.Errorf("holds %v after %d searches more, fetched %v", got, w.searches-searches, w.fetched)
+			}
+			if tc.why != nil && w.checked > 3 {
+				t.Errorf("%d checks", w.checked)
 			}
 		})
 	}

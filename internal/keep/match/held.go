@@ -64,8 +64,8 @@ func (p *pass) fromHeld(ctx context.Context, j keep.Job, t *core.Title, as core.
 }
 
 // bestHeld is the best of these torrents that has a copy of t, for that version: by its profile, pin and
-// blocks. its are the files that another version of t is bound to, by the torrent.
-func (p *pass) bestHeld(ctx context.Context, t *core.Title, as core.KeepAsker, held []core.Release, its map[string]keep.HeldFile, now time.Time) (decision, bool) {
+// blocks. its are the files that other versions of t are bound to.
+func (p *pass) bestHeld(ctx context.Context, t *core.Title, as core.KeepAsker, held []core.Release, its []keep.HeldFile, now time.Time) (decision, bool) {
 	if len(held) == 0 {
 		return decision{}, false
 	}
@@ -76,10 +76,10 @@ func (p *pass) bestHeld(ctx context.Context, t *core.Title, as core.KeepAsker, h
 		return decision{}, false
 	}
 	for _, r := range rows {
-		if p.refuses(t, r) {
+		if p.refuses(t, r) || p.mayHave(t.Key, as, r) != "" {
 			continue
 		}
-		if d, ok, err := p.heldCopy(ctx, t, r, its[r.TorrentInfoHash()], now); ok || err != nil {
+		if d, ok, err := p.heldCopy(ctx, t, r, its, now); ok || err != nil {
 			return d, ok
 		}
 	}
@@ -171,17 +171,12 @@ func (p *pass) numberedOtherwise(ctx context.Context, episodes []core.RatingKey)
 // heldCopy is t's copy in the torrent r: the very file that another version of t is bound to,
 // whose it is was judged then, and any other by its name and folder. The error says that an
 // item could not be read and no other one serves, so nobody can tell whether r does.
-func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, its keep.HeldFile, now time.Time) (decision, bool, error) {
+func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, its []keep.HeldFile, now time.Time) (decision, bool, error) {
 	var d decision
 	var files []debrid.KeepFile
 	_, unread := p.heldItems(ctx, r, func(it heldItem) func() bool {
 		var found decision
-		add := func(judged bool) bool {
-			found = decision{}
-			return found.addItem(t, r, it.on, it.id, it.files, now, p.marked, judged)
-		}
-		same := its.File != "" && add(true) && its.File == found.binding.FilePath && its.FileSize == found.binding.FileSize
-		if !same && !(add(false) && namesEpisode(found.binding.FilePath, r.Name, t.Season, t.Episode)) {
+		if !found.addHeld(t, r, it, its, now, p.marked) {
 			return nil
 		}
 		return func() bool {
@@ -202,6 +197,58 @@ func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, its 
 	d.uncached = true
 	d.result = runner.Result{Verdict: runner.Matched, Attempts: []keep.Attempt{{ReleaseID: r.ID, Outcome: "matched", Content: r.TorrentInfoHash()}}}
 	return d, true, nil
+}
+
+// vouched is, alone, the very file of the item's that another version of t is bound to (its, from
+// keep.Store.HeldBeside), nil if there is none that t can take. Whose it is was decided when that
+// version got it, so nothing is read from its folder or its name. All that is asked of any other
+// file for the version, its profile, its blocks and its pin, is asked of this one too.
+func vouched(t *core.Title, r core.Release, files []debrid.KeepFile, its []keep.HeldFile) []debrid.KeepFile {
+	hash := r.TorrentInfoHash()
+	for _, f := range files {
+		one := []debrid.KeepFile{f}
+		if !slices.ContainsFunc(its, func(b keep.HeldFile) bool {
+			return b.ContentKey == hash && b.File != "" && b.File == f.Path && b.FileSize == f.Size
+		}) {
+			continue
+		}
+		if _, _, ok := choose(t, r, one, true); ok {
+			return one
+		}
+	}
+	return nil
+}
+
+// addHeld is addItem for a torrent that nobody searched for: with the file that another version is
+// bound to, or else with one whose own name proves the episode.
+func (d *decision) addHeld(t *core.Title, r core.Release, it heldItem, its []keep.HeldFile, now time.Time, marked keep.Marked) bool {
+	if one := vouched(t, r, it.files, its); one != nil && d.addItem(t, r, it.on, it.id, one, now, marked, true) {
+		return true
+	}
+	return d.addItem(t, r, it.on, it.id, it.files, now, marked, false) && namesEpisode(d.binding.FilePath, r.Name, t.Season, t.Episode)
+}
+
+// takeItem adds the item for t to d as addItem does, by the rules that p's job has for a file, or
+// says why it may not have the one that it would get (unfit). A pick, a copy that is put back and an
+// import have a file of their own to look for.
+func (p *pass) takeItem(ctx context.Context, d *decision, t *core.Title, r core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time) (why string, took bool, err error) {
+	judged := false
+	if p.several && !p.picked && !p.repairs && !p.imports {
+		if p.beside == nil {
+			its, err := p.Store.HeldBeside(ctx, t.Key, keep.StoryOf(t), p.slot)
+			if err != nil {
+				return "", false, err
+			}
+			p.beside = append([]keep.HeldFile{}, its...)
+		}
+		if one := vouched(t, r, files, p.beside); one != nil {
+			files, judged = one, true
+		}
+	}
+	if why, err = p.unfit(t, r, files, judged); err != nil || why != "" {
+		return why, false, err
+	}
+	return "", d.addItem(t, r, a, id, files, now, p.marked, p.picked || judged), nil
 }
 
 // heldItem is an item of a torrent Keep holds, with its files as its account

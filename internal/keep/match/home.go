@@ -162,11 +162,16 @@ func fromCinema(t *core.Title, r core.Release) bool {
 // whoever found it, a search or a feed.
 func (f Film) tooEarly(t *core.Title, r core.Release) bool { return !f.Home && fromCinema(t, r) }
 
-// waits reports whether the job j, which has no release of its own, does not search for the film by
-// now: Ether does not by itself, and nobody asked for this look, or a source has answered it.
-func (f Film) waits(j keep.Job) bool {
+// asks is the one rule for whether the sources are to be asked for the job j, which has no release
+// of its own: the step of j and the round of another version (reviewVersion) go by it alike. A
+// person asked for this look and no source has answered it yet, whatever the dates of the film
+// are; else Ether searches for the film by itself by now, which an upgrade never is.
+func (f Film) asks(j keep.Job) bool {
 	_, answered := j.Answer()
-	return !f.Search && (j.Kind != keep.JobRetry || answered)
+	if pressed := j.Kind == keep.JobRetry || j.Kind == keep.JobUpgrade && !j.Automatic(); pressed && !answered {
+		return true
+	}
+	return f.Search && j.Kind != keep.JobUpgrade
 }
 
 type searcher = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error)
@@ -235,8 +240,8 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 		return l, nil
 	}
 	found, answered := j.Answer()
-	if l.waits = !l.film.Search; j.Kind == keep.JobRetry && !answered && !(l.waits && sending) {
-		l.waits, l.search = false, p.asked(j)
+	if l.waits = !l.film.asks(j) || !l.film.Search && sending; !l.waits && j.Kind == keep.JobRetry && !answered {
+		l.search = p.asked(j)
 		return l, nil
 	}
 	if l.waits {

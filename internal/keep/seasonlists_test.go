@@ -436,7 +436,7 @@ func TestSwitchedOnBesideLosses(t *testing.T) {
 	}
 	r := newRaceWorld(t, w.showWorld)
 	page := r.begin(func(ctx context.Context, tx *sql.Tx) error {
-		return w.s.WithTx(tx).lockLosses(ctx, "", second.ID)
+		return w.s.WithTx(tx).lockLosses(ctx, []string{""}, second.ID)
 	})
 	pressed := r.start(press)
 	check(t, w.s.WithTx(page).lockSeasons(r.ctx, `show_key=?`, show))

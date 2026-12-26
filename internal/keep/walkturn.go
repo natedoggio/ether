@@ -260,7 +260,8 @@ func (w *Walks) PutsOff(ctx context.Context, st *Store, j *Job, now time.Time) (
 // While a list goes on it alone says when its titles are searched for: one that
 // looked again by itself would use up the day of the sources for another that had no turn yet.
 // So it is for a job that only waits for a release, of a title that is in line or that this
-// list had searched for. What follows a download or has another release to try goes on. While
+// list had searched for, but for a version that its turn heard nothing for beside another one
+// (Unheard). What follows a download or has another release to try goes on. While
 // the list rests for another reason than its sources, and after its end, all look by
 // themselves.
 func (s *Store) putsOff(ctx context.Context, j Job) (bool, error) {
@@ -273,7 +274,7 @@ func (s *Store) putsOff(ctx context.Context, j Job) (bool, error) {
 	if err := s.db.QueryRowContext(ctx, putsOffSQL, SearchMany, ms(clock), SearchMany, int64(j.TitleKey)).Scan(&goesOn, &begun); err != nil || !goesOn || begun.Int64 > 0 {
 		return false, err // it was stopped, or it is its turn
 	}
-	its := begun.Valid || j.ofListSince(clock)
+	its := begun.Valid || j.ofListSince(clock) && !j.asksOn()
 	if !its && j.TitleKey.Kind() == core.KindEpisode && !j.TitleKey.Allocated() {
 		show, season := int64(j.TitleKey.Parent().Parent()), j.TitleKey.Season()
 		if err := s.db.QueryRowContext(ctx, putsOffSeasonSQL, SearchMany, show, season, show, season, ms(clock)).Scan(&its); err != nil {
@@ -482,6 +483,7 @@ type walkEnd struct {
 	began   bool
 	each    []core.RatingKey
 	instead bool
+	heard   bool // a source answered one of its versions: each of the others asks by itself
 }
 
 // endTurn takes t off the list, or leaves it there for another turn (addToWalk).
@@ -497,6 +499,11 @@ func (s *Store) takeOff(ctx context.Context, list *Walk, t walkTitle, end walkEn
 	}
 	if err != nil || n == 0 {
 		return err
+	}
+	if end.heard {
+		if err := s.askOn(ctx, t.Key); err != nil {
+			return err
+		}
 	}
 	titles := make([]WalkTitle, len(end.each))
 	for i, key := range end.each {
@@ -516,6 +523,29 @@ func (s *Store) takeOff(ctx context.Context, list *Walk, t walkTitle, end walkEn
 		}
 		list.Silent = 0
 		list.Turned, err = s.DatabaseTime(ctx)
+	}
+	return err
+}
+
+// unheardSQL are the jobs of a title that keep a question which no source answered, and askOnSQL
+// has one of them wait to ask it.
+const (
+	unheardSQL = `SELECT ` + jobColumns + ` FROM keep_jobs WHERE keep_id IN (SELECT id FROM keep_titles WHERE title_key=? AND scope='title')
+ AND status='waiting' AND park='' AND resume_release LIKE '%"unheard"%' ORDER BY id`
+	askOnSQL = `UPDATE keep_jobs SET wait_until=?,retry_at=0,due_at=?,revision=revision+1,updated_at=? WHERE id=? AND revision=?`
+)
+
+// askOn has those of the title that a list made go on by themselves (Unheard).
+func (s *Store) askOn(ctx context.Context, title core.RatingKey) error {
+	jobs, err := s.jobs(ctx, unheardSQL, int64(title))
+	if err != nil || len(jobs) == 0 {
+		return err
+	}
+	now, err := s.DatabaseTime(ctx)
+	for _, j := range jobs {
+		if at := ms(j.Unheard().At); err == nil && at != 0 && j.OfList() && !j.asksOn() {
+			_, err = s.db.ExecContext(ctx, askOnSQL, at, at, ms(now), j.ID, j.Revision)
+		}
 	}
 	return err
 }
@@ -556,18 +586,42 @@ func (s *Store) backTurn(ctx context.Context, t walkTitle, now, until time.Time)
 // putBack is backTurn in a change of the list. What nobody answered is still asked for (whole),
 // also if something was added meanwhile, whose turn would be for that alone (addToWalk).
 func (s *Store) putBack(ctx context.Context, t walkTitle, now, until time.Time) error {
-	if least := now.Add(walkRetry); until.Before(least) {
-		until = least
-	} else if last := now.Add(walkLongest); until.After(last) {
-		until = last
-	}
+	until = turnAt(until, now)
 	_, err := s.db.ExecContext(ctx, `UPDATE keep_walk_titles SET begun_at=0,due_at=CASE WHEN asked=? THEN CAST(? AS BIGINT) ELSE 1 END,silent=CASE WHEN asked=? THEN ? ELSE 0 END,missing=missing*? WHERE id=?`, t.asked, ms(until), t.asked, t.silent, store.BoolInt(!t.whole), t.id)
 	return err
 }
 
-// vainUpgradeSQL deletes the upgrade that the turn of a title made and that tried nothing.
+// turnAt is until, but a moment after now at the least and walkLongest at the most.
+func turnAt(until, now time.Time) time.Time {
+	if least := now.Add(walkRetry); until.Before(least) {
+		return least
+	} else if last := now.Add(walkLongest); until.After(last) {
+		return last
+	}
+	return until
+}
+
+// silentUntil is the one rule for when a question is asked again that no source answered, which
+// a says, after so many silent turns: when a source can be asked that it only waited for, however
+// often, else after walkSilences, or it is over. more is how many silent turns there are now.
+func silentUntil(a *core.SourceAnswers, silent int, now time.Time) (until time.Time, more int, over bool) {
+	unasked, _, _ := a.Unasked()
+	until, near := a.Again()
+	switch waits := a.Waits(); {
+	case near && unasked:
+		return until, silent, false
+	case !waits.IsZero():
+		return waits, silent, false
+	case silent >= len(walkSilences):
+		return time.Time{}, silent, true
+	}
+	return latest(until, now.Add(walkSilences[silent])), silent + 1, false
+}
+
+// vainUpgradeSQL deletes the upgrade that the turn of a title made and that tried nothing, also one
+// that would ask again by itself (Unheard).
 const vainUpgradeSQL = `DELETE FROM keep_jobs WHERE keep_id IN (SELECT id FROM keep_titles WHERE title_key=? AND scope='title')
- AND kind='upgrade' AND status='failed' AND adds=0 AND tried=0 AND attempts='[]' AND substr(batch,1,5)='` + listBatch + `' AND created_at>=(SELECT begun_at FROM keep_walk_titles WHERE id=? AND begun_at>0)`
+ AND kind='upgrade' AND (status='failed' OR status='waiting' AND resume_release LIKE '%"unheard"%') AND adds=0 AND tried=0 AND attempts='[]' AND substr(batch,1,5)='` + listBatch + `' AND created_at>=(SELECT begun_at FROM keep_walk_titles WHERE id=? AND begun_at>0)`
 
 // silentTurn ends a turn of t in which no source answered, which a says. upgrade says that
 // it was a search for a better copy too: nothing came of that, and its job goes, as there
@@ -583,8 +637,6 @@ const vainUpgradeSQL = `DELETE FROM keep_jobs WHERE keep_id IN (SELECT id FROM k
 // Where all of a list is for one source it is the list that waits (restList).
 func (s *Store) silentTurn(ctx context.Context, t walkTitle, a *core.SourceAnswers, upgrade bool, now time.Time) error {
 	unasked, held, _ := a.Unasked()
-	until, near := a.Again()
-	waits := a.Waits()
 	return s.changeTurn(ctx, t.source, func(st *Store, list *Walk) error {
 		var there bool
 		if err := st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_walk_titles WHERE id=?)`, t.id).Scan(&there); err != nil || !there {
@@ -602,20 +654,14 @@ func (s *Store) silentTurn(ctx context.Context, t walkTitle, a *core.SourceAnswe
 			return st.restList(ctx, list, t, a, now)
 		}
 		list.Silent, list.Turned = list.silentAt(now), now
-		switch {
-		case list.Silent >= walkSilent:
+		if list.Silent >= walkSilent {
 			return st.passRest(ctx, list, PassedSilent, now)
-		case near && unasked:
-			return st.putBack(ctx, t, now, until)
-		case !waits.IsZero():
-			return st.putBack(ctx, t, now, waits)
-		case t.silent >= len(walkSilences):
+		}
+		until, silent, over := silentUntil(a, t.silent, now)
+		if over {
 			return st.takeOff(ctx, list, t, walkEnd{passed: PassedSilent})
 		}
-		if least := now.Add(walkSilences[t.silent]); until.Before(least) {
-			until = least
-		}
-		t.silent++
+		t.silent = silent
 		return st.putBack(ctx, t, now, until)
 	})
 }
@@ -755,6 +801,7 @@ func (w *Walks) overTurn(ctx context.Context, t walkTitle, now time.Time) error 
 	switch turn := w.turn; {
 	case end.began || turn.id == t.id && turn.asked:
 		w.vain.Store(0)
+		end.heard = true
 	case turn.id != t.id:
 		return s.backTurn(ctx, t, now, time.Time{})
 	case turn.silent != nil:

@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -718,5 +720,60 @@ func TestSeasonOfAListIsTheLeaders(t *testing.T) {
 		if rows != map[bool]int{true: 1}[during] || lists != 0 || l.walk().Left() != 1 {
 			t.Errorf("lost during the search %v: %d searches, %d lists, %+v", during, rows, lists, l.walk())
 		}
+	}
+}
+
+// The search of a list looks for better copies too. What it found for the episodes before is no
+// whole release any more when the last ones are ranked.
+func TestLongSeasonOfAListIsSmall(t *testing.T) {
+	const offers = 30
+	h := newHousehold(t)
+	h.keep(1, 2*seasonPart+10)
+	h.work()
+	h.plays()
+	h.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+		return core.KeepTarget{State: core.KeepTargetBelow}, nil
+	}
+	l := newSeasonList(h)
+	l.walks.Better = func(*core.Title, string, core.KeepCopy, core.KeepCopy) (core.KeepComparison, error) {
+		return core.KeepComparison{Better: true}, nil
+	}
+	var refs []weak.Pointer[core.ReleaseOrigin]
+	whole := -1
+	l.walks.Service.ReviewSeason = func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
+		core.NoteSourceAnswer(ctx, core.SourceAnswered, time.Time{})
+		for i, e := range of {
+			if i == 2*seasonPart {
+				runtime.GC()
+				whole = 0
+				for _, p := range refs {
+					if p.Value() != nil {
+						whole++
+					}
+				}
+			}
+			r := core.KeepSeasonReview{}
+			r.Ranked = true
+			for k := range offers {
+				p := packRow(k+1000, e.Title.Episode, "Harbour.S01.2160p.WEB.H265")
+				p.Origin = &core.ReleaseOrigin{}
+				refs = append(refs, weak.Make(p.Origin))
+				r.Eligible, r.Steps = append(r.Eligible, p), append(r.Steps, 1)
+			}
+			if err := use(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	l.search(WalkTitle{core.ShowKey(1), 1})
+	l.season()
+	if whole < 0 || whole > seasonPart*offers {
+		t.Errorf("%d whole releases are there", whole)
+	}
+	var jobs int
+	check(t, h.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_jobs WHERE kind='upgrade'`).Scan(&jobs))
+	if jobs != 2*seasonPart+10 {
+		t.Errorf("%d upgrades began", jobs)
 	}
 }

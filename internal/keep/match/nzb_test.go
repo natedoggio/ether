@@ -199,16 +199,23 @@ func turnIn(ctx context.Context, t *testing.T, s Sources, j keep.Job, vain *runn
 		must(s.Store.SettleDispatch(ctx, keep.Settler{Node: j.OwnerNode, Owner: j}, *r.Settle, runner.Continuation(r)))
 		return must(s.Store.Job(ctx, j.ID)), r
 	}
-	return must(s.Store.Advance(ctx, j, j.OwnerNode, 0, func(tx *keep.Store, j keep.Job, now time.Time, _ bool) (keep.Job, error) {
-		next, err := runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, now)
-		if err == nil {
-			err = tx.RecordStep(ctx, j, next, runner.SearchSaid(next, r), now)
-		}
-		if err == nil && r.Publish != nil {
-			err = r.Publish(ctx, tx, j)
-		}
-		return next, err
-	})), r
+	finish := func(r runner.Result) (keep.Job, error) {
+		return s.Store.Advance(ctx, j, j.OwnerNode, 0, func(tx *keep.Store, j keep.Job, now time.Time, _ bool) (keep.Job, error) {
+			next, err := runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, now)
+			if err == nil {
+				err = tx.RecordStep(ctx, j, next, runner.SearchSaid(next, r), now)
+			}
+			if err == nil && r.Publish != nil {
+				err = r.Publish(ctx, tx, j)
+			}
+			return next, err
+		})
+	}
+	next, err := finish(r)
+	if r.Publish != nil && errors.Is(err, keep.ErrStale) { // what it found is not right any more
+		next, err = finish(runner.Result{Verdict: runner.Retry, PickPrivate: r.PickPrivate})
+	}
+	return must(next, err), r
 }
 
 // doneHasACopy: whichever way a job ends as done, its title is bound to a copy.

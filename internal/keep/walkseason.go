@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
-	"maps"
 	"slices"
 	"time"
 
@@ -216,26 +215,32 @@ func (w *Walks) searchSeason(ctx context.Context, season seasonKey) (end listedS
 		_, ok := s.Later(r)
 		return ok
 	}
-	copies := map[int64]HeldCopy{}
-	if len(better) > 0 {
-		of, err := s.Store.HeldCopies(ctx, slices.Collect(maps.Keys(better)))
-		if err != nil {
-			return end, err
+	// Of what is better than a copy only the picks are kept: whole releases of a long season are
+	// too large for that.
+	wants := map[int64]betterThan{}
+	for _, e := range search.episodes {
+		if _, ok := better[e.keep.ID]; !ok {
+			continue
 		}
-		for _, c := range of {
-			copies[c.KeepID] = c
+		if than, held, err := w.betterThan(ctx, e); err != nil {
+			return end, err
+		} else if held {
+			wants[e.keep.ID] = than
 		}
 	}
-	offered, rows := make([]bool, len(search.episodes)), map[int64][]core.Release{}
+	var later func(core.Release) (core.Release, bool)
+	if w.Later != nil {
+		later = w.Later()
+	}
+	offered, picks := make([]bool, len(search.episodes)), map[int64][]Pick{}
 	search.each = func(i int, r core.KeepSeasonReview) {
 		e := search.episodes[i]
 		offered[i] = first(e) && slices.ContainsFunc(r.Eligible, taken)
-		if c, ok := copies[e.keep.ID]; ok {
-			for _, r := range r.Eligible {
-				if is, err := w.Better(e.title, e.keep.Profile, c.Copy, core.KeepCopy{Name: r.Name}); err != nil || is.Better { // upgradeEach tells of an error
-					rows[e.keep.ID] = append(rows[e.keep.ID], r)
-				}
-			}
+		if than, ok := wants[e.keep.ID]; ok {
+			picks[e.keep.ID] = FoundPicks(slices.DeleteFunc(slices.Clone(r.Eligible), func(r core.Release) bool {
+				is, err := than(r)
+				return err == nil && !is // upgradeEach tells of an error
+			}), later)
 		}
 	}
 	result, failed, err := s.runSeason(core.WithListSearch(ctx), season, id, search)
@@ -273,7 +278,7 @@ func (w *Walks) searchSeason(ctx context.Context, season seasonKey) (end listedS
 	if end.each, err = s.outNow(ctx, alone); err != nil {
 		return end, err
 	}
-	n, err := w.upgradeEach(ctx, better, result.episodes, rows, &end.said)
+	n, err := w.upgradeEach(ctx, better, result.episodes, picks, &end.said)
 	end.began = end.began || n > 0
 	return end, err
 }
@@ -309,50 +314,59 @@ func (w *Walks) wantBetter(ctx context.Context, held []seasonEpisode) (asks map[
 	return asks, none, nil
 }
 
+// betterThan reports whether a release is better, by its name, than the copy that an episode has,
+// and may take its place: neither has the episode let it go for a better one, nor is it refused.
+type betterThan func(core.Release) (bool, error)
+
+// betterThan is that for e as it is now; held is false if it has no copy.
+func (w *Walks) betterThan(ctx context.Context, e seasonEpisode) (_ betterThan, held bool, err error) {
+	s := w.Service.Store
+	of, err := s.HeldCopies(ctx, []int64{e.keep.ID})
+	if err != nil || len(of) == 0 {
+		return nil, false, err
+	}
+	left, err := s.Replaced(ctx, e.keep.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	refusals, err := s.Refusals(ctx, e.keep.TitleKey)
+	return func(r core.Release) (bool, error) {
+		if hash := r.TorrentInfoHash(); hash != "" && (hash == of[0].Content || left[hash]) || refusals.Covers(e.keep.ID, e.keep.TitleKey, r, time.Time{}) {
+			return false, nil
+		}
+		is, err := w.Better(e.title, e.keep.Profile, of[0].Copy, core.KeepCopy{Name: r.Name})
+		return is.Better, err
+	}, true, err
+}
+
 // upgradeEach begins the upgrade of each episode that asks for a better copy, for which the
-// search found one by its name: found are those that were better than its copy at the
-// beginning, by the rows of the episodes. said is why one could not be compared.
-func (w *Walks) upgradeEach(ctx context.Context, asks map[int64]searchAsk, episodes []seasonEpisode, found map[int64][]core.Release, said *error) (begun int, err error) {
+// search found one: found are those that were better than its copy at the beginning, by the
+// rows of the episodes. said is why one could not be compared.
+func (w *Walks) upgradeEach(ctx context.Context, asks map[int64]searchAsk, episodes []seasonEpisode, found map[int64][]Pick, said *error) (begun int, err error) {
 	s := w.Service.Store
 	for _, e := range episodes {
 		ask, ok := asks[e.keep.ID]
-		if !ok {
+		if !ok || len(found[e.keep.ID]) == 0 {
 			continue
 		}
-		held, err := s.HeldCopies(ctx, []int64{e.keep.ID})
+		than, held, err := w.betterThan(ctx, e)
 		if err != nil {
 			return begun, err
 		}
-		if len(held) == 0 {
+		if !held {
 			continue
 		}
-		left, err := s.Replaced(ctx, e.keep.ID)
-		if err != nil {
-			return begun, err
-		}
-		refusals, err := s.Refusals(ctx, e.keep.TitleKey)
-		if err != nil {
-			return begun, err
-		}
-		var rows []core.Release
-		for _, r := range found[e.keep.ID] {
-			if hash := r.TorrentInfoHash(); hash != "" && (hash == held[0].Content || left[hash]) || refusals.Covers(e.keep.ID, e.keep.TitleKey, r, time.Time{}) {
-				continue
-			}
-			is, err := w.Better(e.title, e.keep.Profile, held[0].Copy, core.KeepCopy{Name: r.Name})
+		var picks []Pick
+		for _, p := range found[e.keep.ID] {
+			is, err := than(p.release())
 			if err != nil {
 				Unjudged(said, err)
 				break
 			}
-			if is.Better {
-				rows = append(rows, r)
+			if is {
+				picks = append(picks, p)
 			}
 		}
-		var later func(core.Release) (core.Release, bool)
-		if w.Later != nil {
-			later = w.Later()
-		}
-		picks := FoundPicks(rows, later)
 		if len(picks) == 0 {
 			continue
 		}

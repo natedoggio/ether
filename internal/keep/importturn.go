@@ -94,7 +94,7 @@ func (s *Store) bindFound(ctx context.Context, show int64, b ImportBinding, vaca
 			fills = append(fills, f)
 		}
 	}
-	return s.bindPage(ctx, show, SeasonSeen{}, b.Hold, b.Routes, fills, b.Check)
+	return s.bindPage(ctx, show, SeasonSeen{}, []*boundTo{{hold: b.Hold, routes: b.Routes, fills: fills}}, b.Check)
 }
 
 const (

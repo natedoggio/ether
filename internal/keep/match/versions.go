@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"maps"
 	"slices"
 	"time"
 
@@ -117,7 +116,7 @@ func (p *pass) reviewVersion(ctx context.Context, t *core.Title, as core.KeepAsk
 			return core.KeepReview{}, err
 		}
 		// One that waits for the film has no use for the answer.
-		jobs = slices.DeleteFunc(jobs, func(o keep.VersionJob) bool { return p.film.waits(o.Job) })
+		jobs = slices.DeleteFunc(jobs, func(o keep.VersionJob) bool { return !p.film.asks(o.Job) })
 	}
 	for _, o := range jobs {
 		v := core.KeepVersion{KeepAsker: o.As, List: o.Behind, Since: o.PressedAt(o.Behind)}
@@ -193,6 +192,12 @@ func (p *pass) unsearched(j keep.Job) runner.Result {
 // upgrade). An add that an account refused is no choice any more.
 func (p *pass) undecided() bool { return p.several && !p.decided }
 
+// waitedInVain reports whether j has searched and found nothing to try, or an account that takes
+// it: it goes by what is there for it first (spare).
+func (p *pass) waitedInVain(j keep.Job) bool {
+	return p.undecided() && p.up == nil && (j.WaitsForAccount() || j.Outcome == keep.JobNoRelease || j.Outcome == keep.JobExhausted || j.Outcome == keep.JobUnreleased)
+}
+
 // spare is for a version that would wait for an account now: the copy that another version of t
 // has, or for an episode a pack of its show, if this one would take it by its own profile, pin
 // and blocks. Nobody is asked for it, and whatever cannot be told is none.
@@ -200,15 +205,14 @@ func (p *pass) spare(ctx context.Context, t *core.Title, now time.Time) (decisio
 	if !p.undecided() || p.RankHeld == nil || !p.until.After(now) && p.over && !p.job.WaitsForAccount() || !p.loaded && p.load(ctx, now) != nil {
 		return decision{}, false
 	}
-	beside, err := p.Store.HeldBeside(ctx, t.Key, p.slot)
+	its, err := p.Store.HeldBeside(ctx, t.Key, keep.StoryOf(t), p.slot)
 	if err != nil {
 		return decision{}, false
 	}
 	var held []core.Release
-	its := map[string]keep.HeldFile{}
-	for _, h := range beside {
+	for _, h := range its {
 		if r, err := p.recorded(ctx, h.Hold); err == nil {
-			held, its[r.TorrentInfoHash()] = append(held, r), h
+			held = append(held, r)
 		}
 	}
 	if show := t.EpisodeShowKey(); show != 0 && p.Episodes != nil {
@@ -252,20 +256,13 @@ func (p *pass) waitsOrAnew(ctx context.Context, j keep.Job, lent bool, r runner.
 				on = append(on, a.Content)
 			}
 		}
-		p.lend(&r, on)
-	case p.lastTry(j, r):
-		// That was its last try, and it asks nobody after it. What another version loads by now
-		// costs neither, nor does an NZB that is saved and that nobody could prove (unproven):
-		// with what it has found it can wait for the one, and else take the other.
-		theirs := slices.DeleteFunc(hashes(p.rows), func(hash string) bool { return !p.others[hash] })
-		open, err := p.Store.OpenAdds(ctx, theirs)
-		if err != nil {
-			open = nil
-		}
-		on, notes := slices.Collect(maps.Keys(open)), keep.NoteAttempts(j, r.Attempts, p.now).Attempts
-		if len(on) > 0 || slices.ContainsFunc(p.rows, func(rel core.Release) bool { return isUnproven(notes, rel) }) {
-			p.lend(&r, on)
-		}
+		p.lend(ctx, &r, on)
+	case p.lastTry(j, r) && slices.ContainsFunc(p.rows, func(rel core.Release) bool {
+		return isUnproven(keep.NoteAttempts(j, r.Attempts, p.now).Attempts, rel)
+	}):
+		// That was its last try, and it asks nobody after it. An NZB that is saved and that nobody
+		// could prove costs none: with what it has found it can still take that.
+		p.lend(ctx, &r, nil)
 	}
 	return r
 }
@@ -287,14 +284,24 @@ func isUnproven(notes []keep.Attempt, rel core.Release) bool {
 }
 
 // lend has the job go by what this step found, for as long as one of the torrents on is on its
-// way. With no try left it goes by that to its end.
-func (p *pass) lend(r *runner.Result, on []string) {
+// way. With no try left it goes by that to its end. An NZB that nobody could prove is saved: it
+// is written down by its place in the store, for the address at its indexer may be one that must
+// not be written down.
+func (p *pass) lend(ctx context.Context, r *runner.Result, on []string) {
+	notes := keep.NoteAttempts(p.job, r.Attempts, p.now).Attempts
 	var later func(core.Release) (core.Release, bool)
 	if p.nzbs() {
-		later = p.Usenet.Later
+		later = func(rel core.Release) (core.Release, bool) {
+			if isUnproven(notes, rel) {
+				if key, _, err := p.savedNZB(ctx, rel); err == nil && key != "" {
+					rel.GUID, rel.NZBURL, rel.ContentID = "", "", string(key)
+					return rel, true
+				}
+			}
+			return p.Usenet.Later(rel)
+		}
 	}
 	r.Lent, r.Spared = keep.FoundPicks(p.rows, later), p.spared
-	notes := keep.NoteAttempts(p.job, r.Attempts, p.now).Attempts
 	for i, rel := range p.rows { // what it waits for or can still take is one of them, however many are before it
 		hash := rel.TorrentInfoHash()
 		wanted, is := slices.Contains(on, hash), func(f keep.Pick) bool { return f.Content == hash }

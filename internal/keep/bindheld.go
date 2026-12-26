@@ -81,6 +81,7 @@ const (
 	FilledUnclear Filled = "unclear" // nobody can tell now: an item, a record or a fact could not be read
 	FilledSkipped Filled = "skipped" // it may not have the torrent, or nothing may be bound to it (now)
 	FilledWaits   Filled = "waits"   // it may be better than the title's copy, which cannot be replaced now (RefusedNow)
+	FilledByJob   Filled = "by-job"  // it may have the torrent, and its own job, which waits, is to take it (MissingCopy.Job)
 	FilledUseless Filled = "useless" // the torrent is dead, has one episode only, or numbers the show as it was before: for nobody, and for good
 )
 
@@ -102,11 +103,33 @@ const BindMost = 64
 // was read, or the season not as it was seen. check is asked before anything is written.
 // A title with a copy (Fill.Over) is told of as an upgrade's is (noteReplaced).
 func (s *Store) BindHeld(ctx context.Context, show int64, seen SeasonSeen, content string, fills []Fill, check func() error) (bound []int64, err error) {
-	if len(fills) > BindMost {
+	return s.bindAll(ctx, show, seen, []HeldFills{{content, fills}}, check)
+}
+
+// HeldFills are fills with files of the torrent Content.
+type HeldFills struct {
+	Content string
+	Fills   []Fill
+}
+
+// BindVersions does it for versions of one title, each with a torrent that another one of them is
+// bound to: all at once, so that two can have each other's.
+func (s *Store) BindVersions(ctx context.Context, of []HeldFills, check func() error) (bound []int64, err error) {
+	return s.bindAll(ctx, 0, SeasonSeen{}, of, check)
+}
+
+func (s *Store) bindAll(ctx context.Context, show int64, seen SeasonSeen, of []HeldFills, check func() error) (bound []int64, err error) {
+	var torrents []*boundTo
+	n := 0
+	for _, f := range of {
+		torrents = append(torrents, &boundTo{hold: Hold{Protocol: core.ProtocolTorrent, ContentKey: f.Content}, fills: f.Fills})
+		n += len(f.Fills)
+	}
+	if n > BindMost {
 		return nil, errTooMany
 	}
 	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) (err error) {
-		bound, err = s.WithTx(tx).bindPage(ctx, show, seen, Hold{Protocol: core.ProtocolTorrent, ContentKey: content}, nil, fills, check)
+		bound, err = s.WithTx(tx).bindPage(ctx, show, seen, torrents, check)
 		return err
 	})
 	if err != nil {
@@ -117,21 +140,37 @@ func (s *Store) BindHeld(ctx context.Context, show int64, seen SeasonSeen, conte
 
 var errTooMany = fmt.Errorf("keep: more than %d titles to bind at once", BindMost)
 
+// boundTo is a torrent that titles are to be bound to. With routes it was found there, and Keep may
+// not hold it yet: it does from then on, and nobody else can make its hold meanwhile.
+type boundTo struct {
+	hold   Hold
+	routes []Route
+	fills  []Fill
+	called string // what blocks may name it by
+}
+
 // bindPage locks the show, so that no edit and no stop of it comes in between,
 // and then as Publish does. No title of the page has a job to lock: one that got
 // one since is no vacancy, and none can come while the titles are locked. With
-// routes the torrent w was found there, and Keep may not hold it yet: it does from
-// then on, and nobody else can make its hold meanwhile. Then it is errBindsNobody if there
+// routes it is errBindsNobody if there
 // is nothing to bind, and the caller's transaction must not be committed. Without a show
-// the page is a film that is kept by itself.
-func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hold, routes []Route, page []Fill, check func() error) ([]int64, error) {
-	page = slices.Clone(page)
-	slices.SortFunc(page, func(a, b Fill) int { return cmp.Compare(a.KeepID, b.KeepID) })
+// the page is a film that is kept by itself, or versions of one title (versionbeside.go). All is
+// asked of every torrent before a title leaves the one that it has.
+func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, of []*boundTo, check func() error) ([]int64, error) {
 	var ids []int64
-	for _, f := range page {
-		ids = append(ids, f.KeepID)
+	var contents []string
+	found := false // on an account
+	of = slices.DeleteFunc(slices.Clone(of), func(w *boundTo) bool { return len(w.fills) == 0 })
+	slices.SortFunc(of, func(a, b *boundTo) int { return cmp.Compare(a.hold.ContentKey, b.hold.ContentKey) })
+	for _, w := range of {
+		w.fills = slices.Clone(w.fills)
+		slices.SortFunc(w.fills, func(a, b Fill) int { return cmp.Compare(a.KeepID, b.KeepID) })
+		for _, f := range w.fills {
+			ids = append(ids, f.KeepID)
+		}
+		contents, found = append(contents, w.hold.ContentKey), found || len(w.routes) > 0
 	}
-	if len(ids) == 0 {
+	if slices.Sort(ids); len(ids) == 0 {
 		return nil, nil
 	}
 	var sh showRow
@@ -143,7 +182,15 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 			return nil, err
 		}
 	}
-	if err := s.lockKeeps(ctx, ids); err != nil {
+	rowsOf := ids
+	if show == 0 { // the first rows of versions have the reasons of all
+		first, err := s.firstRows(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		rowsOf = append(first, ids...)
+	}
+	if err := s.lockKeeps(ctx, rowsOf); err != nil {
 		return nil, err
 	}
 	// What those had that lost their copy, or get a better one, with the rest of their
@@ -153,55 +200,66 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 		return nil, err
 	}
 	former := choicesOf(rows)
-	h, err := w, error(nil)
-	called := w.Name // what blocks may name it by
-	if len(routes) == 0 {
-		if h, err = s.torrentHold(ctx, w.ContentKey); errors.Is(err, ErrNotFound) {
-			return nil, ErrStale
-		} else if err != nil {
-			return nil, err
+	for _, w := range of {
+		w.called = w.hold.Name
+		if len(w.routes) == 0 {
+			if w.hold, err = s.torrentHold(ctx, w.hold.ContentKey); errors.Is(err, ErrNotFound) {
+				return nil, ErrStale
+			} else if err != nil {
+				return nil, err
+			}
 		}
 	}
-	var files []Binding
-	for _, f := range page {
-		if f.Binding.proof == nil {
-			return nil, ErrStale
+	for _, w := range of {
+		var files []Binding
+		for _, f := range w.fills {
+			if f.Binding.proof == nil {
+				return nil, ErrStale
+			}
+			files = append(files, f.Binding)
 		}
-		files = append(files, f.Binding)
+		if live, _, err := s.lockLive(ctx, w.hold, files...); err != nil || !live {
+			return nil, cmp.Or(err, ErrStale)
+		}
 	}
-	if live, _, err := s.lockLive(ctx, h, files...); err != nil || !live {
-		return nil, cmp.Or(err, ErrStale)
-	}
-	if len(routes) > 0 { // the content after its descriptor, and before any hold, as Publish does
+	for _, w := range of {
+		if len(w.routes) == 0 {
+			continue
+		}
+		// The content after its descriptor, and before any hold, as Publish does.
 		if err := s.tx(ctx, func(tx *sql.Tx) error {
-			return s.lockContentKey(ctx, tx, core.ProtocolTorrent, w.ContentKey)
+			return s.lockContentKey(ctx, tx, core.ProtocolTorrent, w.hold.ContentKey)
 		}); err != nil {
 			return nil, err
 		}
-		if there, err := s.torrentHold(ctx, w.ContentKey); err == nil {
-			if h.ID = there.ID; there.Name != "" {
-				called = there.Name
-				w.Name = "" // it keeps the one it has, by which it was chosen
+		if there, err := s.torrentHold(ctx, w.hold.ContentKey); err == nil {
+			if w.hold.ID = there.ID; there.Name != "" {
+				w.called = there.Name
+				w.hold.Name = "" // it keeps the one it has, by which it was chosen
 			}
 		} else if !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
 	}
-	var holds []int64
+	var left, holds []int64
 	for _, id := range ids {
 		if had := former[id].hold; had != 0 {
-			holds = append(holds, had)
+			left = append(left, had)
 		}
 	}
-	slices.Sort(holds)
-	holds = slices.Compact(holds)
-	if err := s.lockHolds(ctx, append(holds, h.ID)...); err != nil {
+	slices.Sort(left)
+	left = slices.Compact(left)
+	holds = slices.Clone(left)
+	for _, w := range of {
+		holds = append(holds, w.hold.ID)
+	}
+	if err := s.lockHolds(ctx, holds...); err != nil {
 		return nil, err
 	}
-	if err := s.lockHoldRoutes(ctx, append(holds, h.ID)...); err != nil {
+	if err := s.lockHoldRoutes(ctx, holds...); err != nil {
 		return nil, err
 	}
-	if err := s.lockLosses(ctx, w.ContentKey, ids...); err != nil { // before the season's row (locks.go)
+	if err := s.lockLosses(ctx, contents, ids...); err != nil { // before the season's row (locks.go)
 		return nil, err
 	}
 	if seen.Season != 0 {
@@ -224,41 +282,47 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 	if err != nil {
 		return nil, err
 	}
-	over, err := s.replacedBy(ctx, w.ContentKey, page)
-	if err != nil {
-		return nil, err
-	}
 	var titles []core.RatingKey
-	for _, f := range page {
-		titles = append(titles, f.TitleKey)
+	for _, w := range of {
+		for _, f := range w.fills {
+			titles = append(titles, f.TitleKey)
+		}
 	}
 	refusals, err := s.Refusals(ctx, titles...)
 	if err != nil {
 		return nil, err
 	}
-	refused := func(f Fill) bool {
-		b, is := f.Binding, h
-		if b.KeepID, b.TitleKey, b.HoldID = f.KeepID, f.TitleKey, h.ID; len(routes) > 0 {
-			is.Name = called
+	for _, w := range of {
+		over, err := s.replacedBy(ctx, w.hold.ContentKey, w.fills)
+		if err != nil {
+			return nil, err
 		}
-		return refusals.Covers(f.KeepID, f.TitleKey, b.release(is), b.ChosenAt) || refusals.stays(b)
+		refused := func(f Fill) bool {
+			b, is := f.Binding, w.hold
+			if b.KeepID, b.TitleKey, b.HoldID = f.KeepID, f.TitleKey, w.hold.ID; len(w.routes) > 0 {
+				is.Name = w.called
+			}
+			return refusals.Covers(f.KeepID, f.TitleKey, b.release(is), b.ChosenAt) || refusals.stays(b)
+		}
+		w.fills = slices.DeleteFunc(w.fills, func(f Fill) bool {
+			return f.Over == nil && vacant[f.KeepID] != f.Vacancy || f.Over != nil && !over[f.KeepID] || !slices.Contains(its, f.KeepID) || slices.Contains(not, f.KeepID) || f.Allowed != nil && !f.Allowed() || refused(f)
+		})
 	}
-	page = slices.DeleteFunc(page, func(f Fill) bool {
-		return f.Over == nil && vacant[f.KeepID] != f.Vacancy || f.Over != nil && !over[f.KeepID] || !slices.Contains(its, f.KeepID) || slices.Contains(not, f.KeepID) || f.Allowed != nil && !f.Allowed() || refused(f)
-	})
-	if len(page) == 0 {
+	if of = slices.DeleteFunc(of, func(w *boundTo) bool { return len(w.fills) == 0 }); len(of) == 0 {
 		return nil, nil
 	}
 	if err := check(); err != nil {
 		return nil, err
 	}
-	if len(routes) > 0 {
-		h, err = s.found(ctx, w, routes)
-	} else {
-		err = s.seenAgain(ctx, show, h.ID, page)
-	}
-	if err != nil {
-		return nil, err
+	for _, w := range of {
+		if len(w.routes) > 0 {
+			w.hold, err = s.found(ctx, w.hold, w.routes)
+		} else {
+			err = s.seenAgain(ctx, show, w.hold.ID, w.fills)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	at, err := s.DatabaseTime(ctx)
 	if err != nil {
@@ -266,57 +330,70 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 	}
 	ids = ids[:0]
 	var events []HistoryEvent
-	for _, f := range page {
-		b := f.Binding
-		b.KeepID, b.TitleKey, b.HoldID, b.BoundBy, b.BoundAt = f.KeepID, f.TitleKey, h.ID, cmp.Or(f.Binding.BoundBy, BoundByMatch), s.now()
-		b.KeepRevision, b.Revision = f.KeepRevision, f.revision
-		if f.Over != nil {
-			b.Beside = f.Over.revision
-			if err := s.noteReplaced(ctx, b); err != nil {
+	bound := map[int64][]int64{} // by the hold
+	for _, w := range of {
+		h := w.hold
+		for _, f := range w.fills {
+			b := f.Binding
+			b.KeepID, b.TitleKey, b.HoldID, b.BoundBy, b.BoundAt = f.KeepID, f.TitleKey, h.ID, cmp.Or(f.Binding.BoundBy, BoundByMatch), s.now()
+			b.KeepRevision, b.Revision = f.KeepRevision, f.revision
+			if f.Over != nil {
+				b.Beside = f.Over.revision
+				if err := s.noteReplaced(ctx, b); err != nil {
+					return nil, err
+				}
+			}
+			if err := s.setChoice(ctx, b, former[f.KeepID]); errors.Is(err, ErrStale) && f.Over == nil {
+				continue // the file was chosen for another episode
+			} else if err != nil {
 				return nil, err
 			}
+			s.touchKeep(f.KeepID)
+			ids, bound[h.ID] = append(ids, f.KeepID), append(bound[h.ID], f.KeepID)
+			events = append(events, HistoryEvent{Title: f.TitleKey, Keep: f.KeepID, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
 		}
-		if err := s.setChoice(ctx, b, former[f.KeepID]); errors.Is(err, ErrStale) && f.Over == nil {
-			continue // the file was chosen for another episode
-		} else if err != nil {
-			return nil, err
-		}
-		s.touchKeep(f.KeepID)
-		ids = append(ids, f.KeepID)
-		events = append(events, HistoryEvent{Title: f.TitleKey, Keep: f.KeepID, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
 	}
-	if len(ids) == 0 && len(routes) > 0 {
+	if len(ids) == 0 && found {
 		return nil, errBindsNobody
 	} else if len(ids) == 0 {
 		return nil, nil
 	}
-	if len(routes) > 0 {
+	for _, w := range of {
+		if len(w.routes) == 0 {
+			continue
+		}
 		// Only now is there a title that the routes are followed for.
-		if err := s.trackHold(ctx, h.ID, at); err != nil {
+		if err := s.trackHold(ctx, w.hold.ID, at); err != nil {
 			return nil, err
 		}
-		if len(holds) == 0 {
-			if err := s.sighted(ctx, Route{HoldID: h.ID, Status: RoutePresent}); err != nil {
+		if len(left) == 0 {
+			if err := s.sighted(ctx, Route{HoldID: w.hold.ID, Status: RoutePresent}); err != nil {
 				return nil, err
 			}
 		}
 	}
-	told := EvidenceShow(show)
+	told := []string{EvidenceShow(show)}
 	if show == 0 {
-		told = EvidenceKeep(ids[0])
+		told = told[:0]
+		for _, id := range ids {
+			told = append(told, EvidenceKeep(id))
+		}
 	}
-	if err := s.evidence(ctx, s.db, told); err != nil {
+	if err := s.evidence(ctx, s.db, told...); err != nil {
 		return nil, err
 	}
-	if len(holds) > 0 { // as rebound
-		if err := s.allowAgain(ctx, h.ID, at, ids...); err != nil {
+	if len(left) > 0 { // as rebound
+		now := slices.Sorted(maps.Keys(bound))
+		for _, hold := range now {
+			if err := s.allowAgain(ctx, hold, at, bound[hold]...); err != nil {
+				return nil, err
+			}
+		}
+		if err := s.changeLosses(ctx, lossChange{at: at, holds: now, where: `keep_id IN (` + marks(len(ids)) + `)`, args: anys(ids)}); err != nil {
 			return nil, err
 		}
-		if err := s.changeLosses(ctx, lossChange{at: at, holds: []int64{h.ID}, where: `keep_id IN (` + marks(len(ids)) + `)`, args: anys(ids)}); err != nil {
-			return nil, err
-		}
-		for _, id := range holds {
-			if id != h.ID {
+		for _, id := range left {
+			if bound[id] == nil {
 				if err := s.removeUnused(ctx, id); err != nil {
 					return nil, err
 				}

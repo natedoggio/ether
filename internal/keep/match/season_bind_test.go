@@ -104,6 +104,18 @@ func TestBindEpisodesEach(t *testing.T) {
 		{name: "blocked for one while the files are read", setup: func(w *seasonShow) {
 			w.Bars = func(key core.RatingKey, _ core.Release) bool { return key == core.EpisodeKey(2, 1, 4) }
 		}, want: map[int]keep.Filled{4: keep.FilledSkipped}},
+		{name: "no torrents for one since the files were read", setup: func(w *seasonShow) {
+			off := false
+			w.account = w.has("one", func(context.Context) ([]debrid.KeepFile, error) { off = true; return w.files, nil })
+			w.MayCome = func(key core.RatingKey, _ core.KeepAsker, _ core.Release) bool {
+				return !off || key != core.EpisodeKey(2, 1, 4)
+			}
+		}, want: map[int]keep.Filled{4: keep.FilledSkipped}},
+		{name: "Keep is switched off while the files are read", setup: func(w *seasonShow) {
+			on := true
+			w.On = func() bool { return on }
+			w.account = w.has("one", func(context.Context) ([]debrid.KeepFile, error) { on = false; return w.files, nil })
+		}, all: keep.FilledUnclear},
 		{name: "refused for one by its rules", setup: func(w *seasonShow) {
 			rank := w.RankHeld
 			w.RankHeld = func(ctx context.Context, title *core.Title, as core.KeepAsker, held []core.Release) ([]core.Release, error) {

@@ -42,7 +42,27 @@ func (w *manyVersions) passes(d time.Duration) {
 			}
 		}
 		w.work()
+		w.looks()
 	}
+}
+
+// looks has a new leader see what has come for versions that another one can have (BindBeside),
+// and then the jobs that this is for.
+func (w *manyVersions) looks() {
+	w.Helper()
+	with := w.Sources
+	if with.Better == nil {
+		with.Better = func(*core.Title, string, core.KeepCopy, core.KeepCopy) (core.KeepComparison, error) {
+			return core.KeepComparison{}, nil
+		}
+	}
+	seasons := &keep.Seasons{Store: w.Store, BindBeside: with.BindBeside}
+	for did := true; did; {
+		var err error
+		did, _, err = seasons.Next(w.Context())
+		check(w.T, err)
+	}
+	w.work()
 }
 
 // goesOn has the server run until that is so.
@@ -349,9 +369,8 @@ func TestWaitForTheEleventh(t *testing.T) {
 	}
 }
 
-// A version whose last try came to nothing waits for what another one loads, if its search found
-// that: it costs neither a try nor a question. If that comes to nothing too, or nothing of the kind
-// is on its way, it has stopped.
+// A version whose last try came to nothing has what another one loads all the same, if it may have
+// that: once it is there, and without a search, a try or an add. Nothing else becomes of it.
 func TestLastTryLeavesWhatAnotherVersionLoads(t *testing.T) {
 	first, uhd := profileOf(keep.AutoSlot), profileOf("uhd")
 	for _, tc := range []struct {
@@ -395,7 +414,7 @@ func TestLastTryLeavesWhatAnotherVersionLoads(t *testing.T) {
 					w.ends("uhd", keep.ItemFailed)
 					w.passes(time.Hour)
 				}
-				if j := w.job("uhd"); j.Adds != keep.FirstTries || w.waits("uhd") != (len(tc.finds) > 1) {
+				if j := w.job("uhd"); j.Adds != keep.FirstTries || j.Status != keep.JobFailed {
 					t.Fatalf("after its last try: %+v", j)
 				}
 				w.passes(12 * time.Hour)
@@ -471,7 +490,8 @@ func TestLastTryOfAnNZBLeavesWhatAnotherVersionLoads(t *testing.T) {
 		must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET adds=?,attempts=? WHERE id=?`, keep.FirstTries-1, string(must(json.Marshal(notes))), w.job("uhd").ID))
 		w.state = debrid.ObservedTransfer
 		w.work()
-		if j := w.job("uhd"); !w.waits("uhd") || j.TriesLeft(0) != tc.left || len(n.fetched) != tc.downloads || tc.left != slices.ContainsFunc(j.Attempts, func(a keep.Attempt) bool { return a.Outcome == keep.NZBRefused }) {
+		waits := tc.left || tc.nzb.why != nil // it can still get something
+		if j := w.job("uhd"); (j.Status == keep.JobFailed) == waits || j.TriesLeft(0) != tc.left || len(n.fetched) != tc.downloads || tc.left != slices.ContainsFunc(j.Attempts, func(a keep.Attempt) bool { return a.Outcome == keep.NZBRefused }) {
 			t.Fatalf("%s: after its last NZB, with the downloads %v: %+v", tc.name, n.fetched, j)
 		}
 		if w.lands(); tc.fails != "" {

@@ -89,15 +89,16 @@ func (p *pass) better(t *core.Title, r core.Release, file debrid.File) (bool, er
 
 // unfit is what keeps the file that the choice for t takes of a torrent from the
 // title, as the record of an attempt: it is another one than the torrent's name says
-// (another), or no better than the copy of an upgrade.
-func (p *pass) unfit(t *core.Title, r core.Release, files []debrid.KeepFile) (string, error) {
-	if p.another(t, r, files) {
+// (another), which is not asked of one that was judged before (vouched), or no better than the copy
+// of an upgrade.
+func (p *pass) unfit(t *core.Title, r core.Release, files []debrid.KeepFile, judged bool) (string, error) {
+	if !judged && p.another(t, r, files) {
 		return keep.WrongFile, nil
 	}
 	if p.up == nil {
 		return "", nil
 	}
-	f, _, ok := choose(t, r, files, p.picked)
+	f, _, ok := choose(t, r, files, p.picked || judged)
 	if !ok {
 		return "", nil
 	}
@@ -129,11 +130,11 @@ func (p *pass) betterOnes(t *core.Title, rows []core.Release) (out []core.Releas
 // nobody pressed for has what the feeds brought in place of a search.
 func (p *pass) lookBetter(j keep.Job, l look) look {
 	p.up.film = l.film
-	found, answered := j.Answer()
-	if !answered && !j.Automatic() {
+	if l.film.asks(j) {
 		l.search = p.asked(j)
 		return l
 	}
+	found, _ := j.Answer()
 	again := p.again(found)
 	if j.Automatic() {
 		again = l.film.takes(again)

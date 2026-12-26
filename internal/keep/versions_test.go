@@ -809,6 +809,45 @@ func TestFirstVersionOnWithARefusedCopy(t *testing.T) {
 	}
 }
 
+// Nor with one that a strict pin on another release, or what Ether found of it, keeps from the
+// title now. What a person picked is theirs to choose, as it is of every job.
+func TestFirstVersionOnUnderAPin(t *testing.T) {
+	for _, key := range []core.RatingKey{core.MovieKey(7), core.EpisodeKey(9, 1, 1)} {
+		for _, tc := range []struct {
+			name   string
+			pin    string // the torrent that a strict pin has the title take
+			picked bool
+			back   bool
+		}{
+			{"no pin", "", false, true},
+			{"a pin on it", hashOf(1), false, true},
+			{"a pin on another", hashOf(2), false, false},
+			{"picked, and a pin on another", hashOf(2), true, true},
+		} {
+			w, _ := newListWorld(t)
+			ctx := t.Context()
+			both := []Version{{AutoSlot, "4K"}, {"uhd", "4K"}}
+			k := must(w.s.Add(ctx, Keep{TitleKey: key, Profile: "4K"}, owner))
+			h := must(w.s.PutHold(ctx, Hold{ReleaseID: "rel", Protocol: core.ProtocolTorrent, ContentKey: hashOf(1), VaultKey: w.descriptor(1, 1)}))
+			check(t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: "item", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: testEpoch}))
+			w.bind(k, h, true)
+			if tc.picked {
+				must(w.db.ExecContext(ctx, `UPDATE keep_bindings SET bound_by=?,chosen_hold=hold_id,chosen_at=? WHERE keep_id=?`, BoundByPick, ms(w.clock.db), k.ID))
+			}
+			keptIn(t, w.s, key, both)
+			keptIn(t, w.s, key, notFirst)
+			w.s.SetRepairs(RepairEnv{Bars: func(of core.RatingKey, r core.Release) bool {
+				return of == key && tc.pin != "" && r.TorrentInfoHash() != tc.pin
+			}})
+			keptIn(t, w.s, key, both)
+			b, jobs := must(w.s.Bindings(ctx, k.ID))[0], activeJobs(t, w.s, k)
+			if (b.HoldID == h.ID) != tc.back || (len(jobs) == 0) != tc.back {
+				t.Errorf("%s, %s: bound %+v, jobs %+v", key, tc.name, b, jobs)
+			}
+		}
+	}
+}
+
 // An add that is under way goes on when the version is switched off, tied to nothing, and
 // is the title's again when it is switched on: no second one leaves beside it.
 func TestFirstVersionOnBesideAnOpenAdd(t *testing.T) {
@@ -1895,7 +1934,7 @@ func TestStatementsOfPressesOnOneVersion(t *testing.T) {
 			_, err := s.Store.setVersions(ctx, ids, []Version{{AutoSlot, "SD"}})
 			return err
 		}},
-		{"an episode is switched off", nil, [2]int{26, 34}, switches(false)},
+		{"an episode is switched off", nil, [2]int{26, 36}, switches(false)},
 		{"an episode is switched on", nil, [2]int{15, 19}, switches(true)},
 		{"an episode of a list's show", []string{ofShow, `UPDATE keep_reasons SET reason='list' WHERE reason='owner'`, missing}, [2]int{34, 38}, switches(true)},
 		{"a wish", []string{ofShow, missing}, [2]int{26, 28}, func(ctx context.Context, s Service) error {

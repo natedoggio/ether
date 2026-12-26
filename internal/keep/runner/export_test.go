@@ -2,8 +2,11 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/keep"
 )
 
 // RecordWarnings returns the warnings since the last call.
@@ -30,19 +33,35 @@ func Jitters(t *testing.T, of func() float64) {
 
 // LedTerm is Term with what the leader keeps between its turns: the bound on the searches of a
 // title, the line of the titles that wait for an account, the lists, and the titles that somebody
-// has searched for at once.
-func LedTerm(r Runner, node string) func(context.Context) error {
-	w := worker{store: r.Store.AsLeader(node, 0), node: node, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, vain: &Vain{}, owed: &owedWake{}, catalogue: r.Catalogue,
+// has searched for at once. After each turn the loop of the seasons has its own.
+func LedTerm(r Runner, node string) func(context.Context) error { return LedTermAt(r, node, nil) }
+
+// LedTermAt is LedTerm that tells read what each turn is about to read (seams.note).
+func LedTermAt(r Runner, node string, read func(what string)) func(context.Context) error {
+	w := worker{store: r.Store.AsLeader(node, 0), node: node, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, vain: &Vain{}, owed: &owedWake{}, tries: new(int), catalogue: r.Catalogue,
 		repairs: r.Repairs, repairState: &repairState{}, addsOn: r.AddsOn, versions: r.Versions}
+	if read != nil {
+		w.seams = &seams{read: read}
+	}
 	if r.Lists != nil {
 		w.lists = r.Lists(w.store)
 	}
 	if r.Walks != nil {
 		w.walks = r.Walks(w.store)
 	}
+	var seasons *keep.Seasons
+	if r.Seasons != nil {
+		seasons = r.Seasons.Term(w.store)
+	}
 	started := false
 	return func(ctx context.Context) error {
-		return w.turn(ctx, &started, func() Step { return r.NewPass(w.store) }).err
+		err := w.turn(ctx, &started, func() Step { return r.NewPass(w.store) }).err
+		for did := seasons != nil; did; { // as their loop, once the jobs did something
+			var failed error
+			did, _, failed = seasons.Next(ctx)
+			err = errors.Join(err, failed)
+		}
+		return err
 	}
 }
 

@@ -256,6 +256,60 @@ func TestSeasonSearch(t *testing.T) {
 	}
 }
 
+// Each episode is ranked by its own profile, and its list says so.
+func TestSeasonProfiles(t *testing.T) {
+	f := newSeasonFixture(t)
+	must(f.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='small' WHERE title_key=?`, seasonEp(2)))
+	f.review = func(e []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+		if e[0].Profile != "tv" || e[1].Profile != "small" || e[2].Profile != "tv" {
+			t.Errorf("profiles %s, %s, %s", e[0].Profile, e[1].Profile, e[2].Profile)
+		}
+		return f.packAndSingles(e)
+	}
+	f.press(1)
+	if a, b := f.read(1).Profile, f.read(2).Profile; a != "tv" || b != "small" {
+		t.Errorf("stored %s, %s", a, b)
+	}
+}
+
+// What the reviews say decides each episode's list, and one that lacks
+// evidence takes nothing from the others.
+func TestSeasonVerdicts(t *testing.T) {
+	f := newSeasonFixture(t)
+	f.review = func(e []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+		out := must(f.packAndSingles(e))
+		out[0].Err = errors.New("no title evidence")
+		out[1].Err, out[1].IndexerRows = core.ErrSourceUnavailable, len(out[1].Eligible)
+		return out, nil
+	}
+	if got := f.press(1); !got.Withheld || got.State != CandidatesNone || got.Search != SeasonDone || len(got.Eligible) != 0 {
+		t.Errorf("withheld %+v", got)
+	}
+	if got := f.read(2); !got.Partial || got.State != CandidatesReady || len(got.Eligible) != 3 {
+		t.Errorf("partial %+v", got)
+	}
+	if got := f.read(3); got.Partial || got.State != CandidatesReady {
+		t.Errorf("complete %+v", got)
+	}
+}
+
+// A row nobody could add has no token, and is stored and ranked like any other.
+func TestSeasonTokens(t *testing.T) {
+	f := newSeasonFixture(t)
+	f.review = func(e []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+		out := make([]core.KeepSeasonReview, len(e))
+		noHash, noSource := singleRow(1, 1), singleRow(2, 1)
+		noHash.InfoHash = ""
+		noSource.IndexerID = ""
+		out[0].Eligible = []core.Release{noHash, noSource, singleRow(3, 1)}
+		return out, nil
+	}
+	rows := f.press(1).Eligible
+	if len(rows) != 3 || rows[0].Token != "" || rows[1].Token != "" || rows[2].Token == "" || rows[0].Rank != 1 || rows[2].Rank != 3 {
+		t.Errorf("%+v", rows)
+	}
+}
+
 // A pack has a kept episode only when it was ranked for it, with one number,
 // and its name lists that number or a stored file list has it. A name that says
 // only the season proves nothing, and neither does a pack that was ruled out.

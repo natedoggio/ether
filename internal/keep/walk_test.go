@@ -3,6 +3,7 @@ package keep
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -870,6 +871,53 @@ func TestARestIsNoSilence(t *testing.T) {
 	}
 }
 
+// The turn of a title is over for a version only once a source that it may use has answered. One that
+// heard nothing beside another one keeps its question, and asks again by itself while the list
+// goes on: the title does not come again. If nobody was heard at all it does, and no job asks.
+func TestVersionThatHeardNothingAsksOn(t *testing.T) {
+	for _, heard := range []bool{true, false} {
+		w := newWalkWorld(t)
+		w.term()
+		films := w.films(1, 2)
+		w.search(films)
+		of := must(w.s.Find(t.Context(), films[0].Key, ScopeTitle, AutoSlot)).ID
+		check(t, w.s.tx(t.Context(), func(tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).setVersions(t.Context(), []int64{of}, []Version{{ID: AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "HD"}})
+			return err
+		}))
+		var second Job
+		for range 2 {
+			j, ok, err := w.walks.Next(t.Context())
+			if check(t, err); !ok || j.TitleKey != 0 && j.TitleKey != films[0].Key {
+				t.Fatalf("no step for the title: %+v", j)
+			}
+			j = must(w.s.Job(t.Context(), j.ID))
+			ctx, a := core.WithSourceAnswers(t.Context())
+			if first := j.KeepID == of; first && heard {
+				core.NoteSourceAnswer(ctx, core.SourceAnswered, time.Time{})
+			} else {
+				core.NoteSourceAnswer(ctx, core.SourceHeld, w.clock.db.Add(3*time.Hour), core.KeepCoverageIndexerShare)
+				w.exec(`UPDATE keep_jobs SET resume_release=? WHERE id=?`, WithUnheard(j.ResumeRelease, j.AsksAgain(a, w.clock.db)), j.ID)
+				if !first {
+					second = j
+				}
+			}
+			w.walks.Stepped(j, a, false, "")
+			w.waits(j.KeepID, JobNoRelease, 6*time.Hour)
+		}
+		w.next() // the turn is over
+		j := must(w.s.Job(t.Context(), second.ID))
+		wait, left := j.WaitUntil.Sub(w.clock.db), w.count(`SELECT COUNT(*) FROM keep_walk_titles WHERE title_key=`+fmt.Sprint(int64(films[0].Key)))
+		if want := map[bool]time.Duration{true: 3 * time.Hour, false: 6 * time.Hour}[heard]; wait != want || left != store.BoolInt(!heard) {
+			t.Errorf("heard %t: it looks again in %v, want %v, and the title is %d times in the list", heard, wait, want, left)
+		}
+		w.clock.db = j.WaitUntil
+		if off := w.putsOff(j.ID); off == heard {
+			t.Errorf("heard %t: put off %t", heard, off)
+		}
+	}
+}
+
 // The search for a better copy leaves no job behind either if nobody could be asked.
 func TestUpgradeInVainLeavesNoJob(t *testing.T) {
 	w := newWalkWorld(t)
@@ -1415,6 +1463,7 @@ func TestWalkPlans(t *testing.T) {
 			{"what is put off", "keep_walk_titles", putsOffSQL, []any{SearchMany, 1, SearchMany, 1}},
 			{"or for its season", "keep_season_searches", putsOffSeasonSQL, []any{SearchMany, 2, 3, 2, 3, 4}},
 			{"an upgrade in vain", "keep_jobs_", vainUpgradeSQL, []any{1, 1}},
+			{"what nobody was heard for", "keep_jobs_", unheardSQL, []any{1000005}},
 		} {
 			plans := []string{explain(t, w.db, q.query, q.args)}
 			if pg {

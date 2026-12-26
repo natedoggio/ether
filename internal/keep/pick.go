@@ -76,6 +76,8 @@ type Pick struct {
 	// looked for again and has neither.
 	GUID string `json:"guid,omitempty"`
 	Link string `json:"link,omitempty"`
+	// Saved is the vault's key of an NZB that is in the store, which needs neither.
+	Saved string `json:"saved,omitempty"`
 	// By, FileSize and Account are of a release that is put back (Job.Repairs):
 	// what had made it the title's choice, which it is again, the size of its
 	// file, and the account that lost it.
@@ -136,7 +138,7 @@ func (p Pick) key() (string, bool) {
 func (p Pick) release() core.Release {
 	r := core.Release{ID: p.Release, Name: p.Name, InfoHash: p.Content, Protocol: core.ProtocolTorrent, Size: p.Size}
 	if p.Protocol == UsenetProtocol {
-		r.Protocol, r.IndexerID, r.GUID, r.NZBURL = core.ProtocolUsenet, p.Source, p.GUID, p.Link
+		r.Protocol, r.IndexerID, r.GUID, r.NZBURL, r.ContentID = core.ProtocolUsenet, p.Source, p.GUID, p.Link, p.Saved
 	}
 	if p.Target != "" && json.Unmarshal([]byte(p.Target), &r.Target) != nil {
 		r.Target = nil

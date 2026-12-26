@@ -283,7 +283,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		_, repairs := j.Repairs()
 		if in.Publication != nil || repairs {
-			if err := st.lockLosses(ctx, d.ContentKey, d.KeepID); err != nil {
+			if err := st.lockLosses(ctx, []string{d.ContentKey}, d.KeepID); err != nil {
 				return err
 			}
 		}

@@ -91,6 +91,13 @@ type crowd struct {
 	lefts                   int    // turns that left something that is due
 	calm                    bool   // nothing happens any more
 	then                    func() // happens in the middle of the next step, in place of an event
+	// loads, if set, is how long an account loads a release that is sent there; zero: it refuses it.
+	loads func(core.Release) time.Duration
+	// journal are the adds that an account took, by their claims. What became of one is read there
+	// if its step did not write it down.
+	journal map[string]debrid.KeepClaim
+	tries   int  // how many a job may try
+	few     bool // it is one, or was until the leader looks, who has those go on that ended with it
 }
 
 type crowdStep struct {
@@ -145,6 +152,8 @@ type crowdSource struct {
 	fails      bool
 	rows       map[string]bool // the releases that it has, by their id
 }
+
+const crowdInstall = "0123456789abcdef0123456789abcdef"
 
 // crowdVersions is how many versions a title can have. The profile of each is one of two, its own
 // number or that and five.
@@ -221,7 +230,7 @@ func crowdRelease(title core.RatingKey, source string, height, n int) core.Relea
 }
 
 func newCrowd(t *testing.T, seed uint64) *crowd {
-	c := &crowd{T: t, r: rand.New(rand.NewPCG(seed, 1)), now: crowdBegins, db: store.OpenTest(t), wrong: map[string]int{}, house: [crowdVersions]int{0, 1, 2, 3, 4},
+	c := &crowd{T: t, r: rand.New(rand.NewPCG(seed, 1)), now: crowdBegins, db: store.OpenTest(t), wrong: map[string]int{}, house: [crowdVersions]int{0, 1, 2, 3, 4}, journal: map[string]debrid.KeepClaim{},
 		many: map[core.RatingKey]int{}, listed: map[core.RatingKey]bool{}, last: map[core.RatingKey]*crowdAsk{}, answer: map[core.RatingKey]*crowdAsk{}, vain: map[core.RatingKey][]time.Time{},
 		stepped: map[int64]int{}, changed: map[int64]int{}, pressed: map[int64]int{}, lastPress: map[core.RatingKey]time.Time{}, person: map[int64]bool{}, sends: map[int64]int{}, picks: map[int64][2]string{}, chose: map[int64]bool{}, walked: map[core.RatingKey]bool{}}
 	waits := rand.New(rand.NewPCG(seed, 2)).Float64 // so that a seed is the same run each time
@@ -230,6 +239,8 @@ func newCrowd(t *testing.T, seed uint64) *crowd {
 	clock := func() time.Time { return c.now }
 	c.st = keep.NewStore(c.db, clock)
 	c.st.SetDatabaseClock(func(context.Context) (time.Time, error) { return c.now, nil })
+	c.tries = keep.FirstTries
+	c.st.SetTries(func() int { return c.tries }, nil)
 	v, err := vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: c.db})
 	check(t, err)
 	c.usenet = c.r.IntN(3) == 0
@@ -267,15 +278,16 @@ func newCrowd(t *testing.T, seed uint64) *crowd {
 	c.service = keep.Service{Store: c.st, Enabled: yes, ProfileFor: profile, Configured: creds, ListNeeds: func(context.Context) ([]keep.ListNeed, error) { return nil, nil },
 		Further: func(key core.RatingKey) []keep.Version { return c.household()[1:max(1, c.many[key])] }}
 	c.st.IndexList(func() keep.ListAccounts { return keep.ListAccounts{Configured: creds()} })
-	sources := match.Sources{Store: c.st, Vault: v, InstallID: "0123456789abcdef0123456789abcdef", Download: yes, Jitter: waits,
+	sources := match.Sources{Store: c.st, Vault: v, InstallID: crowdInstall, Download: yes, Jitter: waits,
 		Title:  func(_ context.Context, k core.RatingKey) (*core.Title, error) { return crowdTitle(k), nil },
 		Search: c.rules.SearchForKeep, Review: c.rules.ReviewForKeep, RankHeld: c.rules.RankHeldForKeep, Offered: c.rules.OfferedForKeep, Bars: c.rules.KeepBars,
 		Episodes: func(_ context.Context, show core.RatingKey) ([]core.RatingKey, error) {
 			return []core.RatingKey{crowdKey(show.TMDB())}, nil
 		},
 		Inventories: c.inventories, Add: c.add, AddIn: c.addIn,
-		Claim: func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
-			return debrid.KeepClaim{}, false, nil
+		Claim: func(_ context.Context, id, _, _, _, _ string) (debrid.KeepClaim, bool, error) {
+			claim, ok := c.journal[id]
+			return claim, ok, nil
 		},
 		RemovalStarted: func(context.Context, string, string, string) (bool, error) { return false, nil },
 		Home: func(context.Context, *core.Title) (match.HomeRules, error) {
@@ -313,6 +325,16 @@ func newCrowd(t *testing.T, seed uint64) *crowd {
 			service.Store = leader
 			return &keep.Walks{Service: service}
 		},
+		Seasons: &runner.Seasons{Term: func(leader *keep.Store) *keep.Seasons {
+			with := *c.matches
+			with.Store = leader
+			if with.Better == nil {
+				with.Better = func(*core.Title, string, core.KeepCopy, core.KeepCopy) (core.KeepComparison, error) {
+					return core.KeepComparison{}, nil
+				}
+			}
+			return &keep.Seasons{Store: leader, BindBeside: with.BindBeside}
+		}},
 		Lists: func(leader *keep.Store) *keep.Lists {
 			return &keep.Lists{Store: leader, Profile: profile, InVersions: c.service.InVersions, AddsOn: yes, Read: func(context.Context, string) (keep.ListReading, error) {
 				return keep.ListReading{Titles: slices.Sorted(maps.Keys(c.listed)), Stamp: keep.ListStamp{"a": fmt.Sprint(c.stamps)}, Settled: true, Exact: true}, nil
@@ -511,6 +533,8 @@ func (c *crowd) versions(key core.RatingKey) (out []crowdRow) {
 			switch {
 			case c.picked(j), j.KeepRevision != out[i].revision:
 				at = false // for that release alone, or for what nobody wants any more
+			case c.sends[id] >= c.tries:
+				at = false // it is over at its next look, and nothing that is found is of use to it
 			case j.Outcome == keep.JobDownloading:
 				at = false // it follows the add of another version, and a question is of no use to it
 			case crowdInCinemas(key) && (j.Kind == keep.JobAdd || j.Outcome == keep.JobNoRelease):
@@ -638,14 +662,21 @@ func (c *crowd) add(ctx context.Context, id string, q debrid.KeepAdd) (debrid.Ke
 	if a.refuses.After(c.now) {
 		how = 0
 	}
+	loads := time.Duration(1+c.r.IntN(90)) * time.Minute
+	if c.loads != nil {
+		if loads, how = c.loads(q.Release), 2; loads == 0 {
+			how = 0
+		}
+	}
 	switch how {
 	case 0:
 		c.say("  %s refuses %s", id, q.Release.ID)
 		r.Outcome, r.ItemID = debrid.KeepRejected, ""
 		return r, nil
 	case 1, 2:
-		item.until, item.fails, r.Outcome = c.now.Add(time.Duration(1+c.r.IntN(90))*time.Minute), how == 1, debrid.KeepPending
+		item.until, item.fails, r.Outcome = c.now.Add(loads), how == 1, debrid.KeepPending
 	}
+	c.journal[claim] = debrid.KeepClaim{ClaimID: claim, InstallID: crowdInstall, ProviderID: id, CredentialFP: r.CredentialFP, InfoHash: q.Release.InfoHash, Lane: "keep-add", State: "acked", Origin: r.Origin, Proof: r.Proof, ItemKind: r.ItemKind, ItemID: r.ItemID}
 	c.say("  %s takes %s: %s", id, q.Release.ID, r.Outcome)
 	a.items[q.Release.InfoHash] = item
 	return r, nil
@@ -809,7 +840,7 @@ const crowdHistory = 256
 // chose a release for it, as many adds left for it as it has tries, or it can remember no more.
 // What the job itself says of its end is no reason.
 func (c *crowd) stops(j keep.Job) bool {
-	return c.picked(j) || c.sends[j.ID] >= keep.FirstTries || len(j.Attempts) >= crowdHistory
+	return c.picked(j) || c.sends[j.ID] >= keep.FirstTries || c.few && c.sends[j.ID] > 0 || len(j.Attempts) >= crowdHistory
 }
 
 // standing looks for a version that is wanted and has no copy, and of which nothing is to become.
@@ -917,7 +948,7 @@ func (c *crowd) event(key core.RatingKey) {
 		return
 	}
 	v := of[c.r.IntN(len(of))]
-	switch what := c.r.IntN(24); what {
+	switch what := c.r.IntN(26); what {
 	case 0, 1:
 		for _, a := range c.accounts {
 			if c.r.IntN(3) > 0 {
@@ -1022,6 +1053,41 @@ func (c *crowd) event(key core.RatingKey) {
 			a.refuses = c.now.Add(time.Duration(30+c.r.IntN(120)) * time.Minute)
 			c.say("%s refuses every add until %s", a.id, a.refuses.Format("02 15:04"))
 		}
+	case 24: // the sources of one version say nothing, and the others answer
+		_, its := crowdVersion(v.n)
+		if its == "" {
+			return
+		}
+		until := c.now.Add(time.Duration(10+c.r.IntN(600)) * time.Minute)
+		for _, s := range c.sources {
+			s.fails, s.lists, s.all = false, time.Time{}, time.Time{}
+			if crowdMay(v.n, s.ID) {
+				s.lists, s.all = until, until
+			}
+		}
+		c.say("the sources of version %d are spent until %s", v.n, until.Format("02 15:04"))
+	case 25: // one try for each job, or as many as ever, and only releases that are right for one version
+		if c.tries = keep.FirstTries + 1 - c.tries; c.tries == 1 {
+			c.few = true
+		} else { // what goes on then does so in the lists' part of the day
+			for id := range c.person {
+				if j, err := c.st.Job(ctx, id); err == nil && j.Status == keep.JobFailed {
+					delete(c.person, id)
+				}
+			}
+		}
+		c.stock(key)
+		height, _ := crowdVersion(v.n)
+		for _, s := range c.sources {
+			for _, other := range []int{720, 1080, 2160} {
+				for n := range 2 {
+					if id := crowdRelease(key, s.ID, other, n).ID; other != height || !crowdMay(v.n, s.ID) {
+						s.rows[id] = false
+					}
+				}
+			}
+		}
+		c.say("a job may try %d, and the sources have %s for version %d alone", c.tries, key, v.n)
 	case 12:
 		if c.r.IntN(2) == 0 {
 			c.cfg.Debrid.CachedOnly = !c.cfg.Debrid.CachedOnly
@@ -1063,9 +1129,12 @@ func (c *crowd) works() {
 			before[v.id] = v.hold
 		}
 	}
+	few := c.few
+	c.few = c.tries == 1 // the leader looks at the beginning; what changes in the middle is for its next turn
 	if err := c.turn(c.Context()); err != nil {
 		c.say("turn: %v", err)
 		c.lefts++
+		c.few = c.few || few
 	}
 	c.answersFor()
 	c.standing()
@@ -1089,6 +1158,14 @@ func (c *crowd) works() {
 			if v.hold != before[v.id] {
 				c.say(" version %d of %s has %.10s", v.n, key, v.hold)
 			}
+			// One that is over has what another version has just got, if that is right for it.
+			if v.hold == "" && v.wanted && v.job.ID == 0 && !c.pickFailed(v.id) {
+				for _, o := range all {
+					if height, _ := crowdVersion(v.n); o.hold != "" && o.hold != before[o.id] && strings.HasPrefix(o.hold[4:], fmt.Sprintf("%04x", height)) && crowdMay(v.n, string(rune(crowdByte(o.hold)))) {
+						c.violates("what comes for one version is had by another whatever became of its job", "version %d of %s has none, and version %d has %.8s", v.n, key, o.n, o.hold)
+					}
+				}
+			}
 			// A version whose job has made no choice takes what another has, before it waits.
 			if j := v.job; v.hold == "" && j.ID != 0 && c.stepped[v.id] > max(began, c.changed[v.id]) && j.WaitsForAccount() && j.Reason == "" && j.Adds == 0 && j.Searches() && !c.openOf(v.id) {
 				for _, o := range all {
@@ -1101,6 +1178,15 @@ func (c *crowd) works() {
 			}
 		}
 	}
+}
+
+// pickFailed reports whether the last job of a version was for a release that a person chose: that
+// person has the next word.
+func (c *crowd) pickFailed(id int64) bool {
+	jobs, err := c.st.Jobs(c.Context(), id)
+	check(c.T, err)
+	last := slices.MaxFunc(append(jobs, keep.Job{}), func(a, b keep.Job) int { return cmp.Compare(a.ID, b.ID) })
+	return last.Reason == keep.ReasonPicked
 }
 
 // crowdByte is the source that a torrent is from.

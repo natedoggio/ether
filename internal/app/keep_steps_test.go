@@ -45,6 +45,9 @@ func TestKeepGatesAskForTheirSteps(t *testing.T) {
 		{"versions", (*App).keptVersionsKnown, []string{"keep_seasons.version_counts", "keep_jobs.others_until"}},
 		// An older server leaves the time alone, and that counts only where two choices become one.
 		{"", nil, []string{"keep_show_choices.said_at"}},
+		// A server from before it does not look at the other versions, and each of them finds what
+		// is there when it is searched for.
+		{"", nil, []string{"keep_bindings.beside_at", "keep_bindings.beside_from"}},
 	} {
 		asks := 0
 		for step := last; gate.known != nil && step > 0; step-- {

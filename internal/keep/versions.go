@@ -275,13 +275,20 @@ type HeldFile struct {
 }
 
 // HeldBeside are the torrents that the versions of a title but that in slot are bound to, and
-// that a present account item holds: their names and vault keys and the file, and nothing else.
-func (s *Store) HeldBeside(ctx context.Context, title core.RatingKey, slot string) (out []HeldFile, err error) {
-	return out, s.each(ctx, `SELECT h.name,h.vault_key,b.file_path,b.file_size FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id JOIN keep_holds h ON h.id=b.hold_id WHERE b.title_key=? AND k.slot<>?
- AND h.protocol='torrent' AND h.vault_key<>'' AND EXISTS(SELECT 1 FROM keep_routes WHERE hold_id=h.id AND status='present') ORDER BY h.id,b.keep_id`, func(rows *sql.Rows) error {
+// that a present account item holds: their names, contents and vault keys and the file, and nothing
+// else. A binding vouches only for the episode that it was made for, and at is the one that the
+// title is now. The binding's own word for that is not enough: a title is marked, or waits for its
+// second look, also when the show has no episode at its key any more, or none that has an id. So
+// both are asked, here and nowhere else.
+func (s *Store) HeldBeside(ctx context.Context, title core.RatingKey, at Story, slot string) (out []HeldFile, err error) {
+	return out, s.each(ctx, `SELECT h.name,h.content_key,h.vault_key,b.file_path,b.file_size,b.story FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id JOIN keep_holds h ON h.id=b.hold_id WHERE b.title_key=? AND k.slot<>?
+ AND NOT `+unsettledSQL+` AND h.protocol='torrent' AND h.vault_key<>'' AND EXISTS(SELECT 1 FROM keep_routes WHERE hold_id=h.id AND status='present') ORDER BY h.id,b.keep_id`, func(rows *sql.Rows) error {
 		var h HeldFile
-		err := rows.Scan(&h.Name, &h.VaultKey, &h.File, &h.FileSize)
-		out = append(out, h)
+		var story string
+		err := rows.Scan(&h.Name, &h.ContentKey, &h.VaultKey, &h.File, &h.FileSize, &story)
+		if !parseStory(story, "").Other(at) {
+			out = append(out, h)
+		}
 		return err
 	}, title, slot)
 }
@@ -495,7 +502,7 @@ type formerCopy struct {
 	key     core.RatingKey
 	file    string
 	boundBy string
-	there   bool // it is on an account in use, the vault describes it, and nobody refuses it by now
+	there   bool // it is on an account in use, the vault describes it, and the title may have it now
 }
 
 // formerCopies are the copies that first rows had when they ceased to stand for a version,
@@ -801,6 +808,9 @@ func (s *Store) standUp(ctx context.Context, ids []int64, back map[int64]formerC
 		return missing, nil
 	}
 	if err := all(there, `UPDATE keep_bindings SET hold_id=named_hold,bound_at=?,ever_held=1,`+anew, ms(s.now())); err != nil {
+		return nil, err
+	}
+	if err := s.markBeside(ctx, there); err != nil {
 		return nil, err
 	}
 	now, err := s.DatabaseTime(ctx)

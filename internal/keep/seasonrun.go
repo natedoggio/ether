@@ -60,6 +60,8 @@ type Seasons struct {
 	// BindBetter, when set, is match.Sources.BetterEpisodes with that store
 	// (copypack.go).
 	BindBetter func(ctx context.Context, show int64, content string, keeps []int64) (map[int64]Filled, error)
+	// BindBeside, when set, is match.Sources.BindBeside with that store (versionbeside.go).
+	BindBeside func(ctx context.Context, title core.RatingKey, contents []string, keeps []int64, again func(Filled) bool) (map[int64]Filled, error)
 	// OtherNumbers, when set, reports whether releases can number the episodes of a show
 	// otherwise than their keys do. The numbers in a pack's name leave none out then.
 	OtherNumbers func(ctx context.Context, show core.RatingKey) (bool, error)
@@ -95,6 +97,7 @@ type Seasons struct {
 	turns     int
 	upgrades  upgradeTurn
 	packs     packTurns
+	besides   bool // the last turn was a title's whose versions looked at what they have
 	asks      map[seasonKey]seasonAsk
 	near      nearWait
 	sources   map[core.KeepAsker]sourceTurns // as this turn of the loop found them
@@ -160,6 +163,11 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	q := `SELECT EXISTS(SELECT 1 FROM keep_seasons)`
 	if t.BindBetter != nil {
 		q += ` OR EXISTS(` + copyShowsSQL + `)`
+	}
+	if ok, err := s.besideKnown(ctx); err != nil {
+		return false, 0, err
+	} else if ok && t.BindBeside != nil {
+		q += ` OR EXISTS(` + besideAnySQL + `)`
 	}
 	if err := s.db.QueryRowContext(ctx, q, copyShowsArgs[:3*store.BoolInt(t.BindBetter != nil)]...).Scan(&some); err != nil || !some && !lists && t.feeds() == nil {
 		return false, 0, err
@@ -246,6 +254,20 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	if err != nil {
 		return false, 0, errors.Join(err, unheard)
 	}
+	owed := false // a title that is due gave way to a season: they take turns
+	if !t.leaving {
+		title, at, err := t.besideDue(ctx, now)
+		if err != nil {
+			return false, 0, errors.Join(err, unheard)
+		}
+		if title != 0 && (season == nil || !t.besides) {
+			t.besides = true
+			did, err := t.takeBeside(ctx, title, now)
+			return did, 0, errors.Join(err, unheard)
+		}
+		owed, next = title != 0, earliest(next, at)
+	}
+	t.besides = false
 	if !t.leaving && (season == nil || season.season == aCopy) {
 		did, at, err := t.betterByPacks(ctx, now)
 		if did || err != nil {
@@ -280,7 +302,7 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	}
 	if t.Known != nil {
 		if known, err := t.Known(ctx); err != nil || !known {
-			return false, knownRetry, err
+			return owed, knownRetry, err
 		}
 	}
 	if may == mayHint {
@@ -293,7 +315,7 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		return true, 0, errors.Join(t.lookAtCopies(ctx, season.show, now), unheard)
 	}
 	did, err = t.look(ctx, *season, may)
-	return did, 0, errors.Join(err, unheard)
+	return did || owed, 0, errors.Join(err, unheard)
 }
 
 // savesNZBs reports whether seasons get NZBs now. older: they would, but a server is there

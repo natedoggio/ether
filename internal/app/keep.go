@@ -74,7 +74,7 @@ func (a *App) initKeep(installID string) {
 	sources := func() match.Sources {
 		return match.Sources{
 			Usenet: a.keepUsenet(),
-			Title:  a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, NoSources: a.resolver.KeepNobodyServes, WithinLimits: a.resolver.KeepWithinLimits, MayCome: a.resolver.KeepMayCome, Vault: a.vault,
+			Title:  a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, NoSources: a.resolver.KeepNobodyServes, WithinLimits: a.resolver.KeepWithinLimits, MayCome: a.resolver.KeepMayCome, On: a.keepOn, Vault: a.vault,
 			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
 			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.storedPrivate, StoredPrivates: storedPrivates,
 			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
@@ -106,7 +106,7 @@ func (a *App) initKeep(installID string) {
 			service.Store, held.Store = leader, leader
 			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: a.debridAddsOn, Takers: a.debrid.KeepTakers, Unread: a.debrid.KeepUnread, Pauses: a.debrid.KeepPauses, Indexers: a.indexers.KeepIndexers, Known: a.keptShowsKnown, Feeds: a.keptFeeds, Turns: a.resolver.KeepSeasonTurns,
 				NZBs: a.keepSet, NZBsKnown: a.seasonNZBsKnown,
-				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown, BindBetter: held.BetterEpisodes, OtherNumbers: a.otherNumbers,
+				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown, BindBetter: held.BetterEpisodes, BindBeside: held.BindBeside, OtherNumbers: a.otherNumbers,
 				One: &keep.AtOne{Service: service, When: a.fedNow, Later: a.keptLater}}
 		}, Updates: a.showUpdates},
 		Imports: a.keptImports(sources),
