@@ -256,7 +256,7 @@ func TestReadStoredListDuringSnapshots(t *testing.T) {
 	}()
 	seen := map[string]bool{}
 	for i := 0; i < 20000 && len(seen) < 50; i++ {
-		got, marks, _, err := s.storedSnapshot(t.Context(), 1, false)
+		got, marks, _, _, err := s.storedSnapshot(t.Context(), 1, false)
 		if err != nil {
 			t.Error(err)
 			break

@@ -46,6 +46,9 @@ type ListSource struct {
 	// Mark differs after every snapshot that was stored; empty before the first
 	// one. A failed one does not change it.
 	Mark string
+	// Gaps: not all of the list came with that snapshot. What it lacks can be missing
+	// anywhere, and what is stored of it from before can be gone.
+	Gaps bool
 }
 
 // accountSource tells which account of the viewer a source reads. connected is
@@ -68,7 +71,7 @@ func (s *Service) ReadStoredList(ctx context.Context, viewer int64) (StoredList,
 	if err != nil {
 		return StoredList{}, err
 	}
-	out, marks, friends, err := s.storedSnapshot(ctx, viewer, cfg.Plex)
+	out, marks, gaps, friends, err := s.storedSnapshot(ctx, viewer, cfg.Plex)
 	if err != nil {
 		return StoredList{}, err
 	}
@@ -76,7 +79,7 @@ func (s *Service) ReadStoredList(ctx context.Context, viewer int64) (StoredList,
 	// meanwhile, the old one's titles pass as the new one's until its first
 	// snapshot, never the new one's as additions to the old.
 	add := func(name, account string) {
-		out.Sources = append(out.Sources, ListSource{Name: name, Account: account, Mark: marks[name]})
+		out.Sources = append(out.Sources, ListSource{Name: name, Account: account, Mark: marks[name], Gaps: gaps[name]})
 	}
 	if cfg.Plex {
 		if s.o.PlexAccount == nil || s.o.OwnerToken == nil || s.o.Users == nil {
@@ -129,12 +132,12 @@ func (s *Service) ReadStoredList(ctx context.Context, viewer int64) (StoredList,
 	return out, nil
 }
 
-// storedSnapshot reads the titles, every source's mark and, with Plex, the friends
+// storedSnapshot reads the titles, every source's mark and whether it has gaps, and, with Plex, the friends
 // the owner's account reads, all from one moment.
-func (s *Service) storedSnapshot(ctx context.Context, viewer int64, plex bool) (out StoredList, marks map[string]string, friends []plextv.CommunityFriend, err error) {
+func (s *Service) storedSnapshot(ctx context.Context, viewer int64, plex bool) (out StoredList, marks map[string]string, gaps map[string]bool, friends []plextv.CommunityFriend, err error) {
 	tx, err := store.BeginSnapshot(ctx, s.db)
 	if err != nil {
-		return out, nil, nil, err
+		return out, nil, nil, nil, err
 	}
 	defer tx.Rollback()
 	each := func(row func(*sql.Rows) error, query string, args ...any) error {
@@ -163,23 +166,24 @@ func (s *Service) storedSnapshot(ctx context.Context, viewer int64, plex bool) (
 		return nil
 	}, `SELECT item_key FROM watchlist_items WHERE user_id=? AND source NOT IN (?,?)`+itemOrder, viewer, sourcePlexOwnerRSS, sourcePlexFriendsRSS)
 	if err != nil {
-		return out, nil, nil, err
+		return out, nil, nil, nil, err
 	}
-	marks = map[string]string{}
+	marks, gaps = map[string]string{}, map[string]bool{}
 	err = each(func(rows *sql.Rows) error {
 		var source, epoch string
 		var applied int64
-		err := rows.Scan(&source, &epoch, &applied)
+		var gap bool
+		err := rows.Scan(&source, &epoch, &applied, &gap)
 		if applied > 0 {
-			marks[source] = fmt.Sprintf("%s:%d", epoch, applied)
+			marks[source], gaps[source] = fmt.Sprintf("%s:%d", epoch, applied), gap
 		}
 		return err
-	}, `SELECT source,epoch,applied FROM watchlist_snapshot_order WHERE user_id=?`, viewer)
+	}, `SELECT source,epoch,applied,gaps<>0 FROM watchlist_snapshot_order WHERE user_id=?`, viewer)
 	if err != nil {
-		return out, nil, nil, err
+		return out, nil, nil, nil, err
 	}
 	if !plex {
-		return out, marks, nil, nil
+		return out, marks, gaps, nil, nil
 	}
 	err = each(func(rows *sql.Rows) error {
 		var key, raw string
@@ -194,10 +198,10 @@ func (s *Service) storedSnapshot(ctx context.Context, viewer int64, plex bool) (
 		// known, and of no matter to the others.
 		var st FriendFeedStatus
 		if json.Unmarshal([]byte(raw), &st) == nil && st.LastRead > 0 {
-			marks[communitySource+id] = strconv.FormatInt(st.LastRead, 10)
+			marks[communitySource+id], gaps[communitySource+id] = strconv.FormatInt(st.LastRead, 10), st.Gaps
 		}
 		friends = append(friends, plextv.CommunityFriend{ID: id, Username: st.Username})
 		return nil
 	}, `SELECT k,v FROM watchlist_meta WHERE k LIKE '`+communityMeta+`%' ORDER BY k`)
-	return out, marks, friends, err
+	return out, marks, gaps, friends, err
 }

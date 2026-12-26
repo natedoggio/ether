@@ -128,7 +128,9 @@ func (a *App) storedWatchlist(ctx context.Context, viewer int64) (keep.ListReadi
 	for _, s := range l.Sources {
 		out.Stamp[s.Name+" "+s.Account] = s.Mark
 		out.Settled = out.Settled && s.Mark != "" // else what it has is still to come
+		out.Gaps = out.Gaps || s.Gaps
 	}
+	out.Longer = out.Gaps
 	return out, nil
 }
 

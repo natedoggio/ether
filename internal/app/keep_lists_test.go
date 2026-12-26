@@ -32,6 +32,11 @@ import (
 type linkedAccount struct {
 	name   string
 	titles []core.Title
+	gaps   bool // not all of the list comes
+}
+
+func (l *linkedAccount) WatchlistSnapshot(context.Context, int64) (core.WatchlistSnapshot, error) {
+	return core.WatchlistSnapshot{Titles: l.titles, Observed: len(l.titles), Complete: !l.gaps, Capped: l.gaps}, nil
 }
 
 func (l *linkedAccount) Watchlist(context.Context, int64, int) ([]core.Title, error) {
@@ -40,6 +45,92 @@ func (l *linkedAccount) Watchlist(context.Context, int64, int) ([]core.Title, er
 
 func (l *linkedAccount) WatchlistAccount(context.Context, int64) (string, bool, error) {
 	return l.name, l.name != "", nil
+}
+
+// A watchlist of which not all comes lets no title go, also none that new ones push behind
+// the first, and lets none in for it. Once all of it came the first ones count again.
+func TestKeptWatchlistWithAGap(t *testing.T) {
+	ctx, db := t.Context(), store.OpenTest(t)
+	title := func(n int64) core.Title {
+		return core.Title{Key: core.MovieKey(n), Type: core.TypeMovie, IDs: core.IDs{TMDB: n}, Title: "Film " + strconv.FormatInt(n, 10), Released: time.Now().AddDate(-1, 0, 0)}
+	}
+	viewer := core.User{ID: 7, Username: "viewer"}
+	users, err := auth.New(ctx, db, auth.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,username,active,created_at,updated_at) VALUES(7,70,'viewer',1,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	linked := &linkedAccount{name: "one", titles: []core.Title{title(1), title(2)}}
+	a := &App{db: db, users: users, log: quietLog()}
+	a.keepRunner.Store = keep.NewStore(db, nil)
+	now := time.Now()
+	a.watchlist = watchlist.New(db, watchlist.Options{Trakt: linked, Now: func() time.Time { return now }, Users: func(context.Context) ([]core.User, error) { return []core.User{viewer}, nil }})
+	if err := a.watchlist.SaveSettings(ctx, watchlist.Settings{Enabled: true, Trakt: true, CheckHours: 6}); err != nil {
+		t.Fatal(err)
+	}
+	service := keep.Service{Store: a.keepRunner.Store, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil },
+		ListNeeds: func(context.Context) ([]keep.ListNeed, error) { return nil, nil }}
+	source := keptListSource(keptWatchlist, viewer.ID)
+	feeder := &keep.Lists{Store: service.Store, Read: a.readStoredList, Profile: service.ProfileFor, AddsOn: func() bool { return true }}
+	// read is three days later, after another reading of the account.
+	read := func(gaps bool) map[int64]keep.ListState {
+		t.Helper()
+		linked.gaps, now = gaps, now.Add(73*time.Hour)
+		if err := a.watchlist.Sync(ctx, &viewer); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := a.readStoredList(ctx, source); err != nil || got.Gaps != gaps || !got.Settled {
+			t.Errorf("a gap %t: %+v, %v", gaps, got, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE keep_list_titles SET missed_at=missed_at-? WHERE missed_at>0`, (73 * time.Hour).Milliseconds()); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.Store.LookAtList(ctx, source); err != nil {
+			t.Fatal(err)
+		}
+		for did := true; did; {
+			if did, _, err = feeder.Next(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rows, err := db.QueryContext(ctx, `SELECT title_key,state FROM keep_list_titles`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := map[int64]keep.ListState{}
+		for rows.Next() {
+			var key core.RatingKey
+			var state keep.ListState
+			if err := rows.Scan(&key, &state); err != nil {
+				t.Fatal(err)
+			}
+			out[key.TMDB()] = state
+		}
+		return out
+	}
+	if err := a.watchlist.Sync(ctx, &viewer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SwitchOnList(ctx, keep.Principal{Owner: true}, keep.ListChoice{Source: source, First: 2}); err != nil {
+		t.Fatal(err)
+	}
+	read(false)
+	linked.titles = []core.Title{title(3), title(1), title(2)}
+	for n := range 4 {
+		if got := read(true); got[1] != keep.ListKept || got[2] != keep.ListKept || got[3] != keep.ListBeyond {
+			t.Fatalf("with a gap, reading %d: %v", n, got)
+		}
+	}
+	var got map[int64]keep.ListState
+	for range 4 {
+		got = read(false)
+	}
+	if len(got) != 3 || got[2] == keep.ListKept || got[3] != keep.ListKept {
+		t.Fatalf("all of it: %v", got)
+	}
 }
 
 // What Keep is told of a list, and that every way a list changes has it read.

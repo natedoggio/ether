@@ -20,6 +20,8 @@ type communityScheduledKey struct{}
 type FriendFeedStatus struct {
 	ID       string `json:"id"`
 	Username string `json:"username"`
+	// Gaps: not all of the list came at LastRead.
+	Gaps bool `json:"gaps,omitempty"`
 	RSSFeedStatus
 }
 
@@ -215,7 +217,7 @@ func (s *Service) syncCommunityFriends(ctx context.Context, us []core.User, only
 			st.Error = e.Error()
 			errs = append(errs, fmt.Errorf("friend %s: %w", f.Username, e))
 		} else {
-			st.LastRead = s.o.Now().Unix()
+			st.LastRead, st.Gaps = s.o.Now().Unix(), !snapshot.Complete
 		}
 		s.recordFriend(ctx, st)
 		if e == nil && u != nil && s.o.OnChanged != nil {
