@@ -58,18 +58,18 @@ type Usenet struct {
 	// Serves reports whether any provider can be asked now: then what cannot be read is
 	// the posting's fault. Nil for no.
 	Serves func() bool
-	// Videos are all videos of the posting, in its archives as well. An error says that they
-	// are not known to the last one.
-	Videos func(context.Context, *vault.Record) ([]NZBVideo, error)
+	// Find looks for videos of these sizes in the posting, also in its archives (stream.FindPosted).
+	// An error says that Usenet did not tell.
+	Find func(ctx context.Context, rec *vault.Record, sizes []int64) ([]NZBVideo, error)
 }
 
-// NZBVideo is a video of a posting: the file it is or begins in, counted from 1, and what it is
-// called in an archive. About says that its size is an estimate.
+// NZBVideo is a video of a posting: the file it is in, counted from 1, and what it is called in
+// the archive In. The size is its real one.
 type NZBVideo struct {
-	Post         int
-	Member, Name string
-	Size         int64
-	About        bool
+	Post       int
+	Member, In string
+	Name       string
+	Size       int64
 }
 
 // nzbTime bounds the work on one NZB: a whole check of a very large file

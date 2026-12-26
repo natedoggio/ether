@@ -49,9 +49,10 @@ const ImportVersionStep = importVersionStep
 // of them while the import has its row. usenet is whether titles are searched for whose copies
 // from Usenet cannot be brought over (ImportConfirm.Usenet).
 //
-// keep_show_choices.import_id is for the import that wrote a choice, null for a person's, and
-// keep_routes.check_rank for the line in which the files of kept NZBs are checked. Nothing goes by
-// the two yet. They are here because the index of that line comes in a step of indexes alone.
+// keep_show_choices.import_id is the import that wrote a choice (sayImported), null for a person's:
+// at its end it takes back its own ones alone, and no import changes a person's.
+//
+// keep_routes.check_rank puts the files of kept NZBs in line (NextNZBCheck).
 const importNZBStep = importIntoStep
 
 const importNZBTables = `
@@ -64,7 +65,15 @@ ALTER TABLE keep_imports ADD COLUMN usenet INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE keep_show_choices ADD COLUMN import_id INTEGER;
 ALTER TABLE keep_routes ADD COLUMN check_rank INTEGER NOT NULL DEFAULT 1;`
 
+// importNZBIndexStep is the index of that line instead of the one by the dates alone, which would
+// be read from its beginning for every line. It is built once the server listens, and nothing waits
+// for it.
+const importNZBIndexStep = checkLineStep
+
 func init() {
+	store.Register("keep", importNZBIndexStep, `
+CREATE INDEX keep_routes_nzb_rank ON keep_routes(check_rank,next_due,hold_id,item_id) WHERE next_due IS NOT NULL AND provider_id=' usenet';
+DROP INDEX IF EXISTS keep_routes_nzb_due;`)
 	// source is the connection and item the title there. step is how far it is, after_at
 	// until when it is put off and tries how often that was in a row. arr_profile is
 	// the profile it has there, profile the one it gets here, empty for the usual one;
@@ -119,35 +128,78 @@ type ImportCopy struct {
 	From []string `json:"from,omitempty"`
 	// NZBs are the stored ones that it can be from, if it was downloaded from Usenet.
 	NZBs []ImportNZB `json:"nzbs,omitempty"`
+	// Download is the server's id of the download that it was in, and At are paths under which the
+	// program that downloaded it from Usenet can have it, the surest first. Both are there only
+	// while Ether has none of its NZBs (UnstoredCopies).
+	Download string   `json:"download,omitempty"`
+	At       []string `json:"at,omitempty"`
 }
 
+// ImportPaths are the paths among these, each once, for ImportCopy.At. A .strm stands for the file
+// that has the name without that.
+func ImportPaths(paths ...string) (out []string) {
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if n := len(p) - len(".strm"); n > 0 && strings.EqualFold(p[n:], ".strm") {
+			p = p[:n]
+		}
+		if p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// unstored reports whether the file came from Usenet, and Ether has none of the NZBs it can be from:
+// it cannot be brought over. Of one that has some that is told when its title has its turn.
+func (c ImportCopy) unstored() bool { return c.Other && len(c.NZBs) == 0 }
+
 // MarshalJSON writes nothing down that can hold a key: a server can have an address, with the
-// key of an indexer or of Ether in it, where a path or a name belongs.
+// key of an indexer or of Ether in it, where a path or a name belongs. What looks like one is left out
+// whole, as the rest of it would be the name of something else.
 func (c ImportCopy) MarshalJSON() ([]byte, error) {
 	clean := func(s string) string {
-		if strings.Contains(s, "://") {
+		if strings.Contains(s, "://") || logredact.String(s) != s {
 			return ""
 		}
-		return logredact.String(s)
+		return s
 	}
-	c.Path, c.Name = clean(c.Path), clean(c.Name)
-	var from []string
-	for _, f := range c.From {
-		if f = clean(f); f != "" {
-			from = append(from, f)
+	c.Path, c.Name, c.Download = clean(c.Path), clean(c.Name), clean(c.Download)
+	all := func(of []string) (out []string) {
+		for _, f := range of {
+			if clean(pathProbe(f)) != "" {
+				out = append(out, f)
+			}
 		}
+		return out
 	}
-	c.From = from
+	c.From, c.At = all(c.From), all(c.At)
 	type plain ImportCopy
 	return json.Marshal(plain(c))
 }
 
-// ImportNZB is a stored NZB that a file can be from.
+// pathProbe is what logredact is asked about for a path from the top of a disk: the folders by which it
+// knows the address of an IPTV server, with a user and a password after them, are of films and shows there.
+func pathProbe(p string) string {
+	if !strings.HasPrefix(p, "/") && (len(p) < 3 || p[1] != ':' || p[2] != '/' && p[2] != '\\') {
+		return p
+	}
+	folders := strings.Split(p, "/")
+	for n, f := range folders {
+		switch strings.ToLower(f) {
+		case "live", "movie", "series":
+			folders[n] = "x"
+		}
+	}
+	return strings.Join(folders, "/")
+}
+
+// ImportNZB is a stored NZB that a file can be from. That proves nothing: a file is found there by its
+// size. Of one without a size only Ether's own record of what it sent the server says which one it is.
 type ImportNZB struct {
 	Key string `json:"key"` // in the vault
-	// Ether's own download of it says which file of it this is: Post is the posted file that
-	// it is or begins in, counted from 1, and Member what it is called in an archive. Without
-	// them it is told by its size.
+	// Post is by that record the posted file that it is or begins in, counted from 1, and Member what
+	// it is called in an archive.
 	Post   int    `json:"post,omitempty"`
 	Member string `json:"member,omitempty"`
 }
@@ -156,24 +208,20 @@ type ImportNZB struct {
 // on a disk, as far as anybody can tell.
 func (c ImportCopy) Known() bool { return c.Hash != "" || c.Other || c.Name != "" || len(c.From) > 0 }
 
-// lost reports whether the file came from Usenet, and Ether has no NZB that it can be from: it
-// cannot be brought over. Of one that has some that is told when its title has its turn.
-func (c ImportCopy) lost() bool { return c.Other && len(c.NZBs) == 0 }
-
-// lost is that for the wanted copy of a film: without it the film would be searched for though
+// unstored is that for the wanted copy of a film: without it the film would be searched for though
 // the person has it.
-func (t ImportTitle) lost() bool {
-	return !t.Show && t.Wanted && len(t.Copies) > 0 && t.Copies[0].lost()
+func (t ImportTitle) unstored() bool {
+	return !t.Show && t.Wanted && len(t.Copies) > 0 && t.Copies[0].unstored()
 }
 
 // switchOff has the episodes of a show come as ones that are not wanted and have no file, if
 // lacks says that their copy cannot be brought here, and returns which ones they are.
 // So the show comes without them: nobody searches for them, and a person sees them switched
 // off. What is new of the show comes as ever.
-func (t *ImportTitle) switchOff(lacks func(ImportCopy) bool) (off []int) {
+func (t *ImportTitle) switchOff(lacks func(n int, c ImportCopy) bool) (off []int) {
 	copies := t.copies()
 	for i := range t.Episodes {
-		if e := &t.Episodes[i]; t.Wanted && e.Wanted && !e.Lost && copies[e.File] != nil && lacks(*copies[e.File]) {
+		if e := &t.Episodes[i]; t.Wanted && e.Wanted && !e.Lost && !e.Off && copies[e.File] != nil && lacks(i, *copies[e.File]) {
 			e.Wanted, e.File = false, 0
 			off = append(off, i)
 		}
@@ -193,9 +241,14 @@ type ImportEpisode struct {
 	Wanted  bool   `json:"on,omitempty"`
 	File    int    `json:"file,omitempty"`
 	Lost    bool   `json:"lost,omitempty"` // nobody here can tell which one it is
+	// Key is the one here as its show was kept (ImportKept), and Who what its choice went by.
+	Key core.RatingKey `json:"key,omitempty"`
+	Who string         `json:"who,omitempty"`
 	// Was is one that its show is kept with already, in other versions, and Out one that is out.
 	Was bool `json:"was,omitempty"`
 	Out bool `json:"out,omitempty"`
+	// Off is one that somebody switched off in that show: it stays off.
+	Off bool `json:"off,omitempty"`
 }
 
 // ImportTitle is what an import knows of a title.
@@ -218,12 +271,12 @@ type ImportTitle struct {
 	// Unsaid: the server's history was not read to its end, and what was says nothing of one
 	// of the files.
 	Unsaid bool `json:"unsaid,omitempty"`
-	// Only are the episodes of a show that is kept already (ImportKept) that are on for
-	// nothing but their copy: without it they are switched off again (endShowImport). They are
-	// noted as the show gets kept, before anything can be searched for.
-	// Stopped is one that a person ended by then: it is looked at once more.
-	Only    []importOnly `json:"only,omitempty"`
-	Stopped bool         `json:"stopped,omitempty"`
+	// Stopped is one that a person ended once it was kept (ImportKept): it is looked at once more.
+	// Kept is since when, in milliseconds (importWaits).
+	// Began says that the import itself began to keep the show: it writes choices in no other.
+	Stopped bool  `json:"stopped,omitempty"`
+	Kept    int64 `json:"kept,omitempty"`
+	Began   bool  `json:"began,omitempty"`
 	// Beside is of a show that is kept already, in other versions: what the server does not
 	// list of it. For what it lists the episodes have their marks (ImportEpisode.Was, Out).
 	Beside *ImportBeside `json:"beside,omitempty"`
@@ -278,6 +331,7 @@ type ImportBeside struct {
 	Lacks    int `json:"lacks,omitempty"`    // that it is kept with, and the import does not bring
 	Searched int `json:"searched,omitempty"` // of these, that are out: they would be searched for
 	Added    int `json:"added,omitempty"`    // that are out, and it is not kept with yet
+	Off      int `json:"-"`                  // that the server has monitored, and that are off here
 	Found    int `json:"-"`                  // that it is kept with, and that come only as they are found
 	Open     int `json:"-"`                  // of these, that are out: searched for if they are not
 
@@ -285,9 +339,9 @@ type ImportBeside struct {
 }
 
 // wants reports whether the import has the episode searched for if it is not found: it is
-// monitored there, and with disk whatever its file came from.
+// monitored there and not off here, and with disk whatever its file came from.
 func (t ImportTitle) wants(e ImportEpisode, c *ImportCopy, disk bool) bool {
-	return t.Wanted && e.Wanted && (c == nil || disk || c.Known())
+	return t.Wanted && e.Wanted && !e.Off && (c == nil || disk || c.Known())
 }
 
 // brings is the one rule for a show that is kept already. An episode comes if it is found, or
@@ -303,6 +357,8 @@ func (t ImportTitle) brings(disk bool, found func(n int) bool) ImportBeside {
 		}
 		wanted, has := t.wants(e, copies[e.File], disk), found(n)
 		switch {
+		case e.Off && t.Wanted && e.Wanted:
+			out.Off++
 		case e.Was && !wanted && !has:
 			if out.Lacks++; e.Out {
 				out.Searched++
@@ -318,9 +374,11 @@ func (t ImportTitle) brings(disk bool, found func(n int) bool) ImportBeside {
 	return out
 }
 
-type importOnly struct {
-	Key core.RatingKey `json:"key"`
-	Who string         `json:"who"` // as its choice names it (memberRow.who)
+// onlyCopied reports whether an episode that the show was not kept with is on for nothing but its
+// copy, and off without it: it is not wanted there, or the copy is from Usenet and nobody said that
+// such ones may be searched for (ImportConfirm.Usenet).
+func (t ImportTitle) onlyCopied(e ImportEpisode, c *ImportCopy, disk, again bool) bool {
+	return !e.Was && c != nil && (!t.wants(e, c, disk) || c.Other && !again)
 }
 
 // ImportProblem is why a title is not brought in.
@@ -701,6 +759,12 @@ type ImportSummary struct {
 	// Added are episodes that shows are not kept with yet: they are searched for in the
 	// versions that these have already.
 	Added int
+	// Off are episodes that kept shows have switched off and that the server has monitored: they
+	// stay off.
+	Off int
+
+	// Unstored are files from Usenet that Ether has no NZB of.
+	Unstored int
 
 	Episodes int  // that are wanted there
 	Files    int  // of what is wanted, that can be looked for
@@ -902,14 +966,19 @@ func (s *Store) sumImport(ctx context.Context, source string, with ImportConfirm
 			out.Stopped++
 			return nil
 		}
-		if t.lost() {
+		for _, c := range t.Copies {
+			if c.unstored() {
+				out.Unstored++
+			}
+		}
+		if t.unstored() {
 			if out.Usenet = append(out.Usenet, ImportLeftOut{Name: t.Name, Year: t.Year}); !with.Usenet {
 				return nil
 			}
 		}
 		as := t
 		as.Episodes = slices.Clone(t.Episodes)
-		off := as.switchOff(ImportCopy.lost)
+		off := as.switchOff(func(_ int, c ImportCopy) bool { return c.unstored() })
 		if len(off) > 0 {
 			if out.Usenet = append(out.Usenet, ImportLeftOut{Name: t.Name, Year: t.Year, Of: len(off)}); with.Usenet {
 				off = nil
@@ -920,6 +989,7 @@ func (s *Store) sumImport(ctx context.Context, source string, with ImportConfirm
 		copies, part := t.copies(), false
 		if t.Beside != nil {
 			b := t.brings(with.Disk, func(n int) bool { c := copies[t.Episodes[n].File]; return c != nil && c.Known() })
+			out.Off += b.Off
 			if part = b.Lacks > 0; part {
 				is := ImportLeftOut{Name: t.Name, Year: t.Year, Of: b.Searched + b.Added + b.Open, Added: b.Added}
 				for _, n := range off {
@@ -968,7 +1038,7 @@ func (s *Store) sumImport(ctx context.Context, source string, with ImportConfirm
 			count(t.Wanted, &t.Copies[0])
 		}
 		for _, e := range t.Episodes {
-			if e.Lost {
+			if e.Lost || e.Off {
 				continue
 			}
 			if e.Wanted && !part {

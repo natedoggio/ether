@@ -29,7 +29,7 @@ func (a *App) keepUsenet() *match.Usenet {
 		Set: a.keepSet, Known: a.keptNZBsKnown, SeasonsKnown: a.seasonNZBsKnown, Playing: a.usenetPlays,
 		SameQuality: a.resolver.KeepSameQuality,
 		Names:       a.indexers.KeepNames, Stored: a.indexers.StoredNZB, Fetch: a.indexers.FetchForKeep, End: a.indexers.KeepFetchEnd, Later: a.keepLater,
-		Layout: a.keepLayout, Check: a.keepCheck, Look: a.keepLook, Turn: a.keepNZBTurn, Serves: a.fetcher.AnyProviderServes, Videos: a.keepVideos,
+		Layout: a.keepLayout, Check: a.keepCheck, Look: a.keepLook, Turn: a.keepNZBTurn, Serves: a.fetcher.AnyProviderServes, Find: a.keepFind,
 	}
 }
 
@@ -274,16 +274,20 @@ func (a *App) keepLayout(ctx context.Context, rec *vault.Record, r core.Release,
 	return l, said, err
 }
 
-// keepVideos are all videos of a posting, read as what its layout is learned from is.
-func (a *App) keepVideos(ctx context.Context, rec *vault.Record) (out []match.NZBVideo, _ error) {
+// keepFind looks for videos of these sizes in a posting (match.Usenet.Find). An error says that the
+// providers did not tell, or not all of them.
+func (a *App) keepFind(ctx context.Context, rec *vault.Record, sizes []int64) (out []match.NZBVideo, _ error) {
 	if !core.IsBackgroundCheck(ctx) {
 		ctx = core.WithBackgroundBudget(ctx, func(context.Context, string, string, int64) error { return nil })
 	}
-	videos, err := a.postedVideos(ctx, "videos/"+string(rec.Key), rec.XML)
-	for _, v := range videos {
-		out = append(out, match.NZBVideo{Post: v.post + 1, Member: v.member, Name: v.name, Size: v.size, About: v.about})
+	found, err := a.engine.FindPosted(ctx, "posting/"+string(rec.Key), rec.XML, sizes)
+	if missing := errors.Is(err, core.ErrArticleMissing); err != nil && (missing && !a.fetcher.EveryProviderServes() || !missing && !stream.IsRejection(err)) {
+		return nil, err
 	}
-	return out, err
+	for _, v := range found {
+		out = append(out, match.NZBVideo{Post: v.Post + 1, Member: v.Member, Name: v.Name, In: v.In, Size: v.Size})
+	}
+	return out, nil
 }
 
 // layoutSays is what a posting without a layout is to the title it was read

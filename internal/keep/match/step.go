@@ -454,7 +454,8 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 	if p.repairs, p.repair, p.anyLost, p.lost = repairs, (Resume{}), nil, (Resume{}); repairs {
 		p.repair = prior
 	}
-	p.picked = picked && j.Kind != keep.JobSeason || repairs && prior.By == keep.BoundByPick
+	// What is put back is what the title had: that was judged then.
+	p.picked = picked && j.Kind != keep.JobSeason || repairs
 	if p.up, err = p.readUpgrade(ctx, j, k.Profile); err != nil {
 		return runner.Result{Err: err}
 	}

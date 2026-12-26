@@ -1,6 +1,7 @@
 package runner_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,7 +30,8 @@ import (
 // and the rows its listings answered with.
 type countedAccount struct {
 	kind string
-	pack bool // every torrent is a season of two episodes
+	pack bool   // every torrent is a season of two episodes
+	name string // else what its one file is called, if not Film.mkv
 	mu   sync.Mutex
 	rows []string // hashes, oldest first; the id is the place + 1000
 	seen map[string]int
@@ -64,7 +66,7 @@ func (a *countedAccount) remove(hash string) {
 // files are the names in every torrent, as a JSON list of what each makes of
 // a name (%[1]s) and its place (%[2]d).
 func (a *countedAccount) files(each string) string {
-	names := []string{"Film.mkv"}
+	names := []string{cmp.Or(a.name, "Film.mkv")}
 	if a.pack {
 		names = []string{"Show.S01E01.mkv", "Show.S01E02.mkv"}
 	}

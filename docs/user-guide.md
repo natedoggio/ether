@@ -1255,11 +1255,21 @@ episodes there aren't monitored and Ether doesn't find their copies on your acco
 on a disk. The summary names these shows and says how many episodes would be searched for; **Keep
 these shows whole in this version** brings them in too. If a server has more of a show than you
 keep, the show gets these episodes in each of its versions, also in those it has already; the
-summary says how many.
+summary says how many. An episode you switched off in such a show stays off, whatever the server
+monitors, and nothing the show has goes away.
+
+Leave Sonarr or Radarr on until all titles are in, then switch it off.
 
 Copies from Usenet are taken over if Ether downloaded the same post before. Titles with other copies
 from Usenet are not searched for: such movies are left out, and shows come without these episodes,
-which you can switch on at the show. **Search for them again** brings all of them in with a search.
+which you can switch on at the show. **Search for copies from Usenet that can't be brought over**
+brings all of them in with a search.
+
+If those files came through AltMount, Ether can take their NZBs from it, and they come like any
+other. Once the titles are read, enter its address, such as `http://altmount:8080`, and press **Get
+NZBs from AltMount** before you press **Keep**. If AltMount asks for a login, two more fields
+appear. Ether changes nothing there and stores neither the address nor the login. If it stops on the
+way, **Try again** goes on with the files that are left.
 
 From Radarr you can bring its monitored collections too: with **Keep their new movies** Ether keeps
 the movies of them that come out from now on. What Radarr has by then, monitored or not, or

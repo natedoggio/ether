@@ -378,7 +378,7 @@
 {"name":"keep_requests_open","table":"keep_requests","def":"ON keep_requests(opened_at,id) WHERE opened_at\u003e0"},
 {"name":"keep_routes_account","table":"keep_routes","def":"ON keep_routes(account_fp,provider_id,hold_id,item_id) WHERE next_due IS NOT NULL"},
 {"name":"keep_routes_by_item","table":"keep_routes","def":"ON keep_routes(item_id,hold_id) WHERE item_id\u003c\u003e''"},
-{"name":"keep_routes_nzb_due","table":"keep_routes","def":"ON keep_routes(next_due,hold_id,item_id) WHERE next_due IS NOT NULL AND provider_id=' usenet'"},
+{"name":"keep_routes_nzb_rank","table":"keep_routes","def":"ON keep_routes(check_rank,next_due,hold_id,item_id) WHERE next_due IS NOT NULL AND provider_id=' usenet'"},
 {"name":"keep_routes_nzb_set","table":"keep_routes","def":"ON keep_routes(checked_set,checked_at,hold_id,item_id) WHERE next_due IS NOT NULL AND provider_id=' usenet'"},
 {"name":"keep_routes_read","table":"keep_routes","def":"ON keep_routes(next_due,provider_id,account_fp,hold_id) WHERE next_due IS NOT NULL AND provider_id\u003c\u003e' usenet'"},
 {"name":"keep_season_candidates_season","table":"keep_season_candidates","def":"ON keep_season_candidates(show_key, season)"},

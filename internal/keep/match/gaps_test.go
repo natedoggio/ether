@@ -246,13 +246,17 @@ func newGapWorld(t *testing.T, kind gapJob, found string, gap func(time.Time) er
 	if kind.news {
 		w.rows[0] = nzbRow("post", 1080)
 	}
+	video := "Signal.S01E02.2001.mkv"
+	if strings.HasPrefix(kind.name, "film") {
+		video, w.rows[0].Name, w.rows[0].Target = "Signal.2001.mkv", strings.Replace(w.rows[0].Name, "S01E02", "2001", 1), nil
+	}
 	if found != "nothing" {
 		w.has = w.rows
 	}
-	usenet(t, &s, map[string]upload{"post": {files: "Signal.S01E02.2001.mkv"}})
+	usenet(t, &s, map[string]upload{"post": {files: video}})
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
 		a := debrid.KeepInventory{ProviderID: "one", Kind: "realdebrid", Fingerprint: "account", CredentialFP: "cred", Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
-			return []debrid.KeepFile{file("Signal.S01E02.2001.mkv")}, nil
+			return []debrid.KeepFile{file(video)}, nil
 		}}
 		a.Refresh = func(context.Context) debrid.KeepInventory { return a }
 		return []debrid.KeepInventory{a}

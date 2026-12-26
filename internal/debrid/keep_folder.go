@@ -14,11 +14,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
-// errKeepOtherShow: the file Keep's chooser took lies in another show's folder.
-var errKeepOtherShow = fmt.Errorf("debrid: the file is in the folder of another show: %w", errKeepNotChosen)
+// errKeepOtherShow: the file Keep's chooser took is named as another title's, or lies in another
+// show's folder.
+var errKeepOtherShow = fmt.Errorf("debrid: the file is that of another title: %w", errKeepNotChosen)
 
 // KeepOtherShow reports that KeepChoose refused the one file there is for the title,
-// because it lies in another show's folder. No other account has it otherwise.
+// because it is another title's. No other account has it otherwise.
 func KeepOtherShow(err error) bool { return errors.Is(err, errKeepOtherShow) }
 
 var (

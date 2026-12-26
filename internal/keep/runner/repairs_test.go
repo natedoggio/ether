@@ -1,8 +1,10 @@
 package runner_test
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,6 +45,8 @@ type repairWorld struct {
 	// Of films, and with the resolver itself behind Keep (blocked_test.go).
 	films bool
 	rules *resolver.Service
+	svc   *debrid.Service
+	year  int                      // of every film, if not its own
 	creds func() map[string]string // of the accounts in use
 }
 
@@ -96,6 +100,7 @@ func (w *repairWorld) begin(shows int) {
 			debrid.Options{DB: w.db, InstallID: install, Now: w.a.now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 				ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: w.a}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 		t.Cleanup(svc.Close)
+		w.svc = svc
 		check(t, svc.SetKeepAdds(true, kind))
 		env := keep.RepairEnv{TakesAdds: svc.KeepTakesAdds, Takers: svc.KeepTakers, Proves: svc.KeepProvesAbsence,
 			Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool { return r.InfoHash == w.refused }}
@@ -112,7 +117,9 @@ func (w *repairWorld) begin(shows int) {
 			NewPass: match.Sources{Store: w.st, Vault: v, InstallID: install, Download: yes, Bars: env.Bars,
 				Title: func(_ context.Context, k core.RatingKey) (*core.Title, error) {
 					if w.films {
-						return filmAt(k), nil
+						f := filmAt(k)
+						f.Year = cmp.Or(w.year, f.Year)
+						return f, nil
 					}
 					return &core.Title{Key: k, Type: core.TypeEpisode, Title: "Show", Season: 1, Episode: k.Episode()}, nil
 				},
@@ -491,4 +498,61 @@ func TestRefusedCopyGetsAnother(t *testing.T) {
 			t.Errorf("it is gone, and nothing follows: %s", w.left())
 		}
 	})
+}
+
+// The file choice is for what is chosen, and judges no copy that a title has. One that was taken
+// before the choice refused its name, by a match or an import, or that a person picked, stays: over
+// readings of the account, restarts and a play nothing is lost, sent or searched for. Lost at the
+// provider it is put back as any other.
+func TestCopyStaysThatTheChoiceRefusesNow(t *testing.T) {
+	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox} {
+		for _, by := range []keep.BoundBy{keep.BoundByMatch, keep.BoundByPick} {
+			t.Run(kind+"/"+string(by), func(t *testing.T) {
+				db := store.OpenTest(t)
+				if store.DialectOf(db) != store.SQLite {
+					t.Skip("what is sent does not depend on the database")
+				}
+				const file = "Different.Film.1982.1080p.mkv"
+				w := &repairWorld{T: t, known: true, key: "test-key-123", films: true, year: 1982,
+					a: &countedAccount{kind: kind, name: file, seen: map[string]int{}, sent: map[string]int{}, at: time.UnixMilli(1_900_000_000_000)}}
+				w.db = db
+				w.begin(1)
+				w.year = 2011
+				film := filmAt(core.MovieKey(1))
+				film.Year = w.year
+				if _, err := debrid.KeepChoose([]debrid.File{{Path: file, Size: 2 << 30}}, core.Release{Name: "Film"}, film); !debrid.KeepOtherShow(err) {
+					t.Fatalf("the choice takes it: %v", err)
+				}
+				_, err := db.ExecContext(t.Context(), `UPDATE keep_bindings SET bound_by=?`, string(by))
+				check(t, err)
+				before := w.count(`SELECT COUNT(*) FROM keep_bindings WHERE hold_id IS NOT NULL`)
+				for range 4 {
+					w.start()
+					w.turns(13 * time.Hour)
+				}
+				if n := w.count(`SELECT COUNT(*) FROM keep_bindings b WHERE EXISTS(SELECT 1 FROM keep_routes r WHERE r.hold_id=b.hold_id AND r.status='present')`); before != 2 || n != before {
+					t.Errorf("%d of %d still have it", n, before)
+				}
+				if w.searches != 0 || len(w.a.sent) != 0 || w.count(`SELECT COUNT(*) FROM keep_losses`) != 0 {
+					t.Errorf("%d searches, sent %v; %s", w.searches, w.a.sent, w.left())
+				}
+				var item, account, hash, path string
+				var size int64
+				check(t, db.QueryRowContext(t.Context(), `SELECT r.item_id,r.account_fp,h.content_key,b.file_path,b.file_size FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id JOIN keep_routes r ON r.hold_id=h.id ORDER BY b.keep_id LIMIT 1`).Scan(&item, &account, &hash, &path, &size))
+				if _, err := w.svc.OpenHeld(t.Context(), core.Release{ID: "r", Name: "Film", InfoHash: hash, Protocol: core.ProtocolTorrent},
+					debrid.HeldItem{ProviderID: "one", CredentialFP: w.creds()["one"], ItemID: item, InfoHash: hash, Path: path, Size: size, Title: film}); debrid.HeldOpenReason(err) == "not-chosen" || errors.Is(err, core.ErrWrongContent) {
+					t.Errorf("a play: %v", err)
+				}
+				// Lost, it is put back as it was, with one add for both.
+				w.a.remove(hash)
+				for range 5 {
+					w.turns(9 * time.Hour)
+					w.start()
+				}
+				if w.searches != 0 || w.a.sent[hash] != 1 || len(w.a.sent) != 1 || w.count(`SELECT COUNT(*) FROM keep_losses WHERE ended IS NULL`) != 0 {
+					t.Errorf("put back: %d searches, sent %v; %s", w.searches, w.a.sent, w.left())
+				}
+			})
+		}
+	}
 }

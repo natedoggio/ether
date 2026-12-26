@@ -369,8 +369,9 @@ func TestUnlistedItemIsFollowed(t *testing.T) {
 }
 
 // So is the item of an add whose answer was lost with the process: a job that
-// runs before the first reading neither ends nor sends again, and binds
-// another release's copy that has come to the account, as during a download.
+// runs before the first reading neither ends nor sends again. Another release's
+// copy that has come to the account meanwhile, and that only a search can find,
+// is bound once that add is given up, and nothing more is sent.
 func TestUnlistedItemOfLostAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -399,7 +400,16 @@ func TestUnlistedItemOfLostAnswer(t *testing.T) {
 				}
 				items.files[rankedHash(0)] = []string{member}
 			}
-			o.drive(t, 24*time.Hour)
+			if tc.other {
+				// Nobody is asked while the add is open, so nothing knows that the other one is there.
+				o.drive(t, keep.StopLimit-time.Hour)
+				if open := o.open(t); len(open) != 1 || o.j.Status != keep.JobParked || len(items.asked) != 1 || must(o.s.Store.Bindings(t.Context(), o.j.KeepID))[0].HoldID != 0 {
+					t.Fatalf("open %+v, sent %v, job %+v", open, items.asked, o.j)
+				}
+				o.drive(t, 2*time.Hour) // the add is over a day after it was sent
+			} else {
+				o.drive(t, 24*time.Hour)
+			}
 			b := must(o.s.Store.Bindings(t.Context(), o.j.KeepID))
 			if o.j.Status != keep.JobDone || len(items.asked) != 1 || len(b) != 1 || b[0].HoldID == 0 {
 				t.Fatalf("sent %v, job %+v", items.asked, o.j)

@@ -248,7 +248,7 @@ func (p *pass) takeItem(ctx context.Context, d *decision, t *core.Title, r core.
 	if why, err = p.unfit(t, r, files, judged); err != nil || why != "" {
 		return why, false, err
 	}
-	return "", d.addItem(t, r, a, id, files, now, p.marked, p.picked || judged), nil
+	return "", d.addItem(t, r, a, id, files, now, p.marked, p.picked || judged || p.sized(files) > 0), nil
 }
 
 // heldItem is an item of a torrent Keep holds, with its files as its account

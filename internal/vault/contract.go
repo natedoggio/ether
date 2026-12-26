@@ -226,7 +226,17 @@ type PutRequest struct {
 	// no reader serves. Put still returns the parse error, as a
 	// *RejectedError when the record was kept.
 	KeepRejected bool
+	// OnlyNew has Put add an NZB and change nothing else. One that any server can read stays as it
+	// is, with all that its record says. One that none can read begins anew, and is refused with
+	// ErrNoRoom if the vault would be over its size with it. Without it others make room.
+	OnlyNew bool
 }
+
+// ErrNoRoom is that a new NZB does not fit into the vault's size (PutRequest.OnlyNew).
+var ErrNoRoom = errors.New("vault: there is no room")
+
+// ErrUnstorable is that the vault has no form for a record. Another one can be stored.
+var ErrUnstorable = errors.New("vault: the record cannot be stored")
 
 // Reasons a release was rejected (Outcome.Reason).
 const (

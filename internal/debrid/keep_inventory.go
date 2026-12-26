@@ -899,8 +899,8 @@ var errKeepNotChosen = fmt.Errorf("debrid: Keep's chooser does not take the file
 // KeepChoose is Keep's file choice on an item's complete file list: the
 // one rule a Keep add and its file selection choose by and Keep binds a file
 // with, so no add downloads what the binding then refuses. It is that of
-// KeepChoosePicked, and takes no episode from another show's folder
-// (ofAnotherShow). It chooses from the checked, normalized list
+// KeepChoosePicked, and takes no file that is named as another title's (ofAnotherTitle) and
+// no episode from another show's folder (ofAnotherShow). It chooses from the checked, normalized list
 // (keepList) and returns the file as given. A disc release's one image, as Play takes it
 // (chooseReleaseFileWith), else ChooseKeepFile's numbering rules (no
 // unnumbered single-video fallback) under the release's target, filled from
@@ -913,7 +913,7 @@ var errKeepNotChosen = fmt.Errorf("debrid: Keep's chooser does not take the file
 // nil.
 func KeepChoose(files []File, rel core.Release, t *core.Title) (File, error) {
 	f, err := KeepChoosePicked(files, rel, t)
-	if err == nil && t != nil && t.Type == core.TypeEpisode && ofAnotherShow(f.Path, files, rel, t) {
+	if err == nil && t != nil && (ofAnotherTitle(f.Path, files, rel, t) || t.Type == core.TypeEpisode && ofAnotherShow(f.Path, files, rel, t)) {
 		return f, errKeepOtherShow
 	}
 	return f, err

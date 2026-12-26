@@ -1,5 +1,5 @@
 import { Button, Select, Switch } from "@braedonsaunders/appkit-ui";
-import { useId, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Disclosure } from "../../components/Disclosure";
 import { MutationError } from "../../components/feedback";
@@ -11,6 +11,7 @@ import { formatNumber } from "../../lib/format";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { keepOffLine } from "../../lib/keptLists";
 import { HOUSEHOLD } from "../../lib/keptVersions";
+import { AltMountNzbs, type AltMountReading } from "./AltMountNzbs";
 
 /** A version that titles can be brought in for. The first one has no profile of its own. */
 export interface ArrKeepVersion {
@@ -60,6 +61,10 @@ export interface ArrKeepAnswer {
   ifFound?: number;
   /** Episodes that kept shows get by it, in each of their versions. */
   added?: number;
+  switchedOff?: number;
+  /** Files from Usenet that Ether has no NZB of, and how far it is with an AltMount's. */
+  unstored?: number;
+  altMount?: AltMountReading;
   /** Each title that is no such show is in one of these six. */
   films: number;
   shows: number;
@@ -120,7 +125,8 @@ interface Choice {
   import?: number;
   profiles: Record<string, string>;
   disk: boolean;
-  usenet?: boolean;
+  /** Search for what came from Usenet there and can't be brought over. */
+  usenet: boolean;
   whole?: boolean;
   collections?: boolean;
 }
@@ -158,15 +164,21 @@ export function ArrKeep({
   disabled?: boolean;
 }) {
   const path = `/arr-integrations/${encodeURIComponent(connection)}/keep`;
-  const answer = useAsync((signal) => apiFetch<ArrKeepAnswer>(path, { signal }), [path]);
+  const query = useRef(""); // the choice that the numbers are with
+  const answer = useAsync(
+    (signal) => apiFetch<ArrKeepAnswer>(path + query.current, { signal }),
+    [path],
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
   const [chosen, setChosen] = useState("");
   const id = useId();
   const now = answer.data;
   useInterval(
-    () => void answer.reload(),
-    now?.state === "reading" || now?.state === "running" ? 3000 : null,
+    answer.reloadIfIdle,
+    now?.state === "reading" || now?.state === "running" || now?.altMount?.state === "reading"
+      ? 3000
+      : null,
   );
   if (!now) return null;
   const left = !!now.collectionsGivenUp?.length;
@@ -179,6 +191,7 @@ export function ArrKeep({
   const send = async (method: "GET" | "POST" | "DELETE", to = "", body?: unknown) => {
     setBusy(true);
     setError(undefined);
+    if (method !== "GET") query.current = "";
     try {
       answer.setData(
         await apiFetch<ArrKeepAnswer>(path + to, {
@@ -365,9 +378,13 @@ export function ArrKeep({
           app={app}
           busy={busy}
           gone={gone}
-          onNumbers={(disk, usenet) =>
-            send("GET", `?disk=${disk}` + (usenet ? "&usenet=true" : ""))
-          }
+          onNumbers={async (disk, usenet) => {
+            const to = `?disk=${disk}` + (usenet ? "&usenet=true" : "");
+            const done = await send("GET", to);
+            if (done) query.current = to;
+            return done;
+          }}
+          nzbs={<AltMountNzbs path={path} now={now} onAnswer={() => void answer.reload()} />}
           onConfirm={(choice) => void send("POST", "/confirm", choice)}
           cancel={end(t("Cancel"))}
         />
@@ -449,6 +466,7 @@ function Summary({
   gone,
   onNumbers,
   onConfirm,
+  nzbs,
   cancel,
 }: {
   now: ArrKeepAnswer;
@@ -459,6 +477,7 @@ function Summary({
   /** Asks for the numbers with what is only on a disk and what came from Usenet, or without. */
   onNumbers: (disk: boolean, usenet: boolean) => Promise<boolean>;
   onConfirm: (choice: Choice) => void;
+  nzbs: ReactNode;
   cancel: ReactNode;
 }) {
   const id = useId();
@@ -517,6 +536,16 @@ function Summary({
           )}
         </p>
       ) : null}
+      {now.switchedOff ? (
+        <p>
+          {tn(
+            now.switchedOff,
+            "{count} episode that {app} monitors is switched off in Ether. It stays off.",
+            "{count} episodes that {app} monitors are switched off in Ether. They stay off.",
+            { count: formatNumber(now.switchedOff), app },
+          )}
+        </p>
+      ) : null}
       {now.ifFound ? (
         <p>
           {tn(
@@ -528,14 +557,8 @@ function Summary({
         </p>
       ) : null}
       {parts ? <Parts now={now} app={app} busy={busy} whole={whole} onWhole={setWhole} /> : null}
-      {fromUsenet ? (
-        <Usenet
-          now={now}
-          busy={busy}
-          again={usenet}
-          onAgain={(to) => void onNumbers(disk, to).then((done) => done && setUsenet(to))}
-        />
-      ) : null}
+      {fromUsenet ? <Usenet now={now} /> : null}
+      {nzbs}
       <Collections
         now={now}
         app={app}
@@ -636,6 +659,18 @@ function Summary({
           />
         </label>
       ) : null}
+      {/* Also with none that can't: a copy whose NZB is here is only looked at behind the confirmation. */}
+      <label className="flex items-center justify-between gap-3">
+        <span>{t("Search for copies from Usenet that can't be brought over")}</span>
+        <Switch
+          checked={usenet}
+          disabled={busy}
+          onChange={(e) => {
+            const to = e.currentTarget.checked;
+            void onNumbers(disk, to).then((done) => done && setUsenet(to));
+          }}
+        />
+      </label>
       {now.cut?.length ? (
         <p>
           {t(
@@ -654,7 +689,7 @@ function Summary({
       </p>
       <p>
         {t(
-          "Switch {app} off afterwards, or both will add titles. Deleting a title with its files there can delete it from your account.",
+          "Leave {app} on until all titles are in, then switch it off, or both will add titles. Deleting a title with its files there can delete it from your account.",
           { app },
         )}
       </p>
@@ -668,7 +703,7 @@ function Summary({
               import: now.import,
               profiles,
               disk,
-              ...(fromUsenet ? { usenet } : {}),
+              usenet,
               ...(parts ? { whole } : {}),
               ...(now.collections && !now.collectionNeeds?.length ? { collections: follow } : {}),
             })
@@ -682,18 +717,8 @@ function Summary({
   );
 }
 
-/** The titles that have copies from Usenet, and whether they are searched for all the same. */
-function Usenet({
-  now,
-  busy,
-  again,
-  onAgain,
-}: {
-  now: ArrKeepAnswer;
-  busy: boolean;
-  again: boolean;
-  onAgain: (again: boolean) => void;
-}) {
+/** The titles that have copies from Usenet which can't be brought over. */
+function Usenet({ now }: { now: ArrKeepAnswer }) {
   const films = now.usenet ?? 0;
   const shows = now.usenetShows ?? 0;
   const count = films + shows + (now.usenetParts ?? 0);
@@ -704,8 +729,8 @@ function Usenet({
         <p>
           {tn(
             films,
-            "{count} title has copies from Usenet, which Ether can't take over. It is left out, and a later import finds it again.",
-            "{count} titles have copies from Usenet, which Ether can't take over. They are left out, and a later import finds them again.",
+            "{count} title has a copy from Usenet whose NZB Ether doesn't have. Without the NZB it is left out, and a later import finds it again.",
+            "{count} titles have copies from Usenet whose NZBs Ether doesn't have. Without the NZBs they are left out, and a later import finds them again.",
             { count: formatNumber(films) },
           )}
         </p>
@@ -742,14 +767,6 @@ function Usenet({
           ) : null}
         </ul>
       </Disclosure>
-      <label className="flex items-center justify-between gap-3">
-        <span>{t("Search for them again")}</span>
-        <Switch
-          checked={again}
-          disabled={busy}
-          onChange={(e) => onAgain(e.currentTarget.checked)}
-        />
-      </label>
     </div>
   );
 }

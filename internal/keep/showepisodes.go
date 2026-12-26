@@ -36,11 +36,20 @@ const (
 	choiceOff = "off"
 )
 
-// saying is one choice, and when it was said, by the database's clock; 0 for one from
-// before saidAtStep.
+// saying is one choice, when it was said, by the database's clock, and the import that wrote it, 0
+// for a person's. One from before saidAtStep has no time, and counts as a person's.
 type saying struct {
 	choice string
-	at     int64
+	at, by int64
+}
+
+// over reports whether it holds, and not the other one of the same episode: the last word does, but
+// a person's before an import's.
+func (s saying) over(o saying) bool {
+	if o.choice == "" || (s.by == 0) != (o.by == 0) {
+		return o.choice == "" || s.by == 0
+	}
+	return s.at > o.at
 }
 
 const saidAtStep = 63
@@ -234,16 +243,16 @@ func (s *Store) readMembers(ctx context.Context, into map[core.RatingKey]memberR
 }
 
 func (s *Store) readChoices(ctx context.Context, into map[string]saying, show int64, where string, args ...any) error {
-	at := `said_at`
-	if ok, err := s.applied(ctx, "keep", saidAtStep); err != nil {
+	at := `said_at,COALESCE(import_id,0)`
+	if ok, err := s.applied(ctx, "keep", importNZBStep, saidAtStep); err != nil {
 		return err
 	} else if !ok {
-		at = `0`
+		at = `0,0`
 	}
 	return s.each(ctx, `SELECT episode,choice,`+at+` FROM keep_show_choices WHERE show_id=?`+where, func(rows *sql.Rows) error {
 		var who string
 		var said saying
-		err := rows.Scan(&who, &said.choice, &said.at)
+		err := rows.Scan(&who, &said.choice, &said.at, &said.by)
 		into[who] = said
 		return err
 	}, append([]any{show}, args...)...)
@@ -323,18 +332,32 @@ func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 
 // say writes down what a person says of an episode now. The same word said again is the
 // last one all the same: whoever calls it has the show changed (showChanged), so that a
-// pass that read the choices before does not write over it.
+// pass that read the choices before does not write over it. It is the person's from then on, also
+// if an import had said it.
 func (s *Store) say(ctx context.Context, show int64, who, choice string) error {
-	at, err := s.DatabaseTime(ctx)
-	if err != nil {
-		return err
-	}
-	return s.write(ctx, show, who, saying{choice, ms(at)})
+	return s.sayImported(ctx, show, map[string]string{who: choice}, 0)
 }
 
-// write has a choice keep the time at which it was said.
+// sayImported is say for the import with this id, 0 for a person, of any number of episodes. The
+// import can take it back (endShowImport), and another import can say otherwise. The number stays
+// after its import is gone. One that comes again, as after a move to another database, does no
+// harm: a show that begins to be kept has no old choices, and no other is asked for its number.
+func (s *Store) sayImported(ctx context.Context, show int64, said map[string]string, by int64) error {
+	if len(said) == 0 {
+		return nil
+	}
+	at, err := s.DatabaseTime(ctx)
+	for _, who := range slices.Sorted(maps.Keys(said)) {
+		if err == nil {
+			err = s.write(ctx, show, who, saying{said[who], ms(at), by})
+		}
+	}
+	return err
+}
+
+// write has a choice keep the time at which it was said, and whose it is.
 func (s *Store) write(ctx context.Context, show int64, who string, said saying) error {
-	ok, err := s.applied(ctx, "keep", saidAtStep)
+	ok, err := s.applied(ctx, "keep", importNZBStep, saidAtStep)
 	if err != nil {
 		return err
 	}
@@ -343,8 +366,8 @@ func (s *Store) write(ctx context.Context, show int64, who string, said saying) 
  ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice`, show, who, said.choice)
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO keep_show_choices(show_id,episode,choice,said_at) VALUES(?,?,?,?)
- ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice,said_at=excluded.said_at`, show, who, said.choice, said.at)
+	_, err = s.db.ExecContext(ctx, `INSERT INTO keep_show_choices(show_id,episode,choice,said_at,import_id) VALUES(?,?,?,?,NULLIF(CAST(? AS BIGINT),0))
+ ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice,said_at=excluded.said_at,import_id=excluded.import_id`, show, who, said.choice, said.at, said.by)
 	return err
 }
 

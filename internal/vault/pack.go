@@ -205,6 +205,10 @@ func (v *library) node() string {
 	}
 	return v.NodeID
 }
+
+// packsLock is what whoever writes to the vault holds, on any server.
+const packsLock = "vault:packs"
+
 func (v *library) write(ctx context.Context, fn func(*sql.Tx) error) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -213,7 +217,7 @@ func (v *library) write(ctx context.Context, fn func(*sql.Tx) error) error {
 		return e
 	}
 	defer tx.Rollback()
-	if e = store.LockKey(ctx, store.DialectOf(v.DB), tx, "vault:packs"); e != nil {
+	if e = store.LockKey(ctx, store.DialectOf(v.DB), tx, packsLock); e != nil {
 		return e
 	}
 	if e = fn(tx); e != nil {

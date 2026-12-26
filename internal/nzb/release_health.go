@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -52,11 +51,8 @@ func ReleaseHealthIDs(data []byte) ([]string, time.Time, bool) {
 	var ids []string
 	var newest time.Time
 	for _, file := range doc.Files {
-		if seconds, err := strconv.ParseInt(strings.TrimSpace(file.Date), 10, 64); err == nil && seconds > 0 {
-			date := time.Unix(seconds, 0)
-			if date.After(newest) {
-				newest = date
-			}
+		if date := fileDate(file.Date); date.After(newest) {
+			newest = date
 		}
 		for _, id := range file.IDs {
 			id = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(id), "<"), ">")

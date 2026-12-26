@@ -267,15 +267,15 @@ func TestMovedProfileBesideAnotherWriter(t *testing.T) {
 	check(t, <-moved)
 }
 
-// An edit of the accounts wakes all who wait for one in the order of their jobs, whatever
-// each waits for. The other writer has the first of them and goes on to the last.
+// An edit of the accounts wakes all who wait for one in the order of their jobs. The
+// other writer has the first of them and goes on to the last.
 func TestAccountsEditedBesideAnotherWriter(t *testing.T) {
 	w := newRaceWorld(t, newShowWorld(t, Policy{}, 1))
 	var jobs []int64
-	for i, waits := range []string{`adds=10`, `wait_account_fp='a'`} {
+	for i := range 2 {
 		k := must(w.s.Add(w.ctx, Keep{TitleKey: core.MovieKey(int64(i + 1))}, owner))
 		j := must(w.s.AddJob(w.ctx, Job{KeepID: k.ID, Kind: JobAdd}))
-		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='waiting',wait_until=9,due_at=9,`+waits+` WHERE id=?`, j.ID)
+		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='waiting',wait_until=9,due_at=9,wait_account_fp='a' WHERE id=?`, j.ID)
 		jobs = append(jobs, j.ID)
 	}
 	lock := func(ctx context.Context, tx *sql.Tx, id int64) error {

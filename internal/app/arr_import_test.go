@@ -205,7 +205,7 @@ func TestArrImportWithoutItsServer(t *testing.T) {
 
 // arrImportAnswer is what a household with two versions reads of a server for the second one;
 // web/src/test/arr-keep.test.tsx has the page show it.
-const arrImportAnswer = `{"state":"ready","import":%d,"titles":4,"read":4,"noAdds":true,"version":"v_1","versions":[{"id":"household"},{"id":"v_1","name":"Phones","profile":"Small"}],"parts":1,"partEpisodes":8,"partAdded":1,"partsOf":[{"name":"Long Ferry","year":2018,"why":"part","of":7},{"name":"Paper Lighthouse","year":2015,"why":"if-missing","of":1}],"ifFound":1,"added":2,"films":0,"shows":2,"unmonitored":1,"idle":0,"kept":0,"unrecognized":0,"episodes":1,"files":0,"disk":0,"unwanted":1,"unknown":0}`
+const arrImportAnswer = `{"state":"ready","import":%d,"titles":4,"read":4,"noAdds":true,"version":"v_1","versions":[{"id":"household"},{"id":"v_1","name":"Phones","profile":"Small"}],"parts":1,"partEpisodes":8,"partAdded":1,"partsOf":[{"name":"Long Ferry","year":2018,"why":"part","of":7},{"name":"Paper Lighthouse","year":2015,"why":"if-missing","of":1}],"ifFound":1,"added":2,"switchedOff":1,"films":0,"shows":2,"unmonitored":1,"idle":0,"kept":0,"unrecognized":0,"episodes":1,"files":0,"disk":0,"unwanted":1,"unknown":0}`
 
 // A person names the version that a server is read for, by the id the settings give it. With
 // one version there is nothing to name, and nothing is said of any.
@@ -303,7 +303,7 @@ func TestArrImportVersions(t *testing.T) {
 			t.Fatal(err)
 		}
 		for n, detail := range []string{`{"name":"Signal","show":true,"on":true,"episodes":[{"tvdb":1,"s":1,"e":1,"on":true}]}`,
-			`{"name":"Lantern Street","show":true,"on":true,"beside":{"added":2}}`,
+			`{"name":"Lantern Street","show":true,"on":true,"beside":{"added":2},"episodes":[{"tvdb":3,"s":1,"e":1,"on":true,"off":true}]}`,
 			`{"name":"Paper Lighthouse","year":2015,"show":true,"beside":{},"copies":[{"file":1,"hash":"` + strings.Repeat("a", 40) + `"}],"episodes":[{"tvdb":2,"s":1,"e":1,"file":1,"was":true,"out":true}]}`,
 			`{"name":"Long Ferry","year":2018,"show":true,"on":true,"beside":{"lacks":8,"searched":6,"added":1}}`} {
 			if _, err := a.db.ExecContext(t.Context(), `INSERT INTO keep_imports(source,item,title_key,by_id,step,arr_profile,version,detail,created_at) VALUES('tv',?,?,1,?,4,'v_1',?,?)`, n, core.ShowKey(int64(70+n)), keep.ImportReady, detail, time.Now().UnixMilli()); err != nil {

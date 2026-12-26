@@ -1760,6 +1760,7 @@ server owner can do this. It changes nothing in Sonarr or Radarr.
 | `POST /ether/api/arr-integrations/{connection}/keep` | Has the server read. What was read before and not confirmed is forgotten, and so is what an import could not do |
 | `POST /ether/api/arr-integrations/{connection}/keep/confirm` | Brings in what was read |
 | `POST /ether/api/arr-integrations/{connection}/keep/retry` | Tries again what an import could not do. If there is nothing, the answer is just how far it is |
+| `POST /ether/api/arr-integrations/{connection}/keep/altmount` | Has the NZBs of files from Usenet read from an AltMount |
 | `DELETE /ether/api/arr-integrations/{connection}/keep` | Ends it. What is kept by then stays |
 | `DELETE /ether/api/arr-integrations/{connection}/keep/given-up` | Forgets what an import could not do, and ends nothing |
 
@@ -1806,7 +1807,9 @@ monitored and gets several versions such an episode does not come. With one:
   `episodes` names up to 50 of them.
 - If the server has more of a kept show monitored than the show is kept with, the show gets
   these episodes, in each of its versions. `added` is how many of them are out: they are searched
-  for in the versions that the shows have already, too. Nothing is switched off by an import. So
+  for in the versions that the shows have already, too. An import takes nothing away from a kept
+  show and switches nothing off in it. An episode that a person has switched off there stays off:
+  `switchedOff` is how many of those the server has monitored. So
   of several servers read the one with the most episodes first: its shows are then whole in its
   version, and those with a part of them ask. The other way round the shows are widened.
 - The accounts are looked at after the confirmation, so before that these numbers are the most
@@ -1885,15 +1888,42 @@ one.
 - A copy is called by the server's name of its release if that says a quality, else by the
   name of the torrent, and never by that of one episode if it has more. What Ether knows
   already keeps its name.
-- A copy from Usenet is taken over if Ether has its NZB stored: because the server had it from
-  Ether's own download client, whose record names the file, also when the download is removed
-  there since, or because Ether got the same post from the same indexer. That is told by the
-  site that the GUID of the server's grab is an address of; if the GUID is a bare ID, by the
-  site of the post's page, which has to name that ID. An indexer that Ether has through Prowlarr
-  or Hydra cannot be told like that. Then the file is the one that is called like the title
-  among all videos of the NZB, and has the exact size; if two can be meant, neither is taken.
-  The size of a `.strm` file says nothing. No indexer is asked and nothing is downloaded, so what
-  is found is what Ether itself has downloaded before.
+- A copy from Usenet is taken over if Ether has its NZB stored and a video in it has exactly the
+  size of the server's file. Where to look says Ether's record of what its own download client sent
+  the server, also when the download is removed there since, or the address of the post in the
+  server's record of the grab. The size is the one that a header states for the whole video, in the first
+  article of its file or of a volume of its archive, not what the NZB says or a play has reckoned. If two videos read have it, neither is taken, nor one
+  whose name has another season or episode. Other names do not count. A `.strm` file has no size:
+  it is taken over only by Ether's own record, which names the file. No indexer is asked and no NZB
+  is downloaded, so what is found is what Ether itself has downloaded before, or what an AltMount
+  gave it, as below.
+- `unstored` in a `ready` one is how many files came from Usenet and have no NZB stored here. If an
+  AltMount got them, it can give Ether their NZBs before the confirmation: `{"address":"mount:8080"}`
+  to `/altmount`, with `user` and `password` if it asks for a login. The answer comes once it is known
+  that AltMount is there and can be asked, and the reading goes on behind it. `altMount` says how far
+  that is: its `state`, `done` of `total` files, and how many of them were `found`. The state is
+  `reading`; `done`; `login` if it wants one again; `away` if it does not answer; `other` if there is
+  something else; `broken` if it answers with errors alone; `full` if the NZBs have no more room in the
+  store; `ended` if the import was ended or read again meanwhile by another server; or `failed`. What was
+  found stays in each case, and another request goes on with the files that have none yet. Confirming or
+  ending the import, or reading its titles anew, ends the reading. Only the server that reads says
+  `altMount`, while the import is `ready`.
+- AltMount is asked for the NZB of a file by the name that it can have there: from the link in the
+  library, its path, and the server's record of the import. What the server has in front of that is
+  found out, and a file is never asked for by its bare name. The first name that AltMount has an NZB
+  for is the file's, and no other is asked for then, whatever the NZB is worth, or if AltMount has
+  an error for it: only that there is no such file leads to the next name. Files of one download are
+  asked for once if their NZB has several. What is read is not a proof: the size decides, as above.
+  A `.strm` file has no size, so AltMount says it, and then nothing would show a wrong file: it is
+  asked for by the name in the `.strm` alone, whole, and only if that is written as AltMount writes
+  it. An NZB that any server of the household has stored already stays as it is. Nothing in AltMount
+  is changed. Neither the address nor the login is stored or logged. An NZB that is known to be
+  dead, or that Ether cannot read or store, counts as not found, and one that no import or title has
+  a use for goes after a day.
+- What is wrong at once is 400 `altmount_address` (no HTTP or HTTPS address, or one with a login or a
+  query in it), 409 `altmount_login` (it asks for one, or does not accept this one), 409 `import_moved`
+  (there is no import that waits for its confirmation), and 502 `altmount_away`, `altmount_other` or
+  `altmount_broken`.
 - Such a copy is `not-held/unconfirmed` with the `reason` `not-checked` at first. It plays, and it
   is asked for behind the import, all of its articles, one copy after another and never beside a
   play: then it is `ready`, or lost like any other copy. While nobody can say it stays as it is, and
@@ -1901,8 +1931,11 @@ one.
 - A film whose copy is from Usenet and cannot be taken over is left out and named in the log. A
   show comes without such episodes: they are switched off, also if the binding fails in the end,
   and what is new of it is kept. With `{"usenet":true}` in the confirmation both are searched
-  for. The files of an NZB that nobody has opened yet are read before, which waits while
-  somebody plays, and for a film or a monitored episode while no Usenet provider answers.
+  for. First articles of an NZB's files are read before, until the size is found, which waits while
+  somebody plays, and for a film or a monitored episode while no Usenet provider answers. After 200
+  files, or ten that say nothing, a video counts as not there.
+- Until the import of a show is over nothing of it is searched for unless a person does so, for a
+  day at most. What a person switches on or off in it meanwhile stays.
 - What else is not found is missing like any other title. Films, and shows of which nothing is
   found, are kept a few at a time while little else is searched for. A show of which something
   is found is kept at once, and the seasons of a show then take their turn like those of any

@@ -127,9 +127,10 @@ var (
 	ErrOff = errors.New("keep is off")
 
 	errNoCopy = errors.New("keep: the title has no copy to replace")
-	// errUnchecked is that of a title whose copy is there and was never asked for (NZBUnasked):
-	// whoever searches for what is missing passes it by, and a person may search for it.
-	errUnchecked = fmt.Errorf("%w: it is still to be checked", errNoCopy)
+	// errUnsure is that of a title whose NZB is not known as lost, and cannot be said to be there
+	// now, whatever the reason: whoever searches for what is missing passes it by, for it has a
+	// copy, and a person may search for it.
+	errUnsure = fmt.Errorf("%w: it is not sure that it is there", errNoCopy)
 )
 
 // Refusal says why a title may not have a better copy, "" if it may.
@@ -214,8 +215,8 @@ func (s *Store) replaceable(ctx context.Context, keep int64, title core.RatingKe
 	if err != nil {
 		return err
 	}
-	if len(rows) == 1 && rows[0].NZB != nil && rows[0].NZB.Why == NZBWhyUnasked {
-		return errUnchecked
+	if len(rows) == 1 && rows[0].NZB != nil && !rows[0].NZB.gone && rows[0].State.Kind != Ready {
+		return errUnsure
 	}
 	if len(rows) != 1 || rows[0].State.Kind != Ready {
 		return errNoCopy

@@ -287,7 +287,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, of []
 	// Whatever could be waited for is locked: what is asked now stays so.
 	its := ids
 	if show != 0 {
-		if its, err = s.filledBy(ctx, sh, ids); err != nil {
+		if its, err = s.showFills(ctx, sh, ids, false); err != nil {
 			return nil, err
 		}
 	}

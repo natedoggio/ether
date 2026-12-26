@@ -2,7 +2,6 @@ package arrdownload
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -130,57 +129,66 @@ func (s *Service) release(ctx context.Context, conn, id string, index int) (core
 	return rel, nil
 }
 
-// SentNZB is a download from Usenet that Ether gave a server.
-type SentNZB struct{ job Job }
+// SentNZBs are the downloads from Usenet that Ether gave a server, also those that this has removed
+// since.
+type SentNZBs struct {
+	keys map[string][]vault.Key
+	jobs map[string]Job
+}
 
-// Sent is the download id of a connection, nil if Ether did not send it. Whether the server has
-// removed it since does not matter. Nil it is too if the same id stood for another NZB at some
-// time, by the links that each download got for good: nobody can tell then which one a file was.
-func (s *Service) Sent(ctx context.Context, conn, id string) (*SentNZB, error) {
-	if !strings.HasPrefix(id, usenetIDPrefix) {
-		return nil, nil
-	}
-	job, err := scanJob(s.DB.QueryRowContext(ctx, jobSelect+` AND protocol=? AND id=?`, conn, core.ProtocolUsenet, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
-	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT descriptor FROM arr_download_streams WHERE connection_id=? AND protocol=? AND id=?`, conn, core.ProtocolUsenet, id)
+// Sent are those of a connection.
+func (s *Service) Sent(ctx context.Context, conn string) (*SentNZBs, error) {
+	out := &SentNZBs{map[string][]vault.Key{}, map[string]Job{}}
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,descriptor FROM arr_download_streams WHERE connection_id=? AND protocol=? ORDER BY id,stream_index`, conn, core.ProtocolUsenet)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	keys := map[vault.Key]bool{}
 	for rows.Next() {
-		var data string
+		var id, data string
 		var rel core.Release
-		if err := rows.Scan(&data); err != nil {
+		if err := rows.Scan(&id, &data); err != nil {
 			return nil, err
 		}
 		if json.Unmarshal([]byte(data), &rel) != nil {
-			return nil, nil
+			continue
 		}
-		keys[vault.KeyOf(rel)] = true
+		if key := vault.KeyOf(rel); key != "" && !slices.Contains(out.keys[id], key) {
+			out.keys[id] = append(out.keys[id], key)
+		}
 	}
-	for _, f := range job.Files {
-		keys[vault.KeyOf(f.Release)] = true
-	}
-	if err := rows.Err(); err != nil || len(keys) != 1 || keys[""] {
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return &SentNZB{job}, nil
+	jobs, err := s.DB.QueryContext(ctx, jobSelect+` AND protocol=?`, conn, core.ProtocolUsenet)
+	if err != nil {
+		return nil, err
+	}
+	defer jobs.Close()
+	for jobs.Next() {
+		job, err := scanJob(jobs)
+		if err != nil {
+			return nil, err
+		}
+		out.jobs[job.ID] = job
+	}
+	return out, jobs.Err()
 }
 
-// File is the release that the server imported from path, with the target that names its file in
-// the NZB. The server can have the folder under another name than Ether.
-func (d *SentNZB) File(path string) (rel core.Release, ok bool) {
+// NZBs are the stored ones that ever had this download id.
+func (s *SentNZBs) NZBs(id string) []vault.Key { return s.keys[id] }
+
+// File is the release that the server imported from path of a download, with the target that names
+// its file in the NZB. The server can have the folder under another name than Ether. None if the id
+// stood for another NZB at some time: nobody can tell then which one the file was from.
+func (s *SentNZBs) File(id, path string) (rel core.Release, ok bool) {
 	path = strings.ReplaceAll(path, "\\", "/")
-	i := slices.IndexFunc(d.job.Files, func(f File) bool {
-		return strings.HasSuffix(path, "/"+d.job.ID+"/"+d.job.Name+"/"+filepath.ToSlash(streamFilename(f.Name)))
+	job := s.jobs[id]
+	i := slices.IndexFunc(job.Files, func(f File) bool {
+		return strings.HasSuffix(path, "/"+job.ID+"/"+job.Name+"/"+filepath.ToSlash(streamFilename(f.Name)))
 	})
-	if i < 0 {
+	if i < 0 || len(s.keys[id]) != 1 || vault.KeyOf(job.Files[i].Release) != s.keys[id][0] {
 		return rel, false
 	}
-	return d.job.Files[i].Release, true
+	return job.Files[i].Release, true
 }

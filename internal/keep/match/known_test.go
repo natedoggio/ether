@@ -32,7 +32,8 @@ type arrWorld struct {
 	loads    [][]int
 	came     map[int]keep.ImportCopy
 	shows    map[int][]keep.ImportEpisode
-	sizes    map[int]int64 // of the server's files, else their numbers
+	sizes    map[int]int64                                                                // of the server's files, else their numbers
+	known    func(context.Context, *core.Title, core.Release) (core.Release, bool, error) // nil for one that takes all
 	barred   map[string]bool
 	cut      bool             // the server's history is not read to its end
 	unread   map[string]error // why nobody says a torrent's files
@@ -120,7 +121,10 @@ func (w *arrWorld) has(hash, name string, files ...debrid.KeepFile) {
 
 // term is a new term of the leader: nothing but the database is left of the one before.
 func (w *arrWorld) term() {
-	find := &Finder{Sources: w.Sources, Names: func(context.Context) []debrid.KeepNames { return w.names }, Known: func(_ context.Context, t *core.Title, r core.Release) (core.Release, bool, error) {
+	find := &Finder{Sources: w.Sources, Names: func(context.Context) []debrid.KeepNames { return w.names }, Known: func(ctx context.Context, t *core.Title, r core.Release) (core.Release, bool, error) {
+		if w.known != nil {
+			return w.known(ctx, t, r)
+		}
 		if w.barred[cmp.Or(r.InfoHash, r.ContentID)] {
 			return core.Release{}, false, nil
 		}

@@ -3587,6 +3587,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const mockArrKeep = new Map<string, "reading" | "ready" | "running">();
   /** The version each was read for. */
   const mockArrKeepIn = new Map<string, string>();
+  /** The NZBs from an AltMount: each question brings the reading to its end. */
+  const mockAltMount = new Map<string, "reading" | "done">();
   function arrKeep(
     row: { id: string; kind: string },
     method: string,
@@ -3595,6 +3597,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
   ) {
     const { config } = state;
     const was = mockArrKeep.get(row.id);
+    const mount = mockAltMount.get(row.id);
+    if (to === "altmount") mockAltMount.set(row.id, "reading");
+    else if (method !== "GET") mockAltMount.delete(row.id);
+    else if (mount) mockAltMount.set(row.id, "done");
+    if (to === "altmount") method = "GET";
     if (method === "DELETE") mockArrKeep.delete(row.id);
     else if (method === "POST") mockArrKeep.set(row.id, to === "confirm" ? "running" : "reading");
     else if (was === "reading") mockArrKeep.set(row.id, "ready");
@@ -3659,9 +3666,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
       unwanted: 8,
       kept: 12 - (beside && show ? 3 : 0),
       noAdds,
+      unstored: mount ? 4 : 26,
+      altMount: mount && { state: mount, done: mount === "done" ? 26 : 9, total: 26, found: 22 },
       ...(beside
         ? {
             added: show ? 14 : undefined,
+            switchedOff: show ? 3 : undefined,
             ...(show
               ? {
                   parts: 2,
@@ -4716,7 +4726,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
     if (seg[0] === "arr-integrations") {
       const id = seg[1];
       const stored = mockArr.find((row) => row.id === id);
-      if (stored && seg[2] === "keep") return json(arrKeep(stored, method, seg[3], b));
+      if (stored && seg[2] === "keep") {
+        if (seg[3] === "altmount" && !(b as { user?: string }).user)
+          return err(409, "altmount_login", "AltMount asks for a user and a password.");
+        return json(arrKeep(stored, method, seg[3], b));
+      }
       if (method === "GET") return json(mockArr);
       if (method === "POST" && id === "options") {
         return json({

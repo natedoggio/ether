@@ -43,7 +43,7 @@ func TestArrImportFromUsenet(t *testing.T) {
 		}
 		return *posting, len(film)
 	}
-	const sent, grabbed = "The.Signal.1999.1080p.WEB-DL.H.264-GRP", "The.Harbor.2001.1080p.WEB-DL.H.264-GRP"
+	const sent, grabbed = "The.Signal.1999.1080p.WEB-DL.H.264-GRP", "The.Harbor.1999.1080p.WEB-DL.H.264-GRP"
 	one, _ := post(sent)
 	two, size := post(grabbed)
 
@@ -64,7 +64,7 @@ func TestArrImportFromUsenet(t *testing.T) {
 			return fmt.Sprintf(`{"id":%d,"title":%q,"year":1999,"tmdbId":%d,"monitored":true,"qualityProfileId":4,"path":"/films/%d","hasFile":true,"movieFileId":%d,"movieFile":{"id":%d,"path":"/films/%d/%s","relativePath":%q,"size":%d}}`, id, name, tmdb, id, id, id, id, path, path, size)
 		}
 		event := func(id int, kind, download, data string) string {
-			return fmt.Sprintf(`{"id":%d,"movieId":%d,"eventType":%q,"date":"2026-01-02T10:00:00Z","downloadId":%q,"sourceTitle":"x","data":{%s}}`, id, id, kind, download, data)
+			return fmt.Sprintf(`{"id":%d,"movieId":%d,"eventType":%q,"date":"2026-01-02T10:00:00Z","downloadId":%q,"sourceTitle":%q,"data":{%s}}`, id, id, kind, download, []string{sent, grabbed, "The.Orchard.1999.1080p.WEB-DL.H.264-GRP", "The.Meadow.1999.1080p.WEB-DL.H.264-GRP"}[id-1], data)
 		}
 		var rows []string
 		switch q := r.URL.Query(); {

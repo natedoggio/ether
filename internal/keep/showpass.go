@@ -296,8 +296,8 @@ func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRo
 	choices = maps.Clone(choices)
 	for _, from := range slices.Sorted(maps.Keys(out.renamed)) {
 		if was, to := choices[from], out.renamed[from]; was.choice != "" {
-			// The last word is the one that holds, by whichever id it was said.
-			if now := choices[to]; now.choice == "" || was.at > now.at {
+			// One of the two holds, by whichever id it was said.
+			if was.over(choices[to]) {
 				choices[to] = was
 			}
 			out.said[from] = choices[to]

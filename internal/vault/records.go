@@ -45,6 +45,40 @@ func RetainArrStream(ctx context.Context, tx *sql.Tx, k Key) error {
 	return err
 }
 
+// Settle says which of keys can be read now, and has the vault clear none of them away before tx is
+// over. So whoever names them there in one of the tables that the vault goes by keeps them.
+func Settle(ctx context.Context, d store.Dialect, tx *sql.Tx, keys []Key) (map[Key]bool, error) {
+	there := make(map[Key]bool, len(keys))
+	if len(keys) == 0 {
+		return there, nil
+	}
+	if err := store.LockKey(ctx, d, tx, packsLock); err != nil {
+		return nil, err
+	}
+	for part := range slices.Chunk(keys, 256) {
+		args := []any{HealthDead}
+		for _, k := range part {
+			args = append(args, k)
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT key FROM vault_releases WHERE dead=0 AND health<>? AND key IN (`+store.Placeholders(len(part))+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k Key
+			if err := rows.Scan(&k); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			there[k] = true
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+	}
+	return there, nil
+}
+
 func recordKey(r *Record) Key {
 	if r.Torrent != nil {
 		return TorrentKey(r.Torrent.InfoHash)
@@ -267,6 +301,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (_ Key
 	}
 	k := recordKey(&r)
 	pluginDocument := p.PluginNZBID != "" && r.NZB != nil
+	staged := pluginDocument || p.OnlyNew // the pack gets it once it is known to fit
 	if pluginDocument {
 		k = PluginNZBKey(p.Release.IndexerID, p.PluginNZBID, k)
 	}
@@ -318,6 +353,11 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (_ Key
 		season, episode = p.Season, p.Episode
 	}
 	e := v.write(ctx, func(tx *sql.Tx) error {
+		if p.OnlyNew {
+			if there, e := v.stands(ctx, tx, k); there || e != nil {
+				return e
+			}
+		}
 		var before *torrentState
 		if r.Torrent != nil {
 			var e error
@@ -327,7 +367,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (_ Key
 		}
 		l, e := v.loc(ctx, tx, k)
 		write := true
-		var pendingPluginFrame []byte
+		var pendingFrame []byte
 		if e == nil {
 			if b, readErr := v.read(l); readErr == nil {
 				write = false
@@ -379,13 +419,13 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (_ Key
 		if write {
 			b, e := Encode(&r)
 			if e != nil {
-				return e
+				return errors.Join(ErrUnstorable, e)
 			}
-			if pluginDocument {
+			if staged {
 				// Stage the new size in this transaction so quota checks use the
 				// final row and aliases before anything is appended to the pack.
-				pendingPluginFrame = frame(b)
-				l = location{length: len(pendingPluginFrame)}
+				pendingFrame = frame(b)
+				l = location{length: len(pendingFrame)}
 			} else {
 				l, e = v.appendFrame(frame(b))
 				if e != nil {
@@ -520,11 +560,17 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (_ Key
 				return err
 			}
 		}
-		if pluginDocument {
-			if err := v.evictPluginQuota(ctx, tx, true, k); err != nil || !write {
+		if staged {
+			var err error
+			if pluginDocument {
+				err = v.evictPluginQuota(ctx, tx, true, k)
+			} else if write {
+				err = v.hasRoom(ctx, tx)
+			}
+			if err != nil || !write {
 				return err
 			}
-			l, err := v.appendFrame(pendingPluginFrame)
+			l, err := v.appendFrame(pendingFrame)
 			if err != nil {
 				return err
 			}
@@ -813,17 +859,68 @@ const vaultQuotaCTEs = `quota_entries AS (
 	  AND NOT EXISTS (SELECT 1 FROM vault_aliases a WHERE a.key=r.key AND a.indexer_id='` + PluginNZBAliasIndexer + `')
 )`
 
+// stands reports whether any server has the record of k to read. One that none has is removed with all
+// that belongs to it, so that another begins as if there had been nothing. ErrDead is a verdict on it, and
+// stays.
+func (v *library) stands(ctx context.Context, tx *sql.Tx, k Key) (bool, error) {
+	var dead int
+	var health Health
+	err := tx.QueryRowContext(ctx, `SELECT dead,health FROM vault_releases WHERE key=?`, k).Scan(&dead, &health)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	if health == HealthDead {
+		return false, ErrDead
+	}
+	if dead == 0 {
+		if l, err := v.loc(ctx, tx, k); err == nil {
+			if _, err := v.read(l); err == nil {
+				return true, nil
+			}
+		} else if !errors.Is(err, ErrPayloadMissing) {
+			return false, err
+		}
+		var elsewhere bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM vault_releases r WHERE r.key=? AND r.dead=0 AND (r.holders NOT IN ('',?)
+ OR EXISTS (SELECT 1 FROM vault_copies c WHERE c.key=r.key AND c.crc=r.crc AND c.node<>?)))`, k, v.node(), v.node()).Scan(&elsewhere); err != nil || elsewhere {
+			return elsewhere, err
+		}
+	}
+	for _, table := range []string{"vault_aliases", "vault_members", "vault_member_episodes", "vault_copies", "vault_tracks", "vault_releases"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE key=?`, k); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// hasRoom is ErrNoRoom if the vault is over its size.
+func (v *library) hasRoom(ctx context.Context, tx *sql.Tx) error {
+	limit := v.capBytes()
+	if limit <= 0 {
+		return nil
+	}
+	total, err := v.quotaBytes(ctx, tx)
+	if err == nil && total > limit {
+		err = ErrNoRoom
+	}
+	return err
+}
+
+func (v *library) quotaBytes(ctx context.Context, tx *sql.Tx) (total int64, err error) {
+	return total, tx.QueryRowContext(ctx, `WITH `+vaultQuotaCTEs+`
+		SELECT COALESCE(sum(bytes),0) FROM quota_entries`).Scan(&total)
+}
+
 func (v *library) evictAtCap(ctx context.Context, tx *sql.Tx, limit int64, keep ...Key) error {
 	if limit <= 0 {
 		return nil
 	}
-	var total int64
-	if err := tx.QueryRowContext(ctx, `WITH `+vaultQuotaCTEs+`
-		SELECT COALESCE(sum(bytes),0) FROM quota_entries`).Scan(&total); err != nil {
+	total, err := v.quotaBytes(ctx, tx)
+	if err != nil || total <= limit {
 		return err
-	}
-	if total <= limit {
-		return nil
 	}
 	pinned, err := v.retainedIDs(ctx, tx, keep...)
 	if err != nil {

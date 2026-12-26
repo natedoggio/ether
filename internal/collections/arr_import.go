@@ -247,10 +247,10 @@ func ReadArrImports(ctx context.Context, a config.ArrIntegration, files map[int]
 }
 
 // ArrGrab is what the server wrote down when it sent a release out: how its indexer calls
-// that, and the address of its page there. Both can hold a key of the indexer.
+// that, which can hold a key of the indexer.
 type ArrGrab struct {
-	DownloadID, GUID, Page string
-	Protocol               string // ArrUsenet or ArrTorrent, else the server does not say it
+	DownloadID, GUID string
+	Protocol         string // ArrUsenet or ArrTorrent, else the server does not say it
 }
 
 // How the servers write down what a release was grabbed from.
@@ -277,7 +277,6 @@ func ReadArrGrabs(ctx context.Context, a config.ArrIntegration, downloads map[st
 				DownloadID string `json:"downloadId"`
 				Data       struct {
 					GUID string `json:"guid"`
-					Page string `json:"nzbInfoUrl"`
 					// Protocol is 1 for Usenet and 2 for a torrent, as text.
 					Protocol json.RawMessage `json:"protocol"`
 				} `json:"data"`
@@ -288,7 +287,7 @@ func ReadArrGrabs(ctx context.Context, a config.ArrIntegration, downloads map[st
 				continue // each episode of a pack has one
 			}
 			seen[r.DownloadID] = true
-			grabs = append(grabs, ArrGrab{r.DownloadID, r.Data.GUID, r.Data.Page, protocol})
+			grabs = append(grabs, ArrGrab{r.DownloadID, r.Data.GUID, protocol})
 		}
 		if len(grabs) > 0 {
 			if err := read(grabs); err != nil {

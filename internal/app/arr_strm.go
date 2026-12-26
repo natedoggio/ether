@@ -18,9 +18,23 @@ type arrDownloadSTRMResolver interface {
 }
 
 func readArrSTRM(r io.Reader) (*url.URL, error) {
+	line, err := readArrSTRMLine(r)
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(line)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return nil, core.ErrSourceUnavailable
+	}
+	return u, nil
+}
+
+// readArrSTRMLine is the address in a .strm file as it is written there.
+func readArrSTRMLine(r io.Reader) (string, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxArrSTRMBytes+1))
 	if err != nil || len(data) > maxArrSTRMBytes {
-		return nil, core.ErrSourceUnavailable
+		return "", core.ErrSourceUnavailable
 	}
 	text := strings.TrimPrefix(string(data), "\ufeff")
 	for line := range strings.SplitSeq(text, "\n") {
@@ -28,14 +42,9 @@ func readArrSTRM(r io.Reader) (*url.URL, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		u, err := url.Parse(line)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
-			u.Hostname() == "" || u.User != nil || u.Fragment != "" {
-			return nil, core.ErrSourceUnavailable
-		}
-		return u, nil
+		return line, nil
 	}
-	return nil, core.ErrSourceUnavailable
+	return "", core.ErrSourceUnavailable
 }
 
 // Release URLs created by Ether are reserved. Only the download client that

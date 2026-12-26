@@ -829,7 +829,7 @@ func TestUpgradeOfTheFeedsIsCareful(t *testing.T) {
 			w.account.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
 				return []debrid.KeepFile{{Path: "Harbour.Lights.S01E02.mkv", Size: w.size, Selected: true}, {Path: "Signal.S01E03.mkv", Size: w.size, Selected: true}}, nil
 			}
-		}, true, false},
+		}, false, false},
 	} {
 		for _, fed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, by a feed %v", tc.name, fed), func(t *testing.T) {

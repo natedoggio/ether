@@ -916,7 +916,7 @@ func TestStatementsOfImports(t *testing.T) {
 	}{
 		{"a film that is there", arrFilm(7, 70, true, keep.ImportCopy{File: 3, Size: 9}), [4][2]int{{3, 4}, {40, 42}, {3, 4}, {69, 80}}},
 		{"a film that is not", arrFilm(8, 71, true), [4][2]int{{3, 4}, {28, 29}, {3, 4}, {33, 34}}},
-		{"a show", signalItem(true, keep.Policy{Seasons: []int{1, 2}}), [4][2]int{{3, 4}, {40, 42}, {3, 4}, {135, 148}}},
+		{"a show", signalItem(true, keep.Policy{Seasons: []int{1, 2}}), [4][2]int{{3, 4}, {40, 42}, {3, 4}, {139, 153}}},
 	} {
 		costs(tc.name+", to begin", tc.most[0], func(ctx context.Context) error {
 			return w.service.BeginImport(ctx, arrOwner, "one", "", []keep.ImportItem{tc.item})

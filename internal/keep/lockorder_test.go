@@ -348,6 +348,9 @@ func TestWritersOfVersionsLockInOrder(t *testing.T) {
 	found := w.foundTorrent(4, ep(1))
 	w.descriptor(4, 5) // as it is held
 	found.Routes[0].ItemID, found.Fills[0].Route.ItemID, found.Fills[0].Binding.proof.crc = "item3", "item3", 5
+	copies := []ImportCopy{{File: 1}, {File: 2}}
+	unwanted := []ImportEpisode{{Key: ep(1), Season: 2, Episode: 1, File: 1}, {Key: ep(2), Season: 2, Episode: 2, File: 2}}
+	const chosen = `INSERT INTO keep_show_choices(show_id,episode,choice,import_id) SELECT show_id,external_id,'on',9 FROM keep_members ON CONFLICT(show_id,episode) DO UPDATE SET choice='on',import_id=9`
 	const further = `(SELECT id FROM keep_titles WHERE version_of IS NOT NULL)`
 	for _, tc := range []struct {
 		name   string
@@ -386,15 +389,14 @@ func TestWritersOfVersionsLockInOrder(t *testing.T) {
 		}, []string{"keep_holds", "keep_routes", "keep_losses", "keep_season_candidates"}},
 		{"an import joins a show", []string{`UPDATE keep_bindings SET hold_id=named_hold`}, func(ctx context.Context, tx *sql.Tx) error {
 			r := importRow{ImportTitle: ImportTitle{Show: true, Wanted: true, Shows: Policy{All: true, Specials: true}, Beside: &ImportBeside{was: map[core.RatingKey]bool{ep(1): true, ep(2): true}}}, key: show.TitleKey, by: 7, version: "sd", profile: "SD"}
-			_, err := w.s.WithTx(tx).keepImported(ctx, &r, listed, map[core.RatingKey]bool{ep(1): true, ep(2): true}, false, w.clock.db)
-			return err
+			return w.s.WithTx(tx).keepImported(ctx, &r, listed, map[core.RatingKey]bool{ep(1): true, ep(2): true}, nil, false, w.clock.db)
 		}, []string{"keep_jobs", "keep_losses", "keep_season_candidates", "keep_seasons"}},
-		{"an import ends a show", nil, func(ctx context.Context, tx *sql.Tx) error {
-			r := importRow{ImportTitle: ImportTitle{Show: true, Wanted: true, Only: []importOnly{{ep(1), "tmdb:10"}, {ep(2), "tmdb:11"}}}, key: show.TitleKey, by: 7, version: "sd", profile: "SD"}
+		{"an import ends a show", []string{chosen, missing}, func(ctx context.Context, tx *sql.Tx) error {
+			r := importRow{id: 9, ImportTitle: ImportTitle{Show: true, Began: true, Wanted: true, Copies: copies, Episodes: unwanted}, key: show.TitleKey, by: 7, version: "sd", profile: "SD"}
 			return w.s.WithTx(tx).endShowImport(ctx, r)
 		}, []string{"keep_jobs", "keep_losses", "keep_season_candidates", "keep_seasons"}},
-		{"an import lets go of a show", []string{`UPDATE keep_titles SET monitor='{"seasons":[],"future":false}' WHERE scope='show'`, `UPDATE keep_reasons SET source='7' WHERE keep_id=` + fmt.Sprint(show.ID)}, func(ctx context.Context, tx *sql.Tx) error {
-			r := importRow{ImportTitle: ImportTitle{Show: true, Only: []importOnly{{ep(1), "tmdb:10"}, {ep(2), "tmdb:11"}}}, key: show.TitleKey, by: 7, version: "sd", profile: "SD"}
+		{"an import lets go of a show", []string{chosen, `UPDATE keep_titles SET monitor='{"seasons":[],"future":false}' WHERE scope='show'`, `UPDATE keep_reasons SET source='7' WHERE keep_id=` + fmt.Sprint(show.ID)}, func(ctx context.Context, tx *sql.Tx) error {
+			r := importRow{id: 9, ImportTitle: ImportTitle{Show: true, Began: true, Copies: copies, Episodes: unwanted}, key: show.TitleKey, by: 7, version: "sd", profile: "SD"}
 			st := w.s.WithTx(tx)
 			if err := st.endShowImport(ctx, r); err != nil {
 				return err
@@ -404,7 +406,7 @@ func TestWritersOfVersionsLockInOrder(t *testing.T) {
 			}
 			return nil
 		}, []string{"keep_seasons"}},
-		{"an episode is switched off", []string{`UPDATE keep_titles SET monitor='` + string(show.Monitor) + `' WHERE scope='show'`, `UPDATE keep_reasons SET source='' WHERE keep_id=` + fmt.Sprint(show.ID), `UPDATE keep_bindings SET story='tmdb:10'`}, func(ctx context.Context, tx *sql.Tx) error {
+		{"an episode is switched off", []string{`UPDATE keep_titles SET monitor='` + string(show.Monitor) + `' WHERE scope='show'`, `UPDATE keep_reasons SET source='' WHERE keep_id=` + fmt.Sprint(show.ID), `UPDATE keep_bindings SET story='tmdb:10',hold_id=named_hold`}, func(ctx context.Context, tx *sql.Tx) error {
 			_, err := w.s.WithTx(tx).chooseEpisode(ctx, keeper, show.TitleKey, ep(1), "tmdb:10", false, nil)
 			return err
 		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},

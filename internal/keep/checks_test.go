@@ -1092,10 +1092,10 @@ func TestNZBCheckPlans(t *testing.T) {
 		{"accounts", "keep_routes_read", earliestAccountSQL, nil},
 		{"below", "keep_routes_nzb_set", nzbUnaskedBelow, []any{"s"}},
 		{"above", "keep_routes_nzb_set", nzbUnaskedAbove, []any{"s"}},
-		{"due", "keep_routes_nzb_due", nzbDue, []any{7}},
-		{"urgent", "keep_routes_nzb_due", nzbUrgent, []any{7}},
-		{"new", "keep_routes_nzb_due", nzbNew, []any{7}},
-		{"next", "keep_routes_nzb_due", nzbNextDue, nil},
+		{"urgent", "keep_routes_nzb_rank", nzbInLine, []any{nzbUrgent, 7}},
+		{"in line", "keep_routes_nzb_rank", nzbInLine, []any{nzbUsual, 7}},
+		{"new", "keep_routes_nzb_rank", nzbInLine, []any{nzbNew, 7}},
+		{"next", "keep_routes_nzb_rank", nzbNextInLine, []any{nzbUsual}},
 		{"control", "keep_routes_nzb_set", nzbGoodOnes, []any{"s", 1, 80}},
 		{"control, not found", "keep_routes_nzb_set", nzbBadOnes, []any{"s", 1, 80}},
 		{"control, below", "keep_routes_nzb_set", nzbOldBelow, []any{"s", 1, 80}},
@@ -1227,9 +1227,9 @@ func TestUnaskedNZBsComeLast(t *testing.T) {
 		must(p.db.ExecContext(ctx, `UPDATE keep_routes SET `+what+` WHERE item_id=?`, append(args, NZBItem(file))...))
 	}
 	now := ms(p.clock.db)
-	set("played.mkv", `check_state='{"whole":true,"article":{"file":0,"part":1,"id":"x"}}',next_due=?`, now)
+	set("played.mkv", `check_state='{"whole":true,"article":{"file":0,"part":1,"id":"x"}}',check_rank=?,next_due=?`, nzbUrgent, now)
 	set("due.mkv", `next_due=?`, now-5000)
-	set("missed.mkv", `next_due=?,first_miss_at=?`, now-1, now-1000)
+	set("missed.mkv", `next_due=?,check_rank=?,first_miss_at=?`, now-1, nzbUrgent, now-1000)
 	set("moved.mkv", `checked_set='o',account_fp='o'`)
 	var got []string
 	for range 5 {
@@ -1245,8 +1245,136 @@ func TestUnaskedNZBsComeLast(t *testing.T) {
 	}
 }
 
+// What is urgent goes before every older file that is new: whatever a play missed, also if it
+// cannot say which article, a changed record, and a second look, until somebody has answered.
+func TestUrgentNZBsGoFirst(t *testing.T) {
+	ctx := t.Context()
+	for name, event := range map[string]func(p *posts, key vault.Key){
+		"a play that cannot say which article": func(p *posts, key vault.Key) {
+			if !must(p.s.MissedArticle(ctx, key, nil, []string{"z.mkv"})) {
+				t.Error("nothing of it")
+			}
+		},
+		"the post is marked as dead": func(p *posts, key vault.Key) {
+			p.v.(vault.HealthScope).SetProviderScope("s")
+			must(p.db.ExecContext(ctx, `UPDATE vault_releases SET health=?,outcome_scope='s',health_at=? WHERE key=?`, vault.HealthDead, p.clock.db.Unix()+1, key))
+			if !must(p.s.RecordChanged(ctx, key)) {
+				t.Error("nothing of it")
+			}
+		},
+		"a play with one": func(p *posts, key vault.Key) {
+			if !must(p.s.MissedArticle(ctx, key, &NZBArticle{File: 3, Part: 4, ID: "m"}, []string{"z.mkv"})) {
+				t.Error("nothing of it")
+			}
+		},
+		"its record changed": func(p *posts, key vault.Key) {
+			check(t, p.v.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{postedFile("z.mkv", 7)}}))
+			if !must(p.s.RecordChanged(ctx, key)) {
+				t.Error("nothing of it")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPosts(t)
+			keys := []vault.Key{p.store("a.mkv"), p.store("z.mkv")}
+			for n, file := range []string{"a.mkv", "z.mkv"} {
+				key := keys[n]
+				k := must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(int64(70 + n))}, owner))
+				must(p.bindFound(p.foundNZB(key, file, k.TitleKey), k))
+				if p.clock.db = p.clock.db.Add(time.Second); n == 1 {
+					event(p, key)
+				}
+			}
+			for turn, r := range []NZBResult{{}, {Answer: NZBGone, Whole: true, Article: &NZBArticle{Part: 1}}, {Answer: NZBGone, Whole: true, Article: &NZBArticle{Part: 1}}} {
+				c, _, ok := p.next("s")
+				if !ok || c.File != "z.mkv" {
+					t.Fatalf("turn %d: %q", turn, c.File)
+				}
+				check(t, p.s.WriteNZBCheck(ctx, c, "s", r, 1))
+				p.clock.db = p.clock.db.Add(2 * time.Hour)
+			}
+			if c, _, _ := p.next("s"); c.File != "a.mkv" {
+				t.Errorf("then %q", c.File)
+			}
+		})
+	}
+}
+
+// Choosing the next file costs the same however many are new: the first row of an index each time.
+func TestNextNZBCheckAmongMany(t *testing.T) {
+	ctx := t.Context()
+	for _, many := range []int{600, 6000} {
+		p := newPosts(t)
+		p.keep("s", "a.mkv")
+		must(p.db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<?)
+ INSERT INTO keep_holds(id,release_id,protocol,content_key,vault_key,name,created_at) SELECT i,'old','usenet','nzb:'||CAST(i AS TEXT),'nzb:'||CAST(i AS TEXT),'old',1 FROM n`, many))
+		must(p.db.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,status,origin,updated_at,next_due,checked_set,checked_at,check_rank,check_state)
+ SELECT id,' usenet',?,'new','present','served',1,id,?,0,?,'{"whole":true}' FROM keep_holds WHERE id>1`, NZBUnasked, NZBUnasked, nzbNew))
+		must(p.db.ExecContext(ctx, "ANALYZE keep_routes"))
+		began := time.Now()
+		for range 50 {
+			for _, q := range []struct {
+				query string
+				args  []any
+				want  int
+			}{{nzbInLine, []any{nzbUrgent, 1 << 40}, 0}, {nzbUnaskedBelow, []any{"s"}, 0}, {nzbUnaskedAbove, []any{"s"}, 0}, {nzbInLine, []any{nzbNew, 1 << 40}, 1}} {
+				if found := must(p.s.nzbChecks(ctx, q.query, q.args...)); len(found) != q.want {
+					t.Fatalf("%d, %d found", many, len(found))
+				}
+			}
+		}
+		t.Logf("%d new files: %s a choice", many, time.Since(began)/50)
+		for _, q := range []planRow{{"urgent", "keep_routes_nzb_rank", nzbInLine, []any{nzbUrgent, 7}}, {"new", "keep_routes_nzb_rank", nzbInLine, []any{nzbNew, 7}},
+			{"below", "keep_routes_nzb_set", nzbUnaskedBelow, []any{"s"}}, {"above", "keep_routes_nzb_set", nzbUnaskedAbove, []any{"s"}}} {
+			if plan := explain(t, p.db, q.query, q.args); !strings.Contains(plan, q.index) || strings.Contains(plan, "TEMP B-TREE FOR ORDER") {
+				t.Errorf("%d, %s: %s", many, q.name, plan)
+			}
+		}
+	}
+}
+
 // A copy that is still to be checked is one for every search that no person began for just that
 // title, also without providers. The version beside it that has none is searched for.
+func TestAnUnsureCopyIsNoMissingOne(t *testing.T) {
+	article := &NZBArticle{Part: 1}
+	for name, tc := range map[string]struct {
+		looks []NZBResult
+		lost  bool
+	}{
+		"nobody answers":      {looks: []NZBResult{{}}},
+		"it cannot be proven": {looks: []NZBResult{{Answer: NZBUnsure, Whole: true}}},
+		"it cannot be read":   {looks: []NZBResult{{Answer: NZBUnread}}},
+		"trouble":             {looks: []NZBResult{{Answer: NZBTroubled, Article: article}}},
+		"missed once":         {looks: []NZBResult{{Answer: NZBGone, Whole: true, Article: article}}},
+		"lost":                {looks: []NZBResult{{Answer: NZBGone, Whole: true, Article: article}, {Answer: NZBGone, Whole: true, Article: article}}, lost: true},
+	} {
+		ctx, p := t.Context(), newPosts(t)
+		set := "s"
+		p.lossesOf(&set)
+		key := p.store("a.mkv")
+		k := must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(70)}, owner))
+		must(p.bindFound(p.foundNZB(key, "a.mkv", k.TitleKey), k))
+		for _, r := range tc.looks {
+			c, _, ok := p.next(set)
+			if !ok {
+				t.Fatal("nothing to look at")
+			}
+			check(t, p.s.WriteNZBCheck(ctx, c, set, r, 1))
+			p.clock.db = p.clock.db.Add(time.Hour)
+		}
+		svc := (&readyWorld{t: t, s: p.s, db: p.db}).upgrades()
+		ask := must(svc.askSearch(ctx, k.TitleKey))
+		ask.list, ask.missing = true, true
+		err := p.s.personTx(ctx, func(tx *sql.Tx) error {
+			_, err := svc.actIn(ctx, tx, k.TitleKey, ActionSearch, ask, 1)
+			return err
+		})
+		if errors.Is(err, errCopied) == tc.lost {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestUncheckedIsNoMissingCopy(t *testing.T) {
 	for _, set := range []string{"s", ""} {
 		ctx, p := t.Context(), newPosts(t)

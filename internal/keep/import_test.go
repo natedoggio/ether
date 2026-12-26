@@ -1,11 +1,15 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -294,10 +298,82 @@ func TestSeasonsPassOverAnImport(t *testing.T) {
 	if !slices.Equal(h.searches, []string{"2/1"}) {
 		t.Fatalf("searched %v", h.searches)
 	}
+	// Nor by a list of titles that are searched for; a person can search for one alone.
+	key := core.EpisodeKey(1, 1, 1)
+	ask := must(h.svc.askSearch(t.Context(), key))
+	for list, want := range map[bool]error{true: ErrBusy, false: nil} {
+		ask.list, ask.missing = list, list
+		err := h.s.personTx(t.Context(), func(tx *sql.Tx) error {
+			_, err := h.svc.actIn(t.Context(), tx, key, ActionSearch, ask, 1)
+			return cmp.Or(err, errRolledBack)
+		})
+		if want == nil {
+			want = errRolledBack
+		}
+		if !errors.Is(err, want) {
+			t.Errorf("by a list %t: %v", list, err)
+		}
+	}
 	must(h.db.ExecContext(t.Context(), `DELETE FROM keep_imports`))
 	run()
 	if len(h.searches) != 3 || h.missing() != 0 {
 		t.Errorf("then %v, %d missing", h.searches, h.missing())
+	}
+}
+
+var errRolledBack = errors.New("rolled back")
+
+// A choice that an import wrote is a person's as soon as a person says anything, also the same, and
+// stays the import's if only the episode's id changes. Nothing else writes choices.
+func TestWhoseAChoiceIs(t *testing.T) {
+	ctx, h := t.Context(), newHousehold(t)
+	h.keep(1, 2)
+	k := must(h.s.Find(ctx, core.ShowKey(1), ScopeShow, AutoSlot))
+	by := func(who string) int64 {
+		said := map[string]saying{}
+		check(t, h.s.readChoices(ctx, said, k.ID, ``))
+		return said[who].by
+	}
+	for _, choice := range []string{choiceOn, choiceOff} {
+		check(t, h.s.sayImported(ctx, k.ID, map[string]string{"tmdb:77": choiceOn}, 5))
+		if got := by("tmdb:77"); got != 5 {
+			t.Fatalf("the import's: %d", got)
+		}
+		if check(t, h.s.say(ctx, k.ID, "tmdb:77", choice)); by("tmdb:77") != 0 {
+			t.Errorf("%s: by %d", choice, by("tmdb:77"))
+		}
+	}
+	// One of two that are of one episode holds: the later one, but a person's before an import's.
+	for _, tc := range []struct {
+		one, other saying
+		over       bool
+	}{
+		{saying{choiceOn, 5, 0}, saying{}, true},
+		{saying{choiceOn, 5, 0}, saying{choiceOff, 4, 0}, true},
+		{saying{choiceOn, 4, 0}, saying{choiceOff, 5, 0}, false},
+		{saying{choiceOn, 4, 0}, saying{choiceOff, 5, 7}, true},
+		{saying{choiceOn, 5, 7}, saying{choiceOff, 0, 0}, false},
+		{saying{choiceOn, 5, 7}, saying{choiceOff, 4, 7}, true},
+	} {
+		if got := tc.one.over(tc.other); got != tc.over {
+			t.Errorf("%+v over %+v: %t", tc.one, tc.other, got)
+		}
+	}
+	files, err := filepath.Glob("*.go")
+	check(t, err)
+	writes := regexp.MustCompile(`(INSERT INTO|UPDATE) keep_show_choices[^` + "`" + `]*`)
+	var got []string
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		for _, w := range writes.FindAllString(string(must(os.ReadFile(file))), -1) {
+			got = append(got, file+" "+strings.Join(strings.Fields(w)[:3], " "))
+		}
+	}
+	// Before the steps that have when it was said and whose it is, and after them.
+	if want := []string{"showepisodes.go INSERT INTO keep_show_choices(show_id,episode,choice)", "showepisodes.go INSERT INTO keep_show_choices(show_id,episode,choice,said_at,import_id)"}; !slices.Equal(got, want) {
+		t.Errorf("written by %q: a new writer has to go by say", got)
 	}
 }
 
@@ -441,7 +517,7 @@ func TestImportAfterAFailure(t *testing.T) {
 		{account, ImportKept, 9, tryAgain},
 		{ErrOlderServer, ImportConfirmed, 9, tryAgain},
 	} {
-		if got := (importRow{step: tc.step, tries: tc.tries}).after(time.Time{}, tc.why); got != tc.want {
+		if got := (importRow{step: tc.step, tries: tc.tries}).after(tc.why, testEpoch); got != tc.want {
 			t.Errorf("%v at step %d after %d: %d, want %d", tc.why, tc.step, tc.tries, got, tc.want)
 		}
 	}
@@ -522,8 +598,25 @@ func TestImportWaitsForAnAccount(t *testing.T) {
 // A row that a person stopped has one look and no more.
 func TestImportStoppedWaitsForNothing(t *testing.T) {
 	r := importRow{step: ImportKept, ImportTitle: ImportTitle{Stopped: true}}
-	if got := r.after(time.Time{}, &AccountsUnread{Providers: []string{"one"}, Err: errors.New("down")}); got != letGo {
+	if got := r.after(&AccountsUnread{Providers: []string{"one"}, Err: errors.New("down")}, testEpoch); got != letGo {
 		t.Error(got)
+	}
+}
+
+// Nothing is searched for a show while its import has its copies to bind, so that ends after a day at
+// the latest: a wait for an account goes no further.
+func TestImportOfAKeptShowIsOverInADay(t *testing.T) {
+	s, _, clock := newTestStore(t)
+	ctx, why := t.Context(), &AccountsUnread{Providers: []string{"one"}, Err: errors.New("down")}
+	for _, tc := range []struct{ since, wait time.Duration }{{time.Hour, importWaitMost}, {23 * time.Hour, time.Hour}, {importWaits - time.Second, importSoon}, {importWaits, 0}} {
+		must(s.db.ExecContext(ctx, `DELETE FROM keep_imports`))
+		detail := must(json.Marshal(ImportTitle{Show: true, Kept: ms(clock.db.Add(-tc.since)), Waited: 9}))
+		must(s.db.ExecContext(ctx, `INSERT INTO keep_imports(source,item,title_key,by_id,step,detail,created_at) VALUES('one',1,?,1,?,?,?)`, int64(core.ShowKey(1)), ImportKept, string(detail), ms(clock.db)))
+		must(s.putOffImport(ctx, must(scanImport(s.db.QueryRowContext(ctx, `SELECT `+importColumns+` FROM keep_imports`))), clock.db, why))
+		got := must(s.readIDs(ctx, `SELECT after_at FROM keep_imports`))
+		if want := ms(clock.db.Add(tc.wait)); tc.wait == 0 && len(got) != 0 || tc.wait != 0 && (len(got) != 1 || got[0] != want) {
+			t.Errorf("kept for %v: %v, want in %v", tc.since, got, tc.wait)
+		}
 	}
 }
 
@@ -868,7 +961,7 @@ func TestImportLeavesAVersionGivenMeanwhile(t *testing.T) {
 		return waiting > 0
 	})
 	check(t, person.Commit())
-	if err := <-done; !errors.Is(err, errImportMoved) {
+	if err := <-done; !errors.Is(err, ErrImportMoved) {
 		t.Errorf("the import: %v", err)
 	}
 	if got := must(s.Get(ctx, k.ID)); got.Profile != "Mine" {
@@ -923,11 +1016,25 @@ func TestImportLeavesOutWhatWasStopped(t *testing.T) {
 		stop(n)
 	}
 	must(svc.Keep(ctx, keeper, core.MovieKey(6)))
-	check(t, svc.BeginImport(ctx, keeper, "one", "", []ImportItem{importFilm(1), importFilm(2), importFilm(3), importFilm(4), importFilm(5), importFilm(6)}))
-	turnImports(t, turn)
-	if sum := must(svc.Import(ctx, keeper, "one", ImportConfirm{})); sum.Stopped != 2 || sum.Films != 3 || sum.Kept != 1 {
-		t.Fatalf("%+v", sum)
+	films := []ImportItem{importFilm(1), importFilm(2), importFilm(3), importFilm(4), importFilm(5), importFilm(6)}
+	films[0].Copies = []ImportCopy{{File: 1}} // of Usenet, and nobody is asked for its NZB
+	turn.Came = func(context.Context, string, map[int]bool) (map[int]ImportCopy, bool, error) {
+		return map[int]ImportCopy{1: {File: 1, Other: true}}, true, nil
 	}
+	begin := func() {
+		t.Helper()
+		check(t, svc.BeginImport(ctx, keeper, "one", "", films))
+		turnImports(t, turn)
+		if sum := must(svc.Import(ctx, keeper, "one", ImportConfirm{})); sum.Stopped != 2 || sum.Films != 3 || sum.Kept != 1 || sum.Unstored != 0 {
+			t.Fatalf("%+v", sum)
+		}
+	}
+	begin()
+	if lacks := must(svc.UnstoredCopies(ctx, keeper, "one")); len(lacks) != 0 {
+		t.Errorf("asks for %+v", lacks)
+	}
+	films[0].Copies = nil
+	begin()
 	check(t, svc.AllowAgain(ctx, keeper, w.list.ID, core.MovieKey(4)))
 	check(t, svc.ConfirmImport(ctx, keeper, "one", ImportConfirm{}))
 	stop(2)

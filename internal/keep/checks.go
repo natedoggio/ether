@@ -211,6 +211,19 @@ type nzbNext struct {
 	due          time.Time
 }
 
+// rank is the line that it stands in from then on.
+func (n nzbNext) rank() int {
+	switch {
+	case n.status != RoutePresent:
+		return nzbUsual
+	case !n.missed.IsZero() || n.state.Article != nil || n.set != NZBUnasked && n.state.Whole:
+		return nzbUrgent
+	case n.set == NZBUnasked:
+		return nzbNew
+	}
+	return nzbUsual
+}
+
 // NextNZBLook is when a file that was found is asked for again: after as long
 // again as its post is old, for posts are mostly taken down early. spread, around
 // 1, keeps many from coming due together.
@@ -350,17 +363,14 @@ const (
 	// left, the one on the present set counts, else the newest.
 	nzbFirst  = ` CASE WHEN r.account_fp=? THEN 0 ELSE 1 END,r.checked_at DESC,r.updated_at DESC,r.account_fp`
 	nzbOfFile = ` AND r.hold_id=? AND r.item_id=? ORDER BY` + nzbFirst + ` LIMIT 1`
-	// What cannot wait for a whole library: a second look, and one because of a play or of a
-	// record that changed. A file that an import brought is looked at whole anyway.
-	nzbUrgent = nzbSelect + ` AND r.next_due<=? AND r.status='present' AND (r.first_miss_at IS NOT NULL OR r.check_state LIKE '%"article":%' OR r.account_fp<>'` + NZBUnasked + `' AND r.check_state LIKE '%"whole":true%') ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1`
-	// Never asked of the present set: on both sides of it in the index.
-	nzbUnaskedBelow = nzbSelect + ` AND r.checked_set<? AND r.account_fp<>'` + NZBUnasked + `' ORDER BY r.checked_set DESC,r.checked_at DESC LIMIT 1`
-	nzbUnaskedAbove = nzbSelect + ` AND r.checked_set>? AND r.account_fp<>'` + NZBUnasked + `' ORDER BY r.checked_set,r.checked_at LIMIT 1`
-	nzbDue          = nzbSelect + ` AND r.next_due<=? AND r.account_fp<>'` + NZBUnasked + `' ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1`
-	// What an import brought and nobody found yet fills the time between: it can be thousands.
-	// Said like this SQLite goes by the date, and not through all routes of the account.
-	nzbNew     = nzbSelect + ` AND r.next_due<=? AND NOT (r.account_fp<>'` + NZBUnasked + `') ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1`
-	nzbNextDue = `SELECT MIN(next_due) FROM keep_routes WHERE next_due IS NOT NULL AND provider_id=' usenet'`
+	nzbInLine = nzbSelect + ` AND r.check_rank=? AND r.next_due<=? ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1`
+	// Never asked of the present set: on both sides of it in the index, and below the mark of those
+	// that nobody was asked for yet (NZBUnasked).
+	nzbUnaskedBelow = nzbSelect + ` AND r.checked_set<? ORDER BY r.checked_set DESC,r.checked_at DESC LIMIT 1`
+	nzbUnaskedAbove = nzbSelect + ` AND r.checked_set>? AND r.checked_set<'` + NZBUnasked + `' ORDER BY r.checked_set,r.checked_at LIMIT 1`
+	nzbDue          = nzbSelect + ` AND r.next_due<=? ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1` // before importNZBStep
+	nzbNextInLine   = `SELECT MIN(next_due) FROM keep_routes WHERE next_due IS NOT NULL AND provider_id=' usenet' AND check_rank=?`
+	nzbNextDue      = `SELECT MIN(next_due) FROM keep_routes WHERE next_due IS NOT NULL AND provider_id=' usenet'`
 	// Whom NZBControl takes, from the first of these that have any. Those that were
 	// found when they were last asked for, on the present set. No equality of the two
 	// times: PostgreSQL would expect next to none, and sort them.
@@ -369,7 +379,7 @@ const (
 	nzbBadOnes = nzbSelect + ` AND r.checked_set=? AND (r.account_fp<>r.checked_set OR r.seen_at<r.checked_at OR r.first_miss_at IS NOT NULL)` + nzbControls + ` ORDER BY r.checked_at DESC,r.hold_id DESC,r.item_id DESC LIMIT ?`
 	// And those it was never asked for.
 	nzbOldBelow = nzbSelect + ` AND r.checked_set<?` + nzbControls + ` ORDER BY r.checked_set DESC,r.checked_at DESC LIMIT ?`
-	nzbOldAbove = nzbSelect + ` AND r.checked_set>?` + nzbControls + ` ORDER BY r.checked_set,r.checked_at LIMIT ?`
+	nzbOldAbove = nzbSelect + ` AND r.checked_set>? AND r.checked_set<'` + NZBUnasked + `'` + nzbControls + ` ORDER BY r.checked_set,r.checked_at LIMIT ?`
 	// A lost copy says nothing of the providers, nor does one that no check can prove
 	// or whose NZB cannot be read (NZBState).
 	nzbControls = ` AND r.status='present' AND r.check_state NOT LIKE '%"doubt":true%' AND r.check_state NOT LIKE '%"unread":%' AND r.hold_id<>?`
@@ -408,12 +418,23 @@ func (s *Store) nzbChecks(ctx context.Context, query string, args ...any) (out [
 	return out, err
 }
 
+// The line that a due file stands in (keep_routes.check_rank), in their order.
+const (
+	nzbUrgent = iota // a play missed something, its record changed, or it is to be looked at twice
+	nzbUsual
+	nzbNew // an import brought it, and nobody found it yet: these can be thousands
+)
+
 // NextNZBCheck returns the file of a kept NZB to look at now: one that is urgent, else one that
 // was found on another set of providers and never asked for on the present one, else the one
-// that is due longest, else one that an import brought and nobody has asked for. ok is
+// that is due longest, else the one of those that an import brought. ok is
 // false while there is none, and then wait is how long; 0 for ever.
 func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait time.Duration, ok bool, err error) {
 	if known, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !known || set == "" {
+		return c, 0, false, err
+	}
+	ranked, err := s.applied(ctx, "keep", importNZBStep)
+	if err != nil {
 		return c, 0, false, err
 	}
 	for {
@@ -421,11 +442,16 @@ func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait 
 		if err != nil {
 			return c, 0, false, err
 		}
-		var found []NZBCheck
-		for _, q := range []struct {
+		type ask struct {
 			query string
 			args  []any
-		}{{nzbUrgent, []any{ms(now)}}, {nzbUnaskedBelow, []any{set}}, {nzbUnaskedAbove, []any{set}}, {nzbDue, []any{ms(now)}}, {nzbNew, []any{ms(now)}}} {
+		}
+		line := []ask{{nzbUnaskedBelow, []any{set}}, {nzbUnaskedAbove, []any{set}}, {nzbDue, []any{ms(now)}}}
+		if ranked {
+			line = []ask{{nzbInLine, []any{nzbUrgent, ms(now)}}, line[0], line[1], {nzbInLine, []any{nzbUsual, ms(now)}}, {nzbInLine, []any{nzbNew, ms(now)}}}
+		}
+		var found []NZBCheck
+		for _, q := range line {
 			if found, err = s.nzbChecks(ctx, q.query, q.args...); err != nil {
 				return c, 0, false, err
 			} else if len(found) > 0 {
@@ -433,11 +459,19 @@ func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait 
 			}
 		}
 		if len(found) == 0 {
-			var due sql.NullInt64
-			if err := s.db.QueryRowContext(ctx, nzbNextDue).Scan(&due); err != nil || !due.Valid {
-				return c, 0, false, err
+			next := []ask{{nzbNextDue, nil}}
+			if ranked {
+				next = []ask{{nzbNextInLine, []any{nzbUrgent}}, {nzbNextInLine, []any{nzbUsual}}, {nzbNextInLine, []any{nzbNew}}}
 			}
-			return c, max(fromMS(due.Int64).Sub(now), time.Millisecond), false, nil
+			for _, q := range next {
+				var due sql.NullInt64
+				if err := s.db.QueryRowContext(ctx, q.query, q.args...).Scan(&due); err != nil {
+					return c, 0, false, err
+				} else if in := max(fromMS(due.Int64).Sub(now), time.Millisecond); due.Valid && (wait == 0 || in < wait) {
+					wait = in
+				}
+			}
+			return c, wait, false, nil
 		}
 		if found, err = s.nzbChecks(ctx, nzbSelect+nzbOfFile, found[0].Hold, found[0].Item, set); err != nil {
 			return c, 0, false, err
@@ -590,10 +624,17 @@ func (s *Store) writeNZB(ctx context.Context, c NZBCheck, n nzbNext, at, now tim
 	if n.status == RouteGone && turned {
 		gone = ms(now)
 	}
-	return changed(s.db.ExecContext(ctx, `UPDATE keep_routes SET account_fp=?,status=?,seen_at=?,first_miss_at=?,gone_at=COALESCE(CAST(? AS BIGINT),gone_at),misses=?,checked_set=?,checked_at=?,check_state=?,next_due=?,updated_at=?
+	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_routes SET account_fp=?,status=?,seen_at=?,first_miss_at=?,gone_at=COALESCE(CAST(? AS BIGINT),gone_at),misses=?,checked_set=?,checked_at=?,check_state=?,next_due=?,updated_at=?
  WHERE hold_id=? AND provider_id=? AND item_id=? AND account_fp=? AND updated_at=?`+only,
 		n.set, n.status, ms(n.seen), missed, gone, store.BoolInt(!n.missed.IsZero()), n.asked, ms(at), n.state.encode(), ms(n.due), max(ms(now), c.updated+1),
-		c.Hold, UsenetProvider, c.Item, c.Set, c.updated))
+		c.Hold, UsenetProvider, c.Item, c.Set, c.updated)); err != nil {
+		return err
+	}
+	// Without an answer it stays in the line that it is in, or gets urgent.
+	if rank := n.rank(); rank == nzbUrgent || n.state.Waits == 0 {
+		return s.rankNZB(ctx, c.Hold, c.Item, rank)
+	}
+	return nil
 }
 
 // boundNZB writes what the check found that was made before a title is bound to the file
@@ -634,7 +675,9 @@ func (s *Store) boundNZB(ctx context.Context, r Route, selection string, now tim
 	if otherwise {
 		n.due = now
 	}
-	if !c.due.IsZero() && !c.due.After(now) { // a look that is due is still made, for what it was to find out
+	// A look that is due is still made, for what it was to find out: more than whether the file is
+	// there at all.
+	if !c.due.IsZero() && !c.due.After(now) && !(c.Set == NZBUnasked && result.Answer == NZBThere) {
 		n.due, n.state.Whole, n.state.Article = c.due, c.State.Whole, c.State.Article
 	}
 	return s.writeNZB(ctx, c, n, at, now, "", len(found) == 0, told...)
@@ -783,7 +826,16 @@ func (s *Store) foundNZB(ctx context.Context, r Route) error {
 	if err := s.putRoute(ctx, r, nil); err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE keep_routes SET checked_at=0,check_state=? WHERE hold_id=? AND provider_id=? AND item_id=?`, NZBState{Whole: true}.encode(), r.HoldID, r.ProviderID, r.ItemID)
+	_, err = s.db.ExecContext(ctx, `UPDATE keep_routes SET checked_at=0,checked_set=?,check_rank=?,check_state=? WHERE hold_id=? AND provider_id=? AND item_id=?`, NZBUnasked, nzbNew, NZBState{Whole: true}.encode(), r.HoldID, r.ProviderID, r.ItemID)
+	return err
+}
+
+// rankNZB puts the file of a route in the line that it belongs to.
+func (s *Store) rankNZB(ctx context.Context, hold int64, item string, rank int) error {
+	if ok, err := s.applied(ctx, "keep", importNZBStep); err != nil || !ok {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET check_rank=? WHERE hold_id=? AND provider_id=? AND item_id=? AND check_rank<>?`, rank, hold, UsenetProvider, item, rank)
 	return err
 }
 
@@ -873,6 +925,9 @@ func (s *Store) lookAtNZB(ctx context.Context, key vault.Key, due func(c NZBChec
 			some = true
 			if _, err := tx.ExecContext(ctx, `UPDATE keep_routes SET check_state=?,next_due=CASE WHEN next_due>? THEN CAST(? AS BIGINT) ELSE next_due END,updated_at=? WHERE hold_id=? AND provider_id=? AND account_fp=? AND item_id=?`,
 				state.encode(), ms(now), ms(now), max(ms(now), c.updated+1), c.Hold, UsenetProvider, c.Set, c.Item); err != nil {
+				return err
+			}
+			if err := st.rankNZB(ctx, c.Hold, c.Item, nzbUrgent); err != nil {
 				return err
 			}
 		}

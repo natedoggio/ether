@@ -260,7 +260,7 @@ func TestArrGrabs(t *testing.T) {
 	}
 	page := func(ids ...string) (out []ArrGrab) {
 		for i := 0; i < len(ids); i += 2 {
-			out = append(out, ArrGrab{ids[i], ids[i+1], "https://news.example/details/" + ids[i+1], map[bool]string{true: ArrTorrent}[ids[i] == "ferry"]})
+			out = append(out, ArrGrab{ids[i], ids[i+1], map[bool]string{true: ArrTorrent}[ids[i] == "ferry"]})
 		}
 		return out
 	}

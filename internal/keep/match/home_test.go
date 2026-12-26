@@ -846,7 +846,7 @@ func TestSearchOfFilmKeepsItsNZBs(t *testing.T) {
 	if j := w.look(0); j.Outcome != keep.JobUnreleased {
 		t.Fatalf("kept: %+v", j)
 	}
-	n := usenet(t, &w.Sources, map[string]upload{"r001": {}})
+	n := usenet(t, &w.Sources, map[string]upload{"r001": {files: "Paper.Harbour.2025.mkv"}})
 	n.playing = true
 	posted := executionTime.Add(-day).Truncate(time.Millisecond)
 	w.Usenet.Later = func(r core.Release) (core.Release, bool) {

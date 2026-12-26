@@ -32,7 +32,7 @@ type arrImporter struct {
 }
 
 type arrLinkReader struct {
-	read func(path string) string
+	read func(path string) (link, stream string)
 	at   time.Time
 }
 
@@ -110,8 +110,14 @@ func (i *arrImporter) read(ctx context.Context, source string, item int, t keep.
 		importShow(&t, episodes)
 	}
 	for n, c := range t.Copies {
-		if link := links.read(c.Path); link != "" {
+		link, stream := links.read(c.Path)
+		if link != "" {
 			c.From = append(c.From, link)
+		}
+		if c.At = keep.ImportPaths(link, c.Path); c.Size == 0 {
+			if c.At = nil; stream != "" {
+				c.At = []string{stream}
+			}
 		}
 		c.Path = "" // it has been of use
 		t.Copies[n] = c
@@ -129,7 +135,9 @@ func (i *arrImporter) came(ctx context.Context, source string, files map[int]boo
 	for id, how := range from {
 		var c collections.ArrCopy
 		c.Came(how)
-		out[id] = importCopy(c)
+		n := importCopy(c)
+		n.Download, n.At = how.DownloadID, keep.ImportPaths(how.DroppedPath)
+		out[id] = n
 	}
 	if err == nil {
 		err = i.grabbed(ctx, row, from, out)
@@ -139,70 +147,68 @@ func (i *arrImporter) came(ctx context.Context, source string, files map[int]boo
 
 // grabbed says of the files that name no info hash whether they are from Usenet, by what the
 // server wrote down as it grabbed their release: a client's name tells it only where there is no
-// such record. For those from Usenet it notes the stored NZBs that they can be from: for what
-// Ether itself sent the server by its own record of that, which names the very file, and else by
-// the server's record of what it got from an indexer that Ether has too.
+// such record. For those from Usenet it notes the stored NZBs that they can be from: what Ether
+// itself sent the server for the download, with the file that it was, and else what it has of the
+// posts that the server grabbed for it.
 func (i *arrImporter) grabbed(ctx context.Context, row config.ArrIntegration, from map[int]collections.ArrImport, copies map[int]keep.ImportCopy) error {
-	a := i.app
+	a, sent := i.app, &arrdownload.SentNZBs{}
 	nzbs := a.keepSet() != "" && a.indexers != nil && a.arrDownloads != nil
-	sent, others := map[string]*arrdownload.SentNZB{}, map[string]bool{}
+	if nzbs {
+		var err error
+		if sent, err = a.arrDownloads.Sent(ctx, row.ID); err != nil {
+			return err
+		}
+	}
+	stored, protocol, others := map[string][]vault.Key{}, map[string]string{}, map[string]bool{}
 	for id, how := range from {
 		if how.DownloadID == "" || copies[id].Hash != "" {
 			continue
 		}
-		of, asked := sent[how.DownloadID]
-		if !asked && nzbs {
-			var err error
-			if of, err = a.arrDownloads.Sent(ctx, row.ID, how.DownloadID); err != nil {
-				return err
-			}
-		}
-		if sent[how.DownloadID] = of; of == nil {
+		if keys := sent.NZBs(how.DownloadID); keys != nil {
+			stored[how.DownloadID], protocol[how.DownloadID] = keys, collections.ArrUsenet
+		} else {
 			others[how.DownloadID] = true
-			continue
 		}
-		c := copies[id]
-		c.Other = true
-		if rel, ok := of.File(how.DroppedPath); ok && rel.Target != nil && rel.Target.FileIndex != nil {
-			c.NZBs = []keep.ImportNZB{{Key: string(vault.KeyOf(rel)), Post: *rel.Target.FileIndex + 1, Member: rel.Target.Member}}
-		}
-		copies[id] = c
 	}
-	stored, protocol := map[string][]keep.ImportNZB{}, map[string]string{}
 	if err := collections.ReadArrGrabs(ctx, row, others, func(grabs []collections.ArrGrab) error {
-		var ask [][2]string
-		var of []string
+		var guids, of []string
 		for _, g := range grabs {
 			if protocol[g.DownloadID] = g.Protocol; nzbs && g.GUID != "" && g.Protocol != collections.ArrTorrent {
-				ask, of = append(ask, [2]string{g.GUID, g.Page}), append(of, g.DownloadID)
+				guids, of = append(guids, g.GUID), append(of, g.DownloadID)
 			}
 		}
-		if len(ask) == 0 {
+		if len(guids) == 0 {
 			return nil
 		}
-		found, err := a.indexers.StoredGrabs(ctx, ask)
+		found, err := a.indexers.StoredGrabs(ctx, guids)
 		for n, keys := range found {
-			for _, key := range keys {
-				stored[of[n]] = append(stored[of[n]], keep.ImportNZB{Key: string(key)})
-			}
+			stored[of[n]] = keys
 		}
 		return err
 	}); err != nil {
 		return err
 	}
 	for id, how := range from {
-		if !others[how.DownloadID] || copies[id].Hash != "" {
+		c := copies[id]
+		if how.DownloadID == "" || c.Hash != "" {
 			continue
 		}
-		c := copies[id]
 		switch protocol[how.DownloadID] {
 		case collections.ArrUsenet:
 			c.Other = true
 		case collections.ArrTorrent:
 			c.Other = false
 		}
-		if c.Other {
-			c.NZBs = stored[how.DownloadID]
+		if !c.Other {
+			copies[id] = c
+			continue
+		}
+		for _, key := range stored[how.DownloadID] {
+			n := keep.ImportNZB{Key: string(key)}
+			if rel, ok := sent.File(how.DownloadID, how.DroppedPath); ok && rel.Target != nil && rel.Target.FileIndex != nil {
+				n.Post, n.Member = *rel.Target.FileIndex+1, rel.Target.Member
+			}
+			c.NZBs = append(c.NZBs, n)
 		}
 		copies[id] = c
 	}
@@ -301,6 +307,12 @@ var importErrors = []struct {
 	{keep.ErrImportVersion, http.StatusConflict, "import_version", "The household does not have this version any more."},
 	{keep.ErrOlderServer, http.StatusConflict, "older_server", "Update all Ether servers first."},
 	{keep.ErrNotFound, http.StatusNotFound, "no_import", "There is no import from this server."},
+	{keep.ErrImportMoved, http.StatusConflict, "import_moved", "This import has gone on, or its server was read again."},
+	{errAltMountAddress, http.StatusBadRequest, "altmount_address", "That is not an address of an AltMount."},
+	{errAltMountLogin, http.StatusConflict, "altmount_login", "AltMount asks for a user and a password."},
+	{errAltMountOther, http.StatusBadGateway, "altmount_other", "There is no AltMount at that address."},
+	{errAltMountBroken, http.StatusBadGateway, "altmount_broken", "AltMount answers with errors."},
+	{errAltMountAway, http.StatusBadGateway, "altmount_away", "AltMount doesn't answer."},
 }
 
 func writeImportError(w http.ResponseWriter, err error) {
@@ -416,6 +428,13 @@ type arrImportDTO struct {
 	IfFound      int                `json:"ifFound,omitempty"`
 	// Added are episodes that kept shows get by it, in the versions that they have.
 	Added int `json:"added,omitempty"`
+	// SwitchedOff are episodes that somebody has off in kept shows and that the server has
+	// monitored. They stay off.
+	SwitchedOff int `json:"switchedOff,omitempty"`
+	// Unstored are files from Usenet that Ether has no NZB of, and AltMount says how far their
+	// reading from an AltMount is, on the server that reads it.
+	Unstored int            `json:"unstored,omitempty"`
+	AltMount *altMountState `json:"altMount,omitempty"`
 	// Each title that is no such show is in one of these six.
 	Films        int `json:"films"`
 	Shows        int `json:"shows"`
@@ -467,9 +486,10 @@ type arrImportDTO struct {
 }
 
 // arrImport serves /api/arr-integrations/{connection}/keep: what a Sonarr or Radarr has
-// comes into Keep. A GET says how far that is, and with disk=true or usenet=true what it comes to with that, a POST has the server read, one to
-// /confirm brings in what was read, one to /retry tries again what it could not do, and a DELETE ends it, or one of /given-up forgets
-// what it could not do. Only the reading needs the
+// comes into Keep. A GET says how far that is, and with disk=true or usenet=true what it comes to
+// with that, a POST has the server read, one to /confirm brings in what was read, one to /altmount
+// has the NZBs of files read there before, one to /retry tries again what it could not do, and a
+// DELETE ends it, or one of /given-up forgets what it could not do. Only the reading needs the
 // connection: what was read goes on, and can be ended, while that is switched off.
 func (c *librariesConsole) arrImport(w http.ResponseWriter, r *http.Request) {
 	a, ctx := c.app, r.Context()
@@ -496,9 +516,25 @@ func (c *librariesConsole) arrImport(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/given-up"):
 		err = s.DismissImport(ctx, p, id)
 	case r.Method == http.MethodDelete:
-		err = s.StopImport(ctx, p, id)
+		if err = s.StopImport(ctx, p, id); err == nil {
+			a.altMounts.forget(id)
+		}
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/retry"):
 		err = s.RetryImport(ctx, p, id)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/altmount"):
+		var body struct {
+			Address  string `json:"address"`
+			User     string `json:"user"`
+			Password string `json:"password"`
+		}
+		if !decodeLibBody(w, r, &body) {
+			return
+		}
+		if a.vault == nil {
+			gone()
+			return
+		}
+		err = a.readAltMount(ctx, s, p, id, body.Address, body.User, body.Password)
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/confirm"):
 		var body struct {
 			Profiles map[int]string `json:"profiles"`
@@ -513,7 +549,9 @@ func (c *librariesConsole) arrImport(w http.ResponseWriter, r *http.Request) {
 		if !decodeLibBody(w, r, &body) {
 			return
 		}
-		err = s.ConfirmImport(ctx, p, id, keep.ImportConfirm{Profiles: body.Profiles, Disk: body.Disk, Usenet: body.Usenet, Whole: body.Whole, Collections: body.Collections, Which: body.Import})
+		if err = s.ConfirmImport(ctx, p, id, keep.ImportConfirm{Profiles: body.Profiles, Disk: body.Disk, Usenet: body.Usenet, Whole: body.Whole, Collections: body.Collections, Which: body.Import}); err == nil {
+			a.altMounts.forget(id)
+		}
 	case r.Method == http.MethodPost && !on:
 		gone()
 		return
@@ -533,7 +571,9 @@ func (c *librariesConsole) arrImport(w http.ResponseWriter, r *http.Request) {
 		}
 		var titles []collections.ArrTitle
 		if titles, err = collections.ReadArrTitles(ctx, row); err == nil {
-			err = s.BeginImport(ctx, p, row.ID, body.Version, append(importItems(row.Kind, titles), a.importBeside(ctx, row, titles)...))
+			if err = s.BeginImport(ctx, p, row.ID, body.Version, append(importItems(row.Kind, titles), a.importBeside(ctx, row, titles)...)); err == nil {
+				a.altMounts.forget(id)
+			}
 		}
 	}
 	if err != nil {
@@ -563,7 +603,10 @@ func (a *App) arrImportNow(ctx context.Context, s *keep.Service, p keep.Principa
 	}
 	out := arrImportDTO{State: "reading", Import: sum.Which, Off: !a.keepOn(), Titles: sum.Titles, Read: sum.Read, Waits: sum.Waits, Films: sum.Films, Shows: sum.Shows, Unmonitored: sum.Loose, Idle: sum.Idle, Kept: sum.Kept,
 		Unrecognized: sum.LeftOut, Episodes: sum.Episodes, Files: sum.Files, Disk: sum.Disk, Unwanted: sum.Unwanted, Untold: sum.Untold, Stopped: sum.Stopped, CollectionsGivenUp: sum.GivenUp, HistoryCut: sum.Unsaid, Unknown: len(sum.Unknown),
-		Version: sum.Version, Versions: arrImportVersions(a.cfg.Read().Keep), Collections: sum.Collecting, CollectionsUnread: sum.Unread, ServerTooOld: sum.Server, Parts: len(sum.Parts), IfFound: len(sum.IfFound), Added: sum.Added}
+		Version: sum.Version, Versions: arrImportVersions(a.cfg.Read().Keep), Collections: sum.Collecting, CollectionsUnread: sum.Unread, ServerTooOld: sum.Server, Parts: len(sum.Parts), IfFound: len(sum.IfFound), Added: sum.Added, SwitchedOff: sum.Off, Unstored: sum.Unstored}
+	if sum.Ready {
+		out.AltMount = a.altMounts.of(id, sum.Which)
+	}
 	if out.Version == keep.AutoSlot {
 		out.Version = config.KeepVersionHousehold
 	}

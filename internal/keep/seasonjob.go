@@ -154,8 +154,13 @@ func (s *Store) takesFed(ctx context.Context, keep int64) (bool, error) {
 
 // filledBy are those of keeps for which the show does something by itself, as
 // far as the show and its reason say (permitted); none if it does nothing by
-// itself at all.
+// itself at all, as long as an import is not over that binds what it has (importing).
 func (s *Store) filledBy(ctx context.Context, sh showRow, keeps []int64) ([]int64, error) {
+	return s.showFills(ctx, sh, keeps, true)
+}
+
+// showFills is filledBy, and without waits also while an import is not over: for its own binding.
+func (s *Store) showFills(ctx context.Context, sh showRow, keeps []int64, waits bool) ([]int64, error) {
 	if !sh.kept || sh.anew || !sh.policy.Auto {
 		return nil, nil
 	}
@@ -166,7 +171,15 @@ func (s *Store) filledBy(ctx context.Context, sh showRow, keeps []int64) ([]int6
 		q += ` AND NOT ` + listedSQL("k.id")
 	}
 	by := showReason(sh.id)
-	return s.readIDs(ctx, q, append([]any{by.Reason, by.Source, sh.profile, sh.id}, anys(keeps)...)...)
+	args := append([]any{by.Reason, by.Source, sh.profile, sh.id}, anys(keeps)...)
+	if waits {
+		if ok, err := s.applied(ctx, "keep", importStep); err != nil {
+			return nil, err
+		} else if ok {
+			q, args = q+` AND NOT EXISTS(SELECT 1 FROM keep_imports WHERE title_key=? AND step=?)`, append(args, sh.key, ImportKept)
+		}
+	}
+	return s.readIDs(ctx, q, args...)
 }
 
 // permittedAdd is permitted for the open add d, whose job is of the kind given,

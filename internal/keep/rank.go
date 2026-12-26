@@ -53,9 +53,12 @@ const importedColumn = `
 ALTER TABLE keep_reasons ADD COLUMN imported BIGINT NOT NULL DEFAULT 0;`
 
 // ImportedStep is the version of Keep's schema that every server has to know before there is an
-// import: an older one would write its reasons without the mark, search for what came from Usenet,
-// and go by when it read a film of a collection first, and not by when that came out.
-const ImportedStep = importedStep
+// import: the first that knows whose a choice for an episode is (keep_show_choices.import_id). One
+// with importedStep alone changes a choice and leaves the import's number there, and the end of the
+// import would take back what a person said. An older one still would write an import's reasons
+// without the mark, and go by when it read a film of a collection first, and not by when that came
+// out.
+const ImportedStep = checkLineStep
 
 // afterImportSQL is whether an episode m came out after an import last came to the show of the reason
 // r. Then the person waits for it, as with a show that they kept themselves; what was out by then

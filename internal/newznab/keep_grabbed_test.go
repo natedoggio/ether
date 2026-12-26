@@ -10,8 +10,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// Which of Ether's indexers a grab came from is told by the site that its GUID or, for a bare
-// one, its page is of, and never by the ID alone. Of the stored NZBs only that indexer's count.
+// Whatever is stored under the address of a post, or under the ID in it, can be the post: which of
+// them it is, and whether one is at all, nobody can tell here.
 func TestStoredGrabs(t *testing.T) { eachGrabStore(t, grabStores, storedGrabs) }
 
 func storedGrabs(t *testing.T, h *grabHouse) {
@@ -26,8 +26,10 @@ func storedGrabs(t *testing.T, h *grabHouse) {
 		t.Fatal(err)
 	}
 	const news, other, manager = "https://api.news.example", "https://other.example", "http://10.1.2.3:9696/4"
+	torrents := house("torrents", "https://torrents.example", true)
+	torrents.Protocol = "torrent"
 	m := NewManager(h.db, []config.Indexer{house("news", news, true), house("other", other, true), house("off", "https://off.example", false), house("manager", manager, true),
-		house("twice", "https://twice.example", true), house("twice2", "https://www.twice.example", true)}, Options{Vault: lib, Now: h.now})
+		torrents}, Options{Vault: lib, Now: h.now})
 	t.Cleanup(m.Close)
 	posts := 0
 	put := func(indexer, guid string) vault.Key {
@@ -40,31 +42,23 @@ func storedGrabs(t *testing.T, h *grabHouse) {
 		return key
 	}
 	const address = "https://news.example/details/a1b2?apikey=topsecretkey"
-	whole, bare := put("news", address), put("news", "1337")
-	put("other", "1337")
-	put("manager", "1337")
-	put("manager", "https://elsewhere.example/details/7")
-	off := put("off", "https://off.example/details/9")
-	one, two := put("twice", "55"), put("twice2", "55")
+	whole, bare, same := put("news", address), put("news", "1337"), put("other", "1337")
+	off, managed := put("off", "https://off.example/details/9"), put("manager", "https://elsewhere.example/details/7")
+	put("torrents", "1337")
 	for _, tc := range []struct {
-		name, guid, page string
-		want             []vault.Key
+		name, guid string
+		want       []vault.Key
 	}{
-		{"an address of the indexer's site", address, "", []vault.Key{whole}},
-		{"an address whose post is known by its ID", "https://news.example/details/1337", "", []vault.Key{bare}},
-		{"an ID with its page", "1337", "https://news.example/details/1337#comments", []vault.Key{bare}},
-		{"an ID with its page's query", "1337", "https://news.example/show.php?id=1337", []vault.Key{bare}},
-		{"an ID alone, though only stored ones have it", "1337", "", nil},
-		{"an ID with the page of another site", "1337", "https://elsewhere.example/details/1337", nil},
-		{"an ID with the page of another post", "1337", "https://news.example/details/1", nil},
-		{"an ID of a manager with the page of the site", "-1337", "https://news.example/details/1337", nil},
-		{"an address of a site that is not here", "https://elsewhere.example/details/7", "", nil},
-		{"an address that is not stored", "https://news.example/details/zz", "", nil},
-		{"one that is switched off", "https://off.example/details/9", "", []vault.Key{off}},
-		{"an indexer that is here twice", "https://twice.example/details/55", "", []vault.Key{one, two}},
-		{"nothing", "", "", nil},
+		{"an address", address, []vault.Key{whole}},
+		{"an address whose post is known by its ID", "https://news.example/details/1337#comments", []vault.Key{bare, same}},
+		{"an address with a query", "https://news.example/show.php?id=1337", []vault.Key{bare, same}},
+		{"an ID alone", "1337", nil},
+		{"one that a manager has", "https://elsewhere.example/details/7", []vault.Key{managed}},
+		{"one that is switched off", "https://off.example/details/9", []vault.Key{off}},
+		{"an address that is not stored", "https://news.example/details/zz", nil},
+		{"nothing", "", nil},
 	} {
-		if got, err := m.StoredGrabs(t.Context(), [][2]string{{"none", ""}, {tc.guid, tc.page}}); err != nil || len(got) != 2 || got[0] != nil || !slices.Equal(got[1], tc.want) {
+		if got, err := m.StoredGrabs(t.Context(), []string{"none", tc.guid}); err != nil || len(got) != 2 || got[0] != nil || !slices.Equal(got[1], tc.want) {
 			t.Errorf("%s: %v, %v, want %v", tc.name, got, err, tc.want)
 		}
 	}

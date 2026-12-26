@@ -27,7 +27,9 @@ it("keeps what a connection has only after its summary was confirmed", async () 
   await later(); // still reading
   await later();
   const keep = await row.findByRole("button", { name: "Keep" });
-  expect(calls(fake, "POST", "/keep/confirm")).toHaveLength(0);
+  expect(calls(fake, "POST", "/arr-integrations/").some((c) => c.path.endsWith("/confirm"))).toBe(
+    false,
+  );
 
   // What there is, what is left out, and what the person has to know of it.
   expect(row.getByText("Files to look for on your accounts").nextSibling).toHaveTextContent("371");
@@ -39,21 +41,26 @@ it("keeps what a connection has only after its summary was confirmed", async () 
       .concat("Kept already, left as they are", "Not recognized")
       .reduce((sum, label) => sum + count(label), 0),
   ).toBe(420);
-  expect(row.getByText(/^Switch Radarr off afterwards/)).toBeVisible();
+  expect(
+    row.getByText(/^Leave Radarr on until all titles are in, then switch it off/),
+  ).toBeVisible();
   const profiles = within(row.getByRole("group", { name: "Quality profiles" }));
   expect(profiles.getByText(/^Playing goes by the profile of the library/)).toBeVisible();
   fireEvent.click(row.getByRole("button", { name: "Not recognized, or not all of it: 1" }));
   expect(row.getByText("Glass Harbour (2019)")).toBeVisible();
 
   fireEvent.click(row.getByRole("switch", { name: "Also get what is only on a disk" }));
+  const usenet = row.getByRole("switch", { name: /^Search for copies from Usenet/ });
+  fireEvent.click(usenet);
+  await waitFor(() => expect(usenet).toBeChecked()); // with its numbers
   fireEvent.click(row.getByRole("button", { name: /Ultra-HD/ }));
   fireEvent.click(await screen.findByRole("option", { name: "4K" }));
   fireEvent.click(keep);
   expect(await row.findByText("420 titles still to do")).toBeVisible();
   expect(calls(fake, "POST", "/arr-integrations/").at(-1)?.body).toEqual({
     disk: true,
+    usenet: true,
     profiles: { "1": "1080p", "2": "4K" },
-    usenet: false,
     collections: true,
   });
   // What it waits for, beside how many do.
@@ -199,7 +206,7 @@ it("says nothing of versions while there is one", async () => {
 });
 
 /** What the server answers (arrImportAnswer in internal/app/arr_import_test.go). */
-const ANSWER = `{"state":"ready","titles":4,"read":4,"noAdds":true,"version":"v_1","versions":[{"id":"household"},{"id":"v_1","name":"Phones","profile":"Small"}],"parts":1,"partEpisodes":8,"partAdded":1,"partsOf":[{"name":"Long Ferry","year":2018,"why":"part","of":7},{"name":"Paper Lighthouse","year":2015,"why":"if-missing","of":1}],"ifFound":1,"added":2,"films":0,"shows":2,"unmonitored":1,"idle":0,"kept":0,"unrecognized":0,"episodes":1,"files":0,"disk":0,"unwanted":1,"unknown":0}`;
+const ANSWER = `{"state":"ready","titles":4,"read":4,"noAdds":true,"version":"v_1","versions":[{"id":"household"},{"id":"v_1","name":"Phones","profile":"Small"}],"parts":1,"partEpisodes":8,"partAdded":1,"partsOf":[{"name":"Long Ferry","year":2018,"why":"part","of":7},{"name":"Paper Lighthouse","year":2015,"why":"if-missing","of":1}],"ifFound":1,"added":2,"switchedOff":1,"films":0,"shows":2,"unmonitored":1,"idle":0,"kept":0,"unrecognized":0,"episodes":1,"files":0,"disk":0,"unwanted":1,"unknown":0}`;
 
 it("names the shows of which there is only a part, and keeps them whole if asked", async () => {
   show(JSON.parse(ANSWER) as ArrKeepAnswer);
@@ -208,6 +215,9 @@ it("names the shows of which there is only a part, and keeps them whole if asked
   ).toBeVisible();
   expect(
     screen.getByText(/^Shows that are kept already get 2 more episodes\. They are searched for/),
+  ).toBeVisible();
+  expect(
+    screen.getByText("1 episode that Radarr monitors is switched off in Ether. It stays off."),
   ).toBeVisible();
   expect(screen.getByText(/^1 show is kept already, and Radarr has only a part/)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Shows that may have only a part: 2" }));
@@ -222,12 +232,12 @@ it("names the shows of which there is only a part, and keeps them whole if asked
   const sent = () =>
     JSON.parse(String(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.body)) as { whole?: boolean };
   fireEvent.click(screen.getByRole("button", { name: "Keep" }));
-  expect(sent()).toEqual({ profiles: {}, disk: false, whole: false });
+  expect(sent()).toEqual({ profiles: {}, disk: false, usenet: false, whole: false });
   await waitFor(() => expect(whole).toBeEnabled());
   fireEvent.click(whole);
   expect(screen.getByText(/^Shows that are kept already get 3 more episodes/)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Keep" }));
-  expect(sent()).toEqual({ profiles: {}, disk: false, whole: true });
+  expect(sent()).toEqual({ profiles: {}, disk: false, usenet: false, whole: true });
 });
 
 it("sends no version for titles that come as new ones do", async () => {
@@ -303,6 +313,7 @@ it("asks also for shows that are a part only if copies are missing", async () =>
   expect(JSON.parse(String(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.body))).toEqual({
     profiles: {},
     disk: false,
+    usenet: false,
     whole: true,
   });
 });
@@ -353,8 +364,8 @@ it("leaves out what came from Usenet unless it is to be searched for", async () 
     untold: 1,
   });
   show(without);
-  expect(await screen.findByText(/^1 title has copies from Usenet/)).toHaveTextContent(
-    "It is left out, and a later import finds it again.",
+  expect(await screen.findByText(/^1 title has a copy from Usenet/)).toHaveTextContent(
+    "Without the NZB it is left out, and a later import finds it again.",
   );
   expect(screen.getByText(/^1 show comes without the episodes/)).toHaveTextContent(
     "copies from Usenet: 3. They are switched off there",
@@ -371,7 +382,7 @@ it("leaves out what came from Usenet unless it is to be searched for", async () 
       return Promise.resolve(Response.json({ ...without, films: 5, shows: 1 }));
     }),
   );
-  const again = screen.getByRole("switch", { name: "Search for them again" });
+  const again = screen.getByRole("switch", { name: /^Search for copies from Usenet/ });
   expect(again).not.toBeChecked();
   fireEvent.click(again);
   await waitFor(() => expect(again).toBeChecked());
@@ -423,11 +434,15 @@ it("keeps the new movies of the collections that the server follows", async () =
         init?.method === "POST" ? [JSON.parse(init.body as string) as object] : [],
       );
   fireEvent.click(screen.getByRole("button", { name: "Keep" }));
-  await waitFor(() => expect(sent()).toEqual([{ profiles: {}, disk: false, collections: true }]));
+  await waitFor(() =>
+    expect(sent()).toEqual([{ profiles: {}, disk: false, usenet: false, collections: true }]),
+  );
   await waitFor(() => expect(follow).toBeEnabled());
   fireEvent.click(follow);
   fireEvent.click(screen.getByRole("button", { name: "Keep" }));
-  await waitFor(() => expect(sent()[1]).toEqual({ profiles: {}, disk: false, collections: false }));
+  await waitFor(() =>
+    expect(sent()[1]).toEqual({ profiles: {}, disk: false, usenet: false, collections: false }),
+  );
 });
 
 it("does not switch collections on by itself for a further version", async () => {
@@ -519,7 +534,9 @@ it("confirms the import that it showed, and shows another one anew", async () =>
   fireEvent.click(screen.getByRole("button", { name: "Keep" }));
   expect(await screen.findByText(/^The server was read again in the meantime/)).toBeVisible();
   expect(await screen.findByText("31")).toBeVisible();
-  expect(sent).toEqual([{ import: 7, profiles: {}, disk: false, collections: false }]);
+  expect(sent).toEqual([
+    { import: 7, profiles: {}, disk: false, usenet: false, collections: false },
+  ]);
   // What was chosen for the other one is not chosen for this one.
   expect(screen.getByRole("switch", { name: /^Keep their new movies/ })).toBeChecked();
 });
@@ -538,5 +555,147 @@ it("says which episodes from Usenet keep a version from a show", async () => {
   fireEvent.click(await screen.findByText("Shows with only a part: 1"));
   expect(screen.getByText("Not brought over, from Usenet: S01E02, S01E05 +1")).toBeVisible();
   expect(screen.queryByText(/comes without the episodes/)).toBeNull();
-  expect(screen.getByRole("switch", { name: "Search for them again" })).not.toBeChecked();
+  expect(screen.getByRole("switch", { name: /^Search for copies from Usenet/ })).not.toBeChecked();
+});
+
+it("takes the NZBs of files from Usenet from an AltMount", async () => {
+  const { fake, row, read } = await connection();
+  fireEvent.click(read);
+  await row.findByText("Reading titles: 180 of 420");
+  await later();
+  await later();
+  expect(await row.findByText(/^26 files came from Usenet/)).toBeVisible();
+  const get = row.getByRole("button", { name: "Get NZBs from AltMount" });
+  expect(get).toBeDisabled();
+  expect(row.queryByLabelText("Password")).toBeNull();
+  fireEvent.change(row.getByLabelText("AltMount address"), { target: { value: "mount:8080" } });
+  fireEvent.click(get);
+
+  // It asks for a login: that is no mistake of the person's.
+  fireEvent.change(await row.findByLabelText("Username"), { target: { value: "me" } });
+  expect(row.queryByRole("alert")).toBeNull();
+  expect(get).toBeDisabled();
+  fireEvent.change(row.getByLabelText("Password"), { target: { value: "secret" } });
+  fireEvent.click(get);
+  expect(await row.findByText("Asking AltMount: 9 of 26 files")).toBeVisible();
+  expect(
+    calls(fake, "POST", "/arr-integrations/").flatMap((c) =>
+      c.path.endsWith("/altmount") ? [c.body] : [],
+    ),
+  ).toEqual([{ address: "mount:8080" }, { address: "mount:8080", user: "me", password: "secret" }]);
+  expect(row.queryByLabelText("AltMount address")).toBeNull();
+  await later();
+  expect(await row.findByText("NZBs found in AltMount for 22 of 26 files")).toBeVisible();
+  expect(row.getByText(/^4 files came from Usenet/)).toBeVisible();
+  expect(row.getByRole("button", { name: "Try again" })).toBeEnabled();
+  expect(row.getByRole("button", { name: "Keep" })).toBeEnabled();
+});
+
+it.each([
+  ["login", "AltMount asks for a login."],
+  ["away", "AltMount doesn't answer."],
+  ["other", "There is no AltMount at that address."],
+  ["broken", "AltMount answers with errors."],
+  ["full", "The release library is full. Give it more room and try again."],
+  ["ended", "The import has gone on, or the titles were read again."],
+  ["failed", "Something went wrong. Try again."],
+] as const)("says why it asked an AltMount for some files only: %s", async (state, words) => {
+  show(answers({ unstored: 5, altMount: { state, done: 3, total: 7, found: 2 } }));
+  expect(await screen.findByText(words)).toBeVisible();
+  expect(screen.getByText("NZBs found in AltMount for 2 of 7 files")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+});
+
+it("says that a login is not accepted, and what else is wrong", async () => {
+  let code = "altmount_login";
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((_: string, init?: RequestInit) =>
+      Promise.resolve(
+        init?.method === "POST"
+          ? Response.json({ error: { code, message: "no" } }, { status: 409 })
+          : Response.json(answers({ unstored: 1 })),
+      ),
+    ),
+  );
+  render(<ArrKeep connection="films" app="Radarr" />);
+  expect(await screen.findByText(/^1 file came from Usenet/)).toBeVisible();
+  fireEvent.change(screen.getByLabelText("AltMount address"), { target: { value: "mount" } });
+  const get = screen.getByRole("button", { name: "Get NZBs from AltMount" });
+  fireEvent.click(get);
+  await screen.findByLabelText("Username");
+  const login = () => {
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "me" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "x" } });
+    fireEvent.click(get);
+  };
+  login();
+  expect(await screen.findByText("AltMount doesn't accept this login.")).toBeVisible();
+  for (const [is, words] of [
+    ["altmount_address", "Enter an HTTP or HTTPS address."],
+    ["altmount_away", "AltMount doesn't answer."],
+    ["altmount_other", "There is no AltMount at that address."],
+    ["altmount_broken", "AltMount answers with errors."],
+    ["import_moved", "The import has gone on, or the titles were read again."],
+  ] as const) {
+    code = is;
+    login();
+    expect(await screen.findByText(words)).toBeVisible();
+  }
+});
+
+it("gives a login to the address alone that it was typed for", async () => {
+  const { fake, row, read } = await connection();
+  fireEvent.click(read);
+  await row.findByText("Reading titles: 180 of 420");
+  await later();
+  await later();
+  const address = await row.findByLabelText("AltMount address");
+  fireEvent.change(address, { target: { value: "one:8080" } });
+  fireEvent.click(row.getByRole("button", { name: "Get NZBs from AltMount" }));
+  fireEvent.change(await row.findByLabelText("Username"), { target: { value: "me" } });
+  fireEvent.change(row.getByLabelText("Password"), { target: { value: "secret" } });
+  // Another address before it is sent.
+  fireEvent.change(address, { target: { value: "two:8080" } });
+  expect(row.queryByLabelText("Password")).toBeNull();
+  fireEvent.click(row.getByRole("button", { name: "Get NZBs from AltMount" }));
+  expect(await row.findByLabelText("Username")).toHaveValue("");
+  expect(row.getByLabelText("Password")).toHaveValue("");
+  fireEvent.change(row.getByLabelText("Username"), { target: { value: "me" } });
+  fireEvent.change(row.getByLabelText("Password"), { target: { value: "other" } });
+  fireEvent.click(row.getByRole("button", { name: "Get NZBs from AltMount" }));
+  await row.findByText("Asking AltMount: 9 of 26 files");
+  await later();
+  // And another one after an answer.
+  await row.findByText("NZBs found in AltMount for 22 of 26 files");
+  fireEvent.change(row.getByLabelText("AltMount address"), { target: { value: "three:8080" } });
+  fireEvent.click(row.getByRole("button", { name: "Try again" }));
+  expect(await row.findByLabelText("Password")).toHaveValue("");
+  expect(
+    calls(fake, "POST", "/arr-integrations/").flatMap((c) =>
+      c.path.endsWith("/altmount") ? [c.body] : [],
+    ),
+  ).toEqual([
+    { address: "one:8080" },
+    { address: "two:8080" },
+    { address: "two:8080", user: "me", password: "other" },
+    { address: "three:8080" },
+  ]);
+});
+
+it("does not ask again while an answer takes longer than that", async () => {
+  let asked = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => {
+      asked++;
+      return asked === 1
+        ? Promise.resolve(Response.json(answers({ state: "reading" })))
+        : new Promise<Response>(() => {});
+    }),
+  );
+  render(<ArrKeep connection="films" app="Radarr" />);
+  await screen.findByRole("button", { name: "Cancel" });
+  for (let n = 0; n < 4; n++) await later();
+  expect(asked).toBe(2);
 });

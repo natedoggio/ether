@@ -212,7 +212,7 @@ func (s Service) actIn(ctx context.Context, tx *sql.Tx, key core.RatingKey, a Ac
 	} else if _, err = ofVersion([]Keep{k}, s.version); err != nil {
 		return Job{}, err
 	} else if err = st.eligible(ctx, k.ID); err == nil && ask.missing {
-		if err = st.replaceable(ctx, k.ID, k.TitleKey); err == nil || errors.Is(err, ErrAccountFrozen) || errors.Is(err, errUnchecked) {
+		if err = st.replaceable(ctx, k.ID, k.TitleKey); err == nil || errors.Is(err, ErrAccountFrozen) || errors.Is(err, errUnsure) {
 			return Job{}, errCopied
 		} else if !errors.Is(err, errNoCopy) {
 			return Job{}, err
@@ -252,8 +252,11 @@ func (st *Store) act(ctx context.Context, tx *sql.Tx, k Keep, a Action, ask sear
 		return Job{}, ErrBusy
 	}
 	if a == ActionSearch && (err == nil || errors.Is(err, ErrNotFound)) {
-		if ask.list { // nobody pressed for this title: a copy that is still to be checked is one
-			if uerr := st.replaceable(ctx, k.ID, k.TitleKey); errors.Is(uerr, errUnchecked) {
+		if ask.list { // nobody pressed for this title: a copy that is not sure is one
+			if open, err := st.importingKeep(ctx, k.ID); err != nil || open {
+				return Job{}, cmp.Or(err, ErrBusy)
+			}
+			if uerr := st.replaceable(ctx, k.ID, k.TitleKey); errors.Is(uerr, errUnsure) {
 				return Job{}, errCopied
 			}
 		}
@@ -335,15 +338,15 @@ func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, all, 
 		if givenUp {
 			rows = all
 		}
-		var missing, unchecked []Keep
+		var missing, unsure []Keep
 		for _, r := range rows {
 			if givenUp { // a copy it has is of the episode before
 				missing = append(missing, r)
 				continue
 			}
 			switch err := st.replaceable(ctx, r.ID, r.TitleKey); {
-			case errors.Is(err, errUnchecked):
-				unchecked = append(unchecked, r)
+			case errors.Is(err, errUnsure):
+				unsure = append(unsure, r)
 			case errors.Is(err, errNoCopy):
 				missing = append(missing, r)
 			case err != nil && !errors.Is(err, ErrAccountFrozen):
@@ -353,7 +356,7 @@ func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, all, 
 			}
 		}
 		if len(missing) == 0 && !ask.missing {
-			missing = unchecked
+			missing = unsure
 		}
 		if rows = slices.Concat(missing, held); len(rows) == 0 {
 			return Job{}, errCopied

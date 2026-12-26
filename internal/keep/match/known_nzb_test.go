@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/lane"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -27,8 +29,6 @@ type postWorld struct {
 	down    error // why no layout can be read
 	serves  bool  // and it is not the providers
 	plays   func(file string) bool
-	about   bool // the sizes in a posting's list are estimates
-	read    int  // how often a posting's list was read
 	refuses map[core.RatingKey]bool
 }
 
@@ -53,7 +53,7 @@ func newPostWorld(t *testing.T) *postWorld {
 			}
 			l := &vault.Layout{Container: "raw"}
 			for _, m := range w.files[vault.ContentKey(rec.NZB)] {
-				if file != "" && m.Name != file || r.Target != nil && r.Target.Episode > 0 && !strings.Contains(m.Name, fmt.Sprintf("E%02d", r.Target.Episode)) {
+				if file != "" && path.Base(m.Name) != path.Base(file) || file == "" && r.Target != nil && r.Target.Episode > 0 && !strings.Contains(m.Name, fmt.Sprintf("E%02d", r.Target.Episode)) {
 					continue
 				}
 				w.learned = append(w.learned, m.Name)
@@ -64,19 +64,18 @@ func newPostWorld(t *testing.T) *postWorld {
 			}
 			return l, "", nil
 		},
-		Videos: func(_ context.Context, rec *vault.Record) (out []NZBVideo, _ error) {
-			if w.read++; w.down != nil {
+		Find: func(_ context.Context, rec *vault.Record, sizes []int64) (out []NZBVideo, _ error) {
+			if w.down != nil {
 				return nil, w.down
 			}
 			for _, m := range w.files[vault.ContentKey(rec.NZB)] {
-				v := NZBVideo{Post: m.Extents[0].File + 1, Name: m.Name, Size: m.Size, About: w.about}
-				if w.about {
-					v.Size += m.Size / 50
-				}
+				v := NZBVideo{Post: m.Extents[0].File + 1, Name: m.Name, Size: m.Size}
 				if m.PrefixHash == "packed" {
 					v.Post, v.Member = 1, m.Name
 				}
-				out = append(out, v)
+				if slices.Contains(sizes, m.Size) {
+					out = append(out, v)
+				}
 			}
 			return out, nil
 		},
@@ -119,11 +118,12 @@ func (w *postWorld) post(name string, files ...postedFile) string {
 	return string(key)
 }
 
-// packed is post with the files in archives that all begin in the first posted file.
+// packed is post with the files in one archive, the first posted file.
 func (w *postWorld) packed(name string, files ...postedFile) string {
-	key := w.post(name, files...)
-	for i := range w.files[vault.Key(key)] {
-		w.files[vault.Key(key)][i].PrefixHash = "packed"
+	key := w.post(name, postedFile{name + ".rar", 1})
+	w.files[vault.Key(key)] = nil
+	for _, f := range files {
+		w.files[vault.Key(key)] = append(w.files[vault.Key(key)], vault.Member{Name: f.name, Size: f.size, Stored: true, PrefixHash: "packed", Extents: []vault.Extent{{File: 0, Size: f.size}}})
 	}
 	return key
 }
@@ -144,7 +144,7 @@ func fromUsenet(nzbs ...keep.ImportNZB) keep.ImportCopy {
 	return keep.ImportCopy{Other: true, NZBs: nzbs}
 }
 
-// Which file it is Ether's own download says, else its size. What cannot be proven is left out,
+// Which file it is its size says, or for one without a size Ether's own record. What cannot be proven is left out,
 // and searched for only if a person said so. Nobody is asked for an article of the copy.
 func TestImportFindsTheNZB(t *testing.T) {
 	const size = int64(5 << 30)
@@ -158,44 +158,23 @@ func TestImportFindsTheNZB(t *testing.T) {
 		{"by its size", size, func(w *postWorld) []keep.ImportNZB {
 			return []keep.ImportNZB{{Key: w.post("one", theFilm, sample)}}
 		}, "a.film.mkv"},
-		{"by the posted file", 0, func(w *postWorld) []keep.ImportNZB {
-			return []keep.ImportNZB{{Key: w.post("one", theFilm, sample), Post: 2}}
-		}, "sample.mkv"},
-		{"by its name in an archive", 0, func(w *postWorld) []keep.ImportNZB {
-			return []keep.ImportNZB{{Key: w.packed("one", theFilm, sample), Post: 1, Member: "a.film.mkv"}}
+		{"no size, and Ether's record names the file", 0, func(w *postWorld) []keep.ImportNZB {
+			return []keep.ImportNZB{{Key: w.post("one", sample, theFilm), Post: 2}}
 		}, "a.film.mkv"},
-		{"by its name in an archive that it is only in later volumes of", 0, func(w *postWorld) []keep.ImportNZB {
+		{"no size, and Ether's record names it in an archive", 0, func(w *postWorld) []keep.ImportNZB {
 			return []keep.ImportNZB{{Key: w.packed("one", sample, theFilm), Post: 1, Member: "a.film.mkv"}}
 		}, "a.film.mkv"},
-		{"two archives with a member of that name", 0, func(w *postWorld) []keep.ImportNZB {
-			return []keep.ImportNZB{{Key: w.packed("one", theFilm, theFilm), Post: 1, Member: "a.film.mkv"}}
+		{"no size, and only the server's grab", 0, func(w *postWorld) []keep.ImportNZB {
+			return []keep.ImportNZB{{Key: w.post("one", theFilm)}}
 		}, ""},
 		{"by its size in an archive", size, func(w *postWorld) []keep.ImportNZB {
 			return []keep.ImportNZB{{Key: w.packed("one", sample, theFilm)}}
 		}, "a.film.mkv"},
-		{"by an estimate of its size, and the size", size, func(w *postWorld) []keep.ImportNZB {
-			w.about = true
-			return []keep.ImportNZB{{Key: w.post("one", theFilm, sample)}}
-		}, "a.film.mkv"},
-		{"an estimate that fits, and another size", size + 1, func(w *postWorld) []keep.ImportNZB {
-			w.about = true
-			return []keep.ImportNZB{{Key: w.post("one", theFilm)}}
-		}, ""},
-		{"two whose estimates fit", size, func(w *postWorld) []keep.ImportNZB {
-			w.about = true
-			return []keep.ImportNZB{{Key: w.post("one", theFilm, postedFile{"b.film.mkv", size + 1})}}
-		}, ""},
-		{"a size that nobody says", 0, func(w *postWorld) []keep.ImportNZB {
-			return []keep.ImportNZB{{Key: w.post("one", theFilm)}}
-		}, ""},
 		{"another size", size + 1, func(w *postWorld) []keep.ImportNZB {
 			return []keep.ImportNZB{{Key: w.post("one", theFilm)}}
 		}, ""},
 		{"two of that size", size, func(w *postWorld) []keep.ImportNZB {
 			return []keep.ImportNZB{{Key: w.post("one", theFilm, postedFile{"b.film.mkv", size})}}
-		}, ""},
-		{"a file that is not in it", 0, func(w *postWorld) []keep.ImportNZB {
-			return []keep.ImportNZB{{Key: w.post("one", theFilm), Post: 7}}
 		}, ""},
 		{"two NZBs that have it", size, func(w *postWorld) []keep.ImportNZB {
 			return []keep.ImportNZB{{Key: w.post("one", theFilm)}, {Key: w.post("two", theFilm)}}
@@ -270,16 +249,16 @@ func TestImportShowFromUsenet(t *testing.T) {
 			}
 		}, keep.ImportConfirm{}, [3]string{"not kept", "not kept", "not kept"}, 0},
 		{"one cannot be proven, and is searched for", nil, func(w *postWorld, key string) { w.came[13] = fromUsenet(keep.ImportNZB{Key: "nzb:gone"}) }, keep.ImportConfirm{Usenet: true}, [3]string{"", "", " "}, 2},
-		{"two of one size, by their names", nil, func(w *postWorld, _ string) {
+		{"two of one size", nil, func(w *postWorld, _ string) {
 			key := w.post("Signal.S01.2160p.WEB-DL-GRP", postedFile{"Signal.S01E02.mkv", 11}, postedFile{"Signal.S01E01.mkv", 11}, postedFile{"Signal.S01E03.mkv", 13})
 			for file := range w.came {
 				w.came[file] = fromUsenet(keep.ImportNZB{Key: key})
 			}
 			w.sizes = map[int]int64{12: 11}
-		}, keep.ImportConfirm{}, [3]string{"+", "+", "+"}, 3},
-		{"two files that would be one", nil, func(w *postWorld, key string) {
-			w.sizes, w.came[12] = map[int]int64{12: 11}, fromUsenet(keep.ImportNZB{Key: key, Post: 1})
-		}, keep.ImportConfirm{}, [3]string{"not kept", "not kept", ""}, 2},
+		}, keep.ImportConfirm{}, [3]string{"not kept", "not kept", "+"}, 1},
+		{"a file with the size of another's", nil, func(w *postWorld, key string) {
+			w.sizes, w.came[12] = map[int]int64{12: 11}, fromUsenet(keep.ImportNZB{Key: key})
+		}, keep.ImportConfirm{}, [3]string{"", "not kept", ""}, 2},
 		{"the size of another episode", nil, func(w *postWorld, _ string) {
 			w.sizes = map[int]int64{11: 12, 12: 11}
 		}, keep.ImportConfirm{}, [3]string{"not kept", "not kept", ""}, 1},
@@ -560,5 +539,386 @@ func TestImportKeepsItsNZBsInTheVault(t *testing.T) {
 				t.Errorf("got %s", got)
 			}
 		}
+	}
+}
+
+// At its end an import takes back the choices that it wrote and nothing else: what a person said
+// since stays, whatever it is, and what was said before, also of an episode that the catalogue
+// does not have for a while. Until then nothing of the show is searched for by itself.
+func TestImportTakesBackOnlyItsOwnChoices(t *testing.T) {
+	two := core.EpisodeKey(5, 1, 2)
+	press := func(w *postWorld, on ...bool) {
+		for _, on := range on {
+			must(w.service.ChooseEpisode(w.Context(), arrOwner, arrShow, two, "", on))
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		between func(w *postWorld)
+		want    string
+	}{
+		{"nobody says anything", func(*postWorld) {}, "off"},
+		{"a person switches it off and on", func(w *postWorld) { press(w, false, true) }, "on"},
+		{"a person switches it on, as it is", func(w *postWorld) { press(w, true) }, "on"},
+		{"a person switches it off", func(w *postWorld) { press(w, false) }, "off"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, now := newPostWorld(t), executionTime
+			w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+			w.signal(1)
+			w.episodes.Order.Source = core.MetadataTVDB
+			key := w.post("Signal.S01.1080p.WEB-DL-GRP", postedFile{"Signal.S01E01.mkv", 11}, postedFile{"Signal.S01E02.mkv", 12})
+			w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 1, true, 11), arrEpisode(1, 2, true, 12)}
+			w.came[11], w.came[12] = fromUsenet(keep.ImportNZB{Key: key}), fromUsenet(keep.ImportNZB{Key: key})
+			refused, once := map[core.RatingKey]bool{}, false
+			w.Bars = func(key core.RatingKey, _ core.Release) bool { return refused[key] }
+			w.term()
+			w.lists = func() error {
+				if k, err := w.Store.Find(w.Context(), arrShow, keep.ScopeShow, keep.AutoSlot); err == nil && !once {
+					once, refused[two] = true, true
+					if _, _, err := w.Store.ReconcileShow(t.Context(), k.ID, w.turn.Episodes, 100); err != nil {
+						t.Error(err)
+					}
+					tc.between(w)
+				}
+				return nil
+			}
+			w.begin("sonarr", signalItem(true, keep.Policy{Seasons: []int{1}}))
+			w.confirm("sonarr", keep.ImportConfirm{})
+			for range 25 {
+				now = now.Add(11 * time.Minute)
+				w.next()
+			}
+			var choice string
+			_ = dbOf(w.Store).QueryRowContext(t.Context(), `SELECT choice FROM keep_show_choices WHERE episode='tvdb:1012'`).Scan(&choice)
+			if !once || w.left("sonarr") != 0 || choice != tc.want {
+				t.Errorf("%q, want %q; %d left", choice, tc.want, w.left("sonarr"))
+			}
+		})
+	}
+}
+
+// A person had an episode on, by itself, before a second server's import. The catalogue does not
+// have it as the import begins: it stays on.
+func TestImportLeavesAnEarlierChoice(t *testing.T) {
+	w := newPostWorld(t)
+	w.several()
+	w.signal(2)
+	whole := w.episodes
+	k := must(w.Store.Add(t.Context(), keep.Keep{TitleKey: arrShow, Scope: keep.ScopeShow, Profile: "HD", Monitor: []byte(`{"seasons":[1],"future":false}`)}, keep.Reason{Reason: "owner", Source: "1"}))
+	w.settle()
+	must(w.service.ChooseEpisode(t.Context(), arrOwner, arrShow, core.EpisodeKey(5, 2, 1), "", true))
+	key := w.post("Signal.S01.2160p.WEB-DL-GRP", postedFile{"Signal.S01E01.mkv", 11})
+	w.came[11], w.came[21] = fromUsenet(keep.ImportNZB{Key: key}), fromUsenet(keep.ImportNZB{Key: "nzb:gone"})
+	w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 1, true, 11), arrEpisode(1, 2, true, 0), arrEpisode(1, 3, true, 0), arrEpisode(2, 1, true, 21)}
+	w.episodes.Episodes = slices.DeleteFunc(slices.Clone(whole.Episodes), func(e core.ListedEpisode) bool { return e.Key == core.EpisodeKey(5, 2, 1) })
+	w.into("uhd", "v_1", keep.ImportConfirm{Whole: true}, signalItem(true, keep.Policy{Seasons: []int{1}}))
+	w.episodes = whole
+	w.settle()
+	var on int
+	check(t, dbOf(w.Store).QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_show_choices WHERE show_id=? AND choice='on'`, k.ID).Scan(&on))
+	if on != 1 {
+		t.Errorf("%d on\n%s", on, w.kept())
+	}
+}
+
+// A show that was kept before an import stays as it is in all that people said and have: an episode
+// that is off stays off, also if there is a copy of it now, and one that has a copy keeps it, also
+// if the catalogue does not have it for a while, over an interruption and a new leader.
+func TestImportLeavesAKeptShowAsItIs(t *testing.T) {
+	for _, stops := range []bool{false, true} {
+		w, now := newPostWorld(t), executionTime
+		w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+		w.several()
+		w.signal(1)
+		whole, a := w.episodes, hashOf("a")
+		w.has(a, "Signal.S01.1080p", signalPack(1)...)
+		w.shows[4] = nil
+		for e := 1; e <= 3; e++ {
+			w.shows[4], w.came[10+e] = append(w.shows[4], arrEpisode(1, e, true, 10+e)), keep.ImportCopy{Hash: a}
+		}
+		w.into("hd", "", keep.ImportConfirm{}, signalItem(true, keep.Policy{Seasons: []int{1}}))
+		w.settle()
+		must(w.service.ChooseEpisode(t.Context(), arrOwner, arrShow, core.EpisodeKey(5, 1, 2), "", false))
+		w.settle()
+		if got, want := w.kept(), "show, auto HD -\n1x1, auto HD a\n1x3, auto HD a"; got != want {
+			t.Fatalf("before\n%s", got)
+		}
+
+		key := w.post("Signal.S01.2160p.WEB-DL-GRP", postedFile{"Signal.S01E01.mkv", 21}, postedFile{"Signal.S01E02.mkv", 22})
+		w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 1, true, 21), arrEpisode(1, 2, true, 22), arrEpisode(1, 3, true, 23)}
+		w.came[21], w.came[22], w.came[23] = fromUsenet(keep.ImportNZB{Key: key}), fromUsenet(keep.ImportNZB{Key: key}), fromUsenet(keep.ImportNZB{Key: "nzb:gone"})
+		w.episodes.Episodes = slices.DeleteFunc(slices.Clone(whole.Episodes), func(e core.ListedEpisode) bool { return e.Key == core.EpisodeKey(5, 1, 3) })
+		stopped := !stops
+		w.lists = func() error {
+			var n int
+			check(t, dbOf(w.Store).QueryRowContext(w.Context(), `SELECT COUNT(*) FROM keep_imports WHERE step=?`, keep.ImportKept).Scan(&n))
+			if n > 0 && !stopped {
+				stopped = true
+				return errDown
+			}
+			return nil
+		}
+		check(t, w.service.BeginImport(t.Context(), arrOwner, "uhd", "v_1", []keep.ImportItem{signalItem(true, keep.Policy{Seasons: []int{1}})}))
+		w.next()
+		if sum := must(w.service.Import(t.Context(), arrOwner, "uhd", keep.ImportConfirm{})); sum.Off != 1 || sum.Added != 0 {
+			t.Errorf("%d are said to stay off, %d to come", sum.Off, sum.Added)
+		}
+		check(t, w.service.ConfirmImport(t.Context(), arrOwner, "uhd", keep.ImportConfirm{Whole: true}))
+		_, _, _ = w.turn.Next(t.Context())
+		w.term()
+		w.several()
+		for range 25 {
+			now = now.Add(11 * time.Minute)
+			w.next()
+		}
+		w.episodes = whole
+		w.settle()
+		if n := w.left("uhd"); n != 0 || !stopped {
+			t.Fatalf("%d are left, stopped %t", n, stopped)
+		}
+		var choice string
+		check(t, dbOf(w.Store).QueryRowContext(t.Context(), `SELECT choice FROM keep_show_choices WHERE choice='off'`).Scan(&choice))
+		if got, want := w.kept(), "show chosen, auto HD -, v_1 4K -\n1x1, auto HD a, v_1 4K n\n1x3, auto HD a, v_1 4K -"; got != want || choice != "off" {
+			t.Errorf("stopped %t: E02 is %s\n%s", stops, choice, got)
+		}
+	}
+}
+
+// An episode that the catalogue can tell only while its show is brought in is the server's by the id,
+// whatever its date and the numbering that the show goes by: with its copy gone it is off.
+func TestImportKnowsAnEpisodeThatComesLater(t *testing.T) {
+	for _, order := range []core.MetadataSourceID{core.MetadataTVDB, core.MetadataTMDB} {
+		w, now := newPostWorld(t), executionTime
+		w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+		w.signal(1)
+		w.episodes.Order.Source = order
+		three := core.EpisodeKey(5, 1, 3)
+		for i, e := range w.episodes.Episodes {
+			if w.episodes.Episodes[i].IDs.TMDB = 9000 + int64(i); e.Key == three {
+				w.episodes.Episodes[i].AirDate = e.AirDate.AddDate(0, 0, 3)
+			}
+		}
+		whole := w.episodes
+		key := w.post("Signal.S01.1080p.WEB-DL-GRP", postedFile{"Signal.S01E01.mkv", 11}, postedFile{"Signal.S01E02.mkv", 12})
+		w.shows[4] = nil
+		for e := 1; e <= 3; e++ {
+			episode := arrEpisode(1, e, true, 10+e)
+			episode.Aired = executionTime.AddDate(-1, 1, e).Format(time.DateOnly)
+			w.shows[4], w.came[10+e] = append(w.shows[4], episode), fromUsenet(keep.ImportNZB{Key: key})
+		}
+		w.came[13] = fromUsenet(keep.ImportNZB{Key: "nzb:gone"})
+		w.episodes.Episodes = slices.DeleteFunc(slices.Clone(whole.Episodes), func(e core.ListedEpisode) bool { return e.Key == three })
+		stopped := false
+		w.lists = func() error {
+			if _, err := w.Store.Find(w.Context(), arrShow, keep.ScopeShow, keep.AutoSlot); err == nil && !stopped {
+				stopped, w.episodes = true, whole
+				return errDown
+			}
+			return nil
+		}
+		w.begin("sonarr", signalItem(true, keep.Policy{Seasons: []int{1}}))
+		check(t, w.service.ConfirmImport(t.Context(), arrOwner, "sonarr", keep.ImportConfirm{}))
+		for range 25 {
+			_, _, _ = w.turn.Next(t.Context())
+			now = now.Add(11 * time.Minute)
+		}
+		w.settle()
+		if one, got := w.of(core.EpisodeKey(5, 1, 1)), w.of(three); !stopped || w.left("sonarr") != 0 || one != key || got != "not kept" {
+			t.Errorf("%s: stopped %t, %d left, E01 %q, E03 %q", order, stopped, w.left("sonarr"), one, got)
+		}
+	}
+}
+
+// The show was begun by one import and another brought it a copy: what the first one takes back at
+// its end is only what has a copy in no version.
+func TestImportEndsAfterAnotherBroughtACopy(t *testing.T) {
+	w := newPostWorld(t)
+	w.several()
+	w.signal(1)
+	hd := w.post("Signal.S01.1080p.WEB-DL-GRP", postedFile{"Signal.S01E01.mkv", 11}, postedFile{"Signal.S01E02.mkv", 12})
+	uhd := w.post("Signal.S01.2160p.WEB-DL-GRP", postedFile{"Signal.S01E01.mkv", 21}, postedFile{"Signal.S01E02.mkv", 22})
+	for n := 1; n <= 2; n++ {
+		w.came[10+n], w.came[20+n] = fromUsenet(keep.ImportNZB{Key: hd}), fromUsenet(keep.ImportNZB{Key: uhd})
+	}
+	first := keep.Policy{Seasons: []int{1}}
+	w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 1, true, 11), arrEpisode(1, 2, true, 12)}
+	w.begin("hd", signalItem(true, first))
+	check(t, w.service.ConfirmImport(t.Context(), arrOwner, "hd", keep.ImportConfirm{}))
+	w.lists = func() error {
+		if _, err := w.Store.Find(w.Context(), arrShow, keep.ScopeShow, keep.AutoSlot); err == nil {
+			return errDown
+		}
+		return nil
+	}
+	_, _, _ = w.turn.Next(t.Context()) // it is kept, and nothing is bound
+	w.lists = func() error { return nil }
+	w.term()
+	w.several()
+	w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 1, true, 21), arrEpisode(1, 2, true, 22)}
+	w.into("uhd", "v_1", keep.ImportConfirm{Whole: true}, signalItem(true, first))
+	w.lists = func() error { return errDown }
+	check(t, w.service.StopImport(t.Context(), arrOwner, "hd"))
+	for range 5 {
+		_, _, _ = w.turn.Next(t.Context())
+	}
+	w.lists = func() error { return nil }
+	w.settle()
+	if got, want := w.kept(), "show chosen, auto HD -, v_1 4K -\n1x1, auto HD -, v_1 4K n\n1x2, auto HD -, v_1 4K n\n1x3, auto HD -, v_1 4K -"; got != want || w.left("hd")+w.left("uhd") != 0 {
+		t.Errorf("%d and %d are left\n%s\nwant\n%s", w.left("hd"), w.left("uhd"), got, want)
+	}
+}
+
+// What a person says while the copies are looked for stays, also if it is what was said before.
+func TestImportLeavesAChoiceOfMeanwhile(t *testing.T) {
+	w := newPostWorld(t)
+	w.several()
+	w.signal(1)
+	two, first := core.EpisodeKey(5, 1, 2), keep.Policy{Seasons: []int{1}}
+	w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 1, true, 0), arrEpisode(1, 2, true, 12), arrEpisode(1, 3, true, 0)}
+	w.came[12] = fromUsenet(keep.ImportNZB{Key: "nzb:gone"})
+	w.into("hd", "", keep.ImportConfirm{}, signalItem(true, first))
+	w.settle()
+	if got := w.of(two); got != "not kept" {
+		t.Fatalf("E02 %q", got)
+	}
+	key := w.post("Signal.S01E02.2160p.WEB-DL-GRP", postedFile{"Signal.S01E02.mkv", 22})
+	w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 1, true, 0), arrEpisode(1, 2, true, 22), arrEpisode(1, 3, true, 0)}
+	w.came[22] = fromUsenet(keep.ImportNZB{Key: key})
+	find, said := w.Usenet.Find, false
+	w.Usenet.Find = func(ctx context.Context, rec *vault.Record, sizes []int64) ([]NZBVideo, error) {
+		if !said {
+			said = true
+			for _, on := range []bool{true, false} {
+				must(w.service.ChooseEpisode(w.Context(), arrOwner, arrShow, two, "", on))
+			}
+		}
+		return find(ctx, rec, sizes)
+	}
+	w.into("uhd", "v_1", keep.ImportConfirm{Whole: true}, signalItem(true, first))
+	w.settle()
+	if got := w.of(two); !said || got != "not kept" {
+		t.Errorf("said %t, E02 %q\n%s", said, got, w.kept())
+	}
+}
+
+// A program that downloaded files for the server can give Ether their NZBs while the import waits
+// for its confirmation. Then it goes by them as by those that were there before. Whoever confirms,
+// ends or reads anew meanwhile is not overtaken.
+func TestImportTakesNZBsLater(t *testing.T) {
+	w := newPostWorld(t)
+	w.signal(1)
+	const size = int64(5 << 30)
+	key := w.post("A.Film.2020-GRP", postedFile{"hidden.mkv", size})
+	from := func(id string, at ...string) keep.ImportCopy {
+		return keep.ImportCopy{Other: true, Download: id, At: keep.ImportPaths(at...)}
+	}
+	w.came[3] = from("nzo_1", "/mnt/dl/complete/A.Film/a.mkv.strm") // without a size only its .strm counts
+	w.came[5] = from("nzo_3", "/mnt/dl/complete/B.Film/b.mkv.strm")
+	w.came[4] = fromUsenet(keep.ImportNZB{Key: key}) // one that is stored needs nobody
+	w.came[4] = keep.ImportCopy{Other: true, Download: "nzo_2", At: []string{"/x"}, NZBs: w.came[4].NZBs}
+	link := arrFilm(7, 70, true, keep.ImportCopy{File: 3, At: []string{"/mnt/mount/a.mkv"}})
+	items := []keep.ImportItem{link, arrFilm(8, 71, true, keep.ImportCopy{File: 4, Size: 9}), arrFilm(9, 72, true, keep.ImportCopy{File: 5, Size: 9, At: []string{"/mnt/mount/b.mkv"}})}
+	// The collections of a server and the films it has are no files.
+	items = append(items, keep.ImportItem{Item: keep.CollectionItem(5), ImportTitle: keep.ImportTitle{Name: "Harbour", Collection: &keep.ImportCollection{TMDB: 5}}},
+		keep.ImportItem{Item: keep.ImportLibraryItem, ImportTitle: keep.ImportTitle{Library: []int64{70, 71}}})
+	if sum := w.begin("radarr", items...); sum.Unstored != 2 {
+		t.Errorf("%d are said to have no NZB", sum.Unstored)
+	}
+	lacks := must(w.service.UnstoredCopies(t.Context(), arrOwner, "radarr"))
+	if len(lacks) != 2 || lacks[0].File != 3 || lacks[0].Download != "" || !slices.Equal(lacks[0].At, []string{"/mnt/mount/a.mkv"}) ||
+		lacks[1].File != 5 || lacks[1].Download != "nzo_3" || !slices.Equal(lacks[1].At, []string{"/mnt/mount/b.mkv", "/mnt/dl/complete/B.Film/b.mkv"}) {
+		t.Fatalf("%+v", lacks)
+	}
+	var row string
+	check(t, dbOf(w.Store).QueryRowContext(t.Context(), `SELECT detail FROM keep_imports WHERE item=8`).Scan(&row))
+	if strings.Contains(row, "nzo_2") || strings.Contains(row, `"at"`) {
+		t.Errorf("what nobody asks for stays: %s", row)
+	}
+
+	note := func() (int, error) {
+		return w.service.NoteStored(t.Context(), arrOwner, "radarr", []keep.StoredCopy{{Row: lacks[0].Row, File: 3, Key: key, Size: size}})
+	}
+	w.begin("radarr", items...) // read anew
+	if _, err := note(); !errors.Is(err, keep.ErrImportMoved) {
+		t.Errorf("read anew: %v", err)
+	}
+	lacks = must(w.service.UnstoredCopies(t.Context(), arrOwner, "radarr"))
+	// What was asked for in vain is refused as well, and one that the vault has let go of stays as it is.
+	nothing := []keep.StoredCopy{{Row: lacks[0].Row, File: 3}}
+	of := func(dead int) {
+		_, err := dbOf(w.Store).ExecContext(t.Context(), `UPDATE vault_releases SET dead=? WHERE key=?`, dead, key)
+		check(t, err)
+	}
+	of(2)
+	for _, copies := range [][]keep.StoredCopy{nothing, {{Row: lacks[0].Row, File: 3, Key: key, Size: size}}} {
+		if n, err := w.service.NoteStored(t.Context(), arrOwner, "radarr", copies); n != 0 || err != nil {
+			t.Errorf("%d noted, %v", n, err)
+		}
+	}
+	if again := must(w.service.UnstoredCopies(t.Context(), arrOwner, "radarr")); len(again) != 2 || !slices.Equal(again[0].At, lacks[0].At) || again[0].Download != lacks[0].Download {
+		t.Errorf("it is not asked for again: %+v", again)
+	}
+	of(0)
+	if _, err := w.service.NoteStored(t.Context(), arrOwner, "radarr", []keep.StoredCopy{{Row: lacks[0].Row - 1000, File: 3}}); !errors.Is(err, keep.ErrImportMoved) {
+		t.Errorf("of a reading before: %v", err)
+	}
+	if n := must(note()); n != 1 {
+		t.Errorf("%d noted", n)
+	}
+	if sum := must(w.service.Import(t.Context(), arrOwner, "radarr", keep.ImportConfirm{})); sum.Unstored != 1 || !sum.Ready {
+		t.Errorf("%+v", sum)
+	}
+	var held int
+	check(t, dbOf(w.Store).QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_import_nzbs WHERE vault_key=?`, key).Scan(&held))
+	if held != 2 {
+		t.Errorf("%d titles hold it", held)
+	}
+	w.confirm("radarr", keep.ImportConfirm{})
+	if got := w.of(film); got != key {
+		t.Errorf("the film has %q", got)
+	}
+	if _, err := note(); !errors.Is(err, keep.ErrImportMoved) {
+		t.Errorf("confirmed: %v", err)
+	}
+	if _, err := w.service.UnstoredCopies(t.Context(), arrOwner, "radarr"); !errors.Is(err, keep.ErrImportMoved) {
+		t.Errorf("none any more: %v", err)
+	}
+	if _, err := w.service.UnstoredCopies(t.Context(), keep.Principal{ID: 9}, "radarr"); !errors.Is(err, keep.ErrForbidden) {
+		t.Errorf("somebody else: %v", err)
+	}
+}
+
+// Another server that makes room in the vault, as one here notes an NZB for an import, waits for that
+// and then keeps it.
+func TestNotedNZBStaysBesideAnotherServersPut(t *testing.T) {
+	w := newPostWorld(t)
+	db := dbOf(w.Store)
+	if store.DialectOf(db) != store.Postgres {
+		t.Skip("whoever writes to SQLite is alone")
+	}
+	key := w.post("A.Film.2020-GRP", postedFile{"a.mkv", 9})
+	other := must(vault.Open(t.Context(), vault.Options{Dir: t.TempDir(), DB: db, NodeID: "other", CapBytes: 1}))
+	w.came[3] = keep.ImportCopy{Other: true}
+	w.begin("radarr", arrFilm(7, 70, true, keep.ImportCopy{File: 3, Size: 9}))
+	row := must(w.service.UnstoredCopies(t.Context(), arrOwner, "radarr"))[0].Row
+	tx := must(db.BeginTx(t.Context(), nil))
+	defer tx.Rollback()
+	if there := must(vault.Settle(t.Context(), store.Postgres, tx, []vault.Key{vault.Key(key), "gone"})); len(there) != 1 || !there[vault.Key(key)] {
+		t.Fatalf("%v", there)
+	}
+	must(tx.ExecContext(t.Context(), `INSERT INTO keep_import_nzbs(import_id,vault_key) VALUES(?,?)`, row, key))
+	put := make(chan error, 1)
+	go func() {
+		_, err := other.Put(t.Context(), vault.PutRequest{NZB: []byte(`<nzb><file subject="&quot;b.mkv&quot;" poster="A"><groups><group>test</group></groups><segments><segment bytes="512" number="1">b@b</segment></segments></file></nzb>`)})
+		put <- err
+	}()
+	for waits := 0; waits == 0 && len(put) == 0; {
+		check(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`).Scan(&waits))
+	}
+	check(t, tx.Commit())
+	check(t, <-put)
+	if _, err := w.Vault.Get(t.Context(), vault.Key(key)); err != nil {
+		t.Errorf("it went: %v", err)
 	}
 }

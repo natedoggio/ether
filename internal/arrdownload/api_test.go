@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -322,7 +323,7 @@ func TestSABImportTimeoutCanBeRetried(t *testing.T) {
 
 // Which file of the NZB a server imported is known by where it lay, by Ether's own record of
 // the download, also after the server removed that.
-func TestDroppedFile(t *testing.T) {
+func TestSent(t *testing.T) {
 	ctx := t.Context()
 	row := config.ArrIntegration{ID: "home", Kind: "sonarr", Mode: "full",
 		DownloadClient: config.ArrDownloadClient{CompletedPath: t.TempDir(), RemotePath: "/downloads", EtherURL: "http://ether.test"}}
@@ -351,10 +352,15 @@ func TestDroppedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	one, two := vault.Key(svc.Source.(packSources).key), vault.Key(nzb("two"))
 	at := "/downloads/home/" + job.ID + "/" + job.Name + "/"
-	check := func(when string) {
+	check := func(when string, files bool, want ...vault.Key) {
 		t.Helper()
-		for path, want := range map[string]int{
+		sent, err := svc.Sent(ctx, row.ID)
+		if err != nil || !slices.Equal(sent.NZBs(job.ID), want) {
+			t.Fatalf("%s: %v, %v, want %v", when, sent, err, want)
+		}
+		for path, n := range map[string]int{
 			at + "Example.S01E01.1080p.mkv.strm":                                          0,
 			at + "Example.S01E02.1080p.mkv.strm":                                          1,
 			`D:\media\home\` + job.ID + `\` + job.Name + `\Example.S01E02.1080p.mkv.strm`: 1,
@@ -362,40 +368,28 @@ func TestDroppedFile(t *testing.T) {
 			"/downloads/other/Example.S01E02.1080p.mkv.strm":                              -1,
 			"": -1,
 		} {
-			sent, err := svc.Sent(ctx, row.ID, job.ID)
-			if err != nil || sent == nil {
-				t.Fatalf("%s: %v, %v", when, sent, err)
-			}
-			rel, ok := sent.File(path)
-			if ok != (want >= 0) || ok && (rel.Target == nil || *rel.Target.FileIndex != want) {
-				t.Errorf("%s, %s: %t, %+v, %v", when, path, ok, rel.Target, err)
+			rel, ok := sent.File(job.ID, path)
+			if ok != (files && n >= 0) || ok && (vault.KeyOf(rel) != one || *rel.Target.FileIndex != n) {
+				t.Errorf("%s, %s: %t, %+v", when, path, ok, rel)
 			}
 		}
+		if _, ok := sent.File("other", at+"Example.S01E01.1080p.mkv.strm"); ok {
+			t.Errorf("%s: a file of another download", when)
+		}
 	}
-	check("grabbed")
+	check("grabbed", true, one)
 	if err := svc.Delete(ctx, c, core.ProtocolUsenet, []string{job.ID}, true); err != nil {
 		t.Fatal(err)
 	}
-	check("removed")
-	if _, err := svc.Add(ctx, c, Grab{Protocol: core.ProtocolUsenet, URL: "magnet:pack"}); err != nil {
-		t.Fatal(err)
-	}
-	check("grabbed again")
-	for _, of := range [][2]string{{"other", job.ID}, {row.ID, job.ID + "0"}, {row.ID, strings.TrimPrefix(job.ID, usenetIDPrefix)}, {row.ID, ""}} {
-		if sent, err := svc.Sent(ctx, of[0], of[1]); sent != nil || err != nil {
-			t.Errorf("%q: %v, %v", of, sent, err)
-		}
-	}
+	check("removed", true, one)
 	// The same address can give another NZB the next time, under the same id and file names.
-	svc.Source = packSources{key: nzb("two")}
-	if err := svc.Delete(ctx, c, core.ProtocolUsenet, []string{job.ID}, true); err != nil {
-		t.Fatal(err)
-	}
+	svc.Source = packSources{key: string(two)}
 	if _, err := svc.Add(ctx, c, Grab{Protocol: core.ProtocolUsenet, URL: "magnet:pack"}); err != nil {
 		t.Fatal(err)
 	}
-	if sent, err := svc.Sent(ctx, row.ID, job.ID); sent != nil || err != nil {
-		t.Errorf("after another NZB: %v, %v", sent, err)
+	check("grabbed again", false, one, two)
+	if sent, err := svc.Sent(ctx, "other"); err != nil || sent.NZBs(job.ID) != nil {
+		t.Errorf("another server: %v, %v", sent, err)
 	}
 }
 

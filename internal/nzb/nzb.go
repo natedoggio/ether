@@ -363,14 +363,26 @@ func parse(r io.Reader, keepSparse bool) (*NZB, error) {
 	return out, nil
 }
 
+// fileDate is the date that an NZB gives a file, in seconds or, as some write it, in milliseconds. It is
+// zero without one, and for one after the year 9999, which cannot be stored.
+func fileDate(s string) time.Time {
+	const last = 253402300799
+	sec, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if sec > last {
+		sec /= 1000
+	}
+	if err != nil || sec <= 0 || sec > last {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0).UTC()
+}
+
 func buildFile(xf xmlFile, keepSparse bool) (file *File, correctedNumbers, sparse bool) {
 	f := &File{
 		Poster:  strings.TrimSpace(xf.Poster),
 		Subject: strings.TrimSpace(xf.Subject),
 	}
-	if sec, err := strconv.ParseInt(strings.TrimSpace(xf.Date), 10, 64); err == nil && sec > 0 {
-		f.Date = time.Unix(sec, 0).UTC()
-	}
+	f.Date = fileDate(xf.Date)
 	seenGroup := map[string]bool{}
 	for _, g := range xf.Groups {
 		g = strings.TrimSpace(g)
