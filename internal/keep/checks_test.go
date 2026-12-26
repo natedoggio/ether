@@ -319,7 +319,7 @@ func TestNZBEvidenceOfAnotherTitle(t *testing.T) {
 		// it is in doubt, and when the file was seen there. After a check that found
 		// it, all are "ready '' now".
 		unproven string
-		lost     bool // and so nobody else gets it
+		refused  bool // nobody else gets it without proof
 		due      bool // a look that was due is still made
 	}{
 		{name: "seen", before: func(*posts, vault.Key) {}, unproven: "ready 'unproven' before"},
@@ -328,7 +328,7 @@ func TestNZBEvidenceOfAnotherTitle(t *testing.T) {
 			p.look(key, "a.mkv", "s", unsure)
 		}, unproven: "ready 'unproven' never"},
 		{name: "missed", before: func(p *posts, key vault.Key) { p.look(key, "a.mkv", "s", gone) }, unproven: "not-held/unconfirmed 'unproven' before", due: true},
-		{name: "lost", before: func(p *posts, key vault.Key) { p.miss(key, "a.mkv", "s") }, unproven: "needs-you/gone-from-account 'articles-missing' before", lost: true},
+		{name: "lost", before: func(p *posts, key vault.Key) { p.miss(key, "a.mkv", "s") }, unproven: "needs-you/gone-from-account 'articles-missing' before", refused: true},
 		{name: "seen on others", before: func(p *posts, key vault.Key) {
 			p.look(key, "a.mkv", "o", NZBResult{Answer: NZBThere, Whole: true})
 		}, unproven: "not-held/unconfirmed 'unproven' never"},
@@ -339,9 +339,17 @@ func TestNZBEvidenceOfAnotherTitle(t *testing.T) {
 			p.look(key, "a.mkv", "o", NZBResult{Answer: NZBThere, Whole: true})
 			p.look(key, "a.mkv", "o", gone)
 		}, unproven: "not-held/unconfirmed 'unproven' never", due: true},
-		{name: "lost on others", before: func(p *posts, key vault.Key) { p.miss(key, "a.mkv", "o") }, unproven: "not-held/unconfirmed 'articles-missing' never", lost: true},
+		{name: "lost on others", before: func(p *posts, key vault.Key) { p.miss(key, "a.mkv", "o") }, unproven: "not-held/unconfirmed 'articles-missing' never", refused: true},
 		{name: "a play missed an article", before: func(p *posts, key vault.Key) {
 			must(p.s.MissedArticle(p.t.Context(), key, &NZBArticle{File: 1, ID: "played"}, []string{"a.mkv"}))
+		}, unproven: "ready 'unproven' before", due: true},
+		{name: "in doubt, and then not to be read", before: func(p *posts, key vault.Key) {
+			p.look(key, "a.mkv", "s", unsure)
+			p.look(key, "a.mkv", "s", NZBResult{Answer: NZBUnread})
+		}, unproven: "ready 'unproven' before", due: true},
+		{name: "in doubt on others, and then not to be read", before: func(p *posts, key vault.Key) {
+			p.look(key, "a.mkv", "o", unsure)
+			p.look(key, "a.mkv", "o", NZBResult{Answer: NZBUnread})
 		}, unproven: "ready 'unproven' before", due: true},
 	} {
 		for _, proven := range []bool{true, false} {
@@ -375,7 +383,7 @@ func TestNZBEvidenceOfAnotherTitle(t *testing.T) {
 					want := tc.unproven
 					if proven {
 						want = "ready '' now"
-					} else if tc.lost && by == "a binding" {
+					} else if tc.refused && by == "a binding" {
 						want = says(films[0]) // nothing was written
 					}
 					if by == "a look" {
@@ -384,20 +392,26 @@ func TestNZBEvidenceOfAnotherTitle(t *testing.T) {
 							r.Answer = NZBThere
 						}
 						p.look(key, "a.mkv", "s", r)
-					} else if err := p.bind(other, key, "a.mkv", "s", proven); !proven && tc.lost != errors.Is(err, ErrStale) || (proven || !tc.lost) && err != nil {
+					} else if err := p.bind(other, key, "a.mkv", "s", proven); !proven && tc.refused != errors.Is(err, ErrStale) || (proven || !tc.refused) && err != nil {
 						t.Fatal("bound:", err)
 					}
 					if got := says(films[0]); got != want {
 						t.Errorf("%s, want %s", got, want)
 					}
+					if by == "a binding" && !proven && tc.refused {
+						if got := says(other); got != "not-held/looking" {
+							t.Errorf("the other title: %s", got)
+						}
+						return
+					}
+					if found := must(p.s.nzbChecks(t.Context(), nzbRoutes)); len(found) != 1 || found[0].Doubtful() == proven {
+						t.Errorf("%d routes, %+v", len(found), found[0].State)
+					}
 					if by == "a look" {
 						return
 					}
-					if got := says(other); !proven && tc.lost != (got == "not-held/looking") || (proven || !tc.lost) && got != want {
+					if got := says(other); got != want {
 						t.Errorf("the other title: %s, want %s", got, want)
-					}
-					if tc.lost && !proven {
-						return
 					}
 					// It is asked for what it was to find out.
 					if c, _, ok := p.next("s"); ok != tc.due || ok && (c.State.Whole != known.Whole || !reflect.DeepEqual(c.State.Article, known.Article)) {
@@ -472,6 +486,23 @@ func TestNZBFoundWhole(t *testing.T) {
 	said("and a sample of it", "s", time.Time{})
 	if n := p.row(films[0], "s").NZB; n.Why != NZBWhyUnproven {
 		t.Errorf("a sample ends the doubt: %+v", n)
+	}
+	// Whatever comes between: the next look is at every article all the same.
+	for _, between := range []NZBAnswer{NZBUnread, NZBSilent, NZBTroubled} {
+		p.look(key, "b.mkv", "s", unsure)
+		p.look(key, "b.mkv", "s", NZBResult{Answer: between})
+		if c := must(p.s.nzbChecks(t.Context(), nzbSelect))[0]; !c.Doubtful() {
+			t.Errorf("answer %d ends the doubt: %+v", between, c.State)
+		}
+		p.look(key, "b.mkv", "s", sample)
+		said("a sample after that", "s", time.Time{})
+	}
+	p.clock.db = p.clock.db.Add(time.Hour)
+	p.look(key, "b.mkv", "s", there)
+	whole = p.clock.db
+	said("all of it at last", "s", whole)
+	if c := must(p.s.nzbChecks(t.Context(), nzbSelect))[0]; c.Doubtful() || c.State.Why != "" {
+		t.Errorf("found whole: %+v", c.State)
 	}
 }
 

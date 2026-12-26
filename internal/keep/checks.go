@@ -106,6 +106,9 @@ type NZBState struct {
 	// Article is asked for first: a play or the last look missed it.
 	Article *NZBArticle `json:"article,omitempty"`
 	Why     string      `json:"why,omitempty"`
+	// Doubt: no check could prove the file, and every article of it was not found since. Why
+	// is only the last reason.
+	Doubt bool `json:"doubt,omitempty"`
 	// Trouble is since when other posts are missing as well, Unread since when the
 	// NZB cannot be read, both in milliseconds and without an answer in between that
 	// says otherwise.
@@ -131,6 +134,7 @@ func parseNZBState(raw string) (s NZBState) {
 	if raw == "" || json.Unmarshal([]byte(raw), &s) != nil {
 		return NZBState{}
 	}
+	s.Doubt = s.Doubt || s.Why == NZBWhyUnproven // from before there was a field for it
 	return s
 }
 
@@ -176,9 +180,9 @@ func (c NZBCheck) missedOn(set string) time.Time {
 	return time.Time{}
 }
 
-// Doubtful reports whether the last answer could not prove the file. Only a look at every
-// article ends that.
-func (c NZBCheck) Doubtful() bool { return c.State.Why == NZBWhyUnproven }
+// Doubtful reports whether an answer could not prove the file. Only a look at every article
+// ends that, whatever came between.
+func (c NZBCheck) Doubtful() bool { return c.State.Doubt }
 
 // NZBResult is what a look found.
 type NZBResult struct {
@@ -291,6 +295,7 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 	switch r.Answer {
 	case NZBUnsure:
 		n.state.Round++
+		n.state.Doubt = true
 		if c.Status == RouteGone || c.Set != set || !n.missed.IsZero() || r.Proof != nil {
 			// What is open stays open. It will hardly be told soon, so the waits have no
 			// end at a day: each look asks for every article.
@@ -303,10 +308,13 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 		n.seen, n.state.Waits, n.due = now, 0, again
 		if n.state.Round++; r.Whole {
 			n.status, n.missed = RoutePresent, time.Time{}
-			n.state.Whole, n.state.Article, n.state.Why, n.state.Found = false, nil, "", ms(now)
+			n.state.Whole, n.state.Article, n.state.Why, n.state.Doubt, n.state.Found = false, nil, "", false, ms(now)
 		}
 		if n.state.Why == NZBWhySilent {
-			n.state.Why = "" // a doubt stays (Doubtful)
+			n.state.Why = ""
+		}
+		if n.state.Why == "" && n.state.Doubt {
+			n.state.Why = NZBWhyUnproven
 		}
 		return n
 	case NZBGone:
@@ -356,7 +364,7 @@ const (
 	nzbOldAbove = nzbSelect + ` AND r.checked_set>?` + nzbControls + ` ORDER BY r.checked_set,r.checked_at LIMIT ?`
 	// A lost copy says nothing of the providers, nor does one that no check can prove
 	// or whose NZB cannot be read (NZBState).
-	nzbControls = ` AND r.status='present' AND r.check_state NOT LIKE '%"why":"` + NZBWhyUnproven + `"%' AND r.check_state NOT LIKE '%"unread":%' AND r.hold_id<>?`
+	nzbControls = ` AND r.status='present' AND r.check_state NOT LIKE '%"doubt":true%' AND r.check_state NOT LIKE '%"unread":%' AND r.hold_id<>?`
 )
 
 func (s *Store) nzbChecks(ctx context.Context, query string, args ...any) (out []NZBCheck, err error) {
