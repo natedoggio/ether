@@ -971,6 +971,43 @@ func TestLostNZBIsNotTakenWithoutProof(t *testing.T) {
 	}
 }
 
+// A file that the NZB describes otherwise than when a title got it is not taken for another
+// one without proof either. With it that title has it, and the first one is looked at.
+func TestNZBDescribedOtherwiseIsNotTakenWithoutProof(t *testing.T) {
+	for why, want := range map[error]string{core.ErrCopyProviderContradicts: "a articles-missing", nil: "a matched"} {
+		ctx := t.Context()
+		s, j := execution(t)
+		n := usenet(t, &s, map[string]upload{})
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			return []core.Release{nzbRow("a", 1080)}, nil // there is no other
+		}
+		first := follow(t, s, j)
+		if bound(t, s, first) != "a" {
+			t.Fatal(first)
+		}
+		key := n.put(nzbRow("a", 1080))
+		l := must(s.Vault.Get(ctx, key)).Layout
+		for i := range l.Members {
+			l.Members[i].Extents = []vault.Extent{{Offset: 7, Size: l.Members[i].Size}}
+		}
+		check(t, s.Vault.SetLayout(ctx, key, *l))
+		n.uploads["a"] = upload{why: why}
+		second := follow(t, s, sibling(t, &s))
+		if got := tried(second); got != want || (bound(t, s, second) == "a") != (why == nil) {
+			t.Errorf("%v: tried %q, want %q: %+v", why, got, want, second)
+		}
+		page := must(s.Store.Page(ctx, 0, 9, keep.Evidence{Configured: map[string]string{keep.UsenetProvider: n.set}}))
+		if got := page.Keeps[0].Rows[0].State; got.Detail != keep.Unconfirmed {
+			t.Errorf("%v: the first title: %s", why, got)
+		}
+		if why == nil {
+			if c := nextCheck(t, s, n.set); c.Described {
+				t.Errorf("not looked at for the first title: %+v", c)
+			}
+		}
+	}
+}
+
 // arrives is an account that takes every torrent at once.
 func arrives(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 	return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, authorize(ctx, id, q)
