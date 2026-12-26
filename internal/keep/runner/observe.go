@@ -82,7 +82,10 @@ func (w worker) observe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	o := w.rec.Observe(ctx, provider, w.store.DatabaseTime)
+	o, err := w.read(ctx, provider)
+	if err != nil {
+		return err
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -154,6 +157,19 @@ func (w worker) observe(ctx context.Context) error {
 	return w.store.FinishAccountRead(ctx, a, retry, swapped)
 }
 
+// read is the scheduled reading of an account.
+func (w worker) read(ctx context.Context, provider string) (debrid.Observation, error) {
+	if w.rec.Serves == nil || w.rec.Ask == nil || !w.rec.Serves(provider) {
+		return w.rec.Observe(ctx, provider, w.store.DatabaseTime), nil
+	}
+	var err error
+	o := w.rec.Ask(ctx, provider, func(ctx context.Context, account string) (out []string, _ error) {
+		out, err = w.store.TrackedTorrents(ctx, account)
+		return out, err
+	}, w.store.DatabaseTime)
+	return o, err
+}
+
 func observationRetry(now time.Time, err error) time.Time {
 	retry := core.SourceRetryAt(err)
 	if (errors.Is(err, debrid.ErrUnsupported) || errors.Is(err, debrid.ErrAuth)) && retry.Before(now.Add(24*time.Hour)) {
@@ -187,7 +203,10 @@ func exactStatus(answer debrid.KeepLookup, hash string) keep.RouteStatus {
 // confirmation date. Rows that contradict each other (Contradicted) say only
 // that their item is there.
 func listing(o debrid.Observation) keep.Listing {
-	l := keep.Listing{Items: make(map[string]keep.ListedCopy), Place: make(map[string]int), Uncertain: make(map[string]bool), Current: o.Current}
+	l := keep.Listing{Items: make(map[string]keep.ListedCopy), Place: make(map[string]int), Uncertain: make(map[string]bool), Current: o.Current, Asked: o.Asked, SaidYes: o.SaidYes}
+	for _, hash := range o.Unanswered {
+		l.Uncertain[hash] = true
+	}
 	for i, row := range o.Rows {
 		item := keep.ListedCopy{Hash: row.Hash}
 		switch {

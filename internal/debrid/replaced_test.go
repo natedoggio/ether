@@ -88,8 +88,8 @@ func TestReplacedGoes(t *testing.T) {
 			}
 		})
 	}
-	for _, kind := range []string{config.DebridPremiumize, config.DebridDebridLink, config.DebridOffcloud, config.DebridDebridge, "plugin:x", ""} {
-		if ReplacedGoes(kind) {
+	for _, kind := range append(slices.Clone(config.DebridKinds), "plugin:x", "") {
+		if ReplacedGoes(kind) != (kind == config.DebridRealDebrid) || ReplacedGoes(kind) && keepPolicies[kind].serves > 0 {
 			t.Errorf("%q may remove by itself", kind)
 		}
 	}

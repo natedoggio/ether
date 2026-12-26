@@ -48,11 +48,12 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	if err != nil {
 		return runner.Result{Err: err}
 	}
-	w := walk{stopped: stopped, open: open, offers: d.offers, rooms: rooms, released: t.Released, profile: profile, put: d.put, learned: map[int]time.Time{}, no: map[int]bool{}, left: d.unread, unread: d.unread != nil, closed: map[string]closed{}, any: p.hunts(j, now) == takesAny}
+	w := walk{stopped: stopped, open: open, offers: d.offers, rooms: rooms, released: t.Released, profile: profile, put: d.put, learned: map[int]time.Time{}, no: map[int]bool{}, uncached: map[int]bool{}, left: d.unread, unread: d.unread != nil, closed: map[string]closed{}, any: p.hunts(j, now) == takesAny}
 	if w.stored, err = p.storedNZBs(ctx, d.candidates); err != nil {
 		return runner.Result{Err: err}
 	}
 	w.there = w.unread && !w.any && !p.readLong()
+	w.asking = debrid.WithKeepRequests(ctx, servedRequests)
 	p.stood = p.takeNow(ctx, j)
 	defer func() {
 		if !w.more {
@@ -73,6 +74,10 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	for {
 		tried := len(w.learned)
 		r, on := p.try(ctx, long, j, t, d, &w, now)
+		if p.took != nil {
+			p.wentPast(j)
+			return r // a copy that is there ends the walk, whatever was said before it
+		}
 		if !on && p.goesPast(&w, r, len(w.learned) > tried) {
 			if on = true; w.off == nil {
 				w.off = &r
@@ -97,7 +102,7 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 			if s := w.paused; s != nil && r.WaitAccountFP == "" && r.Verdict == runner.Retry && r.Settle == nil {
 				need := ""
 				if core.SourceRetryAt(r.Err).Equal(s.until) {
-					need = needOf(s.why)
+					need = s.need()
 				}
 				p.nameWait(&r, s.a, need, w.released)
 			}
@@ -145,6 +150,8 @@ var errPassedOver = errors.New("keep: every account that could take the release 
 
 // walk is what one step learns on its way down the candidates.
 type walk struct {
+	asking   context.Context // the step's, with what it may ask of services without items
+	cut      bool            // it could not ask one of them for all
 	profile  string
 	stopped  map[keep.OpenContent]bool // other titles' adds stopped at their file selection
 	offers   map[string]decision       // decision.offers
@@ -152,6 +159,7 @@ type walk struct {
 	rooms    rooms
 	learned  map[int]time.Time    // the candidates that cannot be taken now, and when again if that is known
 	no       map[int]bool         // those of them that no account will take
+	uncached map[int]bool         // those of them that only services without items were asked for (onlyServed)
 	passed   *core.Release        // the first torrent among them that an account may take later
 	why      error                // what keeps it from being taken now
 	again    time.Time            // when one of them may be tried again
@@ -218,6 +226,8 @@ func (w *walk) heard(of []accountStand) {
 			no, sent = true, true
 		case keptOut, unfinished, stoppedIt, holdsIt, refusesIt, takesNone, trialStays:
 			no = true
+		case notCached:
+			no = s.until.IsZero() // else it said nothing
 		}
 		account := s.a.Fingerprint
 		switch s.is {
@@ -273,6 +283,9 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	}
 	all, nzbs, eligible := p.choices(j, d.candidates, w, now)
 	i, again, holds := next(all, p.hunts(j, now))
+	if i < 0 && !w.cut {
+		p.wentPast(j)
+	}
 	w.more = false
 	for at, c := range all { // torrents
 		if d.candidates[at].Protocol == core.ProtocolUsenet {
@@ -364,7 +377,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 			if slices.ContainsFunc(all, func(c choice) bool { return c.state == canGo || c.state == unproven }) {
 				r.Source = sooner(r.Source, j.CreatedAt.Add(waitsBetter)) // that is held up no longer
 			}
-		case eligible || !j.TriesLeft(0):
+		case (eligible || !j.TriesLeft(0)) && !w.anyUncached():
 			r.Verdict = runner.Exhausted
 		}
 		if r.Search != nil { // it chose nothing
@@ -387,6 +400,9 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		r.Search = &chosen
 	}
 	if d, ok := w.offers[rel.InfoHash]; ok && !usenet && all[i].state == there {
+		if r.Search != nil {
+			r.Search.Why = keep.ChoseHeld
+		}
 		return p.take(d, rel, r), false
 	}
 	refusal := keep.Attempt{ReleaseID: rel.ID, Outcome: "refused", Content: rel.InfoHash}
@@ -470,6 +486,23 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 			w.said = false // no account was asked
 			r.Verdict, r.Err, r.Found = runner.Retry, context.DeadlineExceeded, rel.ID
 			return r, false
+		}
+		if a.Cached != nil {
+			got, is, err := p.serve(w.asking, j, t, *at, rel, d.candidates, now)
+			switch {
+			case got != nil:
+				p.boundAs(got, rel, j.Reason == keep.ReasonPicked)
+				return p.take(*got, rel, r), false
+			case err != nil:
+				w.said = false
+				r.Verdict, r.Err, r.Found = runner.Retry, err, rel.ID
+				return r, false
+			case p.wrong[rel.InfoHash]:
+				return r, true // its file is not for the title, wherever it is
+			}
+			w.cut = w.cut || is.is == isPaused
+			*at = is
+			continue
 		}
 		receipt, row, err := p.send(ctx, j, t, a, rel, r.Search, hashes(d.candidates))
 		// A sibling in this walk must see the new item and choose its own file.
@@ -558,6 +591,9 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	picked := j.Reason == keep.ReasonPicked
 	q := asker{picked: picked, season: j.Kind == keep.JobSeason, others: j.WaitsForOthers(), unread: nzbs && p.readLong(), room: w.rooms.soon, now: now}
 	v := decide(tallied(of), q)
+	if onlyServed(of) {
+		w.uncached[i] = true
+	}
 	unreadAccounts := func() (err error) {
 		for _, s := range of {
 			if s.is == isUnread {
@@ -637,6 +673,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	case waitsTrial:
 		r.Verdict, r.SelectionStop, r.StopUntil = runner.Unverified, keep.StopTrial, now.Add(6*time.Hour)
 	case pickFails:
+		p.wentPast(j)
 		r.Verdict = runner.Exhausted
 	}
 	return r, false
@@ -762,7 +799,7 @@ func (p *pass) waitForTurn(r runner.Result, w *walk, rel core.Release, of []acco
 	if r.Err = at.why; at.is != isPaused {
 		r.Err = &core.SourceCooldownError{Until: at.until, Cause: core.ErrDownloadLimit}
 	} else {
-		need = needOf(at.why)
+		need = at.need()
 	}
 	p.nameWait(&r, at.a, need, w.released)
 	return r
@@ -791,6 +828,8 @@ func whyLater(v ruling, of []accountStand) error {
 			}
 		}
 		return core.ErrDownloadPaused
+	case notCached:
+		return debrid.ErrListIncomplete
 	}
 	return &keep.ExcludedError{Until: v.until}
 }

@@ -308,10 +308,11 @@ func (s *Service) CanRestore(providerID string) error {
 
 func (e *entry) canRestore() error {
 	kind := e.config().Kind
-	if policy := keepPolicies[kind]; !policy.lists || policy.history {
+	policy := keepPolicies[kind]
+	if !policy.lists || policy.history {
 		return ErrRestoreListing
 	}
-	if _, measured := keepPaceFor(kind, false); !measured {
+	if _, measured := keepPaceFor(kind, false); !measured || !policy.restores {
 		return fmt.Errorf("%w: %s", ErrKeepUnmeasured, kind)
 	}
 	return nil

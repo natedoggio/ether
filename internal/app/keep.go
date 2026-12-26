@@ -44,10 +44,10 @@ func (a *App) initKeep(installID string) {
 	store.SetProfiles(a.profileLeads)
 	store.SetTries(func() int { return a.cfg.Read().Keep.Tries }, a.keptTriesKnown)
 	store.SetSeasonSources(func(as core.KeepAsker) (bool, bool) { return a.resolver.KeepSeasonSources(as) }) // made later
-	store.SetSeasonMeans(func() (adds, nzbs bool) { return a.debridAddsOn(), a.keepSet() != "" })
+	store.SetSeasonMeans(func() (adds, nzbs bool) { return a.debridKeeps(), a.keepSet() != "" })
 	store.SetUsenetSources(func(as core.KeepAsker) bool { return a.resolver.KeepTakesNZBs(as) })
 	store.SetRepairs(keep.RepairEnv{
-		TakesAdds: func(provider string) bool { return a.debrid != nil && a.debrid.KeepTakesAdds(provider) },
+		Takes: func(provider string) bool { return a.debrid != nil && a.debrid.KeepTakes(provider) },
 		Takers: func() []string {
 			if a.debrid == nil {
 				return nil
@@ -109,7 +109,7 @@ func (a *App) initKeep(installID string) {
 		Seasons: &runner.Seasons{Term: func(leader *keep.Store) *keep.Seasons {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader
-			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: a.debridAddsOn, Takers: a.debrid.KeepTakers, Unread: a.debrid.KeepUnread, Pauses: a.debrid.KeepPauses, Indexers: a.indexers.KeepIndexers, Known: a.keptShowsKnown, Feeds: a.keptFeeds, Turns: a.resolver.KeepSeasonTurns,
+			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: a.debridKeeps, Takers: a.debrid.KeepTakers, Unread: a.debrid.KeepUnread, Pauses: a.debrid.KeepPauses, Indexers: a.indexers.KeepIndexers, Known: a.keptShowsKnown, Feeds: a.keptFeeds, Turns: a.resolver.KeepSeasonTurns,
 				NZBs: a.keepSet, NZBsKnown: a.seasonNZBsKnown, TitleNZBsKnown: a.titleNZBsKnown, Stored: a.indexers.StoredNZBs,
 				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown, BindBetter: held.BetterEpisodes, BindBeside: held.BindBeside, OtherNumbers: a.otherNumbers,
 				One: &keep.AtOne{Service: service, When: a.fedNow, Later: a.keptLater}}
@@ -179,12 +179,12 @@ func (a *App) showUpdates(leader *keep.Store) *keep.ShowUpdates {
 // protects a held item from removal does not.
 func (a *App) keepOn() bool { return a.cfg.Read().Keep.Enabled }
 
-// debridAddsOn reports whether some debrid account takes Keep's adds.
-func (a *App) debridAddsOn() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() }
+// debridKeeps reports whether Keep gets new copies on some debrid account.
+func (a *App) debridKeeps() bool { return a.debrid != nil && a.debrid.KeepAvailable() }
 
 // canKeep reports whether anything new can be kept here, from a debrid account or from
 // Usenet.
-func (a *App) canKeep() bool { return a.debridAddsOn() || a.keepSet() != "" }
+func (a *App) canKeep() bool { return a.debridKeeps() || a.keepSet() != "" }
 
 // watchKeep tells the leader when Keep is switched on or off or gets another number of tries,
 // and when the household begins to watch feeds: a loop without a season to look at sleeps
@@ -303,7 +303,7 @@ func (a *App) seasonSearchable(ctx context.Context, episode core.RatingKey) (boo
 // keptSources tells Keep which sources a season can be searched at, and when anything of the
 // indexers was changed. The first call that has the add-ons too only says what there is.
 func (a *App) keptSources(c config.Config) {
-	a.keepRunner.SourcesChanged(context.Background(), sourcesForKeep(c, a.indexers, a.debridAddsOn(), a.keepSet() != ""))
+	a.keepRunner.SourcesChanged(context.Background(), sourcesForKeep(c, a.indexers, a.debridKeeps(), a.keepSet() != ""))
 	if a.extendRT == nil {
 		return // the server starts, and c is without the add-ons
 	}
@@ -429,7 +429,7 @@ func (a *App) forKeep(s newznab.AloneSource) keep.OneSource {
 	c := a.cfg.Read()
 	may := keepAskers(c)
 	return keep.OneSource{ID: s.Source.ID, Name: s.Source.Name, On: s.On, Day: s.Day, Limited: s.Limit,
-		Torrents: s.Torrents && a.debrid != nil && a.debrid.KeepAddsAvailable(), NZBs: s.NZBs && a.keepSet() != "", Anime: s.Anime,
+		Torrents: s.Torrents && a.debrid != nil && a.debrid.KeepAvailable(), NZBs: s.NZBs && a.keepSet() != "", Anime: s.Anime,
 		MayAsk: func(as core.KeepAsker) bool {
 			policy, there := may[as]
 			if !there { // titles are still kept in a version that is gone, or with its former profile
@@ -793,7 +793,7 @@ func (a *App) startKeptReaders(ctx context.Context, background *backgroundGroup)
 }
 
 // keepStatus reports Keep on this node: the Ready record, the kept-copy
-// stage, notes, and where Keep adds are on with their measures.
+// stage, notes, and where Keep gets new copies, with the measures of its adds.
 func (a *App) keepStatus(context.Context) any {
 	if a.keepMirror == nil {
 		return nil
@@ -806,13 +806,13 @@ func (a *App) keepStatus(context.Context) any {
 		out["notes"] = a.keepNotes.Status()
 	}
 	if s := a.keepRunner.Store; s != nil && a.debrid != nil {
-		out["adds"] = keepAddStatus{AddStatus: s.AddStatus(), Kinds: a.debrid.KeepAddKinds(), Clustered: a.clustered(), Available: a.debrid.KeepAddsAvailable()}
+		out["adds"] = keepAddStatus{AddStatus: s.AddStatus(), Kinds: a.debrid.KeepKinds(), Clustered: a.clustered(), Available: a.debrid.KeepAvailable()}
 	}
 	return out
 }
 
-// keepAddStatus is where Keep adds are on here, whether an account here
-// takes them now (Available: off on a cluster or for every kind, or with no
+// keepAddStatus is where Keep gets new copies here, whether it can on an
+// account here now (Available: off on a cluster or for every kind, or with no
 // usable account of a kind that is on), and Keep's add measures on this
 // node since it started.
 type keepAddStatus struct {
@@ -1201,7 +1201,7 @@ func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, reading uin
 
 func (a *App) keepReconcile() *runner.Reconcile {
 	s := a.debrid
-	return &runner.Reconcile{Credentials: s.KeepCredentials, Observe: s.ObserveKeepAccount, RemovalStarted: s.KeepAdoptionRemovalStarted, Removals: s.RecoverKeepRemovals, SubscribeRemovals: s.SubscribeKeepRemovals, Evidence: match.ReconcileSources{
+	return &runner.Reconcile{Credentials: s.KeepCredentials, Observe: s.ObserveKeepAccount, Serves: s.KeepServes, Ask: s.AskKeepAccount, RemovalStarted: s.KeepAdoptionRemovalStarted, Removals: s.RecoverKeepRemovals, SubscribeRemovals: s.SubscribeKeepRemovals, Evidence: match.ReconcileSources{
 		ResumeStop: func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) string {
 			return s.KeepResumeStop(claim, item, hash, known, !a.cfg.Read().Debrid.CachedOnly)
 		},

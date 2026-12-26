@@ -52,7 +52,7 @@ type Runner struct {
 	// the start of a term and when they have changed. Nil: none.
 	Versions func() []keep.Version
 	// AddsOn reports whether anything new can be kept here now, from an
-	// account that Keep adds to (debrid.KeepAddsAvailable) or from Usenet. While it
+	// account that Keep gets copies on (debrid.KeepAvailable) or from Usenet. While it
 	// does, jobs parked because adds were off are made due when a term
 	// starts and when the accounts changed (AccountsChanged, which needs
 	// Reconcile). Nil: never.

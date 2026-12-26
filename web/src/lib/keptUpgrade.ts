@@ -246,6 +246,8 @@ function oldCopyEnd({ event, result }: KeptCopyEvent): string {
     case "new-copy-unread":
     case "account-frozen":
       return t("The old copy stayed: Ether could not make sure that the new one is there.");
+    case "new-copy-cached":
+      return t("The old copy stayed: the new one is only cached at its service.");
     case "busy":
       return t("The old copy stayed: its account was busy.");
     case "keep-off":

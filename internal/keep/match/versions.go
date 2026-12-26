@@ -347,12 +347,9 @@ func (p *pass) sameQuality() func(string, core.Release, core.Release) bool {
 	return nil
 }
 
-// take ends the walk of a step with d, the copy in a torrent that another version or, for an
-// upgrade, an account has.
+// take ends the walk of a step with d, a copy of rel that is there: in a torrent that another
+// version or, for an upgrade, an account has, or at a service without items.
 func (p *pass) take(d decision, rel core.Release, r runner.Result) runner.Result {
-	if r.Search != nil {
-		r.Search.Why = keep.ChoseHeld
-	}
 	note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: "matched", Content: rel.InfoHash})
 	r.Verdict, r.Err, r.Found, r.FoundContent = runner.Matched, nil, "", ""
 	d.result, d.uncached = r, true

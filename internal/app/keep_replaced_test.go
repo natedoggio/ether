@@ -372,6 +372,10 @@ func TestReplacedCopyMayNotLeave(t *testing.T) {
 		{"the new copy's number is another torrent's", "new-copy-gone", func() { item().hash = strings.Repeat("e", 40) }},
 		{"the new copy has not the file", "new-copy-gone", func() { item().files = []string{"b.mkv"} }},
 		{"the service says nothing of the new copy", "", func() { item().silent = true }},
+		{"the new copy is only cached at a service", "new-copy-cached", func() {
+			w.at.step = func() { t.Error("a service is asked, though the new copy is only lent") }
+			route(`item_id=?,origin='served'`, core.ServedItem(item().hash))
+		}},
 		{"the new copy is known from a hint", "new-copy-unread", func() { route(`item_id='',status='cached'`) }},
 		{"another user is behind the key", "another-user", func() { w.at.user = "other" }},
 		{"the old item has another file", "other-files", func() { w.at.items[w.old].files = []string{file(0), "b.mkv"} }},

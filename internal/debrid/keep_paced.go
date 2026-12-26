@@ -35,6 +35,13 @@ func (s *Service) KeepAddIn(ctx context.Context, providerID string, need KeepNee
 		return max(0, core.SourceRetryAt(e.keepPaused(err)).Sub(now))
 	}
 	k, kind := e.keepKnown(), e.config().Kind
+	if keepServerOf(e.p) != nil { // it takes no add, and has no pace but that of its requests
+		until := later(e.api.backgroundFrom(), e.api.readsPausedUntil())
+		if e.playWaiting() {
+			until = later(until, now.Add(keepBusyWait))
+		}
+		return max(0, until.Sub(now))
+	}
 	hinted := !need.Download && k.lastHinted()
 	download := need.Download || need.MayDownload && !hinted
 	until := later(e.api.roomFrom(keepAddRequests(kind, readyPolls)), e.api.readsPausedUntil())

@@ -159,7 +159,7 @@ func (s *Store) cannot(provider, credential string, frozen, full bool) string {
 	switch {
 	case frozen:
 		return lossFrozen
-	case env.TakesAdds != nil && !env.TakesAdds(provider):
+	case env.Takes != nil && !env.Takes(provider):
 		return lossAddsOff
 	case full, env.Takers != nil && credential != "" && !slices.Contains(env.Takers(), credential):
 		return lossWait
@@ -171,7 +171,7 @@ func (s *Store) cannot(provider, credential string, frozen, full bool) string {
 // of the titles can take something now.
 func (s *Store) takers(ctx context.Context, accounts ListAccounts, titles map[int64]*lostTitle, full map[string]time.Time) (some, others bool, err error) {
 	if len(accounts.Configured) == 0 {
-		return s.changes.repairs.TakesAdds == nil, false, nil
+		return s.changes.repairs.Takes == nil, false, nil
 	}
 	freezes, err := s.freezes(ctx, accounts.Configured)
 	if err != nil {

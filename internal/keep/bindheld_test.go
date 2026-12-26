@@ -208,7 +208,7 @@ func TestBindFoundIsWatched(t *testing.T) {
 		check(t, w.s.CompleteRead(ctx, must(w.s.StartRead(ctx, "p", "a")), whole(nil)))
 	}
 	wantLosses(t, w.s, "removed there", "1 gone due")
-	if got := w.repairs(RepairEnv{TakesAdds: func(string) bool { return true }}); !slices.Equal(got, []int64{k.ID}) {
+	if got := w.repairs(RepairEnv{Takes: func(string) bool { return true }}); !slices.Equal(got, []int64{k.ID}) {
 		t.Errorf("repairs %v", got)
 	}
 }

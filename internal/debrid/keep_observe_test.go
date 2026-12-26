@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"slices"
@@ -43,8 +44,10 @@ var obsAccounts = map[string]string{
 	"/v4/user":       `{"status":"success","data":{"user":{"username":"owner","isPremium":true}}}`,
 	"/user/me":       `{"success":true,"data":{"email":"owner","plan":1}}`,
 	"/account/infos": `{"success":true,"value":{"username":"owner","accountType":1}}`,
-	"/account/info":  `{"user_id":"owner","is_premium":true}`,
+	"/account/info":  `{"user_id":"owner","is_premium":true,"status":"success","customer_id":"owner","premium_until":4102444800}`,
 	"/api/me":        `{"email":"owner"}`,
+	"/v1/account":    `{"username":"owner","byo_upstreams":[{"label":"one","enabled":true}]}`,
+	"/user/details":  `{"id":"owner","paid_until":"2099-01-01"}`,
 }
 
 // obsEmpty is each provider's empty listing.
@@ -77,7 +80,7 @@ func obsService(t *testing.T, kinds []string, listing func(kind string, r *http.
 
 func obsServiceH(t *testing.T, kinds []string, listing func(kind string, r *http.Request) (int, string, http.Header)) (*Service, map[string]*atomic.Int32) {
 	t.Helper()
-	s := &Service{now: time.Now, known: map[string]knownState{}, payloadMeta: map[string]CachedFileMeta{},
+	s := &Service{now: time.Now, log: slog.New(slog.DiscardHandler), known: map[string]knownState{}, payloadMeta: map[string]CachedFileMeta{},
 		queued: map[string]queuedDownload{}, queuedByHash: map[string]string{}}
 	requests := map[string]*atomic.Int32{}
 	for _, name := range kinds {
@@ -162,12 +165,13 @@ func TestKeepObservationEveryKind(t *testing.T) {
 	if len(obs) != len(kinds) {
 		t.Fatalf("%d observations for %d accounts", len(obs), len(kinds))
 	}
+	takes := map[string]int{config.DebridPremiumize: 50, config.DebridEasyDebrid: 100, config.DebridDebridge: 100, config.DebridDebrider: 1} // in one question, and 1 are too few
 	for i, o := range obs {
 		kind := kinds[i]
-		lists, absence := slices.Contains(obsListingKinds, kind), slices.Contains(obsAbsenceKinds, kind)
+		lists, absence, serves := slices.Contains(obsListingKinds, kind), slices.Contains(obsAbsenceKinds, kind), slices.Contains(keepServingKinds, kind)
 		want := keepPolicy{lists: lists, absence: absence, gone: lists && kind != config.DebridDebridLink,
-			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox, saysCached: kind == config.DebridTorBox,
-			starts: kind == config.DebridRealDebrid || kind == config.DebridAllDebrid, opens: lists,
+			on: slices.Contains(keepAdding, kind) || serves, serves: takes[kind], adds: slices.Contains(keepAdding, kind), restores: keepMayOn[kind].restored, settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox, saysCached: kind == config.DebridTorBox,
+			starts: kind == config.DebridRealDebrid || kind == config.DebridAllDebrid, opens: lists || serves,
 			partial: kind == config.DebridOffcloud || kind == config.DebridTorrin, history: kind == config.DebridOffcloud}
 		switch {
 		case kind == config.DebridOffcloud:
@@ -212,7 +216,9 @@ func TestKeepObservationEveryKind(t *testing.T) {
 			t.Errorf("%s: view %+v", inv.ProviderID, inv)
 		}
 	}
-	want := slices.DeleteFunc(slices.Clone(kinds), func(k string) bool { return !slices.Contains(obsListingKinds, k) })
+	want := slices.DeleteFunc(slices.Clone(kinds), func(k string) bool {
+		return !slices.Contains(obsListingKinds, k) && !slices.Contains(keepServingKinds, k)
+	})
 	if !slices.Equal(viewed, want) {
 		t.Errorf("view lists %v, want %v", viewed, want)
 	}

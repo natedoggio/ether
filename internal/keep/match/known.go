@@ -115,6 +115,8 @@ func (f *Finder) Find(ctx context.Context, wants []keep.ImportWant) (keep.Import
 	if err != nil {
 		return nil, err
 	}
+	// One without items has nothing that a server put there.
+	p.accounts = slices.DeleteFunc(p.accounts, func(a debrid.KeepInventory) bool { return a.Cached != nil })
 	p.read(ctx, func() (decision, bool) { return decision{}, false })
 	f.readNames(ctx)
 	var unread untold

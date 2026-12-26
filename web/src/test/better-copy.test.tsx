@@ -243,6 +243,11 @@ describe("a search for a better copy", () => {
       /\. Removed the old copy\.$/,
     ],
     [
+      "that stayed for a new one that nobody holds",
+      [{ event: "old-stays", result: "new-copy-cached" }],
+      /\. The old copy stayed: the new one is only cached at its service\.$/,
+    ],
+    [
       "on two items with an end each",
       [
         { event: "old-stays", result: "unclear", account: "two" },

@@ -321,6 +321,49 @@ func TestFedTenthAdd(t *testing.T) {
 	}
 }
 
+// What the feeds brought is taken from a service without items as what a search found is: with
+// no add and no try, and without a search. What it does not have cached now leaves the title
+// waiting as before, and is taken by the search that comes then.
+func TestFedAtAServiceWithoutItems(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		v     serving
+		bound string
+	}{
+		{"it has all", serving{yes: []int{0, 1}}, "r000"},
+		{"it has the second", serving{yes: []int{1}, no: []int{0}}, "r001"},
+		{"it has none", serving{no: []int{0, 1}}, ""},
+		{"it says nothing", serving{}, ""},
+		{"it fails", serving{err: debrid.ErrTransport}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, j := tryFed(t, rankedRows(2)...)
+			v, adds := tc.v, j.Adds
+			v.only(t, &s)
+			if j = follow(t, s, j); j.Adds != adds {
+				t.Errorf("%d tries, %d before", j.Adds, adds)
+			}
+			if tc.bound != "" {
+				if j.Status != keep.JobDone || bound(t, s, j) != tc.bound {
+					t.Errorf("%+v", j)
+				}
+				return
+			}
+			before := j
+			if _, fed := j.Fed(); !fed && (j.Status != keep.JobParked || j.Outcome != keep.JobNoRelease || !j.WaitUntil.Equal(executionTime.Add(6*time.Hour))) {
+				t.Fatalf("%+v", j)
+			}
+			v = serving{yes: []int{0, 1}}
+			v.only(t, &s)
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(2), nil }
+			s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return executionTime.Add(6 * time.Hour), nil })
+			if j = follow(t, s, j); j.Status != keep.JobDone || bound(t, s, j) != "r000" || j.Adds != adds {
+				t.Errorf("%+v, before %+v", j, before)
+			}
+		})
+	}
+}
+
 // So does a refusal of the tenth beside an account that is full, though that may take it.
 func TestFedTenthNoBesideAFullAccount(t *testing.T) {
 	s, j := tryFed(t, rankedRows(1)...)

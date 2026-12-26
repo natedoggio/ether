@@ -73,7 +73,8 @@ type accountReading struct {
 
 // outage reports so many affected torrents at once that the account is not
 // believed: a quarter, and of fewer than ten at least three and half of them.
-// One that lists nothing at all is not believed about even one.
+// One that lists nothing at all is not believed about even one, nor is one that is asked for
+// each and has none of several.
 func (r accountReading) outage() bool {
 	if r.empty {
 		return r.affected > 0
@@ -136,7 +137,8 @@ func (r readRoute) weight(l Listing, now time.Time, since int64, newer bool) (w 
 	}
 	cause, _ := r.undecided(now)
 	w.failed = r.known() || cause == RouteFailed || here && item.Status == RouteFailed && l.Answered
-	w.missing = lost && !r.known() || cause == RouteGone || !lost && !here && !newer && l.CanMiss
+	silent := l.Asked && l.Uncertain[r.hash] // a list can lack only what it was asked for and did answer
+	w.missing = lost && !r.known() || cause == RouteGone || !lost && !here && !newer && l.CanMiss && !silent
 	w.tracked = here || w.failed || w.missing
 	return w
 }

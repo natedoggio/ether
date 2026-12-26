@@ -16,14 +16,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // keepAdding are the provider kinds Keep may switch on; keepRefusedKinds
-// the ones it cannot (no measured numbers).
+// the ones it cannot (no measured numbers). keepServingKinds are those that it adds nothing to, as
+// they have no items.
 var (
 	keepAdding       = []string{"realdebrid", "alldebrid", "torbox", "offcloud"}
+	keepServingKinds = []string{config.DebridPremiumize, config.DebridEasyDebrid, config.DebridDebridge}
 	keepRefusedKinds = []string{"debridlink", "premiumize", "torrin", "debridge", "plugin"}
 )
 

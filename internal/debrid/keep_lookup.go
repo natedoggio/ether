@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // KeepAnswer is what a by-id lookup learned about one item. The zero value
@@ -147,7 +148,7 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, id string) KeepLookup {
 	_, ad := e.p.(*allDebrid)
 	_, tb := e.p.(*torBox)
-	if !keepAddressable(e.p, id) || (ad || tb) && !reKeepNumericID.MatchString(id) {
+	if !keepAddressable(e.p, id) || core.IsServedItem(id) || (ad || tb) && !reKeepNumericID.MatchString(id) {
 		return KeepLookup{Kind: kind, Err: errKeepLookupID}
 	}
 	k, out, at := e.keepKnown(), KeepLookup{}, time.Time{}

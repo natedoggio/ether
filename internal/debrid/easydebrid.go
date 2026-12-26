@@ -27,6 +27,7 @@ const (
 	easyDebridLookup        = "/link/lookup"
 	easyDebridLookupDetails = "/link/lookupdetails"
 	easyDebridGenerate      = "/link/generate"
+	easyDebridBatch         = 100             // Ether's own: the provider publishes no batch limit
 	cachedDebridLinkTTL     = 5 * time.Minute // local reuse limit for a link without a documented lifetime
 )
 
@@ -112,8 +113,7 @@ func easyDebridLookupBody(hashes []string) easyDebridLookupRequest {
 
 func (p *easyDebrid) CheckCached(ctx context.Context, hashes []string) (map[string]bool, error) {
 	out := make(map[string]bool, len(hashes))
-	// Ether bounds requests because the provider publishes no batch limit.
-	for batch := range slices.Chunk(validLookupHashes(hashes), 100) {
+	for batch := range slices.Chunk(validLookupHashes(hashes), easyDebridBatch) {
 		var reply struct {
 			Cached []*bool `json:"cached"`
 		}
@@ -126,6 +126,18 @@ func (p *easyDebrid) CheckCached(ctx context.Context, hashes []string) (map[stri
 		recordPositionalCache(out, batch, func(i int) *bool { return reply.Cached[i] })
 	}
 	return out, nil
+}
+
+func (p *easyDebrid) KeepCached(ctx context.Context, hashes []string) (map[string]bool, error) {
+	return p.CheckCached(ctx, hashes)
+}
+
+func (p *easyDebrid) KeepFiles(ctx context.Context, hash string) ([]File, error) {
+	return p.cachedFiles(ctx, hash)
+}
+
+func (p *easyDebrid) KeepLink(ctx context.Context, hash string, f File) (DirectLink, error) {
+	return p.Link(ctx, Handle{InfoHash: hash, Path: f.Path, Size: f.Size})
 }
 
 func (p *easyDebrid) checkCachedFiles(ctx context.Context, hashes []string) (map[string]CacheVerdict, error) {

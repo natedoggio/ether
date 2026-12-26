@@ -228,7 +228,7 @@ func TestLossLeads(t *testing.T) {
 
 var (
 	unproven = RepairEnv{Proves: func(string) bool { return false }}
-	noAdds   = RepairEnv{TakesAdds: func(string) bool { return false }}
+	noAdds   = RepairEnv{Takes: func(string) bool { return false }}
 )
 
 // losses are the open losses and how the others ended, in the order they were
@@ -351,7 +351,7 @@ func TestLossRows(t *testing.T) {
 	if !frozenAccount(t, w.s) {
 		t.Fatal("not frozen")
 	}
-	if got := w.repairs(RepairEnv{TakesAdds: func(p string) bool { return p == "p" }}); len(got) != 0 {
+	if got := w.repairs(RepairEnv{Takes: func(p string) bool { return p == "p" }}); len(got) != 0 {
 		t.Fatalf("a frozen account began %v", got)
 	}
 	wantLosses(t, w.s, "frozen", "1 gone frozen, 3 failed frozen")
@@ -635,7 +635,7 @@ func (w *readyWorld) shown(keep int64) TitleRow {
 func TestLostWaitsTooLong(t *testing.T) {
 	w, hashes := lossWorld(t, 5)
 	ctx := t.Context()
-	alone := RepairEnv{TakesAdds: func(provider string) bool { return provider == "p" }}
+	alone := RepairEnv{Takes: func(provider string) bool { return provider == "p" }}
 	for range 2 {
 		w.outageReading("1- 4+", hashes)
 	}

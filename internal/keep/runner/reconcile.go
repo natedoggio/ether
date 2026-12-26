@@ -21,6 +21,10 @@ type Reconcile struct {
 	// Observe reads one due account. Nil disables the observation phase and deadline.
 	Credentials func() map[string]string // enabled providers, no account requests
 	Observe     func(context.Context, string, func(context.Context) (time.Time, error)) debrid.Observation
+	// Serves reports an account without items. Ask reads that one: once it is known whose it is,
+	// it is asked for the torrents kept there (debrid.Service.AskKeepAccount). Nil: there is none.
+	Serves func(provider string) bool
+	Ask    func(ctx context.Context, provider string, tracked debrid.KeepTracked, clock func(context.Context) (time.Time, error)) debrid.Observation
 	// RemovalStarted reports a delete of an item that has begun, as for
 	// the matcher (Store.ProtectAdoption). Nil: the reader records no copy
 	// it finds under a new id.

@@ -90,6 +90,7 @@ const (
 	StaysNotKept   = "not-wanted"       // the title was stopped: it goes back to nothing, and nothing goes for it
 	StaysNewGone   = "new-copy-gone"    // the title has not got the new copy any more, or not surely
 	StaysNewOpen   = "new-copy-unread"  // nobody can say whether that is there
+	StaysNewLent   = "new-copy-cached"  // a service without items has that cached, and no account holds it
 	StaysAccount   = "account-frozen"   // the account of the new copy is not believed now
 	StaysWatched   = "somebody-watches" // somebody watches something
 	StaysUser      = "another-user"     // its account has another user by now
@@ -369,8 +370,8 @@ func (s *Store) replacedItems(ctx context.Context, c ReplacedCopy, goes Replaced
 		if err := rows.Scan(&r.ProviderID, &r.AccountFP, &r.ItemID, &r.Origin, &r.Status, &i.claim); err != nil {
 			return err
 		}
-		if key := r.replacedKey(); r.Status == RouteGone && c.taken != key || slices.Contains(c.done, key) {
-			return nil
+		if key := r.replacedKey(); core.IsServedItem(r.ItemID) || r.Status == RouteGone && c.taken != key || slices.Contains(c.done, key) {
+			return nil // nothing is at a service without items, and nothing is told of that
 		}
 		switch may, known := goes(r.ProviderID); {
 		case !known:
@@ -474,11 +475,20 @@ func (s *Store) AskReplaced(ctx context.Context, c ReplacedCopy, set string, goe
 	if err != nil {
 		return fail(err)
 	}
+	lent := false
 	for _, r := range routes {
-		if r.ItemID != "" && r.Status == RoutePresent && !frozen[r.AccountFP] && !slices.ContainsFunc(c.Titles, func(d Displaced) bool { return !r.Selection.Covers(d.NewFile) }) {
-			ask.New = r
-			return ask, "", false, false, nil
+		if r.ItemID == "" || r.Status != RoutePresent || frozen[r.AccountFP] || slices.ContainsFunc(c.Titles, func(d Displaced) bool { return !r.Selection.Covers(d.NewFile) }) {
+			continue
 		}
+		if core.IsServedItem(r.ItemID) {
+			lent = true // it can be gone tomorrow: nothing that is held goes for it
+			continue
+		}
+		ask.New = r
+		return ask, "", false, false, nil
+	}
+	if lent {
+		return no(StaysNewLent)
 	}
 	return no(StaysNewOpen)
 }

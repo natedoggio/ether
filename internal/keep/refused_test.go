@@ -173,7 +173,7 @@ func TestRefusedAndNothingBegun(t *testing.T) {
 	b := blocks{blockOf(core.MovieKey(1), hashes[0]): w.clock.db}
 	env := b.env()
 	compared(t, w.s, env)
-	env.TakesAdds = func(string) bool { return false }
+	env.Takes = func(string) bool { return false }
 	w.repairs(env)
 	if row := w.shown(1); row.State.String() != "not-held/adds-off" || row.Loss.Waits != lossAddsOff {
 		t.Errorf("no account takes adds: %s, %+v", row.State, row.Loss)

@@ -1082,9 +1082,8 @@ func TestOpenHeldRefusesWithoutRequests(t *testing.T) {
 			}
 		})
 	}
-	// Kinds that cannot keep the contract: Premiumize and Debridge hold no
-	// account item (cache and stream served), and a plugin's acquisition may
-	// add. They answer unsupported without a request.
+	// Kinds that cannot keep the contract: Keep asks Debrider for nothing, and a plugin's
+	// acquisition may add. They answer unsupported without a request.
 	t.Run("unsupported/plugin", func(t *testing.T) {
 		s, _, _ := heldTestService(t, fx.kind, heldOnce(fx.allowed), nil, nil)
 		plugin := &fakeProvider{kind: "plugin:example", calls: map[string]int{}}
@@ -1104,7 +1103,7 @@ func TestOpenHeldRefusesWithoutRequests(t *testing.T) {
 			t.Errorf("plugin called: %v", plugin.calls)
 		}
 	})
-	for _, kind := range []string{config.DebridPremiumize, config.DebridDebridge} {
+	for _, kind := range []string{config.DebridDebrider} {
 		t.Run("unsupported/"+kind, func(t *testing.T) {
 			s, e, requests := heldTestService(t, kind, nil, nil, nil)
 			rel, item := heldRelease()

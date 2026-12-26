@@ -733,6 +733,8 @@ func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReas
 	snap := snapshotRemoval(ctx, att, reason, id)
 	left := false // the delete may have left
 	switch {
+	case core.IsServedItem(id): // nothing is there
+		snap.key.Veto = vetoRule
 	case restoresAccount(ctx, att):
 		snap.key.Veto = vetoRule
 	case !enabled:

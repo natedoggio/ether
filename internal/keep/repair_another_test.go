@@ -133,7 +133,7 @@ func TestGoesOnElsewhere(t *testing.T) {
 			w.outageReading("1- 4+", hashes)
 		}
 		is := map[string]string{"p": own, "q": other}
-		env := RepairEnv{TakesAdds: func(provider string) bool { return is[provider] != "off" }, Takers: func() (out []string) {
+		env := RepairEnv{Takes: func(provider string) bool { return is[provider] != "off" }, Takers: func() (out []string) {
 			for provider, why := range is {
 				if why != "off" && why != "unread" {
 					out = append(out, w.creds[provider])

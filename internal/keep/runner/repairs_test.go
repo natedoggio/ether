@@ -102,7 +102,7 @@ func (w *repairWorld) begin(shows int) {
 		t.Cleanup(svc.Close)
 		w.svc = svc
 		check(t, svc.SetKeepAdds(true, kind))
-		env := keep.RepairEnv{TakesAdds: svc.KeepTakesAdds, Takers: svc.KeepTakers, Proves: svc.KeepProvesAbsence,
+		env := keep.RepairEnv{Takes: svc.KeepTakes, Takers: svc.KeepTakers, Proves: svc.KeepProvesAbsence,
 			Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool { return r.InfoHash == w.refused }}
 		if w.rules != nil {
 			env.Bars, env.Refused, env.PinBlocked = w.rules.KeepBars, w.rules.KeptRefused, w.rules.PinBlocked

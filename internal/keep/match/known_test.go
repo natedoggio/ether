@@ -485,6 +485,14 @@ func TestImportWaitsForAccounts(t *testing.T) {
 					return debrid.KeepLookup{Answer: debrid.KeepPresent, Hash: hashOf("a"), State: debrid.ObservedTransfer}
 				}
 			}, "missing", false},
+			{"beside a service without items that is down", func(w *arrWorld) {
+				w.accounts[0].Items[hashOf("b")] = nil // it can be read, and does not have it
+				other := w.account("two", config.DebridPremiumize)
+				other.Err, other.Cached = errDown, func(context.Context, []string) (map[string]bool, error) {
+					w.Error("it is asked")
+					return nil, errDown
+				}
+			}, "missing", false},
 		} {
 			if kind != config.DebridRealDebrid && !slices.Contains([]string{"found", "not on it", "unreadable"}, tc.name) {
 				continue // the kind says nothing there

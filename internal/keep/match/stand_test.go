@@ -80,6 +80,39 @@ func TestDecide(t *testing.T) {
 
 	// Whose turn it is, by the order: a free one first, and before any answer the first
 	// that is paused for a moment or has room soon.
+	// What a service without items does not have cached now stays open: the next search asks
+	// again. Only a pick that nobody else can take ends with it, and says so.
+	for _, tc := range []struct {
+		beside         []stand
+		search, picked fate
+	}{
+		{nil, nothing, pickFails},
+		{[]stand{neverTakes}, nothing, pickFails},
+		{[]stand{refusesIt}, nothing, isSpent},
+		{[]stand{takesNone}, nothing, addsOff},
+		{[]stand{trialStays}, nothing, waitsTrial},
+		{[]stand{isUnread}, goesOn, waitsRead},
+	} {
+		of := []accountStand{{is: notCached}}
+		for _, is := range tc.beside {
+			of = append(of, accountStand{is: is})
+		}
+		if got := decide(tallied(of), asker{now: now}).fate; got != tc.search {
+			t.Errorf("not cached beside %v: %v for a search, want %v", tc.beside, got, tc.search)
+		}
+		if got := decide(tallied(of), asker{now: now, picked: true}).fate; got != tc.picked {
+			t.Errorf("not cached beside %v: %v for a pick, want %v", tc.beside, got, tc.picked)
+		}
+		if got := decide(tallied(of), asker{now: now, season: true}).fate; got != tc.search {
+			t.Errorf("not cached beside %v: %v for a season, want %v", tc.beside, got, tc.search)
+		}
+		// If it said nothing the search goes on too, and the title comes back for this one.
+		of[0].until = now.Add(silentAgain)
+		if got := decide(tallied(of), asker{now: now}); got.fate != goesOn || got.until != of[0].until {
+			t.Errorf("nothing said beside %v: %+v", tc.beside, got)
+		}
+	}
+
 	const moment, hour = 10 * time.Minute, time.Hour
 	at := func(is stand, in time.Duration) accountStand { return accountStand{is: is, until: now.Add(in)} }
 	free, no := accountStand{is: isFree}, accountStand{is: saidNoToIt}

@@ -1433,8 +1433,12 @@ func (b *probes) digest() string {
 
 // itemState is the state of an item as the provider says in this run. The list
 // may be hours old, so each item is asked for by its id. A finished one whose
-// files are not read yet is not: the read of its files answers for it.
+// files are not read yet is not: the read of its files answers for it. So it does for each item
+// at a service without items, for only of what is cached it has files.
 func (p *pass) itemState(ctx context.Context, a debrid.KeepInventory, hash string, it debrid.KeepItem, b *probes) (debrid.ObservedState, error) {
+	if a.Cached != nil {
+		it.State = debrid.ObservedFinished
+	}
 	state, key := it.State, itemKey{a.ProviderID, a.Fingerprint, hash, it.ID}
 	if _, read := p.details[key]; a.State != nil && (state != debrid.ObservedFinished || read) {
 		var ok bool
@@ -1685,7 +1689,11 @@ func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory
 	if choice.Path != d.binding.FilePath || choice.Size != d.binding.FileSize {
 		return false
 	}
-	d.routes = append(d.routes, keep.Route{ProviderID: a.ProviderID, AccountFP: a.Fingerprint, ItemID: id, Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: selection, SeenAt: now})
+	origin := keep.OriginMatched
+	if core.IsServedItem(id) {
+		origin = keep.OriginServed
+	}
+	d.routes = append(d.routes, keep.Route{ProviderID: a.ProviderID, AccountFP: a.Fingerprint, ItemID: id, Origin: origin, Status: keep.RoutePresent, Selection: selection, SeenAt: now})
 	d.release = r
 	return true
 }

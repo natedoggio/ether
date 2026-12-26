@@ -64,6 +64,9 @@ type keepKnown struct {
 
 	reads map[string]time.Time // an open add (LastKeepReading): asked for its own reading
 
+	said map[string]keepSaid // by torrent, on an account without items (keep_said.go)
+	past KeepPast            // of searches there
+
 	hinted bool          // the last add of Keep went as one that is cached (keepHinted)
 	turned [2]keepTurned // it takes no add, or no download (noteTurned)
 
@@ -595,7 +598,11 @@ func (s *Service) keepInventory(ctx context.Context, e *entry, cfg config.Debrid
 	}
 	inv := o.inventory()
 	inv.Due = due
-	inv.Left, inv.NoAdds = inv.Err != nil && k.left(e.p, inv.Err, s.now()), !s.keepAdds.enabled(keepClass(cfg.Kind))
+	inv.Left, inv.NoAdds = inv.Err != nil && k.left(e.p, inv.Err, s.now()), !s.keepsOn(cfg.Kind)
+	if keepServerOf(e.p) != nil {
+		s.serveInventory(e, cfg, k, &inv)
+		return inv
+	}
 	inv.State = func(ctx context.Context, hash, id string) KeepLookup {
 		return s.keepState(ctx, e, o.Current, hash, id)
 	}

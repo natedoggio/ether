@@ -22,7 +22,7 @@ import (
 //
 // AcquireForKeep is the one way a Keep add reaches a provider account: a
 // title kept at keep time (keep-new) and a kept item put back after it was
-// lost (restore). Only the provider kinds ActivateKeep switches on add.
+// lost (restore). Only the provider kinds ActivateKeep switches on for adds add.
 //
 // The rules it holds:
 //   - A Keep refusal is Keep's alone. It never pauses Play's adds on the
@@ -143,14 +143,17 @@ func keepClass(kind string) string {
 	return kind
 }
 
-// keepSwitch holds which Keep classes may add. All are off until
-// ActivateKeep switches them as keepActivation says.
+// keepSwitch holds where Keep gets new copies: the classes that take its adds, and those
+// that serve what they have cached. All are off until ActivateKeep switches them as their
+// rows say (keepPolicy.on). No class is in both: a served one never lets an add through.
 type keepSwitch struct {
 	mu     sync.RWMutex
-	on     map[string]bool
+	on     map[string]bool // for adds
+	served map[string]bool
 	backup bool // the backup-copy setting
 }
 
+// enabled reports whether Keep's adds are on for the class.
 func (k *keepSwitch) enabled(class string) bool {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
@@ -168,26 +171,40 @@ func (k *keepSwitch) set(on bool, classes ...string) {
 	}
 }
 
-// keepActivation is the one statement of where Keep adds are on: the
-// provider kinds whose Keep adds are switched on, on a standalone server.
-// A clustered server switches every kind off until every node that can
-// delete is known to protect Keep's items. Enabling another kind is one
-// row here. A kind that lacks something an add needs behind it (keepGap)
-// stays off whatever its row says.
-var keepActivation = map[string]bool{
-	config.DebridRealDebrid: true,
-	config.DebridAllDebrid:  true,
-	config.DebridTorBox:     true,
-	config.DebridOffcloud:   true,
+func (k *keepSwitch) serves(kind string) bool {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	return k.served[kind]
 }
 
-// keepGap is what a provider kind lacks of all that has to be behind a Keep
-// add: a pace of its own, a rule for what an add of it may start and one for
-// its download places, the provider's word on an item that is gone, and a Play
-// that opens the recorded item. nil if nothing.
-func keepGap(kind string) error {
+func (k *keepSwitch) serve(on bool, kind string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.served == nil {
+		k.served = map[string]bool{}
+	}
+	k.served[kind] = on
+}
+
+// keepServesLeast is how many torrents a question to a service without items has to take.
+const keepServesLeast = 50
+
+// keepGap is what a provider kind lacks of all that has to be there before Keep gets a copy
+// on it. Behind an add: a pace of its own, a rule for what an add of it may start and one for
+// its download places, and the provider's word on an item that is gone. Behind a service
+// without items: questions that take enough torrents to ask for all of them in each reading.
+// Behind both ways: a Play that opens what is recorded. nil if nothing.
+func keepGap(kind string, policy keepPolicy) error {
 	_, paced := keepPaceFor(kind, false)
-	switch policy := keepPolicies[kind]; {
+	switch {
+	case policy.serves > 0 && (policy.adds || policy.lists):
+		return errors.New("debrid: this provider cannot both hold items and serve without them")
+	case policy.serves > 0 && policy.serves < keepServesLeast:
+		return errors.New("debrid: a question to this provider takes too few torrents to ask for all that Keep has there")
+	case policy.serves > 0 && !policy.opens:
+		return errors.New("debrid: Play cannot open what this provider serves")
+	case policy.serves > 0:
+		return nil
 	case !paced:
 		return ErrKeepUnmeasured
 	case !policy.adds:
@@ -202,37 +219,39 @@ func keepGap(kind string) error {
 	return nil
 }
 
-// ActivateKeep switches Keep adds per provider kind as keepActivation says
-// for this server's topology: on for the kinds listed there on a
+// ActivateKeep switches Keep on per provider kind as the kinds' rows say
+// (keepPolicy.on) for this server's topology: on for those on a
 // standalone server, off for every other kind, and off for every kind on
-// a cluster. The topology is fixed for the life of the process, so it is
+// a cluster, until every node that can delete is known to protect Keep's
+// items. The topology is fixed for the life of the process, so it is
 // called once, when the Service is built; account edits need no call (the
 // switch is per kind, not per account).
 func (s *Service) ActivateKeep(clustered bool) {
 	for _, kind := range config.DebridKinds {
+		policy := keepPolicies[kind]
+		if slices.Contains(s.opts.KeepServes, kind) {
+			policy = keepServingPolicy
+		}
+		on := policy.on && keepGap(kind, policy) == nil && !clustered
 		// Only kinds without a gap are switched on, so this never fails.
-		_ = s.SetKeepAdds(keepActivation[kind] && keepGap(kind) == nil && !clustered, kind)
+		_ = s.SetKeepAdds(on && policy.serves == 0, kind)
+		s.keepAdds.serve(on && policy.serves > 0, kind)
 	}
 }
 
-// KeepAddsAvailable reports whether a Keep add can reach any account here
+// KeepAvailable reports whether Keep can get a copy on any account here
 // now: an account the service uses (active: enabled, built and allowed,
 // the accounts a send looks up) whose provider kind is switched on.
-func (s *Service) KeepAddsAvailable() bool {
-	for _, e := range s.active() {
-		if s.keepAdds.enabled(keepClass(e.config().Kind)) {
-			return true
-		}
-	}
-	return false
+func (s *Service) KeepAvailable() bool {
+	return slices.ContainsFunc(s.keepAccounts(), func(e *entry) bool { return s.keepsOn(e.config().Kind) })
 }
 
-// KeepTakers are the credential fingerprints of the accounts that Keep's adds
-// can go to now and that can be read: those the matcher waits for
-// (KeepInventory.NoAdds, Left).
+// KeepTakers are the credential fingerprints of the accounts that Keep gets
+// copies on now, by an add or as they serve them, and that can be read: those the
+// matcher waits for (KeepInventory.NoAdds, Left).
 func (s *Service) KeepTakers() (out []string) {
-	for _, e := range s.active() {
-		if s.keepTakes(e.config().Kind) && !e.keepKnown().leftNow(e.p, s.now()) {
+	for _, e := range s.keepAccounts() {
+		if s.keepsOn(e.config().Kind) && !e.keepKnown().leftNow(e.p, s.now()) {
 			out = append(out, e.accountFP())
 		}
 	}
@@ -243,8 +262,8 @@ func (s *Service) KeepTakers() (out []string) {
 // KeepAddIn knows of, and until when. No request is made for that.
 func (s *Service) KeepPauses(ctx context.Context) map[string]time.Time {
 	out := map[string]time.Time{}
-	for _, e := range s.active() {
-		if s.keepTakes(e.config().Kind) && !e.keepKnown().leftNow(e.p, s.now()) {
+	for _, e := range s.keepAccounts() {
+		if s.keepsOn(e.config().Kind) && !e.keepKnown().leftNow(e.p, s.now()) {
 			if in := s.KeepAddIn(ctx, e.config().ID, KeepNeed{}); in > 0 {
 				out[e.accountFP()] = s.now().Add(in)
 			}
@@ -253,21 +272,21 @@ func (s *Service) KeepPauses(ctx context.Context) map[string]time.Time {
 	return out
 }
 
-// KeepUnread reports whether an account that Keep's adds go to cannot be read now and is
+// KeepUnread reports whether an account that Keep gets copies on cannot be read now and is
 // still waited for, as one of KeepTakers.
 func (s *Service) KeepUnread() bool {
-	return slices.ContainsFunc(s.active(), func(e *entry) bool {
+	return slices.ContainsFunc(s.keepAccounts(), func(e *entry) bool {
 		failed, left := e.keepKnown().failing(e.p, s.now())
-		return s.keepTakes(e.config().Kind) && failed && !left
+		return s.keepsOn(e.config().Kind) && failed && !left
 	})
 }
 
-// KeepAddKinds lists the provider kinds whose Keep adds are on, in
+// KeepKinds lists the provider kinds that Keep gets copies on, in
 // config.DebridKinds order.
-func (s *Service) KeepAddKinds() []string {
+func (s *Service) KeepKinds() []string {
 	out := []string{}
 	for _, kind := range config.DebridKinds {
-		if s.keepAdds.enabled(kind) {
+		if s.keepsOn(kind) {
 			out = append(out, kind)
 		}
 	}

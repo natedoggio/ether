@@ -939,3 +939,29 @@ func TestKeepAccountThatTurnedOneAway(t *testing.T) {
 		t.Errorf("after a download that had no place in %s, a download in %s", in(false), in(true))
 	}
 }
+
+// Where Keep's requests are among the others of the background, a title waits for the next one
+// that may leave. Real-Debrid has a window for them, and what others use up there changes nothing.
+func TestKeepAddInWithTheBackgroundUsedUp(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		want time.Duration
+	}{
+		{config.DebridRealDebrid, 0},
+		{config.DebridEasyDebrid, 50 * time.Second},
+	} {
+		now := time.UnixMilli(1_900_000_000_000)
+		s := NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "account", Kind: tc.kind, Enabled: true, APIKey: "test-key-123"}}}, Options{DB: store.OpenTest(t), Now: func() time.Time { return now }})
+		t.Cleanup(s.Close)
+		api := s.active()[0].api
+		for api.windowAt(now, false, true, nil).IsZero() {
+		}
+		now = now.Add(10 * time.Second)
+		if in := s.KeepAddIn(t.Context(), "account", KeepNeed{}); in != tc.want {
+			t.Errorf("%s: in %s, want %s", tc.kind, in, tc.want)
+		}
+		if left := len(api.other); left == 0 || api.windowAt(now, false, true, nil).IsZero() {
+			t.Errorf("%s: asking changed the window, %d in it", tc.kind, left)
+		}
+	}
+}

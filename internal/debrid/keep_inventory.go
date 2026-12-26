@@ -26,7 +26,7 @@ type KeepInventory struct {
 	// torrent that is not among Items may count as not there.
 	Due bool
 	// Left: the account could not be read for a while (Err), so no title waits
-	// for it any more. NoAdds: none ever does, since it takes no Keep adds.
+	// for it any more. NoAdds: none ever does, since Keep gets nothing new there.
 	Left, NoAdds            bool
 	Kind                    string
 	ProviderID, Fingerprint string
@@ -46,6 +46,14 @@ type KeepInventory struct {
 	State func(ctx context.Context, hash, id string) KeepLookup
 	// Files are those of a finished item; ErrGone is one that has ended since.
 	Files func(context.Context, string, string) ([]KeepFile, error)
+	// Cached is of an account without items alone: which torrents its service has cached,
+	// as it said within the last minutes (keepSaidLife). It is asked for the first one if
+	// nobody did, and in the same question for as many of the others as it takes. One without
+	// an answer is not in the map. Items is empty there, and the item of a cached torrent is
+	// core.ServedItem. Nothing is ever added there.
+	Cached func(ctx context.Context, hashes []string) (map[string]bool, error)
+	// Past is there with it.
+	Past *KeepPast
 }
 
 // KeepItem is a listed item in its state: finished, in transfer, or waiting
@@ -64,21 +72,43 @@ type KeepFile struct {
 	Selected bool
 }
 
-// KeepInventories takes the matcher's view of each configured account with a
-// library listing, in priority order, as Ether knows it: no request leaves for
-// it, and Due says what is to be read (keepInventory). Match hashes before
-// requesting details. Hot reload replaces an entry on identity edits.
+// keepMostAccounts is how many accounts with a list Keep goes by, and how many without.
+const keepMostAccounts = 16
+
+// keepAccounts are the accounts that Keep goes by, in priority order: those with a library
+// listing, and those that serve without one. The ones over a bound are left out as if they
+// were not configured: nothing is looked for there, nobody waits for them, and no room there
+// counts. What Keep has there already is still read, and played.
+func (s *Service) keepAccounts() []*entry {
+	var listed, served int
+	return slices.DeleteFunc(s.active(), func(e *entry) bool {
+		cfg, n := e.config(), &listed
+		if keepServerOf(e.p) != nil {
+			n = &served
+		} else if !keepPolicies[cfg.Kind].lists {
+			return true
+		}
+		if *n++; *n <= keepMostAccounts {
+			return false
+		}
+		if _, told := s.keepOver.LoadOrStore(cfg.ID, true); !told {
+			s.log.Warn("keep finds nothing on this account: there are too many", "provider", cfg.ID, "most", keepMostAccounts)
+		}
+		return true
+	})
+}
+
+// KeepInventories takes the matcher's view of each account that Keep goes by, in priority
+// order, as Ether knows it: no request leaves for it, and Due says what is to be read
+// (keepInventory). Match hashes before requesting details. Hot reload replaces an entry on
+// identity edits.
 func (s *Service) KeepInventories(ctx context.Context) []KeepInventory {
 	var out []KeepInventory
-	for _, e := range s.active() {
-		cfg := e.config()
-		if !keepPolicies[cfg.Kind].lists {
-			continue
-		}
-		if len(out) >= 16 || ctx.Err() != nil {
+	for _, e := range s.keepAccounts() {
+		if ctx.Err() != nil {
 			return append(out, KeepInventory{Err: ErrListIncomplete})
 		}
-		out = append(out, s.keepInventory(ctx, e, cfg, false))
+		out = append(out, s.keepInventory(ctx, e, e.config(), false))
 	}
 	return out
 }

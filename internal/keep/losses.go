@@ -82,6 +82,7 @@ const (
 const (
 	lossFailedCopy = "failed"            // its copy failed: only another release would help
 	lossNoArticles = NZBIncomplete       // so did that of an NZB
+	lossUncached   = "not-cached"        // a service without items has it no more: nothing can put it back there
 	lossNoAccount  = "no-account"        // the account it was lost on is not in use
 	lossFrozen     = "frozen"            // that account is not believed for now
 	lossRenumbered = "renumbered"        // the copy is another episode's
@@ -119,7 +120,7 @@ const (
 // to see to: that it is one of many, or that nothing puts the copy back. What has
 // failed or is blocked rests only if a person chose the release, and waits for one. A
 // title that waits for an account for long says so as any that waits does.
-var lossNeedSQL = `COALESCE((SELECT CASE WHEN l.cause IN ('gone','articles') AND l.times>=` + strconv.Itoa(RepeatedLosses) + ` THEN 'removed-repeatedly' WHEN l.why='` + lossWaitLong + `' THEN '` + string(JobWaitedTooLong) + `' WHEN l.why IN ('no-account','sent-twice','given-up','unfit','failed','blocked','` + lossNoArticles + `') THEN 'gone-from-account' END
+var lossNeedSQL = `COALESCE((SELECT CASE WHEN l.cause IN ('gone','articles') AND l.times>=` + strconv.Itoa(RepeatedLosses) + ` THEN 'removed-repeatedly' WHEN l.why='` + lossWaitLong + `' THEN '` + string(JobWaitedTooLong) + `' WHEN l.why IN ('no-account','sent-twice','given-up','unfit','failed','blocked','` + lossUncached + `','` + lossNoArticles + `') THEN 'gone-from-account' END
  FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'back'),'')`
 
 // anotherSQL is whether the title of a binding b has lost its copy for good and is
@@ -215,7 +216,7 @@ func (s *Store) lossRoutes(ctx context.Context, holds []int64) (map[int64][]loss
 		if err := s.each(ctx, `SELECT provider_id,hold_id,item_id,account_fp,selection,`+routeEvidence(true)+` FROM keep_routes WHERE hold_id IN (`+marks(len(part))+`) ORDER BY hold_id,provider_id,account_fp,item_id`, func(rows *sql.Rows) error {
 			var r lossRoute
 			var selection string
-			err := rows.Scan(&r.provider, &r.hold, &r.id, &r.account, &selection, &r.status, &r.updated, &r.first, &r.gone, &r.seenAt, &r.firstFailed, &r.open, &r.failedAt)
+			err := rows.Scan(&r.provider, &r.hold, &r.id, &r.account, &selection, &r.status, &r.updated, &r.misses, &r.first, &r.gone, &r.seenAt, &r.firstFailed, &r.open, &r.failedAt)
 			if err == nil {
 				err = json.Unmarshal([]byte(selection), &r.selection)
 			}

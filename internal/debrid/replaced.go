@@ -19,7 +19,8 @@ import (
 // kept title that a better one has taken the place of. Real-Debrid makes a new item for every
 // add, so that the answer to Keep's own add names one that is nobody else's. AllDebrid and
 // TorBox give everybody who adds a torrent the same item: there nothing shows who else uses
-// it. The others do not say whether an add made its item, or cannot remove one item.
+// it. The others do not say whether an add made its item, or cannot remove one item. A kind
+// that serves without items (keepPolicy.serves) can never be here: nothing is there.
 var replacedGoes = map[string]bool{config.DebridRealDebrid: true}
 
 // ReplacedGoes reports a service whose replaced copies may be removed (RemoveReplaced).

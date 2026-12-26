@@ -703,6 +703,16 @@ func TestKeptPlacesAndCopies(t *testing.T) {
 		len(copies) != 1 || copies[0].(map[string]any)["status"] != "present" {
 		t.Fatalf("places %v confirmed %v copies %v", places, confirmed, copies)
 	}
+	// Of a service without items the page says the same as of any other, and no item.
+	if _, err = f.db.ExecContext(ctx, `UPDATE keep_routes SET item_id=?,origin='served' WHERE item_id='item-secret-1'`, core.ServedItem(keptHash)); err != nil {
+		t.Fatal(err)
+	}
+	row = f.call("owner", "GET", "/"+f.film.String()+"?details=1", 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
+	was := copies[0].(map[string]any)
+	was["origin"] = "served"
+	if fmt.Sprint(row["copies"]) != fmt.Sprint(copies) || fmt.Sprint(row["places"]) != fmt.Sprint([]any{map[string]any{"service": was["service"]}}) || strings.Contains(fmt.Sprint(row), core.ServedItem("")) {
+		t.Fatalf("served: %v", row)
+	}
 	if _, err = f.db.ExecContext(ctx, `UPDATE keep_routes SET status='failed'`); err != nil {
 		t.Fatal(err)
 	}

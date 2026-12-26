@@ -37,7 +37,7 @@ const (
 // RepairEnv is what a server knows of the accounts and the titles that the
 // stored rows do not say. What is nil forbids nothing.
 type RepairEnv struct {
-	TakesAdds func(provider string) bool // Keep's adds are on for the account
+	Takes func(provider string) bool // Keep gets new copies on the account
 	// Takers are the credentials of the accounts that adds can go to now, which can
 	// be read too (debrid.KeepTakers).
 	Takers func() []string
@@ -483,6 +483,7 @@ type lostTitle struct {
 	// why the torrent it lost may not be put back on that account, and cannot why that
 	// account can take nothing now, but for room.
 	bar, never, cannot string
+	served             bool      // that account has no items (core.IsServedItem)
 	partly             bool      // the torrent is on that account, without the title's file
 	tried              time.Time // when a job of its own since the loss used up its adds
 }
@@ -598,6 +599,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 			} else if t.provider == "" || t.cannot != "" {
 				t.provider, t.cannot = r.provider, s.cannot(r.provider, configured[r.provider], frozen[r.account], false)
 			}
+			t.served = t.served || core.IsServedItem(r.id)
 			t.partly = t.partly || r.status == RoutePresent && len(r.selection.Paths) > 0
 		}
 		has, _, _ := lossOf(t.FilePath, routes[t.loss.hold])
@@ -621,6 +623,8 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 			t.never = lossFailedCopy
 		case t.provider == "":
 			t.never = lossNoAccount
+		case t.served:
+			t.never = lossUncached
 		case t.repinned:
 			t.never = lossBlocked
 		default:

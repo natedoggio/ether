@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 const (
 	premiumizeBase    = "https://www.premiumize.me/api"
 	premiumizeLinkTTL = 6 * time.Hour
+	pmCacheBatch      = 50 // Ether's own: the service names no limit, and refuses a long URL
 )
 
 type premiumize struct {
@@ -107,8 +109,8 @@ func (p *premiumize) do(ctx context.Context, r apiRequest, out any) (retErr erro
 
 func (p *premiumize) CheckCached(ctx context.Context, hashes []string) (map[string]bool, error) {
 	out := make(map[string]bool, len(hashes))
-	for start := 0; start < len(hashes); start += 50 {
-		batch := hashes[start:min(start+50, len(hashes))]
+	for start := 0; start < len(hashes); start += pmCacheBatch {
+		batch := hashes[start:min(start+pmCacheBatch, len(hashes))]
 		var resp struct {
 			Response []*bool `json:"response"`
 		}
@@ -129,7 +131,8 @@ type pmContent struct {
 	StreamLink string `json:"stream_link"`
 }
 
-func (p *premiumize) directdl(ctx context.Context, magnet string) ([]File, error) {
+// content is what directdl gives of a cached torrent. A file without a link has none in File.
+func (p *premiumize) content(ctx context.Context, magnet string) ([]File, error) {
 	var resp struct {
 		Content []pmContent `json:"content"`
 	}
@@ -138,14 +141,50 @@ func (p *premiumize) directdl(ctx context.Context, magnet string) ([]File, error
 	}
 	files := make([]File, 0, len(resp.Content))
 	for _, c := range resp.Content {
-		if c.Link != "" {
-			files = append(files, File{ID: c.Path, Path: c.Path, Size: c.Size, Link: c.Link})
-		}
-	}
-	if len(files) == 0 {
-		return nil, fmt.Errorf("premiumize: no cached content: %w", core.ErrNotCached)
+		files = append(files, File{ID: c.Path, Path: c.Path, Size: c.Size, Link: c.Link})
 	}
 	return files, nil
+}
+
+func (p *premiumize) directdl(ctx context.Context, magnet string) ([]File, error) {
+	files, err := p.content(ctx, magnet)
+	files = slices.DeleteFunc(files, func(f File) bool { return f.Link == "" })
+	if err == nil && len(files) == 0 {
+		err = fmt.Errorf("premiumize: no cached content: %w", core.ErrNotCached)
+	}
+	return files, err
+}
+
+// KeepCached takes an answer of another length for none: it may be of other torrents.
+func (p *premiumize) KeepCached(ctx context.Context, hashes []string) (map[string]bool, error) {
+	var resp struct {
+		Response []*bool `json:"response"`
+	}
+	if err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cache/check", query: url.Values{"items[]": hashes}}, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Response) != len(hashes) {
+		return nil, fmt.Errorf("premiumize: %d answers for %d torrents: %w", len(resp.Response), len(hashes), ErrTransient)
+	}
+	said := make(map[string]bool, len(hashes))
+	recordPositionalCache(said, hashes, func(i int) *bool { return resp.Response[i] })
+	return said, nil
+}
+
+// KeepFiles is one directdl, which stores nothing on the account. It has the links as well.
+func (p *premiumize) KeepFiles(ctx context.Context, hash string) ([]File, error) {
+	files, err := p.content(ctx, bareMagnet(hash))
+	if err == nil && len(files) == 0 {
+		err = fmt.Errorf("premiumize: no cached content: %w", core.ErrNotCached)
+	}
+	return files, err
+}
+
+func (p *premiumize) KeepLink(_ context.Context, _ string, f File) (DirectLink, error) {
+	if f.Link == "" {
+		return DirectLink{}, fmt.Errorf("premiumize: no link for the file: %w", core.ErrNotCached)
+	}
+	return DirectLink{URL: f.Link, Size: f.Size, Expires: p.opts.Now().Add(premiumizeLinkTTL)}, nil
 }
 
 func (p *premiumize) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {

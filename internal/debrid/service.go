@@ -74,6 +74,9 @@ type Options struct {
 	ProviderOptions ProviderOptions
 	// NewProvider overrides provider construction (tests).
 	NewProvider func(config.DebridProvider, ProviderOptions) (Provider, error)
+	// KeepServes are kinds that Keep takes for services without items beside those that
+	// are (tests, with a NewProvider that gives a KeepServer).
+	KeepServes  []string
 	PayloadTTL  time.Duration // stored payload reuse, 0 = 7 days
 	CachedTTL   time.Duration // known-cached memory, 0 = 12h
 	UncachedTTL time.Duration // known-uncached memory, 0 = 30m
@@ -119,10 +122,11 @@ type Service struct {
 	now            func() time.Time
 	clocked        bool // a test gave now; else what servers share goes by the database's clock
 
-	mu      sync.RWMutex
-	cfg     config.Debrid
-	entries []*entry          // configured providers in priority order
-	plugins map[string]*entry // native plugin providers, not serialized into config
+	mu       sync.RWMutex
+	cfg      config.Debrid
+	entries  []*entry          // configured providers in priority order
+	keepOver sync.Map          // the ids of those that keepAccounts leaves out and has told of
+	plugins  map[string]*entry // native plugin providers, not serialized into config
 
 	// hinter holds the plugins answering which torrents a provider holds
 	// (cache_hints.go); read without s.mu, before the hint deadline starts.
@@ -494,6 +498,9 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 		s.wireLimiterEvents(e)
 		if pc.Enabled && config.DebridKindAllowed(pc.Kind) {
 			e.p, e.err = s.opts.NewProvider(pc, s.opts.ProviderOptions)
+			if server, ok := e.p.(KeepServer); ok && slices.Contains(s.opts.KeepServes, pc.Kind) {
+				e.p = &keepServing{Provider: e.p, KeepServer: server, api: s.opts.ProviderOptions.paces.forAccount(pc.Kind, pc.APIKey, s.now)}
+			}
 			switch p := e.p.(type) {
 			case pacedProvider:
 				e.api = p.accountPace()

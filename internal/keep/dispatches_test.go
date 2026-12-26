@@ -498,6 +498,10 @@ func TestItemProtected(t *testing.T) {
 	routed(hashD, "ad-1", "R2", false)
 	must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key,hold_id) SELECT ?,?,id FROM keep_holds WHERE content_key=?`, bound.ID, int64(core.MovieKey(9)), hashD))
 	routed("ffffffffffffffffffffffffffffffffffffffff", "ad-1", "LOOSE", false)
+	// At a service without items the copy is there, and is no item of any other account.
+	const served = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	routed(served, "ad-1", core.ServedItem(served), false)
+	must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key,hold_id) SELECT ?,?,id FROM keep_holds WHERE content_key=?`, bound.ID, int64(core.MovieKey(10)), served))
 	configured := []string{"rd-1", "rd-2", "ad-1", "tb-1"}
 	on := func(provider, credential string) ItemRef {
 		return ItemRef{ProviderID: provider, CredentialFP: credential, OnAccount: []string{provider}, Configured: configured}
@@ -536,6 +540,7 @@ func TestItemProtected(t *testing.T) {
 		{"a dispatch that names no item yet", with(on("tb-1", "cred-tb"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashC, "COPY", true }), true},
 		{"another copy's bound route", with(on("ad-1", "cred-ad"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashD, "COPY", true }), false},
 		{"this item's bound route by content", with(on("ad-1", "cred-ad"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashD, "R2", true }), true},
+		{"another account's item of what a service without items has", with(on("rd-1", "cred-acct"), func(r *ItemRef) { r.ItemID, r.InfoHash = "OWN", served }), false},
 		{"unbound route", with(on("ad-1", "cred-ad"), func(r *ItemRef) { r.ItemID, r.InfoHash = "LOOSE", "ffffffffffffffffffffffffffffffffffffffff" }), false},
 		{"nothing", with(on("rd-1", "cred-acct"), func(r *ItemRef) {
 			r.ItemID, r.QueueID, r.InfoHash = "NONE", "NONE", "1111111111111111111111111111111111111111"

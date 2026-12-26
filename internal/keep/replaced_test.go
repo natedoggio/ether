@@ -256,6 +256,39 @@ func TestImportReplacesNothing(t *testing.T) {
 	}
 }
 
+// A service without items has nothing that could be removed, and nobody hears of it. What it has
+// cached is lent: an old copy goes for a new one that an account holds, and for no other.
+func TestReplacedAtAServiceWithoutItems(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name, item, why string // of the new copy, where it is; what the old one stays for
+	}{
+		{"cached and an item", "present", ""},
+		{"only cached", "gone", StaysNewLent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, c, goes := replacedFilm(t)
+			w.account("cache", "c2", "c")
+			for n, hold := range map[int]int64{1: c.Old, 2: c.New} {
+				w.exec(`INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,selection,origin,status,seen_at,updated_at) VALUES(?,'cache','c',?,'{"all":true}','served','present',1,1)`, hold, core.ServedItem(hashOf(n)))
+			}
+			w.exec(`UPDATE keep_routes SET status=? WHERE item_id='new'`, tc.item)
+			ask, why, waits, none, err := w.s.AskReplaced(ctx, c, "", goes)
+			if err != nil || why != tc.why || waits || none || why == "" && (ask.Old.ItemID != "item1" || ask.New.ItemID != "new") {
+				t.Fatalf("%+v %q %v", ask, why, err)
+			}
+			if tc.why != "" {
+				return
+			}
+			check(t, w.s.EndReplacedItem(ctx, c, ask.Old, EventOldRemoved, ""))
+			c, _, _ = w.s.NextReplaced(w.clock.db)
+			if ask, why, _, none, err = w.s.AskReplaced(ctx, c, "", goes); !none || why != "" || err != nil {
+				t.Errorf("then it is asked about %+v %q %v", ask, why, err)
+			}
+		})
+	}
+}
+
 // The last question takes the item from its hold, once, and refuses when anything has changed
 // since the first. It writes under the leadership alone.
 func TestTakeReplaced(t *testing.T) {

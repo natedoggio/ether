@@ -402,6 +402,18 @@ its cache in between is downloaded, shown as one, and stays. A torrent that is t
 for one account goes to the next. The first is not asked for it again for a week, nor in
 the same search for one that is as large or larger.
 
+Premiumize, EasyDebrid and Debridge keep nothing for an account and stream what they have
+cached. Keep asks them whether they have a release, adds nothing there and removes nothing.
+Nobody has tried this with a real account yet. Whether the file list, which Keep asks for
+once for each release that it takes, uses up fair-use points of Premiumize is not known.
+A play from Debridge can leave something on the accounts behind it, as any play from there
+does; Keep's own readings and searches ask it for no stream. While its bytes of the month
+are used up, what is kept there is not counted as gone.
+
+Ether sends EasyDebrid sixty requests a minute at most, twenty of them for Keep and other
+work in the background. So a thousand new titles take about two hours there, and up to about
+2,000 kept titles are read as a whole. If there are more, one that is gone is not found.
+
 `keep.tries` (1 to 50, 10 while it is 0 or missing) is how many releases a title's job
 tries before it stops, over all accounts together. Each add that was sent is a try,
 whatever the account said of the release, and so is each NZB that was downloaded and is
@@ -473,6 +485,16 @@ copies are gone. When a copy came back, another is missing, the freeze is
 over, or the provider was switched off or uses another key or account,
 nothing is changed and the answer is HTTP 409 with code `changed`. Only the
 owner can do this; anyone else gets HTTP 403.
+
+A service that keeps no items for an account has no list. Every six hours it is asked
+for each kept torrent whether it still has that cached, and its answers are the list:
+a torrent that it does not have twice, six hours apart, is gone, and what is missing at
+once freezes the account as above. If it has none of several, that does too.
+A single kept torrent is gone after a third such answer, a day after the second.
+A torrent that got no answer counts for nothing. If more than a quarter of them got none,
+or the service failed on the way, no missing torrent counts, and an account is neither
+frozen nor freed. A yes that a search or a play got in between takes back the answers
+before it.
 
 The list takes these parameters, each at most once. An unknown or empty
 value gets HTTP 400 with code `invalid_request`; only `q` may be empty.
@@ -715,8 +737,9 @@ torrent leads its repair) or `search` (the title's own search or pick, which a
 repair does not take the place of). A picked or pinned release cannot be had, and the
 title warns `gone-from-account`: `given-up` (refused, dead or not to be had; tried
 again each day, or after a week where the account did not get it done), `unfit` (the torrent has nothing for the title), `sent-twice` (it was sent
-twice to an account that does not prove that it did not arrive) or `no-account`
-(the account it was lost on is not in use any more). Something else has to end
+twice to an account that does not prove that it did not arrive), `not-cached` (it was
+on a service that keeps nothing for an account, and that does not have it cached any
+more) or `no-account` (the account it was lost on is not in use any more). Something else has to end
 first: `older-server` (a live server does not know this yet), `blocked` (a block, or
 a strict pin of another release, is against the copy that a person picked, or a
 block against the pinned one), `auto-off` (only its show keeps it, and
@@ -827,7 +850,7 @@ torrent is put back), `repair-ended` (that cannot be had for now; `result` says
 why, as for an add, or `unfit`: the title's profile, pins or blocks do not take it
 any more, or `no-file`), `repair-another` (another release is looked for in place
 of the lost one `name`; `result` says why: `failed`, `given-up`, `unfit`,
-`sent-twice`, `no-account`, `blocked`, `refused`, `adds-off`, `frozen`, `account-wait` or `articles-missing`, as `waits`
+`sent-twice`, `not-cached`, `no-account`, `blocked`, `refused`, `adds-off`, `frozen`, `account-wait` or `articles-missing`, as `waits`
 above; the events after it say which release the title gets), `list-left` (its list does
 not have it any more; what it has stays), `list-back` (the list has it again), `version-on` and `version-off` (a person has the title kept in a
 version, or not any more; what is held of it stays) or `renumbered` (the
@@ -857,6 +880,7 @@ The `result` of `old-stays`. In doubt a copy stays, and it is not asked about ag
 | `not-wanted` | nobody keeps the title any more, so nothing is removed for it |
 | `new-copy-gone` | the title does not have the new copy any more, or its service does not have it |
 | `new-copy-unread` | nobody could say whether the new copy is there |
+| `new-copy-cached` | the new copy is only cached at a service that keeps no items, and can be gone any day |
 | `account-frozen` | the account of the new copy reported too much missing at once |
 | `somebody-watches`, `busy` | somebody was watching, or the account was busy, for a day |
 | `import-pending`, `open`, `lease`, `being-added`, `being-removed` | an import was under way, or something was done with the copy, for a day |

@@ -34,6 +34,7 @@ const (
 	takesNone               // it takes no add now
 	trialStays              // that, for a setting (debrid.KeepStopTrial)
 	neverTakes              // no title waits for it (debrid.KeepInventory.NoAdds)
+	notCached               // it has no items, and does not have it cached now (served.go). until: it said nothing of it
 	stands
 )
 
@@ -49,6 +50,15 @@ type accountStand struct {
 // stand is what a is for the release before it is asked, by all that this step knows.
 func (p *pass) stand(j keep.Job, a debrid.KeepInventory, id, hash string, size int64, w *walk, now time.Time) accountStand {
 	as := func(is stand, until time.Time) accountStand { return accountStand{a: a, is: is, until: until} }
+	if a.Cached != nil { // it is asked, and nothing is ever sent to it
+		switch {
+		case a.NoAdds:
+			return as(neverTakes, time.Time{})
+		case a.Left:
+			return accountStand{a: a, is: isUnread, why: fmt.Errorf("keep: the account %s cannot be read: %w", a.ProviderID, a.Err)}
+		}
+		return as(isFree, time.Time{})
+	}
 	there, picked := p.stands(a, hash), j.Reason == keep.ReasonPicked
 	x, out := p.excluded[keep.OpenContent{ContentKey: hash, AccountFP: a.Fingerprint}]
 	if x.SendOnly() && (x.Passed || there) {
@@ -229,12 +239,38 @@ type ruling struct {
 //	unread, stopped, unfinished, or  | goes on; for 6 hours      | the job waits for it, or for
 //	has it before a send             |                           | 6 hours it is passed over
 //	nobody                           | nothing, or spent         | spent
+//	nobody, but a service without    | nothing: the next search  | the same
+//	items does not have it cached    | asks it again             |
+//	the same, and it said nothing    | goes on; is asked again   | the same
+//	of it                            | soon                      |
 //
 // This is of the release. The six hours after an answer run from the first no in the
 // job, for all that cannot be asked and for all its releases together. A job looks after
 // six hours at the latest at what another job keeps out. A pick goes on to nothing: it
-// waits. A season's job ends, and its season goes on.
+// waits, and fails if a service without items is all there is to take it. A season's job ends, and its season goes on.
 func decide(t tally, q asker) ruling {
+	v := decideAdds(t, q)
+	if !t.is[notCached] {
+		return v
+	}
+	switch v.fate {
+	case nothing, isSpent, waitsTrial, pickFails, addsOff: // the others do not take it
+		switch {
+		case q.picked && (t.is[takesNone] || v.fate != addsOff):
+			return v
+		case q.picked:
+			return ruling{fate: pickFails}
+		}
+		v = ruling{fate: nothing}
+	}
+	if at := t.at[notCached]; !at.IsZero() && (v.fate == nothing || v.fate == goesOn && (v.until.IsZero() || at.Before(v.until))) {
+		v.fate, v.until, v.by = goesOn, at, notCached // not every account has answered
+	}
+	return v
+}
+
+// decideAdds is decide for the accounts that take an add.
+func decideAdds(t tally, q asker) ruling {
 	later := q.now.Add(keep.HeldFor)
 	kept, at := t.at[keptOut], time.Time{}
 	if kept.After(later) && !q.season {
@@ -331,7 +367,7 @@ func decide(t tally, q asker) ruling {
 	case t.is[isUnread]:
 		// Another release may go to an account that can be read. This one is not
 		// refused: not every account was asked.
-		if (t.is[refusesIt] || barred || q.unread) && !q.picked {
+		if (t.is[refusesIt] || t.is[notCached] || barred || q.unread) && !q.picked {
 			return ruling{fate: goesOn, unread: true}
 		}
 		return ruling{fate: waitsRead}

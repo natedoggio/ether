@@ -12,7 +12,7 @@ import (
 )
 
 // activatedKinds is where Keep adds are on, written out apart from
-// keepActivation: on a standalone server, Real-Debrid, TorBox,
+// the table (keepPolicy.on): on a standalone server, Real-Debrid, TorBox,
 // AllDebrid and Offcloud; on a cluster, nothing.
 func activatedKinds(clustered bool) []string {
 	if clustered {
@@ -37,8 +37,8 @@ func TestKeepActivation(t *testing.T) {
 				if got := s.keepAdds.enabled(keepClass(kind)); got != want {
 					t.Fatalf("switch on %t, want %t", got, want)
 				}
-				if kind != "plugin" && s.KeepAddsAvailable() != want {
-					t.Fatalf("an enabled %s account takes Keep adds: %t, want %t", kind, !want, want)
+				if keeps := want || !clustered && slices.Contains(keepServingKinds, kind); kind != "plugin" && s.KeepAvailable() != keeps {
+					t.Fatalf("an enabled %s account keeps titles: %t, want %t", kind, !keeps, keeps)
 				}
 				claim := KeepClaim{InstallID: claimTestInstall, Lane: "keep-add", State: claimAcked, Origin: originCreated, Proof: proofStrong, ItemKind: itemTorrent, ItemID: "77"}
 				// Selection resume is Real-Debrid's alone and follows its switch.
@@ -65,16 +65,17 @@ func TestKeepActivationAccountsAndTopology(t *testing.T) {
 	f := newLifecycle(t, config.DebridRealDebrid, "ready")
 	s := f.serviceAs(nil, nil, "off:account")
 	s.ActivateKeep(false)
-	if s.KeepAddsAvailable() {
+	if s.KeepAvailable() {
 		t.Fatal("a disabled Real-Debrid account takes Keep adds")
 	}
 	s = f.service(nil, nil)
 	s.ActivateKeep(false)
-	if got := s.KeepAddKinds(); !slices.Equal(got, activatedKinds(false)) {
+	want := slices.Concat(activatedKinds(false), keepServingKinds)
+	if got := s.KeepKinds(); !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
 		t.Fatalf("standalone kinds %v", got)
 	}
 	s.ActivateKeep(true)
-	if got := s.KeepAddKinds(); len(got) != 0 {
+	if got := s.KeepKinds(); len(got) != 0 {
 		t.Fatalf("clustered kinds %v", got)
 	}
 	for _, kind := range config.DebridKinds {
@@ -82,15 +83,18 @@ func TestKeepActivationAccountsAndTopology(t *testing.T) {
 			t.Fatalf("%s still on after the cluster activation", kind)
 		}
 	}
-	if s.KeepAddsAvailable() {
+	if s.KeepAvailable() {
 		t.Fatal("clustered: an account takes Keep adds")
 	}
-	for kind := range keepActivation {
-		if err := keepGap(kind); err != nil || !slices.Contains(config.DebridKinds, kind) {
+	for kind, policy := range keepPolicies {
+		if !policy.on {
+			continue
+		}
+		if err := keepGap(kind, policy); err != nil || !slices.Contains(config.DebridKinds, kind) {
 			t.Fatalf("activated kind %s: %v", kind, err)
 		}
 	}
-	if s := NewService(config.Debrid{}, Options{}); s.KeepAddsAvailable() {
+	if s := NewService(config.Debrid{}, Options{}); s.KeepAvailable() {
 		t.Fatal("no account takes Keep adds")
 	}
 }
@@ -99,12 +103,12 @@ func TestKeepActivationAccountsAndTopology(t *testing.T) {
 // taken away, its row alone switches nothing on.
 func TestKeepActivationRefusesAGap(t *testing.T) {
 	const kind = config.DebridTorBox
-	whole, row := keepPolicies[kind], keepActivation[config.DebridTorrin]
-	t.Cleanup(func() { keepPolicies[kind], keepActivation[config.DebridTorrin] = whole, row })
+	whole, torrin := keepPolicies[kind], keepPolicies[config.DebridTorrin]
+	t.Cleanup(func() { keepPolicies[kind], keepPolicies[config.DebridTorrin] = whole, torrin })
 	on := func() []string {
 		s := newLifecycle(t, kind, "ready").service(nil, nil)
 		s.ActivateKeep(false)
-		return s.KeepAddKinds()
+		return s.KeepKinds()
 	}
 	for name, take := range map[string]func(*keepPolicy){
 		"nothing":                        func(*keepPolicy) {},
@@ -119,7 +123,9 @@ func TestKeepActivationRefusesAGap(t *testing.T) {
 			t.Errorf("without %s: on %t", name, got)
 		}
 	}
-	keepActivation[config.DebridTorrin] = true // it has no pace
+	torrinOn := torrin
+	torrinOn.on, torrinOn.adds = true, true
+	keepPolicies[config.DebridTorrin] = torrinOn // it has no pace
 	if slices.Contains(on(), config.DebridTorrin) {
 		t.Error("on without a pace")
 	}
@@ -128,7 +134,7 @@ func TestKeepActivationRefusesAGap(t *testing.T) {
 // An account takes Keep adds only when the service uses it for anything:
 // one operator policy forbids, or one whose provider failed to build, does
 // not count, as a send to it finds no provider.
-func TestKeepAddsAvailableUsesActiveAccounts(t *testing.T) {
+func TestKeepAvailableUsesActiveAccounts(t *testing.T) {
 	for _, kind := range []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridAllDebrid} {
 		cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "a", Kind: kind, Enabled: true, APIKey: testKey}}}
 		cases := []struct {
@@ -153,7 +159,7 @@ func TestKeepAddsAvailableUsesActiveAccounts(t *testing.T) {
 				}
 				s := NewService(cfg, opts)
 				s.ActivateKeep(false)
-				if got := s.KeepAddsAvailable(); got != c.want {
+				if got := s.KeepAvailable(); got != c.want {
 					t.Fatalf("available %t, want %t", got, c.want)
 				}
 				if got := s.entryByID("a") != nil; got != c.want {

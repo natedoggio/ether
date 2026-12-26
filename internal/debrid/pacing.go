@@ -446,6 +446,17 @@ func (p *accountPacer) roomFrom(n int) time.Time {
 	return until
 }
 
+// backgroundFrom is until when no background request may leave, zero if one may now. Those of
+// Keep are such requests where it has no window of its own (readAt).
+func (p *accountPacer) backgroundFrom() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	taken := slices.Clone(p.other)
+	next := p.windowAt(p.clock(), false, true, nil)
+	p.other = taken
+	return next
+}
+
 // trialRoomFrom is how many of n requests this server holds room for, and until when there
 // is none. The caller holds p.mu.
 func (p *accountPacer) trialRoomFrom(n int) (int, time.Time) {

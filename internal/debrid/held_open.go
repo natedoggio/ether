@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
@@ -166,9 +167,7 @@ func (s *Service) OpenHeld(ctx context.Context, rel core.Release, item HeldItem)
 		return nil, heldUnavailable(e.config().Kind+" cannot open a recorded item", ErrUnsupported)
 	}
 	id := strings.TrimSpace(item.ItemID)
-	_, ad := e.p.(*allDebrid)
-	_, tb := e.p.(*torBox)
-	if id != item.ItemID || !keepAddressable(e.p, id) || len(id) > 256 || (ad || tb) && !reKeepNumericID.MatchString(id) {
+	if id != item.ItemID || !heldItemID(e.p, id) {
 		return nil, heldUnavailable("the item id cannot be addressed", nil)
 	}
 	g := heldGate{s: s, e: e, rel: rel, item: item, hash: hash}
@@ -225,12 +224,18 @@ func (s *Service) OpenHeld(ctx context.Context, rel core.Release, item HeldItem)
 func (g heldGate) open(ctx context.Context, p Payload, asked func(err error, failed bool)) (Payload, error) {
 	s, e := g.s, g.e
 	cfg := e.config()
-	octx, cancel := context.WithTimeout(ctx, providerOpTimeout)
+	timeout := providerOpTimeout
+	if cfg.Kind == config.DebridDebridge {
+		timeout = debridgeStreamTimeout + 10*time.Second // as for a stream of any other Play
+	}
+	octx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	octx = context.WithValue(octx, diagnosticKey{}, diagnosticOf(octx, s.log, cfg, p.Release, g.hash))
 	octx = withTrackerRedaction(octx, p.Magnet)
 	octx, whole := withKeepWhole(octx)
+	there := false // the torrent, whatever comes of the link
 	f, dl, err := openHeldItem(octx, e.p, p.TorrentID, g.hash, keepPath(p.Path), p.Size, func(files []File, at int) error {
+		there = true
 		if err := guardProviderFiles(cfg.APIKey, files); err != nil {
 			return err
 		}
@@ -239,6 +244,13 @@ func (g heldGate) open(ctx context.Context, p Payload, asked func(err error, fai
 		}
 		return g.check(ctx, octx, &files[at], nil)
 	})
+	if keepServerOf(e.p) != nil {
+		heard := err
+		if there {
+			heard = nil
+		}
+		e.keepKnown().hearFiles(g.hash, heard, s.now())
+	}
 	if err == nil {
 		err = guardProviderURL(cfg.APIKey, dl.URL, true)
 	}
@@ -653,6 +665,9 @@ func openHeldFile(ctx context.Context, p Provider, id, hash, path string, size i
 			return -1, err
 		}
 		return at, nil
+	}
+	if keepServerOf(p) != nil {
+		return openServedFile(ctx, p, id, hash, pick)
 	}
 	var reply apiReply
 	switch p := p.(type) {

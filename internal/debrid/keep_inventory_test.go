@@ -144,11 +144,9 @@ func TestKeepSkipsUnlistedAdaptersBeforeAccountRead(t *testing.T) {
 		called = true
 		return nil, ErrListIncomplete
 	})}
-	e := newEntry(config.DebridProvider{Enabled: true, Kind: config.DebridPremiumize, ID: "pm"}, 4)
-	e.p = newPremiumize(testKey, opts)
-	db := newEntry(config.DebridProvider{Enabled: true, Kind: config.DebridDebridge, ID: "db"}, 4)
-	db.p = newDebridge(testKey, opts)
-	svc := &Service{entries: []*entry{e, db}, now: time.Now}
+	db := newEntry(config.DebridProvider{Enabled: true, Kind: config.DebridDebrider, ID: "db"}, 4)
+	db.p = newDebrider(testKey, opts)
+	svc := &Service{entries: []*entry{db}, now: time.Now}
 	if accounts := readInventories(svc, t.Context()); called || len(accounts) != 0 {
 		t.Fatal("nonbinding account included", called, len(accounts))
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
@@ -118,6 +119,15 @@ type Observation struct {
 	contradicted map[keepRowKey]bool // ids with rows that differ
 	deadline     time.Time           // of every request of a scheduled reading
 	omitted      bool                // the account has rows outside the v1 inventory
+
+	// Asked: the account has no list. It was asked for the torrents that Keep has there, and
+	// Unanswered are those that it said nothing of that counts (AskKeepAccount).
+	// SaidYes is when somebody else had a yes for one that has none here, by
+	// the clock of At.
+	Asked      bool
+	Unanswered []string
+	SaidYes    map[string]time.Time
+	silent     bool // it said nothing of too many of them for a whole list
 }
 
 // keepReach is how far a walk of the list got, told by the code that reads the
@@ -214,7 +224,7 @@ func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
 // cannot be used: it failed, or it is missing from a reading that can prove
 // it gone. The reader decides which (keep.Listing).
 func (o Observation) CopyFacts() func(context.Context, string, string, []KeepFile) ([]KeepCopyFact, error) {
-	if !o.Answered() {
+	if !o.Answered() || o.Asked {
 		return nil
 	}
 	return o.copyFacts
@@ -239,10 +249,21 @@ func (o Observation) CompleteForRestore() bool {
 	return policy.lists && !policy.history && o.CanShowPresence() && o.Coverage == CoverageComplete && o.Err == nil
 }
 
-// keepPolicy is what Keep may read from a provider kind. Every kind in
-// config.DebridKinds has an entry; a kind without one (plugins, a new
-// kind) is Unsupported and gets no request.
+// keepPolicy is what Keep may do on a provider kind, and the one place that
+// says so. Every kind in config.DebridKinds has a row; a kind without one
+// (plugins, a new kind) may nothing and gets no request. A kind either holds items
+// (lists) or serves what it has cached (serves).
 type keepPolicy struct {
+	// on: Keep gets new copies there on a standalone server (ActivateKeep), once
+	// all that needs is there too (keepGap).
+	on bool
+	// serves: it has no items. A file is cached there or not: Keep asks for that, and
+	// opens it from there. Nothing is sent to it and nothing removed. It is how many
+	// torrents one question takes, so that it can say no of each of them, 0 of a service
+	// with items. Below keepServesLeast the kind has a gap (keepGap).
+	serves int
+	// restores: the backup of an account can be put back there (AccountRestore).
+	restores bool
 	// lists: its library has a listing (Observation.walk). Every such kind can
 	// also confirm by its id that an item is there.
 	lists bool
@@ -283,21 +304,25 @@ const (
 )
 
 var keepPolicies = map[string]keepPolicy{
-	config.DebridRealDebrid: {lists: true, absence: true, gone: true, adds: true, places: placesCounted, starts: true, opens: true},
-	config.DebridAllDebrid:  {lists: true, absence: true, gone: true, adds: true, settles: true, places: placesCounted, starts: true, opens: true},
+	config.DebridRealDebrid: {on: true, restores: true, lists: true, absence: true, gone: true, adds: true, places: placesCounted, starts: true, opens: true},
+	config.DebridAllDebrid:  {on: true, restores: true, lists: true, absence: true, gone: true, adds: true, places: placesCounted, settles: true, starts: true, opens: true},
 	// Presence only until their walks are shown stable.
 	config.DebridTorrin: {lists: true, gone: true, opens: true, partial: true},
-	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true, saysCached: true, places: placesCounted, opens: true},
+	config.DebridTorBox: {on: true, restores: true, lists: true, gone: true, adds: true, places: placesCounted, settles: true, saysCached: true, opens: true},
 	// Its answer to an unknown id is not measured: the ids= list can answer
 	// with the whole account, so an empty answer proves nothing.
 	config.DebridDebridLink: {lists: true, opens: true},
 	// A rolling history: no proof that an item is gone, so it is asked for.
-	config.DebridOffcloud: {lists: true, gone: true, adds: true, places: placesUntold, opens: true, partial: true, history: true},
-	// No listing by hash.
-	config.DebridPremiumize: {},
-	config.DebridDebridge:   {},
-	config.DebridEasyDebrid: {},
-	config.DebridDebrider:   {},
+	config.DebridOffcloud: {on: true, lists: true, gone: true, adds: true, places: placesUntold, opens: true, partial: true, history: true},
+	// Without items: they say what they have cached (KeepServer). The empty rows have
+	// nothing yet that asks them for Keep.
+	config.DebridPremiumize: {on: true, serves: pmCacheBatch, opens: true},
+	config.DebridDebridge:   {on: true, serves: debridgeKeepBatch, opens: true},
+	config.DebridEasyDebrid: {on: true, serves: easyDebridBatch, opens: true},
+	// To a question for several it names those that it has, and never one that it has not.
+	// So only a question for a single torrent can say no, and nobody reads an account of
+	// some thousand kept titles with that.
+	config.DebridDebrider: {serves: 1},
 }
 
 // KeepAnswersCached reports whether a service says itself, when it is asked, what it holds cached.
@@ -306,23 +331,27 @@ func KeepAnswersCached(kind string) bool { return keepPolicies[kind].saysCached 
 // keepPolicyOf is the row of an adapter whose account's kind was asked for
 // before.
 func keepPolicyOf(p Provider) keepPolicy {
-	if p == nil {
+	switch p.(type) {
+	case nil:
 		return keepPolicy{}
+	case *keepServing:
+		return keepServingPolicy
 	}
 	return keepPolicies[p.Kind()]
 }
 
-// keepTakes is the one rule for whether accounts of a kind take Keep's adds now.
-func (s *Service) keepTakes(kind string) bool {
-	return keepPolicies[kind].lists && s.keepAdds.enabled(keepClass(kind))
+// keepsOn is the one rule for whether Keep gets new copies on accounts of a kind now, by
+// an add or as they serve them.
+func (s *Service) keepsOn(kind string) bool {
+	return keepPolicies[kind].lists && s.keepAdds.enabled(keepClass(kind)) || s.keepAdds.serves(kind)
 }
 
-// KeepTakesAdds reports whether a configured account takes Keep's adds now, one that
+// KeepTakes reports whether Keep gets new copies on a configured account now, one that
 // cannot be read too (KeepTakers).
-func (s *Service) KeepTakesAdds(providerID string) bool {
-	return slices.ContainsFunc(s.active(), func(e *entry) bool {
+func (s *Service) KeepTakes(providerID string) bool {
+	return slices.ContainsFunc(s.keepAccounts(), func(e *entry) bool {
 		cfg := e.config()
-		return cfg.ID == providerID && s.keepTakes(cfg.Kind)
+		return cfg.ID == providerID && s.keepsOn(cfg.Kind)
 	})
 }
 
@@ -353,7 +382,7 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 // eachKeepAccount is read for every active account whose list Keep reads.
 func (s *Service) eachKeepAccount(ctx context.Context, read func(*entry, config.DebridProvider) Observation) []Observation {
 	var out []Observation
-	listed := 0
+	ours := s.keepAccounts()
 	for _, e := range s.active() {
 		cfg := e.config()
 		o := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP()}
@@ -362,10 +391,9 @@ func (s *Service) eachKeepAccount(ctx context.Context, read func(*entry, config.
 			out = append(out, o)
 			continue
 		}
-		if listed >= 16 || ctx.Err() != nil {
+		if ctx.Err() != nil || !slices.Contains(ours, e) {
 			return append(out, Observation{Coverage: CoverageFailed, Err: ErrListIncomplete})
 		}
-		listed++
 		out = append(out, read(e, cfg))
 	}
 	return out
@@ -412,6 +440,10 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 	if o.Err == nil {
 		o.Err = read(ctx, func(ctx context.Context) error {
 			account, err := readProviderAccount(ctx, e.p, cfg.APIKey)
+			serves := keepServerOf(e.p) != nil
+			if serves {
+				_ = keepServed(ctx, err)
+			}
 			if err != nil {
 				return err
 			}
@@ -423,6 +455,13 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 			o.known.Store(k)
 			k.notePlan(account.places)
 			started = true
+			if serves {
+				if !account.Premium {
+					// It can still say what is cached, and gives none of it.
+					return fmt.Errorf("%s: the account's subscription has ended: %w", cfg.Kind, ErrAuth)
+				}
+				return o.ask(ctx, e, k, cfg.APIKey, began, s.now)
+			}
 			err = o.list(ctx, e.p)
 			scrubProviderError(ctx, &err, cfg.APIKey)
 			if slices.ContainsFunc(slices.Concat(o.Rows, o.reach.page), func(row ObservedItem) bool {
@@ -452,7 +491,14 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 		o.QueueRead = false
 	}
 	o.held = keepHeldBack(caller, o.whole, o.Err) || !current()
-	return o, k.took(e.p, o, began, s.now())
+	known := o
+	if o.Asked {
+		known.Rows = nil // they are its answers, for this reading alone, and no list
+	}
+	if o.silent {
+		o.Coverage, o.Err = CoveragePartial, ErrListIncomplete // of these torrents, not of the account
+	}
+	return o, k.took(e.p, known, began, s.now())
 }
 
 // keepHeldBack reports a read Ether itself kept from being made, or from being
@@ -465,7 +511,7 @@ func keepHeldBack(caller context.Context, whole *keepWhole, err error) bool {
 
 // keepView is an account with its by-id reads and no listing, k what is known of it.
 func (s *Service) keepView(e *entry, cfg config.DebridProvider, k *keepKnown) Observation {
-	o := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Absence: keepPolicies[cfg.Kind].absence}
+	o := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Absence: keepPolicies[cfg.Kind].absence || keepServerOf(e.p) != nil}
 	o.refresh = func(ctx context.Context) KeepInventory { return s.keepInventory(ctx, e, cfg, true) }
 	known := new(atomic.Pointer[keepKnown])
 	known.Store(k)

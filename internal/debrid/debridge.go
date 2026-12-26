@@ -21,6 +21,7 @@ const (
 	debridgeMaxItems      = 5000
 	debridgeMaxCacheBody  = 1 << 20
 	debridgeStreamTimeout = 60 * time.Second
+	debridgeKeepBatch     = 100 // Ether's own: each answer has the files as well
 )
 
 type debridge struct {
@@ -251,6 +252,23 @@ func (p *debridge) CheckCached(ctx context.Context, items []string) (map[string]
 		}
 	}
 	return out, nil
+}
+
+// KeepCached leaves out a degraded answer, for which an account behind this one did not say
+// anything.
+func (p *debridge) KeepCached(ctx context.Context, hashes []string) (map[string]bool, error) {
+	return p.CheckCached(ctx, hashes)
+}
+
+// KeepFiles has the files from the cache check, which leaves nothing anywhere.
+func (p *debridge) KeepFiles(ctx context.Context, hash string) ([]File, error) {
+	return p.cachedFiles(ctx, hash)
+}
+
+// KeepLink asks for a stream, for which Debridge may put the torrent on an account behind it,
+// as for any Play. Only a Play comes here.
+func (p *debridge) KeepLink(ctx context.Context, hash string, f File) (DirectLink, error) {
+	return p.Link(ctx, Handle{InfoHash: hash, Path: f.Path, Size: f.Size})
 }
 
 func debridgeFiles(raw []debridgeFile, requireLink bool) []File {

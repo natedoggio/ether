@@ -178,6 +178,13 @@ type Listing struct {
 	// account refused. Nil: it has no end.
 	Over    func() bool
 	Current func() bool
+	// Asked: the account has no list. It was asked for each torrent (TrackedTorrents), and
+	// one that it did not say anything of is Uncertain. With CanMiss the others that are not in
+	// Items got a no.
+	Asked bool
+	// SaidYes is when the service last said yes of a torrent to somebody else, a search or a
+	// Play. That ends its run of noes, as an item in a list does.
+	SaidYes map[string]time.Time
 
 	failures bool // the server knows failed copies (failedAtStep)
 
@@ -252,9 +259,9 @@ const trackedRoutes = ` FROM keep_routes r JOIN keep_holds h ON h.id=r.hold_id
 // after the provider, the hold, the item and the hash.
 func routeEvidence(failures bool) string {
 	if !failures {
-		return `status,updated_at,first_miss_at,gone_at,seen_at,CAST(NULL AS BIGINT),CAST(NULL AS BIGINT),CAST(NULL AS BIGINT)`
+		return `status,updated_at,misses,first_miss_at,gone_at,seen_at,CAST(NULL AS BIGINT),CAST(NULL AS BIGINT),CAST(NULL AS BIGINT)`
 	}
-	return `status,updated_at,first_miss_at,gone_at,seen_at,first_failed_at,failed_open_at,failed_at`
+	return `status,updated_at,misses,first_miss_at,gone_at,seen_at,first_failed_at,failed_open_at,failed_at`
 }
 
 func trackedRoutesSQL(failures bool) string {
@@ -262,7 +269,7 @@ func trackedRoutesSQL(failures bool) string {
 }
 
 func scanReadRoute(rows *sql.Rows) (r readRoute, err error) {
-	err = rows.Scan(&r.provider, &r.hold, &r.id, &r.hash, &r.status, &r.updated, &r.first, &r.gone, &r.seenAt, &r.firstFailed, &r.open, &r.failedAt)
+	err = rows.Scan(&r.provider, &r.hold, &r.id, &r.hash, &r.status, &r.updated, &r.misses, &r.first, &r.gone, &r.seenAt, &r.firstFailed, &r.open, &r.failedAt)
 	return r, err
 }
 
@@ -271,7 +278,8 @@ type readRoute struct {
 	hold, updated      int64
 	seenAt             int64
 	status             RouteStatus
-	first, gone        sql.NullInt64
+	misses             int           // in a row; 2 of one that is not gone: see lone
+	first, gone        sql.NullInt64 // of the first of them, or the second then
 	firstFailed, open  sql.NullInt64 // first_failed_at, failed_open_at
 	failedAt           sql.NullInt64
 }
@@ -312,6 +320,7 @@ func (r readRoute) proven(exact map[string]string) bool {
 
 type readChanges struct {
 	seen, reset, first, second []readRoute
+	once                       []readRoute // the second miss of a lone torrent, which decides nothing
 	listed                     []readRoute // listed unfinished after a miss
 	failing, failed            []readRoute // first reading that says failed, and the one that decides
 	open                       []int64     // holds of a failing copy that this reading leaves open
@@ -698,6 +707,14 @@ func (a ReadStart) fails(r readRoute, h *readHold) bool {
 // it present again. No other answer counts. In an outage or a freeze the first
 // is written and the second is not (accountReading.step).
 func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact map[string]string, holds map[int64]*readHold, state accountState) readChanges {
+	alone := l.Asked && lone(routes)
+	var since []readRoute // had a yes after their last no
+	for i, r := range routes {
+		if at := l.SaidYes[r.hash]; l.Asked && r.status == RoutePresent && r.first.Valid && ms(at) > r.first.Int64 {
+			since = append(since, r)
+			routes[i].misses, routes[i].first = 0, sql.NullInt64{}
+		}
+	}
 	c := readChanges{failures: l.failures, turns: map[string]copyTurn{}, account: accountReading{answers: l.CanMiss || l.Answered, frozen: state.frozen}}
 	listed := map[string]bool{}
 	for _, item := range l.Items {
@@ -737,6 +754,11 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 			case r.first.Valid:
 				c.listed = append(c.listed, r)
 			}
+		case l.Asked && l.Uncertain[r.hash]:
+			// Nobody said anything of it: that is no evidence, and takes none back.
+			if slices.ContainsFunc(since, func(s readRoute) bool { return s.hold == r.hold && s.provider == r.provider && s.id == r.id }) {
+				c.reset = append(c.reset, r)
+			}
 		case found || l.Uncertain[r.hash] || !l.CanMiss && listed[r.hash] && !h.seen,
 			!h.seen && (h.busy || h.odd || l.CopyFacts == nil && len(h.finished) > 0):
 			if r.first.Valid {
@@ -749,9 +771,15 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 		case h.verdict == copyUnsaid:
 			// Nor here, and no later reading decides.
 		case l.CanMiss:
-			if !r.first.Valid {
+			old := func(wait time.Duration) bool { return r.first.Int64 <= ms(a.at.Add(-wait)) }
+			switch {
+			case !r.first.Valid:
 				c.first = append(c.first, r)
-			} else if r.first.Int64 <= ms(a.at.Add(-accountInterval)) {
+			case alone && r.misses < 2:
+				if old(accountInterval) {
+					c.once = append(c.once, r)
+				}
+			case old(accountInterval) && !alone, old(loneMiss):
 				c.second = append(c.second, r)
 			}
 		}
@@ -764,9 +792,40 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 		}
 	}
 	c.account.tracked, c.account.affected = a.weigh(routes, l, now, state.since, holds)
-	c.account.empty = l.CanMiss && len(l.Items) == 0 && len(l.Uncertain) == 0
-	c.account.accuses = len(c.first)+len(c.failing)+len(c.second)+len(c.failed) > 0
+	c.account.empty = l.CanMiss && len(l.Items) == 0 && (l.Asked && !alone || !l.Asked && len(l.Uncertain) == 0)
+	c.account.accuses = len(c.first)+len(c.once)+len(c.failing)+len(c.second)+len(c.failed) > 0
 	return c
+}
+
+// loneMiss is how long after the second no the third has to be that loses a lone torrent.
+const loneMiss = 24 * time.Hour
+
+// lone reports that a single torrent is kept on an account that is asked for each. That its
+// service is not simply wrong shows by what it still says of the others, and here are none.
+// So a no counts there only when it is said a third time, a day after the second. The second
+// is stored as two misses since then, and is one like any other once another torrent is kept
+// there.
+func lone(routes []readRoute) bool {
+	kept := map[string]bool{}
+	for _, r := range routes {
+		if r.status != RouteGone {
+			kept[r.hash] = true
+		}
+	}
+	return len(kept) == 1
+}
+
+// TrackedTorrents are the torrents that an account without items is asked for: those that it
+// has, and those that it has lost, which can come back.
+func (s *Store) TrackedTorrents(ctx context.Context, fp string) (out []string, _ error) {
+	return out, s.each(ctx, `SELECT DISTINCT h.content_key FROM keep_routes r JOIN keep_holds h ON h.id=r.hold_id
+ WHERE r.account_fp=? AND r.next_due>0 AND r.item_id<>'' AND r.status IN ('present','failed','gone') AND h.protocol='torrent'
+ ORDER BY h.content_key`, func(rows *sql.Rows) error {
+		var hash string
+		err := rows.Scan(&hash)
+		out = append(out, hash)
+		return err
+	}, fp)
 }
 
 func (s *Store) readRoutes(ctx context.Context, a ReadStart, l *Listing) ([]readRoute, error) {
@@ -1211,7 +1270,7 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 				c.reset = append(c.reset, r) // the item is listed: that ends a run of misses
 			}
 		}
-		c.second, c.failed = nil, nil
+		c.second, c.failed, c.once = nil, nil, nil
 	} else {
 		// In an outage or a freeze a listing of an unfinished item takes no
 		// evidence back, or it would end the freeze by itself. Nor does a turn
@@ -1340,6 +1399,9 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		return false, err
 	}
 	if err := write(c.first, "misses=1,first_miss_at=?", ms(now)); err != nil {
+		return false, err
+	}
+	if err := write(c.once, "misses=2,first_miss_at=?", ms(now)); err != nil {
 		return false, err
 	}
 	// The item is listed, so either also ends a run of misses.

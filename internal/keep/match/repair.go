@@ -99,14 +99,25 @@ func (p *pass) recallLost(ctx context.Context, hash string) error {
 	if err != nil || item == "" {
 		return err
 	}
+	p.recall(account, hash, item)
+	return nil
+}
+
+// recall has the item of a torrent looked at on the account, though no list shows it. forget
+// takes that back, unless it was so before.
+func (p *pass) recall(account, hash, item string) (forget func()) {
 	if p.recalled == nil {
 		p.recalled = map[string]map[string][]string{}
 	}
 	if p.recalled[account] == nil {
 		p.recalled[account] = map[string][]string{}
 	}
-	p.recalled[account][hash] = append(p.recalled[account][hash], item)
-	return nil
+	before := p.recalled[account][hash]
+	if slices.Contains(before, item) {
+		return func() {}
+	}
+	p.recalled[account][hash] = append(slices.Clip(before), item)
+	return func() { p.recalled[account][hash] = before }
 }
 
 // boundAs says how the title comes to the copy d of rel. One that is put back is
