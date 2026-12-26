@@ -393,7 +393,8 @@ func (k *keepKnown) user() string { return k.account }
 
 // belongs is what is known of the account from here on, after the service has named its user
 // to somebody who goes by k. For another user it begins anew. That the reads of this key
-// failed, and until when they rest, is handed over.
+// failed, until when they rest, and which adds asked for a reading of their own is handed
+// over.
 func (e *entry) belongs(k *keepKnown, user string) *keepKnown {
 	if user == "" || k.account == user || e.api == nil {
 		return k
@@ -401,7 +402,7 @@ func (e *entry) belongs(k *keepKnown, user string) *keepKnown {
 	next := newKeepKnown()
 	next.account, next.keepTurns = user, k.keepTurns
 	k.mu.Lock()
-	next.whole, next.page.keepTry = k.whole, k.page.keepTry
+	next.whole, next.page.keepTry, next.reads = k.whole, k.page.keepTry, maps.Clone(k.reads)
 	k.mu.Unlock()
 	if e.api.known.CompareAndSwap(k, next) {
 		return next

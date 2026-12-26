@@ -482,7 +482,8 @@ func readCtx(t *testing.T, s *Service) context.Context {
 
 // A key that names another user than before names another account: nothing of
 // the first one is left, no missing torrent either, though the list of the second
-// is not read whole. That the reads of this key fail goes on.
+// is not read whole. That the reads of this key fail goes on, and an add that asked
+// for a reading still waits for one.
 func TestKeepAnotherUserBehindTheKey(t *testing.T) {
 	var other atomic.Bool
 	a, s := breaking(t, config.DebridRealDebrid, many(6000), func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
@@ -515,8 +516,11 @@ func TestKeepAnotherUserBehindTheKey(t *testing.T) {
 	} else {
 		k = now
 	}
-	if k.whole.failed != 6 || k.seek.failed != 0 || len(k.want) != 0 || len(k.reads) != 0 {
-		t.Errorf("%d failures, %d searches, missing %v, read for %v", k.whole.failed, k.seek.failed, k.want, k.reads)
+	if k.whole.failed != 6 || k.seek.failed != 0 || len(k.want) != 0 {
+		t.Errorf("%d failures, %d searches, missing %v", k.whole.failed, k.seek.failed, k.want)
+	}
+	if k.lastFor("an open add", a.clock.now()) != nil {
+		t.Error("an open add is answered with a reading of the first user")
 	}
 }
 
@@ -547,8 +551,6 @@ func TestKeepAnotherUserEndsWhatWasRead(t *testing.T) {
 			unnamed := s.KeepInventories(t.Context())[0]
 			s.LastKeepReading("account", "add") // it asks for the reading that follows
 			first := s.ObserveKeepAccount(t.Context(), "account", clock)
-			s.LastKeepReading("account", "add")
-			first = s.ObserveKeepAccount(t.Context(), "account", clock)
 			if first.Err != nil || unnamed.Fingerprint != "" || unnamed.Current() {
 				t.Fatalf("%s, %s: %v, before the first name %q", kind, name, first.Err, unnamed.Fingerprint)
 			}

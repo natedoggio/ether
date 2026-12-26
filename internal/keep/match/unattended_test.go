@@ -127,7 +127,11 @@ func TestNoSearchForWantOfAPlace(t *testing.T) {
 			}
 			look := func() {
 				j = waitStep(t, s, j, h.now)
-				if j.Outcome != keep.JobWaiting || j.Reason != keep.ReasonWaitingForSlot || !j.WaitingSince.Equal(executionTime) {
+				outcome, reason := keep.JobWaiting, keep.ReasonWaitingForSlot
+				if h.now.Sub(executionTime) >= 24*time.Hour { // and it goes on waiting
+					outcome, reason = keep.JobWaitedTooLong, ""
+				}
+				if j.Outcome != outcome || j.Reason != reason || !j.WaitingSince.Equal(executionTime) {
 					t.Fatalf("at %s: %+v", h.now.Sub(executionTime), j)
 				}
 				h.now = j.WaitUntil
