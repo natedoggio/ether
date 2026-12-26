@@ -1140,7 +1140,7 @@ func (s *Store) versionsSet(ctx context.Context, yes bool, titles ...int64) erro
 // beginVersions gives a show that nobody kept the versions it is to be kept in: whatever
 // it was kept in before ended with it, and so did a person's choice of that.
 func (s *Store) beginVersions(ctx context.Context, sh showRow, k Keep) error {
-	if err := s.versionsSet(ctx, false, sh.id); err != nil {
+	if err := s.versionsSet(ctx, k.chosen, sh.id); err != nil {
 		return err
 	}
 	if k.unready != nil {

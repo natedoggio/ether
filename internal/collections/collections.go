@@ -844,7 +844,7 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 	}
 	unchanged := ctx.Value(scanBuildKey{}) != nil && !freshLists(ctx) && resolved == row.rawSpec &&
 		!row.lastBuilt.IsZero() && !row.partialBuild && !res.incomplete && res.partialList == "" &&
-		len(res.keys) == 0 && res.itemCount() == 0 && res.hash == row.buildHash && res.changeEpoch == 0 && res.changePos == 0 &&
+		len(res.keys) == 0 && res.itemCount() == 0 && res.hash == row.buildHash && res.lists.String() == row.listsRead && res.changeEpoch == 0 && res.changePos == 0 &&
 		!fromLists(row.spec) && // that a list is empty still is news to who reads it (ReadStoredList)
 		s.storedEmptyBuildMatches(ctx, row, res.warnings)
 	changedAt := row.changedAt

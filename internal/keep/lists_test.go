@@ -151,6 +151,7 @@ type listsWorld struct {
 	takes  time.Time // until when no account takes an add
 	noName map[core.RatingKey]bool
 	second []core.RatingKey // what the source of a second list has, "b:1"
+	later  []core.RatingKey // ListReading.Later
 }
 
 var ownReadings atomic.Int64
@@ -186,7 +187,9 @@ func newListsWorld(t *testing.T, c ListChoice, has ...core.RatingKey) *listsWorl
 				return own(w.second...), nil
 			}
 			if w.stamp == nil {
-				return own(w.has...), w.failed
+				in := own(w.has...)
+				in.Later = w.later
+				return in, w.failed
 			}
 			return ListReading{Titles: w.has, Stamp: w.stamp}, w.failed
 		}}
@@ -1546,10 +1549,12 @@ func TestListsPlans(t *testing.T) {
 	for _, q := range []planRow{
 		{"jobs due", "keep_jobs_rank", counted(listJobsDueSQL + aheadSQL), []any{now + 3600_000, now, now}},
 		{"jobs that wait for an account", "keep_jobs_wait_account", counted(listJobsWaitSQL(store.DialectOf(w.db))), []any{now}},
+		{"those kept in all of some versions", "title_key", withAllSQL(200, 3), append(append(anys(films(1000, 200)), "auto", "uhd", "small"), 3)},
 		{"shows due", "keep_titles_look", listShowsDueSQL, []any{now, 20}},
 		{"leaving", "keep_list_titles_leaving", leavingTitleSQL, []any{now}},
 		{"departures", "keep_list_titles_leaving", `SELECT EXISTS(` + leavingTitleSQL + `)`, []any{now}},
 		{"waiting", "keep_list_titles_waiting", waitingTitleSQL, []any{now, now}},
+		{"waiting beside lists that wait", "keep_list_titles_waiting", ofListsSQL + ` AND t.list_id NOT IN (?,?)` + firstWaitingSQL, []any{now, now, 98, 99}},
 		{"next", "keep_list_titles_after", nextAfterSQL, []any{now}},
 		{"shows with seasons to be looked at", "keep_seasons_look", listShowsSQL[0], []any{now, 20}},
 		{"shows with seasons with a release", "keep_seasons_lead_line", listShowsSQL[1], []any{20}},
@@ -2537,58 +2542,6 @@ func TestRoomFrom(t *testing.T) {
 		if err != nil || room != tc.room || !from.Equal(tc.from) {
 			t.Errorf("%+v: %t from %s, %v", tc, room, from, err)
 		}
-	}
-}
-
-// The places of lists are for titles: each has one, in however many versions it is, and also
-// if one version is due while another waits for an account.
-func TestListRoomIsForTitles(t *testing.T) {
-	const search, wait, line, rest = `status='queued',due_at=0`,
-		`status='waiting',outcome='waiting',wait_provider_id='p',wait_account_fp='a',wait_need='download',due_at=9000000000000`,
-		`status='waiting',outcome='waiting',wait_provider_id='p',wait_account_fp='a',wait_need='add',due_at=9000000000000`,
-		`status='waiting',outcome='no-release',due_at=9000000000000`
-	world := func(n int) *listsWorld {
-		w := newListsWorld(t, ListChoice{}, films(1, n)...)
-		w.svc.Further = furtherOf
-		w.feeder.InVersions = func(ctx context.Context, k Keep) Keep { return w.svc.InVersions(ctx, k) }
-		w.feed()
-		return w
-	}
-	for _, tc := range []struct {
-		name        string
-		auto, uhd   string
-		takes, none int // titles at work of 4, while an account takes one, and while none does
-	}{
-		{"all are searched for", search, search, 4, 4},
-		{"one is, the other waits for an account", search, wait, 4, 4},
-		{"one is, the other is in line for an add", search, line, 4, 4},
-		{"both wait for an account", wait, wait, 0, 4},
-		{"both are in line for an add", line, line, 4, 4},
-		{"one is in line, the other rests", line, rest, 4, 4},
-		{"both rest", rest, rest, 0, 0},
-	} {
-		w := world(4)
-		w.exec(`UPDATE keep_jobs SET ` + tc.auto + ` WHERE keep_id IN (SELECT id FROM keep_titles WHERE version_of IS NULL)`)
-		w.exec(`UPDATE keep_jobs SET ` + tc.uhd + ` WHERE keep_id IN (SELECT id FROM keep_titles WHERE version_of IS NOT NULL)`)
-		for takes, want := range map[bool]int{true: tc.takes, false: tc.none} {
-			if n := must(w.s.listWork(t.Context(), takes, w.clock.db)); n != want {
-				t.Errorf("%s, an account takes one: %v: %d at work, want %d", tc.name, takes, n, want)
-			}
-		}
-	}
-
-	w := world(100)
-	kept := func() (n int) {
-		check(t, w.db.QueryRowContext(t.Context(), `SELECT COUNT(DISTINCT title_key) FROM keep_titles`).Scan(&n))
-		return n
-	}
-	if n := kept(); n != listAhead {
-		t.Errorf("%d titles are kept at first, want %d", n, listAhead)
-	}
-	w.exec(`UPDATE keep_jobs SET due_at=? WHERE keep_id IN (SELECT id FROM keep_titles WHERE version_of IS NULL)`, ms(w.clock.db.Add(48*time.Hour)))
-	w.feed()
-	if n := kept(); n != listAhead {
-		t.Errorf("%d titles are kept while versions of the first ones wait", n)
 	}
 }
 

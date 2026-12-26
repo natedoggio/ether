@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"strings"
@@ -78,6 +79,9 @@ func recordKey(rec *vault.Record) vault.Key {
 	}
 	return ""
 }
+
+// protocol is the one of h as it is stored.
+func (h Hold) protocol() string { return cmp.Or(h.Protocol, UsenetProtocol) }
 
 // vaultKey is the key of the vault record that describes h's content.
 func (h Hold) vaultKey() string {

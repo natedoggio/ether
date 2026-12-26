@@ -276,10 +276,11 @@ gives an `id`: one that it does not know is refused. While a server of the clust
 for further versions none can be added, and while one is too old for their `sources` none can
 be chosen; what is saved already stays, and everything else can be saved. A save without a version that titles are kept in answers HTTP 409
 with code `version_in_use` and the numbers in `versions`, and saves nothing: take it from them
-first. A server that does not run Keep changes no further version.
+first. So does one without a version that a running import keeps titles in: `importing` is how
+many of them are still to do. A server that does not run Keep changes no further version.
 
 A title that somebody begins to keep, by a press, a yes to a request or a list, gets the
-versions for its kind. Beside a server that is too old a press and a yes get HTTP 409 with
+versions for its kind. A [list](#kept-lists) can name versions of its own. Beside a server that is too old a press and a yes get HTTP 409 with
 code `older_server`, and lists wait with a title that nobody keeps yet. What is kept already stays as it is, except that the
 titles of a version have its profile when that changes in the settings.
 
@@ -595,13 +596,14 @@ replacing it. While reads leave open whether another item has it, the title
 stays `ready`, until one a day after the first such read leaves it open too. It ends when a read shows the copy finished again
 or finds another copy with the title's file. `not-held/unconfirmed` is a
 copy from Usenet that is not known to be whole on the present providers: they
-are others than before and have not been asked yet, an article was missing and
+are others than before and have not been asked yet, it came with an import and
+nobody has asked for it yet, an article was missing and
 is asked for once more after an hour, or the stored NZB describes the file
 otherwise now. The stored NZB can still play. It has `check` with `reason`
-(`providers-changed`, `articles-missing`, `file-changed`, or why the last
+(`providers-changed`, `not-checked` after an import, `articles-missing`, `file-changed`, or why the last
 look came to nothing: `provider-trouble`, `unproven`, `unreadable`, `no-answer`) and `at`, when it was last
-asked for, and `nextAt`, when it is asked for again (not known after a change of the
-providers: all copies are asked for one after another). It has no `places`. A `ready`
+asked for (left out if it never was), and `nextAt`, when it is asked for again (not known after a change of the
+providers or an import: all copies are asked for one after another). It has no `places`. A `ready`
 copy from Usenet has `check` only with the reason `unproven`: no check could prove
 that it is whole.
 `not-held/refused` is a title whose copy a person blocked, for the title or for all, while
@@ -1453,7 +1455,17 @@ A choice is `{"source":"collection:42"}` with, optionally, one of `"first":25`
 (only its first titles, 1 to 5000) and `"now":true` (only what is added from now
 on), and `"shows":{"seasons":"all","future":true,"specials":false}`, how much is
 kept of a show that nobody keeps yet; `seasons` is `all` or `none`. Without
-`shows` it is the whole show. `PUT` also takes `seen`, the `titles` of the preview
+`shows` it is the whole show.
+
+`"versions":["household","v_..."]` names the [versions](#several-versions-of-kept-titles) in
+which titles that the list brings are kept: just these, whichever titles the household has
+them for. Without it, or with none, they are those of the household. It counts for titles that
+nobody keeps yet and that Keep takes from then on, also for those that wait on the list
+already. The choice itself begins no search.
+For these titles the versions count as chosen, so what the household changes leaves them
+alone. A watchlist that asks names none.
+
+`PUT` also takes `seen`, the `titles` of the preview
 that was shown, and `revision`, that of the list if it is there already. It confirms
 what is on the list then: whatever comes later was added later. The answer has the list
 with what became of its titles.
@@ -1485,8 +1497,9 @@ A preview has `titles` (on the list), `counts` (of them that the choice counts),
 are not kept yet it adds up `seasons` and `episodes` to search for, `upcoming` and
 `episodesUnknown`; `unknown` shows have nothing stored, and `uncounted` are beyond the
 first 300. `versions` has the [further versions](#several-versions-of-kept-titles) that these
-titles are kept in, each with its `name` and the new titles it is `for`, left out if there are
-none. Nothing is searched for here, so nothing tells what will be found, nor how long
+titles are kept in as the household has it, each with its `name` and the new titles it is
+`for`, left out if there are none or the choice names its own. Then `without` is how many of those
+that are kept lack one of the versions named, left out for none: they stay as they are. Nothing is searched for here, so nothing tells what will be found, nor how long
 it takes: that goes by what the sources and the accounts take in a day.
 
 `GET /ether/api/kept-lists` answers
@@ -1520,6 +1533,9 @@ an add, and there is no Usenet provider); `ready` is true without any. Of a list
   what Ether reads of a longer list is not missing), `before` (there
   before "from now on"), `leaving`, `left` (wanted no more, but stayed: with a copy now or before, or a show of
   which an episode was switched off) and `stopped`.
+- `releases` is there, and true, for the movie collections that an import from Radarr switched on
+  with `now`: what is new in them goes by the day a film comes out, not by when the list has it.
+  Another choice than `now` ends that.
 - `readAt` is when it was last read, and `newAt` when all its accounts and lists had
   last been read anew by then. Each is left out if that never was.
 - `by` is who switched it on, for the owner only; `name` is left out for one who is gone.
@@ -1531,6 +1547,16 @@ an add, and there is no Usenet provider); `ready` is true without any. Of a list
   them was never read, or not to its end; `now` and `first` cannot be chosen meanwhile) or
   `no-profile` (there is no profile to keep its titles with). For `unread`, `readAt` is
   when it could be read last, and for `old`, `newAt` is since when nothing new came.
+- `versions` are the IDs of those that it names, left out for one that goes by the household.
+  `versionsGone` has those of them that are not given to new titles any more or have left the
+  settings, each with `id` and `name`, and is left out without any. The others still count.
+  Once none is left, new titles of the list are kept as the household has it. One that comes
+  back counts again.
+
+Beside `lists` there is `versions`: those that a list can name, each with `id` and `name`,
+which is empty for a `household` without one. While the household has one version alone it is
+left out, unless a list that is on names versions, and what a list that is off named is left
+out too.
 
 `asking` has the watchlists that ask, for whoever may see that viewer's; `waiting` is how many
 of its titles wait only because ten of the viewer's requests are open, 0 while fewer are.
@@ -1557,7 +1583,7 @@ source is `gone`:
 | --- | --- |
 | `not-built` | The collection has to be built first, also after an edit |
 | `private` | It is a viewer's own collection |
-| `other-sources` | It has a chart, the catalogue or an add-on among its sources, or none |
+| `other-sources` | It has a chart, the catalogue or an add-on among its sources, a TMDB collection beside another source, or none |
 | `per-viewer` | It is not the same for each viewer: by taste, or by what they watched |
 | `changing` | It changes by itself: rotating, random or titles that are not out yet |
 | `watchlists-off` | Watchlists are switched off |
@@ -1601,6 +1627,8 @@ is deleted from an account.
 | 409 | `list_not_built` | The collection has to be built first, also after an edit |
 | 409 | `list_unread` | The source is no such list, or cannot be read now (`why`, with `?source=`) |
 | 409 | `list_changed` | The list grew suddenly since the preview, or more titles are `left` than were `seen` |
+| 409 | `version_gone` | The household does not have a version that is named, or gives it to no new title. Not for one that the list, which is on, names already |
+| 409 | `older_server` | Versions are named, and another server is too old to see that. Not if the list is on and names all of them already |
 | 409 | `never_read` | `now` or `first` while some of the list was never read |
 | 404 | `not_found` | There is no such list, or the title is not stopped for it |
 | 409 | `changed` | The list is another since `revision`, or there is one and none was sent |
@@ -1729,26 +1757,112 @@ server owner can do this. It changes nothing in Sonarr or Radarr.
 | Request | Result |
 | --- | --- |
 | `GET /ether/api/arr-integrations/{connection}/keep` | How far it is, and once all is read what it would do |
-| `POST /ether/api/arr-integrations/{connection}/keep` | Has the server read. What was read before and not confirmed is forgotten |
+| `POST /ether/api/arr-integrations/{connection}/keep` | Has the server read. What was read before and not confirmed is forgotten, and so is what an import could not do |
 | `POST /ether/api/arr-integrations/{connection}/keep/confirm` | Brings in what was read |
+| `POST /ether/api/arr-integrations/{connection}/keep/retry` | Tries again what an import could not do. If there is nothing, the answer is just how far it is |
 | `DELETE /ether/api/arr-integrations/{connection}/keep` | Ends it. What is kept by then stays |
+| `DELETE /ether/api/arr-integrations/{connection}/keep/given-up` | Forgets what an import could not do, and ends nothing |
 
 Only a reading needs the connection to be switched on, and only that asks the server
 anything. An import that was read goes on while its connection is off, can be confirmed and
 ended then, and ends when the connection is deleted.
 
+`import` is which import it is, once there is one: a server that is read again has another one.
+The confirmation takes it, `{"import":12}`, and is 409 `import_changed` if that one is not there
+any more, as the person saw other numbers. Without it the one that is there is confirmed.
+
 `state` is `none`, `reading`, `ready` or `running`; `off` is there, and true, while Keep is
 off. `titles` is how many are still to do, `read` how many of them are read and `waits` how
 many were put off because something did not answer; `waitsFor` names the accounts that
-cannot be read among that. `noAdds` is there, and true, while no account takes adds and there
-is no Usenet provider: titles that are not on the accounts wait then. What was read and not confirmed is forgotten after a
+cannot be read among that (`Usenet` for its providers). `noAdds` is there, and true, while no
+account takes adds and there is no Usenet provider: titles that are not on the accounts wait
+then. `olderServer` is there, and true, while a server of the household runs a version that does
+not know imports as this one does: the import waits then in whatever state it is, and beginning
+or confirming one is 409 `older_server`. What was read and not confirmed is forgotten after a
 week.
 
-A `ready` one has each title in one of six numbers: `films` and `shows` that are monitored
+A household with several versions has them in `versions`, that of home first, each with its
+`id`, its `name` (left out for the first if nobody named it) and its `profile`. The reading
+takes the one that the titles are to be kept in, `{"version":"v_1a2b3c"}`, with `household` for
+the first; `version` says it from then on. Without a body, or without a version in it, new
+titles are kept in the versions that the household keeps such titles in, as after a press, and
+nobody has chosen those; what is kept in any version stays as it is. Only what is not monitored
+there, and is kept for its copies alone, is in the first version alone; of a show that is
+monitored and gets several versions such an episode does not come. With one:
+
+- A title that is not kept yet is kept in this version alone. One that is kept in others gets it
+  beside those, and one that is kept in it already counts as `kept`. The versions of these
+  titles count as chosen for them, as with a choice on the page of a title.
+- In a further version all titles have the profile of that, and `profiles` and `choices` are left
+  out.
+- A show has its versions as a whole. An episode comes with the import if it is found on the
+  accounts, or if it is monitored there and not only on a disk (or `disk` is true). If these are
+  not all episodes that a kept show is kept with, the show stays as it is and is in none of the
+  six numbers below, but in `parts`: how many these are, with up to 200 in `partsOf`. `of` is
+  how many episodes at most would be searched for if one came in, and `partEpisodes` that of all;
+  `partAdded` of them are new to the shows. `{"whole":true}` in the confirmation gives them the
+  version too, and has searched for what is not monitored there as well. If episodes that such
+  a show is kept with do not come as their copies are from Usenet, `usenet` is how many, and
+  `episodes` names up to 50 of them.
+- If the server has more of a kept show monitored than the show is kept with, the show gets
+  these episodes, in each of its versions. `added` is how many of them are out: they are searched
+  for in the versions that the shows have already, too. Nothing is switched off by an import. So
+  of several servers read the one with the most episodes first: its shows are then whole in its
+  version, and those with a part of them ask. The other way round the shows are widened.
+- The accounts are looked at after the confirmation, so before that these numbers are the most
+  that it can come to. `ifFound` is how many kept shows are a part too if not every copy is found
+  of what the server has of them and does not monitor. They are in the numbers below, and also
+  in `partsOf` and `partEpisodes`, where their `why` is `if-missing`: `whole` holds for them too.
+- The numbers go by `disk` in the request, `?disk=true` with what is only on a disk.
+- What a show is kept with is looked at once more when its turn comes. One that is only there in
+  part by then stays as it is.
+
+A version that is not there is 409 `import_version`, for the reading and the confirmation. If
+it goes while an import runs, the import ends and the log says why; a show that it has kept by
+then has its copies bound first. While a server of the household runs a version of Ether that
+does not know this, a named version is 409 `older_server`.
+
+`stopped` is how many titles a person stopped here (`DELETE` of a kept title with `?for=all`) that
+nobody has kept since: an import does not bring them back, and they are in no other number.
+
+A Radarr is also asked for its collections. `collections` is how many
+collections of films it monitors that are no list here yet, with the names of up to 200 in
+`collectionsOf`. `{"collections":true}` in the confirmation has their new films kept from now on:
+for each one Ether takes the collection here that is all of that TMDB collection and nothing
+else, or makes one that no app shows, and switches it on as a list with `releases`: a film is new
+if it comes out after the day on which the list is switched on. One that was out before is
+`before`, whenever TMDB adds it, and one without a date waits until it has one. The list is
+switched on together with its first reading. What Radarr had of the films in that one, in any
+state, or marks as excluded in the collection is `before` too, also if it is released later. A
+film that TMDB puts into the collection only afterwards goes by its day alone. While TMDB has not
+said what is in a collection it is not switched on and is asked for again. A
+collection that is a list here already, on or off, stays as it is. This is a step of the import:
+it needs the server no more and goes on after a restart, and while it is under way `collections`
+is how many are left. After a day in which none could be switched on `collectionsGivenUp` names all
+that are left, also with the state `none`, until a `POST` to `/retry` or a `DELETE` of `/given-up`. `collectionNeeds` names what lists lack here, as with the
+list of a collection; the titles come without the collections then. `collectionsUnread` is there,
+and true, if Radarr did not say its collections: a new reading asks again.
+`serverTooOld` is its version then, if that is one without them (before 4.2).
+`missingFilms` is how many films of the monitored collections are released, not there and
+not marked as excluded, with up to 200 in `missing`, each with its `key`, `name` and `year`. They are only named.
+
+Ether does not search for what the server has already from Usenet. `usenet` is how many films are
+monitored there with a copy from Usenet of which Ether has no NZB: they are left out and
+are in none of the numbers below, and a later import finds them again. `usenetShows` is how many
+shows have such episodes, and `usenetEpisodes` how many these are: the shows come without them,
+as if the server did not monitor them and had no file, and a person can switch each one on. Up to
+200 of both are in `usenetOf`, a show with its number in `of`. `usenetParts` are those of
+`parts` with such episodes: they do not come, are not in `usenetShows`, and are in `usenetOf`. `{"usenet":true}` in the
+confirmation brings all of them in and has them searched for; `?usenet=true` in the request has
+the numbers with them.
+
+A `ready` one has each other title in one of six numbers: `films` and `shows` that are monitored
 there, `unmonitored` ones with a file to look for, `idle` ones that are not monitored and
 have none, `kept` ones (kept already, and left as they are) and `unrecognized` ones. Of the
-first three it has `episodes` that are monitored, `files` of what is monitored that can be
-looked for, `disk` (nothing tells where the file came from) and `unwanted` (files of what is
+first three it has `episodes` that are monitored (`disk` and `profiles` are also of the shows
+in `parts`), `files` of what is monitored that can be
+looked for (`untold` of them are files of which the server does not say what download they
+are from: they are searched for if they are not found), `disk` (nothing tells where the file came from) and `unwanted` (files of what is
 not monitored); an episode that is not recognized is in none of these. `historyCut` is there,
 and true, if the server did not answer for all of its history and files may have no copy to
 look for by that. `profiles` has the number of titles and the profile of the same name here,
@@ -1758,7 +1872,7 @@ not recognized or not all of them, with up to 200 in `leftOut`: each names up to
 `episodes`, and `of` is how many there are. `cut` names accounts of which Ether does not see
 all, by their kind or because their list goes on after what Ether reads of one. In a cluster
 only the server that reads the accounts knows the latter; another names them once it has read
-the account itself. The confirmation takes `{"profiles":{"4":"4K"},"disk":false}`: the
+the account itself. The confirmation takes `{"profiles":{"4":"4K"},"disk":false,"usenet":false}`: the
 profile here for each there, where one that is left out gets the profile of the title's
 library, and whether what is only on a disk is searched for too. A title is played by the
 profile of its library in any case, with a search where its copy is not good enough for that
@@ -1771,7 +1885,25 @@ one.
 - A copy is called by the server's name of its release if that says a quality, else by the
   name of the torrent, and never by that of one episode if it has more. What Ether knows
   already keeps its name.
-- What is not found is missing like any other title. Films, and shows of which nothing is
+- A copy from Usenet is taken over if Ether has its NZB stored: because the server had it from
+  Ether's own download client, whose record names the file, also when the download is removed
+  there since, or because Ether got the same post from the same indexer. That is told by the
+  site that the GUID of the server's grab is an address of; if the GUID is a bare ID, by the
+  site of the post's page, which has to name that ID. An indexer that Ether has through Prowlarr
+  or Hydra cannot be told like that. Then the file is the one that is called like the title
+  among all videos of the NZB, and has the exact size; if two can be meant, neither is taken.
+  The size of a `.strm` file says nothing. No indexer is asked and nothing is downloaded, so what
+  is found is what Ether itself has downloaded before.
+- Such a copy is `not-held/unconfirmed` with the `reason` `not-checked` at first. It plays, and it
+  is asked for behind the import, all of its articles, one copy after another and never beside a
+  play: then it is `ready`, or lost like any other copy. While nobody can say it stays as it is, and
+  only a person's own search for that title looks for another one.
+- A film whose copy is from Usenet and cannot be taken over is left out and named in the log. A
+  show comes without such episodes: they are switched off, also if the binding fails in the end,
+  and what is new of it is kept. With `{"usenet":true}` in the confirmation both are searched
+  for. The files of an NZB that nobody has opened yet are read before, which waits while
+  somebody plays, and for a film or a monitored episode while no Usenet provider answers.
+- What else is not found is missing like any other title. Films, and shows of which nothing is
   found, are kept a few at a time while little else is searched for. A show of which something
   is found is kept at once, and the seasons of a show then take their turn like those of any
   show.
@@ -1803,7 +1935,7 @@ one.
   episodes that come later to a season that is not monitored there are kept too.
 - Import lists, tags, folders, naming, blocklists, delay profiles, indexers and minimum
   availability are not brought over.
-- A second import brings in what is new.
+- A second import brings in what is new, and one for another version gives it to what is kept.
 
 ## Calendar
 

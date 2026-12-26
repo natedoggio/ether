@@ -17,6 +17,7 @@ import {
   OFF_STATES,
   TITLE_STATES,
   choiceLine,
+  choiceOf,
   gatheringLine,
   keepIsHidden,
   keepOffLine,
@@ -26,9 +27,12 @@ import {
   offersKeeping,
   sameChoice,
   troubleLine,
+  versionNames,
+  versionsGoneLine,
   whyNotLine,
   type KeptList,
   type KeptListChoice,
+  type KeptListVersion,
   type KeptListsAnswer,
 } from "../../lib/keptLists";
 import { Drawer } from "../Drawer";
@@ -187,7 +191,7 @@ export function KeepListDrawer({
       },
       {
         chosen: true,
-        done: ({ lists: [now] }) => !!now?.on && sameChoice(choiceOf(now), choice),
+        done: ({ lists: [now] }) => !!now?.on && sameChoice(now, choice),
       },
     );
   };
@@ -278,6 +282,7 @@ export function KeepListDrawer({
     list && states.length ? (
       <KeepListStates list={list} states={states} manage={manage} busy={busy} act={act} />
     ) : null;
+  const goneLine = list ? versionsGoneLine(list) : null;
   // Another choice came from elsewhere while this one was being made.
   const overtaken = choosing && !!touched && touched.revision !== list?.revision && !view.writing;
 
@@ -318,10 +323,12 @@ export function KeepListDrawer({
             {choosing ? (
               keepable ? (
                 <>
-                  {list?.on ? <Now choice={saved} /> : null}
+                  {list?.on ? <Now choice={saved} versions={data.versions} /> : null}
+                  {goneLine ? <p className="break-words text-fg">{goneLine}</p> : null}
                   {choice ? (
                     <KeepListPreview
                       state={preview}
+                      only={(choice) => versionNames(choice, data.versions)}
                       neverRead={!!data.source?.neverRead}
                       onRetry={again}
                     />
@@ -332,6 +339,8 @@ export function KeepListDrawer({
                   <KeepListChoice
                     draft={draft}
                     saved={saved}
+                    versions={data.versions ?? []}
+                    names={!!list?.versions?.length}
                     neverRead={!!data.source?.neverRead}
                     disabled={view.writing}
                     focus={changing}
@@ -344,6 +353,7 @@ export function KeepListDrawer({
             ) : list?.on ? (
               <On
                 list={list}
+                versions={data.versions}
                 off={data.missing.includes("keep")}
                 asked={asking ? <KeepListTitles of={asked} /> : null}
                 rows={rows}
@@ -368,16 +378,22 @@ export function KeepListDrawer({
   );
 }
 
-const choiceOf = ({ first, now, shows }: KeptList): KeptListChoice => ({ first, now, shows });
-
-const choiceDetails = ({ shows }: KeptListChoice) =>
-  [showsLabel(shows), shows.specials ? t("Specials") : ""].filter(Boolean).join(" · ");
+const choiceDetails = (choice: KeptListChoice, versions?: KeptListVersion[]) => {
+  const names = versionNames(choice, versions);
+  return [
+    showsLabel(choice.shows),
+    choice.shows.specials ? t("Specials") : "",
+    names ? t("Kept only in these versions: {names}", { names }) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+};
 
 /** The choice a list has while another one is made. */
-function Now({ choice }: { choice: KeptListChoice }) {
+function Now({ choice, versions }: { choice: KeptListChoice; versions?: KeptListVersion[] }) {
   return (
-    <p className="text-fg-muted">
-      {t("Now: {choice}", { choice: `${choiceLine(choice)} · ${choiceDetails(choice)}` })}
+    <p className="break-words text-fg-muted">
+      {t("Now: {choice}", { choice: `${choiceLine(choice)} · ${choiceDetails(choice, versions)}` })}
     </p>
   );
 }
@@ -393,6 +409,7 @@ function keepLabel(ready: PreviewedChoice | undefined, on: boolean): string {
 /** How far a list is, what it asks, and what can be done with it. */
 function On({
   list,
+  versions,
   off,
   asked,
   rows,
@@ -403,6 +420,7 @@ function On({
   onStop,
 }: {
   list: KeptList;
+  versions?: KeptListVersion[];
   /** Keep is switched off. */
   off: boolean;
   /** The titles it asks about. */
@@ -416,9 +434,12 @@ function On({
   onStop: () => void;
 }) {
   const asking = list.titles.asking ?? 0;
-  const lines = [off ? keepOffLine() : null, gatheringLine(list), troubleLine(list)].filter(
-    Boolean,
-  );
+  const lines = [
+    off ? keepOffLine() : null,
+    gatheringLine(list),
+    troubleLine(list),
+    versionsGoneLine(list),
+  ].filter(Boolean);
   return (
     <>
       {asking ? (
@@ -440,7 +461,9 @@ function On({
       {off ? <KeepSwitchLink /> : null}
       <div>
         <p className="font-medium text-fg">{choiceLine(list)}</p>
-        <p className="mt-0.5 text-fg-muted">{choiceDetails(list)}</p>
+        <p className="mt-0.5 break-words text-fg-muted">
+          {choiceDetails(choiceOf(list), versions)}
+        </p>
       </div>
       {rows ? (
         rows
@@ -485,6 +508,40 @@ function CheckAgain({ busy, onClick }: { busy: boolean; onClick: () => void }) {
 const LINK =
   "inline-flex min-h-10 items-center font-medium text-fg underline underline-offset-2 break-words";
 
+/** What lists need that is not there, each with the page where it is set. */
+export function ListNeeds({ missing }: { missing: string[] }) {
+  // Each is set on a page that only the owner can open.
+  const owner = !useAppOptional()?.boot.admins;
+  const needs: Record<string, { text: string; to?: string }> = {
+    keep: { text: keepOffLine(), to: KEEP_HREF },
+    feed: { text: t("An indexer with a release feed"), to: "/sources/indexers" },
+    monitor: { text: t("New releases set to “When they can play”"), to: "/services/tmdb" },
+    accounts: {
+      text: t("A debrid account that takes kept titles, or a Usenet provider"),
+      to: "/sources/debrid",
+    },
+    servers: { text: t("All servers updated to this version of Ether"), to: "/cluster" },
+  };
+  return (
+    <ul className="space-y-1 text-fg">
+      {missing.map((need) => {
+        const known = needs[need];
+        return (
+          <li key={need} className="break-words">
+            {known?.to && owner ? (
+              <Link to={known.to} className={LINK}>
+                {known.text}
+              </Link>
+            ) : (
+              (known?.text ?? need)
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 /** What has to be there before a list can be switched on, in place of its button. */
 function Missing({
   missing,
@@ -495,37 +552,13 @@ function Missing({
   busy: boolean;
   onAgain: () => void;
 }) {
-  // Each is set on a page that only the owner can open.
-  const owner = !useAppOptional()?.boot.admins;
-  const needs: Record<string, { text: string; to?: string }> = {
-    keep: { text: keepOffLine(), to: KEEP_HREF },
-    feed: { text: t("An indexer with a release feed"), to: "/sources/indexers" },
-    monitor: { text: t("New releases set to “When they can play”"), to: "/services/tmdb" },
-    accounts: { text: t("A debrid account that takes kept titles"), to: "/sources/debrid" },
-    servers: { text: t("All servers updated to this version of Ether"), to: "/cluster" },
-  };
   return (
     <section
       aria-label={t("Still missing")}
       className="space-y-2 rounded-lg border border-border bg-bg-subtle p-3"
     >
       <p className="font-medium text-fg">{t("Still missing")}</p>
-      <ul className="space-y-1 text-fg">
-        {missing.map((need) => {
-          const known = needs[need];
-          return (
-            <li key={need} className="break-words">
-              {known?.to && owner ? (
-                <Link to={known.to} className={LINK}>
-                  {known.text}
-                </Link>
-              ) : (
-                (known?.text ?? need)
-              )}
-            </li>
-          );
-        })}
-      </ul>
+      <ListNeeds missing={missing} />
       <CheckAgain busy={busy} onClick={onAgain} />
     </section>
   );

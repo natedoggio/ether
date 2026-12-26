@@ -2,6 +2,7 @@ package keep
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -697,5 +698,119 @@ func TestAllowAgain(t *testing.T) {
 		if err := w.svc.AllowAgain(ctx, actor(3, "sources.view"), w.list.ID, film); !errors.Is(err, ErrForbidden) {
 			t.Errorf("for a reader: %v", err)
 		}
+	}
+}
+
+// What is new in a collection of films goes by the day it comes out, and not by when somebody
+// read it first. has: the server of an import has the film, which is asked once, for the films of
+// the first reading.
+func TestListByRelease(t *testing.T) {
+	on := time.Date(2026, 3, 10, 15, 0, 0, 0, time.UTC)
+	day := func(n int) time.Time { return time.Date(2026, 3, 10+n, 0, 0, 0, 0, time.UTC) }
+	all := films(1, 1)
+	film := all[0]
+	type at struct {
+		out  time.Time
+		want ListState // "" for no row
+	}
+	gone := time.Unix(1, 0) // it is not on the list
+	for _, tc := range []struct {
+		name string
+		has  bool
+		read []at
+	}{
+		{"out long ago", false, []at{{day(-700), ListBefore}, {day(-700), ListBefore}}},
+		{"out on that day", false, []at{{day(0), ListBefore}}},
+		{"out the day after", false, []at{{day(1), ListKept}}},
+		{"out long ago, read late", false, []at{{gone, ""}, {gone, ""}, {day(-700), ListBefore}}},
+		{"to come, read late", false, []at{{gone, ""}, {day(30), ListKept}}},
+		{"without a date, then to come", false, []at{{time.Time{}, ListBeyond}, {time.Time{}, ListBeyond}, {day(30), ListKept}}},
+		{"without a date, then an old one", false, []at{{time.Time{}, ListBeyond}, {day(-9000), ListBefore}, {day(30), ListBefore}}},
+		{"new, then found to be out before", false, []at{{day(30), ListKept}, {day(-5), ListKept}, {time.Time{}, ListKept}}},
+		{"there before, then put off", false, []at{{day(-1), ListBefore}, {day(90), ListBefore}}},
+		{"the server has it, to come", true, []at{{day(30), ListBefore}, {day(60), ListBefore}}},
+		{"the server has it, without a date", true, []at{{time.Time{}, ListBefore}, {day(30), ListBefore}}},
+		{"the server has it, and the collection only later", true, []at{{gone, ""}, {gone, ""}, {day(30), ListKept}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newListsWorld(t, ListChoice{Now: true})
+			ctx := t.Context()
+			w.clock.db = on
+			must(w.s.db.ExecContext(ctx, `DELETE FROM keep_lists`))
+			other := core.MovieKey(2) // so that no reading is empty
+			for n, r := range tc.read {
+				in := ListReading{Titles: []core.RatingKey{other}, Out: map[core.RatingKey]time.Time{other: day(-900)}, Stamp: ListStamp{"a": fmt.Sprint(n)}, Settled: true}
+				if !r.out.Equal(gone) {
+					in.Titles = append(in.Titles, film)
+					if !r.out.IsZero() {
+						in.Out[film] = r.out
+					}
+				}
+				w.feeder.Read = func(context.Context, string) (ListReading, error) { return in, nil }
+				if n == 0 {
+					check(t, w.svc.changeLists(ctx, keeper, func(st *Store) error {
+						return st.follow(ctx, keeper.ID, "a:1", in, func(key core.RatingKey) bool { return tc.has && key == film })
+					}))
+				} else {
+					w.clock.db = w.clock.db.Add(30 * time.Hour)
+					must(w.s.ReadList(ctx, must(w.s.ListAt(ctx, "a:1")), in))
+				}
+				w.feed()
+				var got ListState
+				if err := w.s.db.QueryRowContext(ctx, `SELECT state FROM keep_list_titles WHERE title_key=?`, film).Scan(&got); !errors.Is(err, sql.ErrNoRows) {
+					check(t, err)
+				}
+				if got != r.want {
+					t.Errorf("reading %d: %q, want %q", n+1, got, r.want)
+				}
+			}
+		})
+	}
+}
+
+// Forty new films at once ask nobody, and a person's choice for the list leaves its rule.
+func TestListByReleaseAsksNobody(t *testing.T) {
+	w := newListsWorld(t, ListChoice{Now: true})
+	ctx := t.Context()
+	must(w.s.db.ExecContext(ctx, `DELETE FROM keep_lists`))
+	all := films(1, 40)
+	read := func(stamp string, titles []core.RatingKey, out time.Time) {
+		t.Helper()
+		in := ListReading{Titles: titles, Stamp: ListStamp{"a": stamp}, Settled: true, Out: map[core.RatingKey]time.Time{}}
+		for _, key := range titles {
+			in.Out[key] = out
+		}
+		check(t, w.svc.changeLists(ctx, keeper, func(st *Store) error {
+			return st.follow(ctx, keeper.ID, "a:1", in, func(core.RatingKey) bool { return false })
+		}))
+		w.svc.ReadSource = func(context.Context, string) (ListReading, error) { return in, nil }
+	}
+	read("1", all, w.clock.db.AddDate(1, 0, 0))
+	if l := must(w.svc.Lists(ctx, keeper))[0]; l.Titles[ListAsking] != 0 || l.Titles[ListWaiting] != 40 {
+		t.Errorf("%v", l.Titles)
+	}
+	since := must(w.s.ListAt(ctx, "a:1")).Releases
+	must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "a:1", Now: true}))
+	if l := must(w.s.ListAt(ctx, "a:1")); !l.Releases.Equal(since) {
+		t.Errorf("%v, was %v", l.Releases, since)
+	}
+	must(w.svc.SwitchOnList(ctx, keeper, ListChoice{Source: "a:1"}))
+	if l := must(w.s.ListAt(ctx, "a:1")); !l.Releases.IsZero() || l.Now {
+		t.Errorf("all of it is chosen: %+v", l)
+	}
+}
+
+// A title that the list does not show yet is not missing on it, however long that lasts.
+func TestTitlesThatAListShowsLater(t *testing.T) {
+	all := films(1, 2)
+	w := newListsWorld(t, ListChoice{Now: true}, all[0])
+	w.read(all[0])
+	w.read(all...)
+	w.later = []core.RatingKey{all[1]} // its day was put off
+	for range 2 * listGoneReadings {
+		w.read(all[0])
+	}
+	if got, want := w.states(), map[core.RatingKey]ListState{all[0]: ListBefore, all[1]: ListKept}; !maps.Equal(got, want) {
+		t.Errorf("%v, want %v", got, want)
 	}
 }

@@ -184,6 +184,13 @@ func (s *Store) permittedAdd(ctx context.Context, d Dispatch, kind JobKind) (boo
 	return s.permitted(ctx, j)
 }
 
+// goesWithLists reports whether lists keep the title of keep id and no person does, whoever waits
+// for it (ListOnly): once it has left them it can go.
+func (s *Store) goesWithLists(ctx context.Context, id int64) (yes bool, err error) {
+	title := titleSQL("CAST(? AS BIGINT)")
+	return yes, s.db.QueryRowContext(ctx, `SELECT CASE WHEN `+reasonSQL(title, listReasons)+` AND NOT `+reasonSQL(title, peopleReasons)+` THEN 1 ELSE 0 END`, id, id).Scan(&yes)
+}
+
 // startSeasonJob makes the season's job that gets p for the vacancy v of show, in
 // the transaction of a leader who writes it down with the season. ErrStale: v is
 // not as it was read any more, or the show does nothing for it by itself. The
@@ -199,7 +206,7 @@ func (s *Store) startSeasonJob(ctx context.Context, tx *sql.Tx, show int64, v Va
 	} else if err != nil {
 		return Job{}, err
 	}
-	if lists, err := s.ListOnly(ctx, show); err != nil {
+	if lists, err := s.goesWithLists(ctx, show); err != nil {
 		return Job{}, err
 	} else if lists {
 		if leaving, err := s.Departures(ctx); err != nil || leaving {

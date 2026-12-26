@@ -12,10 +12,13 @@ import {
   copyOutcome,
   copyRefusal,
   copyStanding,
+  copyUnchecked,
   keptCopyApi,
   outcomeMark,
 } from "../../lib/keptUpgrade";
 import { TitleVersions } from "./TitleVersions";
+
+const BOX = "w-full space-y-2.5 rounded-lg border border-border bg-elevated/50 p-3.5";
 
 /**
  * The copy of a kept film or episode, and the button that looks for a better one. It knows
@@ -85,7 +88,20 @@ function Copy({
   );
   // Let go of meanwhile. A refusal that says so stays.
   if (gone && !refused) return null;
-  if (!keep || title?.state !== "ready" || !title.upgrade) return null;
+  if (!keep || !title) return null;
+  const name = title.release && !title.release.nameHidden && (
+    <p className="break-words text-sm text-fg [overflow-wrap:anywhere]">{title.release.name}</p>
+  );
+  const unchecked = copyUnchecked(title);
+  if (unchecked)
+    return (
+      <section aria-label={t("Kept copy")} className={BOX}>
+        <h3 className="m-0">{t("Kept copy")}</h3>
+        {name}
+        <p className="break-words text-sm text-fg-muted">{unchecked}</p>
+      </section>
+    );
+  if (title.state !== "ready" || !title.upgrade) return null;
 
   /** One request, and then the title as it is now, whatever came of it. */
   const send = async (request: () => Promise<unknown>, search: boolean) => {
@@ -114,14 +130,9 @@ function Copy({
   // With a title that is not kept any more nothing can be done.
   const manage = access.manage && !gone;
   return (
-    <section
-      aria-label={t("Kept copy")}
-      className="w-full space-y-2.5 rounded-lg border border-border bg-elevated/50 p-3.5"
-    >
+    <section aria-label={t("Kept copy")} className={BOX}>
       <h3 className="m-0">{t("Kept copy")}</h3>
-      {title.release && !title.release.nameHidden ? (
-        <p className="break-words text-sm text-fg [overflow-wrap:anywhere]">{title.release.name}</p>
-      ) : null}
+      {name}
       {gone ? null : <p className="break-words text-sm text-fg-muted">{standing.text}</p>}
       {/* Always there, also empty: what comes into it later is read out. */}
       <div role="status" className="space-y-2.5 text-sm text-fg-muted empty:!my-0">

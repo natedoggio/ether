@@ -33,6 +33,8 @@ func (c *librariesConsole) arrIntegrationsHandler() http.Handler {
 	mux.HandleFunc("GET /{connection}/keep", c.arrImport)
 	mux.HandleFunc("POST /{connection}/keep", c.arrImport)
 	mux.HandleFunc("POST /{connection}/keep/confirm", c.arrImport)
+	mux.HandleFunc("POST /{connection}/keep/retry", c.arrImport)
+	mux.HandleFunc("DELETE /{connection}/keep/given-up", c.arrImport)
 	mux.HandleFunc("DELETE /{connection}/keep", c.arrImport)
 	mux.HandleFunc("POST /{connection}/remove", c.deleteArrIntegration)
 	mux.HandleFunc("DELETE /{connection}", c.deleteArrIntegration)

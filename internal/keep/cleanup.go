@@ -184,7 +184,8 @@ type ImportUnderWay struct {
 // Importing are the imports that may still find a title's copy on an account. One knows
 // many by a name or a link alone, and those it has not read yet not at all, so meanwhile
 // any item can be one of them. A title nothing of which was there, or whose copies could
-// not be bound (ImportMissing), is protected by its torrents and its names (LookedFor). An
+// not be bound (ImportMissing), is protected by its torrents and its names (LookedFor), and a
+// collection (ImportCollecting) has none. An
 // import that nobody confirmed is over after a week (importOver), also while Keep is off and
 // nobody forgets it.
 func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
@@ -194,7 +195,7 @@ func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 	}
 	var out []ImportUnderWay
 	err = s.each(ctx, `SELECT source,MIN(step),MIN(CASE WHEN step=? AND detail LIKE '%"stopped":true%' THEN 1 ELSE 0 END) FROM keep_imports
- WHERE step<>? AND NOT `+importOver+` GROUP BY source ORDER BY source`, func(rows *sql.Rows) error {
+ WHERE step NOT IN (?,?,?,?) AND NOT `+importOver+` GROUP BY source ORDER BY source`, func(rows *sql.Rows) error {
 		var i ImportUnderWay
 		var step, stopped int
 		err := rows.Scan(&i.Source, &step, &stopped)
@@ -210,6 +211,6 @@ func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 		}
 		out = append(out, i)
 		return err
-	}, append([]any{ImportKept, ImportMissing}, overBy(now)...)...)
+	}, append([]any{ImportKept, ImportMissing, ImportCollecting, ImportGivenUp, ImportLibrary}, overBy(now)...)...)
 	return out, err
 }

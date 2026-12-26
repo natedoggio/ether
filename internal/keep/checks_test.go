@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -1092,6 +1093,8 @@ func TestNZBCheckPlans(t *testing.T) {
 		{"below", "keep_routes_nzb_set", nzbUnaskedBelow, []any{"s"}},
 		{"above", "keep_routes_nzb_set", nzbUnaskedAbove, []any{"s"}},
 		{"due", "keep_routes_nzb_due", nzbDue, []any{7}},
+		{"urgent", "keep_routes_nzb_due", nzbUrgent, []any{7}},
+		{"new", "keep_routes_nzb_due", nzbNew, []any{7}},
 		{"next", "keep_routes_nzb_due", nzbNextDue, nil},
 		{"control", "keep_routes_nzb_set", nzbGoodOnes, []any{"s", 1, 80}},
 		{"control, not found", "keep_routes_nzb_set", nzbBadOnes, []any{"s", 1, 80}},
@@ -1111,4 +1114,301 @@ func TestNZBCheckPlans(t *testing.T) {
 			t.Error("not after listening")
 		}
 	}
+}
+
+// torrentHold is the hold of a torrent.
+func (s *Store) torrentHold(ctx context.Context, hash string) (Hold, error) {
+	return s.holdOf(ctx, Hold{Protocol: core.ProtocolTorrent, ContentKey: hash})
+}
+
+// foundNZB is a file of a stored NZB as an import finds it: nobody has asked for it.
+func (p *posts) foundNZB(key vault.Key, file string, title core.RatingKey) ImportBinding {
+	p.t.Helper()
+	b := Binding{FilePath: file, FileSize: 1 << 20, BoundBy: BoundByMatch}
+	if !b.Verify(p.t.Context(), p.v, key) {
+		p.t.Fatal("not covered")
+	}
+	r := Route{ProviderID: UsenetProvider, AccountFP: NZBUnasked, ItemID: NZBItem(file), Selection: Selection{Paths: []string{file}}}
+	return ImportBinding{Hold: Hold{ReleaseID: string(key), Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key), Name: "n"},
+		Routes: []Route{r}, Fills: []Fill{{Vacancy: Vacancy{TitleKey: title}, Route: r, Binding: b}}, Check: fine}
+}
+
+// store has an NZB with these files that nobody is bound to.
+func (p *posts) store(files ...string) vault.Key {
+	p.t.Helper()
+	key, films := p.keep("s", files...)
+	for _, k := range films {
+		must(p.s.RemoveReason(p.t.Context(), k.ID, owner))
+	}
+	must(p.db.ExecContext(p.t.Context(), `DELETE FROM keep_routes`))
+	must(p.db.ExecContext(p.t.Context(), `DELETE FROM keep_losses`))
+	return key
+}
+
+func (p *posts) bindFound(b ImportBinding, k Keep) ([]int64, error) {
+	p.t.Helper()
+	return (&readyWorld{t: p.t, s: p.s, db: p.db}).bindFound(b, k.ID)
+}
+
+// A title can get a file of an NZB that nobody has asked for yet. It is not Ready then, plays,
+// and is asked for, every article of it, when nothing else is due. What that finds decides: it is
+// Ready, or a lost copy like any other, and if nobody can tell it stays as it is.
+func TestBindFoundNZB(t *testing.T) {
+	gone := NZBResult{Answer: NZBGone, Whole: true, Article: &NZBArticle{Part: 1}}
+	for _, tc := range []struct {
+		name   string
+		looks  []NZBResult
+		state  string
+		why    string
+		losses string
+	}{
+		{"it is there", []NZBResult{{Answer: NZBThere, Whole: true}}, "ready", "", ""},
+		{"nobody answers", []NZBResult{{}}, "not-held/unconfirmed", NZBWhySilent, ""},
+		{"nobody answers at first", []NZBResult{{}, {Answer: NZBThere, Whole: true}}, "ready", "", ""},
+		{"it cannot be proven", []NZBResult{{Answer: NZBUnsure, Whole: true}}, "not-held/unconfirmed", NZBWhyUnasked, ""},
+		{"it cannot be proven at first", []NZBResult{{Answer: NZBUnsure, Whole: true}, {Answer: NZBThere, Whole: true}}, "ready", "", ""},
+		{"an article is missing", []NZBResult{gone}, "not-held/unconfirmed", NZBWhyMissing, ""},
+		{"it is gone", []NZBResult{gone, gone}, "needs-you/gone-from-account", NZBWhyMissing, " articles due"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, p := t.Context(), newPosts(t)
+			key := p.store("a.mkv")
+			p.keep("s", "other.mkv")
+			k := must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(70)}, owner))
+			if bound := must(p.bindFound(p.foundNZB(key, "a.mkv", k.TitleKey), k)); len(bound) != 1 {
+				t.Fatal("bound", bound)
+			}
+			p.state(k, "s", "not-held/unconfirmed")
+			row := p.row(k, "s")
+			if n := row.NZB; n.Why != NZBWhyUnasked || !n.CheckedAt.IsZero() || !n.SeenAt.IsZero() || !row.Plays() {
+				t.Errorf("%+v", n)
+			}
+			if jobs := must(p.s.Jobs(ctx, k.ID)); len(jobs) != 0 {
+				t.Errorf("jobs %+v", jobs)
+			}
+			for _, e := range historyOf(t, p.s, k.TitleKey) {
+				if e.Event == EventTied && (e.Account != "" || e.Service != UsenetProtocol) {
+					t.Errorf("%+v", e)
+				}
+			}
+			for _, r := range tc.looks {
+				c, _, ok := p.next("s")
+				if !ok || c.File != "a.mkv" || !c.State.Whole {
+					t.Fatalf("next is %+v", c)
+				}
+				check(t, p.s.WriteNZBCheck(ctx, c, "s", r, 1))
+				p.clock.db = p.clock.db.Add(time.Hour)
+			}
+			if tc.losses != "" {
+				tc.losses = fmt.Sprint(k.ID) + tc.losses
+			}
+			if got := losses(t, p.s); got != tc.losses {
+				t.Errorf("losses %q, want %q", got, tc.losses)
+			}
+			p.state(k, "s", tc.state)
+			if n := p.row(k, "s").NZB; n.Why != tc.why {
+				t.Errorf("%+v", n)
+			}
+		})
+	}
+}
+
+// What an import brought waits for all that has a date, or was found on other providers, and
+// for a second look; but one that a play missed something of does not.
+func TestUnaskedNZBsComeLast(t *testing.T) {
+	ctx, p := t.Context(), newPosts(t)
+	key := p.store("new.mkv", "played.mkv")
+	for n, file := range []string{"new.mkv", "played.mkv"} {
+		k := must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(int64(70 + n))}, owner))
+		must(p.bindFound(p.foundNZB(key, file, k.TitleKey), k))
+	}
+	p.keep("s", "due.mkv", "missed.mkv", "moved.mkv")
+	set := func(file, what string, args ...any) {
+		must(p.db.ExecContext(ctx, `UPDATE keep_routes SET `+what+` WHERE item_id=?`, append(args, NZBItem(file))...))
+	}
+	now := ms(p.clock.db)
+	set("played.mkv", `check_state='{"whole":true,"article":{"file":0,"part":1,"id":"x"}}',next_due=?`, now)
+	set("due.mkv", `next_due=?`, now-5000)
+	set("missed.mkv", `next_due=?,first_miss_at=?`, now-1, now-1000)
+	set("moved.mkv", `checked_set='o',account_fp='o'`)
+	var got []string
+	for range 5 {
+		c, _, ok := p.next("s")
+		if !ok {
+			break
+		}
+		got = append(got, c.File)
+		set(c.File, `next_due=?,checked_set='s',account_fp=CASE WHEN account_fp='o' THEN 's' ELSE account_fp END`, now+5000)
+	}
+	if want := []string{"missed.mkv", "played.mkv", "moved.mkv", "due.mkv", "new.mkv"}; !slices.Equal(got, want) {
+		t.Errorf("in turn %v, want %v", got, want)
+	}
+}
+
+// A copy that is still to be checked is one for every search that no person began for just that
+// title, also without providers. The version beside it that has none is searched for.
+func TestUncheckedIsNoMissingCopy(t *testing.T) {
+	for _, set := range []string{"s", ""} {
+		ctx, p := t.Context(), newPosts(t)
+		p.lossesOf(&set)
+		key := p.store("a.mkv")
+		k := must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(70)}, owner))
+		must(p.bindFound(p.foundNZB(key, "a.mkv", k.TitleKey), k))
+		if n := p.row(k, set).NZB; n == nil || n.Why != NZBWhyUnasked {
+			t.Errorf("on %q: %+v", set, n)
+		}
+		svc := (&readyWorld{t: t, s: p.s, db: p.db}).upgrades()
+		search := func(ask searchAsk) (j Job, err error) {
+			err = p.s.personTx(ctx, func(tx *sql.Tx) (err error) {
+				j, err = svc.actIn(ctx, tx, k.TitleKey, ActionSearch, ask, 1)
+				return err
+			})
+			return j, err
+		}
+		ask := must(svc.askSearch(ctx, k.TitleKey))
+		for name, of := range map[string]searchAsk{"list": {now: ask.now, better: ask.better, list: true}, "missing": {now: ask.now, better: ask.better, list: true, missing: true}} {
+			if j, err := search(of); !errors.Is(err, errCopied) {
+				t.Errorf("%s on %q: %+v, %v", name, set, j, err)
+			}
+		}
+		if set == "" {
+			continue // nobody can search there
+		}
+		if j, err := search(ask); err != nil || j.Kind != JobRetry {
+			t.Errorf("a person's: %+v, %v", j, err)
+		}
+	}
+}
+
+// After an import thousands of titles can stand like that for a day. They wait, need nobody, no
+// alert tells of them, and a search for all that is missing has no part in them.
+func TestUnaskedNZBNeedsNobody(t *testing.T) {
+	ctx, p := t.Context(), newPosts(t)
+	set := "s"
+	p.lossesOf(&set)
+	key := p.store("a.mkv")
+	k, none := must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(70)}, owner)), must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(71)}, owner))
+	must(p.bindFound(p.foundNZB(key, "a.mkv", k.TitleKey), k))
+	if row := p.row(k, set); row.Status() != StatusWaiting || row.Warning != "" {
+		t.Errorf("%s, %q", row.Status(), row.Warning)
+	}
+	for range 2 {
+		if alerts := must(p.s.DueAlerts(ctx, p.clock.db, map[string]string{UsenetProvider: set})); len(alerts) != 0 {
+			t.Errorf("alerts %+v", alerts)
+		}
+		p.clock.db = p.clock.db.Add(alertEvery)
+	}
+	check(t, newListWorker().read(ctx, p.s))
+	for status, want := range map[string][]core.RatingKey{"missing": {none.TitleKey}, "": {k.TitleKey, none.TitleKey}} {
+		q := must(NewListQuery("", status, "", "", false))
+		asked, _, _, err := Service{Store: p.s}.asked(ctx, SearchFor{Query: &q}, time.Time{})
+		check(t, err)
+		var got []core.RatingKey
+		for _, a := range asked {
+			got = append(got, a.Key)
+		}
+		if slices.Sort(got); !slices.Equal(got, want) {
+			t.Errorf("%q: %v, want %v", status, got, want)
+		}
+	}
+}
+
+// What is known of a file stays when another title gets it without being asked for.
+func TestBindFoundNZBThatIsKnown(t *testing.T) {
+	ctx, p := t.Context(), newPosts(t)
+	key, films := p.keep("s", "a.mkv", "b.mkv", "c.mkv")
+	bind := func(n int64, file string) (Keep, error) {
+		t.Helper()
+		k := must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(n)}, owner))
+		_, err := p.bindFound(p.foundNZB(key, file, k.TitleKey), k)
+		return k, err
+	}
+	k, err := bind(70, "a.mkv")
+	check(t, err)
+	p.state(k, "s", "ready")
+	p.state(films[0], "s", "ready")
+
+	// Off the schedule, it comes on again.
+	for _, k := range []Keep{k, films[0]} {
+		must(p.s.RemoveReason(ctx, k.ID, owner))
+	}
+	k, err = bind(71, "a.mkv")
+	check(t, err)
+	p.state(k, "s", "ready")
+	if c, _, ok := p.next("s"); !ok || c.File != "a.mkv" {
+		t.Errorf("next is %+v, %t", c, ok)
+	}
+
+	must(p.db.ExecContext(ctx, `UPDATE keep_routes SET status='gone' WHERE item_id=?`, NZBItem("b.mkv")))
+	if _, err := bind(72, "b.mkv"); !errors.Is(err, ErrStale) {
+		t.Error("a lost one:", err)
+	}
+	p.describe(key, "c.mkv", 7)
+	if _, err := bind(73, "c.mkv"); !errors.Is(err, ErrStale) {
+		t.Error("one that is described otherwise than when its title got it:", err)
+	}
+	if rows := must(p.s.readIDs(ctx, `SELECT COUNT(*) FROM keep_routes`)); rows[0] != 3 {
+		t.Errorf("%d routes", rows[0])
+	}
+}
+
+// A block names an NZB by what its hold is called too, as a torrent (TestImportCanBind).
+func TestImportCanBindAnNZB(t *testing.T) {
+	ctx, p := t.Context(), newPosts(t)
+	key, title := p.store("a.mkv"), core.MovieKey(70)
+	b, refused := p.foundNZB(key, "a.mkv", title), ""
+	p.s.SetRepairs(RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool { return r.Name == refused }})
+	for _, tc := range []struct {
+		held, refused string
+		want          bool
+	}{{"", "", true}, {"", "n", false}, {"held", "held", false}, {"held", "n", true}} {
+		must(p.db.ExecContext(ctx, `DELETE FROM keep_holds`))
+		if tc.held != "" {
+			must(p.s.PutHold(ctx, Hold{Protocol: core.ProtocolUsenet, ContentKey: string(key), Name: tc.held}))
+		}
+		refused = cmp.Or(tc.refused, "nobody")
+		can := map[core.RatingKey]bool{}
+		if check(t, p.s.canBind(ctx, b, AutoSlot, can)); can[title] != tc.want {
+			t.Errorf("%+v: %t", tc, can[title])
+		}
+	}
+}
+
+// An import gives a title a further version with a file of an NZB that another title lost: it
+// locks as any other writer (TestWritersOfVersionsLockInOrder), and the NZB by its own name.
+func TestImportOfAnNZBLocksInOrder(t *testing.T) {
+	ctx, p := t.Context(), newPosts(t)
+	if store.DialectOf(p.db) != store.Postgres {
+		t.Skip("row lock probe")
+	}
+	key, films := p.keep("s", "a.mkv", "b.mkv")
+	h := must(p.s.holdOf(ctx, Hold{ContentKey: string(key)}))
+	must(p.db.ExecContext(ctx, `INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,why) VALUES(?,?,'s','gone',1,1,'')`, films[1].ID, h.ID))
+	must(p.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULL WHERE keep_id=?`, films[1].ID))
+	b := p.foundNZB(key, "a.mkv", films[1].TitleKey)
+	run := func(ctx context.Context, tx *sql.Tx) error {
+		st := p.s.WithTx(tx)
+		row, err := st.keepImportedFilm(ctx, importRow{key: films[1].TitleKey, by: 7, version: "sd", profile: "SD"}, []ImportBinding{b})
+		if err != nil {
+			return err
+		}
+		bound, err := st.bindFound(ctx, 0, b, must(st.Vacancies(ctx, []int64{row})), nil)
+		if err == nil && len(bound) != 1 {
+			err = errors.New("nothing is bound")
+		}
+		return err
+	}
+	tables := locksInOrder(t, p.db, run)
+	for _, table := range []string{"keep_holds", "keep_routes", "keep_losses"} {
+		if tables[table] == 0 {
+			t.Errorf("it does not go to %s", table)
+		}
+	}
+	blocker, done := blockedWriter(t, p.db, `SELECT pg_advisory_xact_lock(CAST(? AS BIGINT))`, store.LockHash("keep/hold/usenet/"+string(key)), run)
+	rows := 0
+	check(t, p.s.WithTx(blocker).each(ctx, `SELECT 1 FROM keep_holds FOR UPDATE SKIP LOCKED`, func(*sql.Rows) error { rows++; return nil }))
+	if rows != 1 {
+		t.Error("it has the hold before the content")
+	}
+	check(t, errors.Join(blocker.Rollback(), <-done))
 }

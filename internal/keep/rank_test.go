@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // byList is the reason of a list.
@@ -278,35 +279,241 @@ func TestRankChangeIsAnotherJob(t *testing.T) {
 }
 
 // What the database says of a job's rank is what Job.behind says, so that a job keeps the
-// rank it began with as long as its title is wanted by the same.
+// rank it began with as long as its title is wanted by the same. What an import says is for the
+// rank as what a list says, until somebody presses for the title; and one person alone does not
+// put an import's own job before others.
 func TestRankIsWhoWaits(t *testing.T) {
 	s, _, _ := newTestStore(t)
 	ctx := t.Context()
-	person := must(s.add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "HD"}, Reason{Reason: ReasonOwner, Source: "1"}, ""))
-	list := must(s.add(ctx, Keep{TitleKey: core.MovieKey(2), Profile: "HD"}, Reason{Reason: ReasonList, Source: "1"}, "b"))
-	two := must(s.add(ctx, Keep{TitleKey: core.MovieKey(3), Profile: "HD"}, Reason{Reason: ReasonOwner, Source: "1"}, ""))
-	must(s.add(ctx, Keep{TitleKey: two.TitleKey, Profile: "HD"}, Reason{Reason: ReasonRequest, Source: "2"}, ""))
-	for _, k := range []Keep{person, list, two} {
-		must(s.db.ExecContext(ctx, `DELETE FROM keep_jobs WHERE keep_id=?`, k.ID))
-		id := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: "b"})).ID
-		for _, kind := range []JobKind{JobAdd, JobRetry, JobUpgrade, JobPutBack, JobSeason} {
-			for _, batch := range []string{"", "B", listBatch + "B", pressBatch + "B", importBatch + "B"} {
-				must(s.db.ExecContext(ctx, `UPDATE keep_jobs SET kind=?,batch=? WHERE id=?`, kind, batch, id))
-				var rank int
-				check(t, s.db.QueryRowContext(ctx, `SELECT `+jobRankSQL+` FROM keep_jobs WHERE id=?`, id).Scan(&rank))
-				// One person has said that an import's title is to be there, by the import itself.
-				job := Job{Kind: kind, Batch: batch}
-				if nobody := job.behind(k.ID == list.ID || job.Imported() && k.ID != two.ID); (rank == 1) != nobody {
-					t.Errorf("%s of %q, wanted by lists alone %t: rank %d, nobody waits %t", kind, batch, k.ID == list.ID, rank, nobody)
+	of := s.WithTx(nil)
+	of.db, of.ofImport = s.db, true
+	one, two := Reason{Reason: ReasonOwner, Source: "1"}, Reason{Reason: ReasonRequest, Source: "2"}
+	for i, tc := range []struct {
+		name           string
+		by             []Reason
+		imports        int  // which of these an import wrote, 0 for none
+		waits, import2 bool // somebody waits for the title, and for the import's own job for it
+	}{
+		{"a list", []Reason{byList}, 0, false, false},
+		{"an import", []Reason{one}, 1, false, false},
+		{"a person", []Reason{one}, 0, true, false},
+		{"a list, then an import", []Reason{byList, one}, 2, false, false},
+		{"an import, then a list", []Reason{one, byList}, 1, false, false},
+		{"a list, then a person", []Reason{byList, one}, 0, true, false},
+		{"an import, then a second person", []Reason{one, two}, 1, true, true},
+		{"a second person, then an import", []Reason{two, one}, 2, true, true},
+		{"two persons", []Reason{one, two}, 0, true, true},
+		{"an import, then a press of the same person", []Reason{one, one}, 1, true, false},
+		{"a person, then their import", []Reason{one, one}, 2, true, false},
+	} {
+		for _, scope := range []Scope{ScopeTitle, ScopeShow} {
+			film := Keep{TitleKey: core.MovieKey(int64(i + 1)), Profile: "HD"}
+			first := film
+			if scope == ScopeShow {
+				first = Keep{TitleKey: core.ShowKey(int64(i + 1)), Profile: "HD", Scope: ScopeShow}
+				film.TitleKey = core.EpisodeKey(int64(i+1), 1, 1)
+			}
+			var k Keep
+			for n, by := range tc.by {
+				from := s
+				if n+1 == tc.imports {
+					from = of
 				}
-				// The rank follows every change of the reasons, by the statement that WalkDueJobs reads too.
-				must(s.rerankKeep(ctx, k.ID, ScopeTitle))
-				if stored, _ := s.rankNow(t, Job{ID: id}); stored != rank {
-					t.Errorf("%s of %q: stored as %d, want %d", kind, batch, stored, rank)
+				got := must(from.add(ctx, first, by, ""))
+				if k = got; scope == ScopeShow {
+					k = must(s.add(ctx, film, showReason(got.ID), ""))
+				}
+			}
+			must(s.db.ExecContext(ctx, `DELETE FROM keep_jobs WHERE keep_id=?`, k.ID))
+			id := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: "b"})).ID
+			if lists := must(s.ListOnly(ctx, k.ID)); lists == tc.waits {
+				t.Errorf("%s, %s: only lists want it %t", tc.name, scope, lists)
+			}
+			for _, kind := range []JobKind{JobAdd, JobRetry, JobUpgrade, JobPutBack, JobSeason} {
+				for _, batch := range []string{"", "B", listBatch + "B", pressBatch + "B", importBatch + "B"} {
+					must(s.db.ExecContext(ctx, `UPDATE keep_jobs SET kind=?,batch=? WHERE id=?`, kind, batch, id))
+					var rank int
+					check(t, s.db.QueryRowContext(ctx, `SELECT `+jobRankSQL+` FROM keep_jobs WHERE id=?`, id).Scan(&rank))
+					job, waits := Job{KeepID: k.ID, Kind: kind, Batch: batch}, tc.waits
+					if job.Imported() {
+						waits = tc.import2
+					}
+					if nobody := job.behind(!waits); (rank == 1) != nobody {
+						t.Errorf("%s, %s, %s of %q: rank %d, nobody waits %t", tc.name, scope, kind, batch, rank, nobody)
+					}
+					if nobody := must(s.Unattended(ctx, job)); nobody != job.Unattended(!waits) {
+						t.Errorf("%s, %s, %s of %q: unattended %t", tc.name, scope, kind, batch, nobody)
+					}
+					// The rank follows every change of the reasons, by the statement that WalkDueJobs reads too.
+					must(s.rerankKeep(ctx, k.ID, ScopeTitle))
+					if stored, _ := s.rankNow(t, Job{ID: id}); stored != rank {
+						t.Errorf("%s, %s, %s of %q: stored as %d, want %d", tc.name, scope, kind, batch, stored, rank)
+					}
 				}
 			}
 		}
 	}
+}
+
+// An episode that was out when its show was imported is of the import, whenever the show brings it.
+// One that comes out later is the person's, as with a show that they kept by hand. Imported once
+// more, a show has what is out by then behind.
+func TestRankOfAnEpisodeAfterItsImport(t *testing.T) {
+	const day = 24 * time.Hour
+	s, _, clock := newTestStore(t)
+	ctx := t.Context()
+	one, other := Reason{Reason: ReasonOwner, Source: "1"}, Reason{Reason: ReasonOwner, Source: "2"}
+	at := testEpoch.Truncate(day).Add(15 * time.Hour) // the show is kept in the afternoon
+	today := at.Truncate(day)
+	aired := func(airs time.Time) memberRow { return memberRow{airsAt: ms(airs), dated: true} }
+	for i, tc := range []struct {
+		name     string
+		by       []Reason
+		imported bool // an import wrote the last of these
+		episode  memberRow
+		brought  time.Duration // by its show, after that was kept
+		again    *Reason       // who imports the show once more, thirty days after
+		waits    bool
+	}{
+		{"out before", []Reason{one}, true, aired(today.Add(-day)), 0, nil, false},
+		{"out before, and brought ten days later", []Reason{one}, true, aired(today.Add(-day)), 10 * day, nil, false},
+		{"out on the day", []Reason{one}, true, aired(today), 0, nil, true},
+		{"out after", []Reason{one}, true, aired(today.Add(day)), day, nil, true},
+		{"without a date", []Reason{one}, true, memberRow{}, day, nil, false},
+		{"without a date of its own, before one with a date", []Reason{one}, true, memberRow{airsAt: ms(today.Add(day))}, day, nil, false},
+		{"without a date, of a show that ended", []Reason{one}, true, memberRow{airsAt: ms(today.Add(day)), dated: true, out: true}, day, nil, false},
+		{"imported again, out in between", []Reason{one}, true, aired(today.Add(20 * day)), 20 * day, &one, false},
+		{"imported again by another, out in between", []Reason{one}, true, aired(today.Add(20 * day)), 20 * day, &other, false},
+		{"imported again, out after that", []Reason{one}, true, aired(today.Add(40 * day)), 40 * day, &one, true},
+		{"of a list's show too, out before", []Reason{byList, one}, true, aired(today.Add(-day)), 0, nil, false},
+		{"of a list's show too, out after", []Reason{byList, one}, true, aired(today.Add(day)), day, nil, true},
+		{"of a list alone, out after", []Reason{byList}, false, aired(today.Add(day)), day, nil, false},
+		{"kept by hand, out before", []Reason{one}, false, aired(today.Add(-day)), 0, nil, true},
+		{"kept by hand, then imported", []Reason{one}, false, aired(today.Add(-day)), 0, &one, true},
+	} {
+		of := s.WithTx(nil)
+		of.db, of.ofImport = s.db, true
+		show := Keep{TitleKey: core.ShowKey(int64(i + 1)), Profile: "HD", Scope: ScopeShow}
+		clock.t = at
+		var kept Keep
+		for n, by := range tc.by {
+			from := s
+			if tc.imported && n == len(tc.by)-1 {
+				from = of
+			}
+			kept = must(from.add(ctx, show, by, ""))
+		}
+		key := core.EpisodeKey(int64(i+1), 1, 1)
+		must(s.db.ExecContext(ctx, `INSERT INTO keep_members(show_id,title_key,season,episode,airs_at,dated,out) VALUES(?,?,1,1,?,?,?)`,
+			kept.ID, key, tc.episode.airsAt, store.BoolInt(tc.episode.dated), store.BoolInt(tc.episode.out)))
+		bring := func() Keep {
+			clock.t = at.Add(tc.brought)
+			return must(s.add(ctx, Keep{TitleKey: key, Profile: "HD"}, showReason(kept.ID), "b"))
+		}
+		var k Keep
+		first := tc.brought < 30*day
+		if first {
+			k = bring()
+		}
+		if tc.again != nil {
+			clock.t = at.Add(30 * day)
+			must(of.add(ctx, show, *tc.again, ""))
+		}
+		if !first {
+			k = bring()
+		}
+		must(s.db.ExecContext(ctx, `DELETE FROM keep_jobs WHERE keep_id=?`, k.ID))
+		j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd}))
+		var rank int
+		check(t, s.db.QueryRowContext(ctx, `SELECT `+jobRankSQL+` FROM keep_jobs WHERE id=?`, j.ID).Scan(&rank))
+		lists, nobody := must(s.ListOnly(ctx, k.ID)), must(s.Unattended(ctx, j))
+		if stored, _ := s.rankNow(t, j); (rank == 0) != tc.waits || stored != rank || lists == tc.waits || nobody == tc.waits {
+			t.Errorf("%s: rank %d, stored %d, only lists %t, unattended %t", tc.name, rank, stored, lists, nobody)
+		}
+	}
+}
+
+// The pass writes the date of an episode down before it brings it, so that its first job has the
+// right rank.
+func TestShowBringsWhatCameOutAfterItsImport(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 2)
+	next := core.ListedEpisode{Key: sxe(1, 3), Season: 1, Episode: 3, IDs: core.IDs{TMDB: 1003}, AirDate: w.clock.t.Truncate(24 * time.Hour).Add(48 * time.Hour)}
+	w.list.Episodes = append(w.list.Episodes, next)
+	w.list.Seasons[0].Count = 3
+	w.exec(`UPDATE keep_reasons SET imported=? WHERE keep_id=?`, ms(w.clock.t), w.show.ID)
+	w.pass(20)
+	w.clock.t, w.clock.db = w.clock.t.Add(72*time.Hour), w.clock.db.Add(72*time.Hour)
+	check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
+	w.pass(20)
+	for e, lists := range map[int]bool{1: true, 2: true, 3: false} {
+		if got := must(w.s.ListOnly(t.Context(), w.find(sxe(1, e)).ID)); got != lists {
+			t.Errorf("episode %d: only lists want it %t", e, got)
+		}
+	}
+}
+
+// Before the step has run that marks an import's reasons there are none, and every statement
+// about ranks is asked without the mark. The person's reasons are written as ever.
+func TestRanksBeforeImportsAreMarked(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	ctx := t.Context()
+	must(db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component='keep' AND version=?`, importedStep))
+	must(db.ExecContext(ctx, `ALTER TABLE keep_reasons DROP COLUMN imported`))
+	appliedSteps.Clear()
+	defer appliedSteps.Clear()
+	list := must(s.add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "HD"}, byList, "b"))
+	if j := must(s.Jobs(ctx, list.ID))[0]; !must(s.Unattended(ctx, j)) {
+		t.Error("a list's title is somebody's")
+	}
+	must(wishes(s).Keep(ctx, keeper, list.TitleKey))
+	must(wishes(s).Keep(ctx, keeper, list.TitleKey))
+	if must(s.ListOnly(ctx, list.ID)) {
+		t.Error("a person's title is nobody's")
+	}
+	must(s.listWork(ctx, false, testEpoch))
+	must(s.allWork(ctx, true, testEpoch))
+	for name, query := range map[string]string{"shows": keptShowRankSQL, "titles": titleRankSQL} {
+		query, err := s.ranked(ctx, query+` IN (1)`)
+		check(t, err)
+		if _, err := db.ExecContext(ctx, query); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := s.importReady(ctx); !errors.Is(err, ErrPending) {
+		t.Errorf("an import can begin: %v", err)
+	}
+}
+
+// An import gives a list's title one more version, and the person's reason. Nobody waits for it all
+// the same, neither for the version that was there nor for the new one, until the person presses.
+func TestImportLeavesAListsTitleToTheList(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx, film := t.Context(), core.MovieKey(1)
+	must(s.add(ctx, Keep{TitleKey: film, Profile: "HD"}, byList, "batch"))
+	svc := wishes(s)
+	svc.FurtherVersion = func(id string) (Version, bool) { return Version{ID: id, Profile: "4K"}, true }
+	i := importsOf(s)
+	i.Version = svc.FurtherVersion
+	check(t, svc.BeginImport(ctx, keeper, "radarr", "v_1", []ImportItem{importFilm(1)}))
+	turnImports(t, i)
+	check(t, svc.ConfirmImport(ctx, keeper, "radarr", ImportConfirm{}))
+	turnImports(t, i)
+	ranks := func(what string, want int) {
+		t.Helper()
+		for _, slot := range []string{AutoSlot, "v_1"} {
+			k := must(s.Find(ctx, film, ScopeTitle, slot))
+			j := must(s.Jobs(ctx, k.ID))[0]
+			if rank, _ := s.rankNow(t, j); rank != want || must(s.Unattended(ctx, j)) != (want == 1) {
+				t.Errorf("%s, version %q: rank %d, unattended %t", what, slot, rank, must(s.Unattended(ctx, j)))
+			}
+		}
+	}
+	ranks("imported", 1)
+	if got := len(must(s.Reasons(ctx, must(s.Find(ctx, film, ScopeTitle, AutoSlot)).ID))); got != 2 {
+		t.Errorf("%d reasons, want the list's and the person's", got)
+	}
+	must(svc.Keep(ctx, keeper, film))
+	ranks("pressed", 0)
 }
 
 // A person who has a list's title kept in one more version waits for that: its job goes before

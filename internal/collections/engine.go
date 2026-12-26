@@ -156,7 +156,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		go func(i int, src core.CollectionSource) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results[i] = s.gather(ctx, &sp, src, rules, res.builtAt)
+			results[i] = s.gather(ctx, &sp, src, rules, res.builtAt, opt.persist)
 		}(i, src)
 	}
 	wg.Wait()
@@ -195,6 +195,10 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		if r.resolvedLabel != "" && res.resolved.Sources[i].Label == "" {
 			res.resolved.Sources[i].Label = r.resolvedLabel
 		}
+	}
+	if len(results) == 1 { // a franchise alone
+		l := results[0].lists
+		res.lists.At, res.lists.Later, res.lists.Out, res.lists.Gaps = l.At, l.Later, l.Out, res.lists.Gaps || l.Gaps
 	}
 	res.matching = res.incomplete && !cutOff
 	hasCatalog := false

@@ -39,7 +39,12 @@ describe("the overview of kept lists", () => {
         }),
         listed(2, { source: "watchlist:2", name: "Alex" }),
         listed(3, { titles: { kept: 1, asking: 30 } }),
-        listed(4, { name: undefined, trouble: "never-read" }),
+        listed(4, {
+          name: undefined,
+          trouble: "never-read",
+          versions: ["household", "v_9"],
+          versionsGone: [{ id: "v_9", name: "Attic" }],
+        }),
         listed(5, { on: false, titles: {} }),
       ]),
     );
@@ -49,7 +54,7 @@ describe("the overview of kept lists", () => {
     expect(rows.map((row) => row.textContent)).toEqual([
       "List 3Asks about 30 titles",
       "Watchlist of Alex214 kept · 36 waiting",
-      "Collection 4214 kept · 36 waitingOne of its lists or accounts was never read completely.",
+      "Collection 4214 kept · 36 waitingOne of its lists or accounts was never read completely.Chosen for this list, but not given to new titles any more: Attic.",
       "List 1214 leaving · 6 left the list · 3 stopped by hand",
     ]);
     expect(

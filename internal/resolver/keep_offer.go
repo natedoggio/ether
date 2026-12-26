@@ -269,14 +269,18 @@ func (s *Service) AnimeNamesHeld(t *core.Title) (names []string, known bool) {
 	return names, loaded != 0
 }
 
-// KnownForKeep is rel, a torrent that somebody else says is t's, as a row for t: with
+// KnownForKeep is rel, a torrent or a stored NZB that somebody else says is t's, as a row for t: with
 // t's own target, by which its file is chosen, unless its name is another season's. The profile has no say in it: nobody
 // chooses it, it is there. ok is false if the title cannot
 // have it now (KeepBars). An error says that it cannot tell the title's numbers yet; what
 // of an anime is not loaded is loaded in the background then. It asks nobody.
 func (s *Service) KnownForKeep(ctx context.Context, t *core.Title, rel core.Release) (_ core.Release, ok bool, _ error) {
-	if t == nil || core.ExplicitPlay(ctx) || rel.TorrentInfoHash() == "" {
+	stored := vault.KeyOf(rel) != ""
+	if t == nil || core.ExplicitPlay(ctx) || rel.TorrentInfoHash() == "" && !stored {
 		return core.Release{}, false, nil
+	}
+	if _, strict := s.strictPinFor(t.Key); strict && stored && !s.pinnedTo(t, rel) {
+		return core.Release{}, false, nil // KeepBars goes by torrents alone
 	}
 	ctx, coverage := core.WithSearchCoverage(keepLane(ctx))
 	rel = askedAsPack(rel)

@@ -372,6 +372,9 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 		others = ` AND show_key NOT IN (` + marks(len(not)) + `)`
 		due += others
 	}
+	if due, err = s.ranked(ctx, due); err != nil {
+		return nil, "", next, err
+	}
 	err = s.db.QueryRowContext(ctx, due+` ORDER BY look_at,show_key,season LIMIT 1`, not...).Scan(&at, &first.show, &first.season)
 	switch next = fromMS(at.Int64); {
 	case errors.Is(err, sql.ErrNoRows):
@@ -457,7 +460,11 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 		season, at, err := t.copyHint(ctx, room, now)
 		if season != nil {
 			var line bool
-			if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(`+leadLineSQL+others+`)`, not...).Scan(&line); err != nil || line {
+			query, err := s.ranked(ctx, `SELECT EXISTS(`+leadLineSQL+others+`)`)
+			if err == nil {
+				err = s.db.QueryRowContext(ctx, query, not...).Scan(&line)
+			}
+			if err != nil || line {
 				return nil, "", next, err
 			}
 		}
@@ -468,8 +475,12 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 }
 
 // seasonRankSQL is the rank of a season's show (rankSQL): 1 if only lists want it.
-// It is 0 for one that nobody wants, whose seasons have only to be told.
-var seasonRankSQL = rankSQL(`(SELECT s.id FROM keep_titles s WHERE s.scope='show' AND s.slot='` + AutoSlot + `' AND s.title_key=keep_seasons.show_key)`)
+// It is 0 for one that nobody wants, whose seasons have only to be told. Of a show that an
+// import brought it is 0 for the season that misses an episode from after that: such a season is
+// looked for as a whole, with one search. newest_at alone does not say so, for an episode without
+// a date is there as of when the show brought it.
+var seasonRankSQL = rankButSQL(`(SELECT s.id FROM keep_titles s WHERE s.scope='show' AND s.slot='`+AutoSlot+`' AND s.title_key=keep_seasons.show_key)`,
+	`EXISTS(SELECT 1 FROM keep_members m WHERE m.show_id=w.keep_id AND m.season=keep_seasons.season AND m.airs_at<=keep_seasons.newest_at AND `+afterImportSQL("w")+`)`)
 
 // The two lines, each of its own index.
 var (
@@ -488,6 +499,10 @@ func (t *Seasons) inLine(ctx context.Context, lineSQL string, now time.Time, peo
 		seasonKey
 		newest time.Time
 		rank   int
+	}
+	lineSQL, err := t.Store.ranked(ctx, lineSQL)
+	if err != nil {
+		return nil, err
 	}
 	var line []turn
 	if err := t.Store.each(ctx, lineSQL, func(rows *sql.Rows) error {
@@ -541,8 +556,12 @@ func (s *Store) leading(ctx context.Context, now time.Time, leaving bool) (taken
 		off   bool // it is not its time
 		rank  int
 	}
+	query, err := s.ranked(ctx, `SELECT show_key,season,leads,COALESCE(look_at,0),waits,`+seasonRankSQL+` FROM keep_seasons WHERE leads<>'' ORDER BY show_key,season`)
+	if err != nil {
+		return taken, nil, err
+	}
 	var of []season
-	if err := s.each(ctx, `SELECT show_key,season,leads,COALESCE(look_at,0),waits,`+seasonRankSQL+` FROM keep_seasons WHERE leads<>'' ORDER BY show_key,season`, func(rows *sql.Rows) error {
+	if err := s.each(ctx, query, func(rows *sql.Rows) error {
 		var st season
 		var raw, waits string
 		var look int64

@@ -22,6 +22,12 @@ import (
 const (
 	listStep     = 50
 	listRankStep = 51
+	// listVersionsStep has versions: those that a list keeps its titles in (ListVersion), or
+	// nothing while it goes by the household (List.Versions).
+	listVersionsStep = importIntoStep
+	// listReleasesStep has releases: since when a list of films keeps only what comes out later,
+	// 0 for any other list (List.Releases).
+	listReleasesStep = importIntoStep
 	// listLookEvery is how often a list is read when nothing tells of a change
 	// (LookAtList). It is a reading of what Ether has stored.
 	listLookEvery = time.Hour
@@ -29,6 +35,14 @@ const (
 	// is told as its trouble: a collection is built once a week at the least.
 	listOldAfter = 14 * 24 * time.Hour
 )
+
+// ListVersionsStep is what every server has to know before a list names versions: an older
+// one that leads would keep its titles as if it had not.
+const ListVersionsStep = listVersionsStep
+
+const listVersionColumns = `
+ALTER TABLE keep_lists ADD COLUMN versions TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_lists ADD COLUMN releases BIGINT NOT NULL DEFAULT 0;`
 
 func init() {
 	// A list's row stays when it is switched off (enabled): what was stopped by
@@ -110,6 +124,13 @@ const (
 	ListRests     ListTrouble = "rests"      // the viewer of a watchlist that asks is switched off
 )
 
+// ListVersion is a version that a list names. Name is what the household called it then, for
+// a page once the settings do not have it any more.
+type ListVersion struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
 // List is a list that keeps titles.
 type List struct {
 	ID     int64
@@ -118,7 +139,13 @@ type List struct {
 	By     int64  // who switched it on, whose profile its titles get
 	Shows  Policy // how much of a show it keeps; a show somebody wants already stays as it is
 	Now    bool   // only what is added from now on counts
-	First  int    // only so many of its first titles; 0 for all
+	// Releases is, for a list of films with Now, when it was switched on to keep only what comes
+	// out after that day, whenever it was read first. Zero for a list that goes by the reading.
+	Releases time.Time
+	First    int // only so many of its first titles; 0 for all
+	// Versions are those that a title is kept in which the list brings and nobody keeps yet, as
+	// they were chosen; none for those of the household (Service.InVersions).
+	Versions []ListVersion
 	// SettledAt is when its sources had all been read anew since it was switched on,
 	// zero until then: what turns up before and by that reading was there from the
 	// beginning, and was only not told yet. Where nothing is gathered, its first reading
@@ -156,6 +183,11 @@ type ListReading struct {
 	Gaps bool
 	// Here: nothing of it comes from outside, so that it can be old and right.
 	Here bool
+	// Later are titles that are on it and that it does not show yet, as a film that is not
+	// out: none is added by that, and none that the list knows is missing.
+	Later []core.RatingKey
+	// Out is when the films of a TMDB collection come out. One without a date is not there.
+	Out map[core.RatingKey]time.Time
 	// Exact: what a person put on it, and nobody took off, is in Titles or in Hidden, which
 	// are those that it does not show just now. So what is in neither was taken off by a
 	// person. Nobody can say that of a list from outside.
@@ -163,13 +195,13 @@ type ListReading struct {
 	Hidden []core.RatingKey
 }
 
-const listColumns = `id,source,enabled,by_id,policy,most,now_on,stamp,stamped_at,settled_at,had,name,read_at,trouble,COALESCE(look_at,0),revision,created_at`
+const listColumns = `id,source,enabled,by_id,policy,most,now_on,stamp,stamped_at,settled_at,had,name,read_at,trouble,COALESCE(look_at,0),revision,created_at,versions,releases`
 
 func scanList(row interface{ Scan(...any) error }) (List, error) {
 	var l List
-	var on, now, stamped, settled, read, created int64
-	var policy, stamp string
-	err := row.Scan(&l.ID, &l.Source, &on, &l.By, &policy, &l.First, &now, &stamp, &stamped, &settled, &l.Had, &l.Name, &read, &l.Trouble, &l.lookAt, &l.Revision, &created)
+	var on, now, stamped, settled, read, created, releases int64
+	var policy, stamp, versions string
+	err := row.Scan(&l.ID, &l.Source, &on, &l.By, &policy, &l.First, &now, &stamp, &stamped, &settled, &l.Had, &l.Name, &read, &l.Trouble, &l.lookAt, &l.Revision, &created, &versions, &releases)
 	if errors.Is(err, sql.ErrNoRows) {
 		return List{}, ErrNotFound
 	}
@@ -185,7 +217,15 @@ func scanList(row interface{ Scan(...any) error }) (List, error) {
 			return List{}, fmt.Errorf("keep: list %d: %w", l.ID, err)
 		}
 	}
+	if versions != "" {
+		if err := json.Unmarshal([]byte(versions), &l.Versions); err != nil {
+			return List{}, fmt.Errorf("keep: list %d: %w", l.ID, err)
+		}
+	}
 	l.Now, l.NewAt, l.ReadAt = now != 0, fromMS(stamped), fromMS(read)
+	if releases != 0 {
+		l.Releases = fromMS(releases)
+	}
 	l.On, l.Shows, l.SettledAt, l.CreatedAt = on != 0, shows.Policy, fromMS(settled), fromMS(created)
 	return l, nil
 }
@@ -200,7 +240,7 @@ func (l List) left() Reason { return Reason{Reason: ReasonLeft, Source: l.reason
 
 // listsReady is nil once lists can keep titles.
 func (s *Store) listsReady(ctx context.Context) error {
-	ok, err := s.applied(ctx, "keep", renumberStep, everHeldStep, showReasonsStep, showPassStep, seasonTurnStep, listStep, listRankStep)
+	ok, err := s.applied(ctx, "keep", renumberStep, everHeldStep, showReasonsStep, showPassStep, seasonTurnStep, listStep, listRankStep, listVersionsStep, listReleasesStep)
 	if err == nil && !ok {
 		err = ErrPending
 	}
@@ -363,6 +403,11 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Ti
 		return out, err
 	}
 	asks := grewSuddenly(l.Had, anew)
+	later := map[core.RatingKey]bool{}
+	for _, key := range in.Later {
+		_, on := places[key]
+		later[key] = !on
+	}
 	var write []titleOnList
 	var gone []core.RatingKey
 	for _, key := range slices.Sorted(maps.Keys(rows)) {
@@ -373,10 +418,13 @@ func (s *Store) sortList(ctx context.Context, l List, in ListReading, at time.Ti
 		}
 		place, on := places[key]
 		f := listFacts{state: t.state, on: on, counts: counted(key), imports: imports, asks: asks, now: l.Now, back: t.times == listWasGone, left: left[key]}
+		if !l.Releases.IsZero() {
+			f.byRelease(l.Releases, in.Out[key])
+		}
 		// What is kept is missing also while it is only not among the first ones.
 		var away missing
-		news := in.absent(news, l.First, on)
-		if !on || !f.counts && t.state == ListKept {
+		if !later[key] && !(f.releases && t.state == ListBefore) && (!on || !f.counts && t.state == ListKept) {
+			news := in.absent(news, l.First, on)
 			away = t.missing.after(news, at)
 			// What is not there at the beginning is added when it comes.
 			begins := confirmed && l.Now && !in.Longer && (t.state == ListLeft || t.state == ListLeaving || t.state == ListBefore)

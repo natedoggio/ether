@@ -55,6 +55,21 @@ type Usenet struct {
 	// the two run at a time; nil for no order.
 	Look func(context.Context, *vault.Record, NZBAsk) (NZBAnswer, error)
 	Turn *NZBTurn
+	// Serves reports whether any provider can be asked now: then what cannot be read is
+	// the posting's fault. Nil for no.
+	Serves func() bool
+	// Videos are all videos of the posting, in its archives as well. An error says that they
+	// are not known to the last one.
+	Videos func(context.Context, *vault.Record) ([]NZBVideo, error)
+}
+
+// NZBVideo is a video of a posting: the file it is or begins in, counted from 1, and what it is
+// called in an archive. About says that its size is an estimate.
+type NZBVideo struct {
+	Post         int
+	Member, Name string
+	Size         int64
+	About        bool
 }
 
 // nzbTime bounds the work on one NZB: a whole check of a very large file

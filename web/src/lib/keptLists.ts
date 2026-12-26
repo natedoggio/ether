@@ -2,7 +2,7 @@ import { localized, t, tc, tn } from "../i18n";
 import type { AdminsSession } from "./admins";
 import { ApiError, apiFetch, errorMessage } from "./api";
 import { relativeTime } from "./format";
-import type { NamedVersion } from "./keptVersions";
+import { HOUSEHOLD, type NamedVersion } from "./keptVersions";
 
 /** What becomes of a list's titles (docs/admin-api.md, "Kept lists"). */
 export type KeptListTitleState =
@@ -18,7 +18,17 @@ export interface KeptListShows {
 export interface KeptListChoice {
   first: number;
   now: boolean;
+  /** What is new goes by the day it comes out (movie collections of an import). */
+  releases?: boolean;
   shows: KeptListShows;
+  /** The ids of the versions that its new titles are kept in; none for the household's. */
+  versions?: string[];
+}
+
+/** A version that a list can name. The first one has no name while nobody gave it one. */
+export interface KeptListVersion {
+  id: string;
+  name: string;
 }
 
 export interface KeptList extends KeptListChoice {
@@ -33,6 +43,8 @@ export interface KeptList extends KeptListChoice {
   newAt?: string;
   gathering?: boolean;
   trouble?: string;
+  /** Those of its versions that new titles do not get any more. The others still count. */
+  versionsGone?: KeptListVersion[];
 }
 
 /** One source as it is now, whether or not it was ever switched on. */
@@ -63,6 +75,8 @@ export interface KeptListsAnswer {
   lists: KeptList[];
   asking?: AskingWatchlist[];
   source?: KeptListSource;
+  /** Left out while the household has one version. */
+  versions?: KeptListVersion[];
 }
 
 export interface KeptListPreview {
@@ -80,7 +94,9 @@ export interface KeptListPreview {
     upcoming: number;
     episodesUnknown: number;
   };
-  /** The further versions that its titles are kept in. */
+  /** How many are kept and lack one of the versions that the choice names. */
+  without?: number;
+  /** The further versions that its titles are kept in, if the household says which. */
   versions?: NamedVersion[];
 }
 
@@ -104,17 +120,58 @@ export function sameChoice(a: KeptListChoice | null, b: KeptListChoice): boolean
     a.now === b.now &&
     a.shows.seasons === b.shows.seasons &&
     a.shows.future === b.shows.future &&
-    a.shows.specials === b.shows.specials
+    a.shows.specials === b.shows.specials &&
+    [...(a.versions ?? [])].sort().join() === [...(b.versions ?? [])].sort().join()
   );
 }
 
+/** The choice that a list has, without versions that are gone. */
+export const choiceOf = ({
+  first,
+  now,
+  releases,
+  shows,
+  versions = [],
+  versionsGone = [],
+}: KeptList): KeptListChoice => {
+  const left = versions.filter((id) => !versionsGone.some((gone) => gone.id === id));
+  return {
+    first,
+    now,
+    ...(releases ? { releases } : {}),
+    shows,
+    ...(left.length ? { versions: left } : {}),
+  };
+};
+
+/** The names of the versions that a choice names, empty for those of the household. */
+export const versionNames = ({ versions = [] }: KeptListChoice, all: KeptListVersion[] = []) =>
+  all
+    .filter(({ id }) => versions.includes(id))
+    .map(versionName)
+    .join(", ");
+
+export const versionName = ({ id, name }: KeptListVersion): string =>
+  name || (id === HOUSEHOLD ? t("At home") : id);
+
+/** What a list says of its versions that are gone. */
+export function versionsGoneLine(list: KeptList): string | null {
+  const names = (list.versionsGone ?? []).map(versionName).join(", ");
+  if (!list.on || !names) return null;
+  const line = t("Chosen for this list, but not given to new titles any more: {names}.", { names });
+  return choiceOf(list).versions
+    ? line
+    : `${line} ${t("They are kept as the household keeps new titles.")}`;
+}
+
 /** A choice for a source as preview and switching on both send it. */
-export function choiceBody(source: string, { first, now, shows }: KeptListChoice) {
+export function choiceBody(source: string, { first, now, shows, versions }: KeptListChoice) {
   return {
     source,
     ...(first > 0 ? { first } : {}),
     ...(now ? { now: true } : {}),
     shows: { seasons: shows.seasons, future: shows.future, specials: shows.specials },
+    ...(versions?.length ? { versions } : {}),
   };
 }
 
@@ -269,7 +326,8 @@ export function offListLine({ titles: { leaving = 0, left = 0, stopped = 0 } }: 
     .join(" · ");
 }
 
-export function choiceLine({ first, now }: KeptListChoice): string {
+export function choiceLine({ first, now, releases }: KeptListChoice): string {
+  if (now && releases) return t("Only movies that come out from now on");
   if (now) return t("Only what is added from now on");
   return first ? tn(first, "The first {count} title", "The first {count} titles") : t("Everything");
 }
@@ -327,6 +385,8 @@ export function keptListRefusal(error: unknown): string | null {
       return t("Titles cannot be kept on this server.");
     case "keep_off":
       return keepOffLine();
+    case "version_gone":
+      return t("The household does not give this version to titles any more.");
     case "older_server":
       return t("Update all Ether servers first.");
     case "keep_upgrading":

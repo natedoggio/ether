@@ -203,6 +203,13 @@ func (s *clusteredStore) ByAliases(ctx context.Context, aliases []Alias) (Known,
 	return Known{}, false, nil
 }
 
+func (s *clusteredStore) PlayableUnder(ctx context.Context, aliases []Alias) (map[Alias]Key, error) {
+	if l, ok := s.ReplicaStore.(AliasPage); ok {
+		return l.PlayableUnder(ctx, aliases)
+	}
+	return nil, nil
+}
+
 func (s *clusteredStore) AddAliases(ctx context.Context, k Key, aliases []Alias) error {
 	if l, ok := s.ReplicaStore.(AliasOutcomes); ok {
 		return l.AddAliases(ctx, k, aliases)

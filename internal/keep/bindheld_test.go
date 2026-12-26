@@ -159,6 +159,37 @@ func (w *readyWorld) bindFound(b ImportBinding, keep int64) (bound []int64, err 
 	})
 }
 
+// A title with two copies can be bound if one of them can, whichever is asked for first, and by
+// the name that a hold has too.
+func TestImportCanBind(t *testing.T) {
+	w, _ := newListWorld(t)
+	ctx, title := t.Context(), core.MovieKey(1)
+	must(w.s.PutHold(ctx, Hold{Protocol: core.ProtocolTorrent, ContentKey: hashOf(3), Name: "blocked"}))
+	w.s.SetRepairs(RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool { return r.Name == "blocked" }})
+	good, bad, held := w.foundTorrent(1, title), w.foundTorrent(2, title), w.foundTorrent(3, title)
+	bad.Hold.Name = "blocked"
+	for _, tc := range []struct {
+		name string
+		of   []ImportBinding
+		want bool
+	}{
+		{"a good one", []ImportBinding{good}, true},
+		{"a blocked one", []ImportBinding{bad}, false},
+		{"held by a blocked name", []ImportBinding{held}, false},
+		{"the good one first", []ImportBinding{good, bad}, true},
+		{"the blocked one first", []ImportBinding{bad, good}, true},
+		{"both are blocked", []ImportBinding{bad, held}, false},
+	} {
+		can := map[core.RatingKey]bool{}
+		for _, b := range tc.of {
+			check(t, w.s.canBind(ctx, b, AutoSlot, can))
+		}
+		if can[title] != tc.want {
+			t.Errorf("%s: %t", tc.name, can[title])
+		}
+	}
+}
+
 // A copy that was found is watched like any other: its account has its reading, and if the
 // copy is not there any more it is lost and put back.
 func TestBindFoundIsWatched(t *testing.T) {

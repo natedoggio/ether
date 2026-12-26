@@ -27,10 +27,10 @@ type watchWorld struct {
 	marks string
 	// linked: the readings have a second account.
 	linked bool
-	longer bool // ListReading.Longer
 	// exact: the watchlist is only here, and unshown is what it does not show.
 	exact   bool
 	unshown []core.RatingKey
+	longer  bool // ListReading.Longer
 }
 
 func newWatchWorld(t *testing.T) *watchWorld {
@@ -472,7 +472,7 @@ func TestOlderServerKeepsNothingUnasked(t *testing.T) {
 	w.has[source] = []core.RatingKey{film}
 	check(t, w.s.LookAtList(ctx, source))
 	// All that such a server does for lists is chosen by these (nextListPiece).
-	if piece, _, err := w.s.nextListPiece(ctx, w.clock.db.Add(time.Hour), func(context.Context, time.Time) (bool, time.Time, error) { return true, time.Time{}, nil }, true); err != nil || piece != nil {
+	if piece, _, err := w.s.nextListPiece(ctx, w.clock.db.Add(time.Hour), func(context.Context, time.Time) (bool, time.Time, error) { return true, time.Time{}, nil }, nil, true); err != nil || piece != nil {
 		t.Errorf("an older server has %+v to do, %v", piece, err)
 	}
 	if n := w.count(`SELECT (SELECT COUNT(*) FROM keep_lists)+(SELECT COUNT(*) FROM keep_list_titles)`); n != 0 {

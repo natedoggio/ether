@@ -391,3 +391,70 @@ func (c *Catalog) DetailPersonWorks(ctx context.Context, people []int64, maxRati
 	}
 	return result, nil
 }
+
+const (
+	// franchiseBuildAfter is how old TMDB's answer may be for a build. It is less than the day
+	// between two of them, or every other build would come a moment too early.
+	franchiseBuildAfter = 20 * time.Hour
+	franchiseBuildWait  = 30 * time.Second
+)
+
+// FranchiseForBuild reads a franchise for a collection made of it: its films and when TMDB
+// said them are of one read. With wait, for a build that is stored, it asks TMDB if that was
+// never or too long ago. If TMDB does not answer it has what there is.
+func (c *Catalog) FranchiseForBuild(ctx context.Context, id int64, wait bool) (out core.FranchiseReading, err error) {
+	if id <= 0 {
+		return out, core.ErrNotFound
+	}
+	keys, name, at, err := c.storedFranchise(ctx, id)
+	if err != nil {
+		return out, err
+	}
+	refreshKey := fmt.Sprintf("collection-refresh:%d", id)
+	if wait && c.TMDBConfigured() && !core.LocalResponse(ctx) && c.now().Sub(time.Unix(at, 0)) >= franchiseBuildAfter && !c.refreshMissed(refreshKey) {
+		if err := c.hydrate(ctx, refreshKey, franchiseBuildWait, func(bg context.Context) error {
+			_, _, err := c.fetchCollection(core.WithoutCatalogViewer(bg), id, true)
+			return err
+		}); err != nil && ctx.Err() == nil {
+			c.log.Debug("catalog: TMDB did not say a collection for its build", "id", id, "err", err)
+		}
+		if keys, name, at, err = c.storedFranchise(ctx, id); err != nil {
+			return out, err
+		}
+	}
+	if at == 0 {
+		out.Name, out.Titles, err = c.Collection(ctx, id)
+		return out, err
+	}
+	items, err := c.readDetailListTitles(ctx, keys)
+	if err != nil {
+		return out, err
+	}
+	out.Name, out.At, out.Gaps = name, time.Unix(at, 0), len(items) < len(keys)
+	out.Titles = c.releasedTitles(ctx, items)
+	slices.SortStableFunc(out.Titles, func(a, b core.Title) int { return a.Released.Compare(b.Released) })
+	shown := map[core.RatingKey]bool{}
+	for _, t := range out.Titles {
+		shown[t.Key] = true
+	}
+	out.Out = map[core.RatingKey]time.Time{}
+	for _, t := range items {
+		if !t.Released.IsZero() {
+			out.Out[t.Key] = t.Released
+		}
+		if !shown[t.Key] {
+			out.Later = append(out.Later, t.Key)
+		}
+	}
+	return out, nil
+}
+
+// storedFranchise is what TMDB said last, at 0 if it is not stored or cannot be read.
+func (c *Catalog) storedFranchise(ctx context.Context, id int64) (keys []core.RatingKey, name string, at int64, err error) {
+	var items string
+	err = c.db.QueryRowContext(ctx, `SELECT items,name,fetched_at FROM catalog_detail_lists WHERE source='collection' AND id=?`, id).Scan(&items, &name, &at)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && json.Unmarshal([]byte(items), &keys) != nil {
+		return nil, "", 0, nil
+	}
+	return keys, name, at, err
+}

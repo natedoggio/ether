@@ -20,6 +20,10 @@ const WESTERNS = {
   limit: 50,
   refresh: "daily",
 };
+const NAMED = [
+  { id: "household", name: "" },
+  { id: "v_1", name: "Phones" },
+];
 const EVERYTHING = { seasons: "all", future: true, specials: false };
 
 afterEach(() => {
@@ -60,7 +64,7 @@ async function choose(name: string | RegExp = "Keep 344 titles") {
 async function show(s: Server, opts: FakeOptions = {}) {
   const { fake } = open(s, opts);
   const panel = await openDrawer("Kept titles");
-  await within(panel).findByText(/^(Everything|The first|Only what)/, {}, WAIT);
+  await within(panel).findByText(/^(Everything|The first|Only what|Only movies)/, {}, WAIT);
   return { fake, panel };
 }
 const bodies = (fake: Fake, method: string, path: string) =>
@@ -81,6 +85,141 @@ describe("a collection whose titles can be kept", () => {
     ];
     open(s);
     expect(await choose()).toHaveTextContent("Kept in other versions too: Phones (movies), TV");
+  });
+
+  it("says nothing of versions in a household with one", async () => {
+    open(keptListsServer());
+    const panel = await choose();
+    press(panel, "Choose");
+    expect(within(panel).getAllByRole("group")).toHaveLength(2);
+    expect(panel).not.toHaveTextContent(/version/i);
+  });
+
+  it("keeps its new titles only in the versions that are chosen", async () => {
+    const s = keptListsServer();
+    s.at.named = NAMED;
+    s.at.versions = [{ name: "Phones", for: "" }];
+    const { fake } = open(s);
+    const panel = await choose();
+    press(panel, "Choose");
+    const versions = within(panel).getByRole("group", { name: "Versions of titles not kept yet" });
+    expect(versions).toHaveAccessibleDescription("What is kept already stays in its versions.");
+    expect(within(versions).queryByRole("checkbox")).toBeNull();
+    expect(panel).not.toHaveTextContent("but not in all of these versions");
+    pick(panel, "Only in these versions");
+    const box = (name: string) => within(versions).getByRole("checkbox", { name });
+    expect(box("At home")).toBeChecked();
+    fireEvent.click(box("At home"));
+    expect(within(versions).getByRole("alert")).toHaveTextContent("Choose at least one version.");
+    expect(inPanel(panel, "Keep titles")).toBeDisabled();
+    fireEvent.click(box("Phones"));
+    await later(panel, "Keep 344 titles");
+    expect(panel).toHaveTextContent("Kept only in these versions: Phones");
+    expect(panel).not.toHaveTextContent("Kept in other versions too");
+    expect(panel).toHaveTextContent("but not in all of these versions: 2. They stay as they are.");
+    press(panel, "Keep 344 titles");
+    await later(panel, "Stop keeping");
+    expect(puts(fake)).toEqual([
+      { source: SOURCE, shows: EVERYTHING, versions: ["v_1"], seen: 350 },
+    ]);
+    expect(panel).toHaveTextContent("All seasons · Kept only in these versions: Phones");
+  });
+
+  it("goes back to the versions of the household", async () => {
+    const s = keptListsServer(listed({ versions: ["household", "v_1"] }));
+    s.at.named = NAMED;
+    const { fake, panel } = await show(s);
+    expect(panel).toHaveTextContent("All seasons · Kept only in these versions: At home, Phones");
+    press(panel, "Change");
+    expect(
+      within(panel).getByRole("group", { name: "Versions of titles not kept yet" }),
+    ).toHaveAccessibleDescription(
+      "This is for titles that Keep takes from now on. What is kept already stays in its versions, and nothing is searched for because of this choice.",
+    );
+    pick(panel, "As the household keeps new titles");
+    await enabled(panel, "Save");
+    press(panel, "Save");
+    await later(panel, "Stop keeping");
+    expect(puts(fake)).toEqual([{ source: SOURCE, shows: EVERYTHING, seen: 350, revision: 7 }]);
+    expect(panel).not.toHaveTextContent("Phones");
+  });
+
+  it("says that a version is gone until somebody chooses again", async () => {
+    const versionsGone = [{ id: "v_9", name: "Attic" }];
+    const s = keptListsServer(listed({ versions: ["v_9"], versionsGone }));
+    s.at.named = NAMED;
+    const { fake, panel } = await show(s);
+    const GONE =
+      "Chosen for this list, but not given to new titles any more: Attic. They are kept as the household keeps new titles.";
+    expect(panel).toHaveTextContent(GONE);
+    press(panel, "Change");
+    expect(panel).toHaveTextContent(GONE);
+    expect(
+      within(panel).getByRole("radio", { name: "As the household keeps new titles" }),
+    ).toBeChecked();
+    await enabled(panel, "Save");
+    press(panel, "Save");
+    await later(panel, "Stop keeping");
+    expect(puts(fake)).toEqual([{ source: SOURCE, shows: EVERYTHING, seen: 350, revision: 7 }]);
+    expect(panel).not.toHaveTextContent(GONE);
+  });
+
+  it("names the version that is gone and goes on with the others", async () => {
+    const versionsGone = [{ id: "v_9", name: "Attic" }];
+    const s = keptListsServer(listed({ versions: ["v_1", "v_9"], versionsGone }));
+    s.at.named = NAMED;
+    const { panel } = await show(s);
+    expect(panel).toHaveTextContent("not given to new titles any more: Attic.");
+    expect(panel).not.toHaveTextContent("They are kept as the household keeps new titles.");
+    expect(panel).toHaveTextContent("Kept only in these versions: Phones");
+    press(panel, "Change");
+    expect(within(panel).getByRole("checkbox", { name: "Phones" })).toBeChecked();
+    expect(within(panel).getByRole("checkbox", { name: "At home" })).not.toBeChecked();
+  });
+
+  it("goes back to the household when no further version is left", async () => {
+    const s = keptListsServer(listed({ versions: ["household"] }));
+    s.at.named = NAMED.slice(0, 1);
+    const { fake, panel } = await show(s);
+    press(panel, "Change");
+    expect(within(panel).getByRole("radio", { name: "Only in these versions" })).toBeChecked();
+    pick(panel, "As the household keeps new titles");
+    await enabled(panel, "Save");
+    expect(within(panel).getByRole("radio", { name: "Only in these versions" })).toBeEnabled();
+    press(panel, "Save");
+    await later(panel, "Stop keeping");
+    expect(puts(fake)).toEqual([{ source: SOURCE, shows: EVERYTHING, seen: 350, revision: 7 }]);
+  });
+
+  it("does not take a lost choice for made while the version is still gone", async () => {
+    const versionsGone = [{ id: "v_9", name: "Attic" }];
+    const s = keptListsServer(listed({ versions: ["v_9"], versionsGone }));
+    s.at.named = NAMED;
+    const { fake, panel } = await show(s);
+    press(panel, "Change");
+    await enabled(panel, "Save");
+    s.at.write = () => refuse(500, "internal");
+    press(panel, "Save");
+    await waitFor(() => expect(puts(fake)).toHaveLength(1), WAIT);
+    await enabled(panel, "Save");
+    expect(inPanel(panel, "Cancel")).toBeEnabled();
+    expect(within(panel).getByRole("alert")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["older_server", "Update all Ether servers first."],
+    ["version_gone", "The household does not give this version to titles any more."],
+  ])("keeps the choice when it is refused with %s", async (code, words) => {
+    const s = keptListsServer(listed());
+    s.at.named = NAMED;
+    const { panel } = await show(s);
+    press(panel, "Change");
+    pick(panel, "Only in these versions");
+    await enabled(panel, "Save");
+    s.at.write = () => refuse(409, code);
+    press(panel, "Save");
+    await within(panel).findByText(words, {}, WAIT);
+    expect(within(panel).getByRole("checkbox", { name: "At home" })).toBeChecked();
   });
 
   it("previews everything and switches on exactly that", async () => {
@@ -416,6 +555,17 @@ describe("what is sent is what was shown", () => {
     press(panel, "Save");
     await waitFor(() => expect(puts(fake)).toHaveLength(1), WAIT);
     expect(puts(fake)[0]).toMatchObject({ first: 25, revision: 8 });
+  });
+
+  it("says that the new movies of an imported collection go by their release", async () => {
+    const s = keptListsServer(listed({ now: true, releases: true }));
+    const { panel } = await show(s);
+    expect(panel).toHaveTextContent("Only movies that come out from now on");
+    press(panel, "Change");
+    expect(panel).toHaveTextContent("Now: Only movies that come out from now on");
+    expect(
+      within(panel).getByRole("radio", { name: "Only movies that come out from now on" }),
+    ).toBeChecked();
   });
 
   it("keeps the choice when the list was changed meanwhile, with a new preview", async () => {

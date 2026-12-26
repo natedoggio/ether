@@ -523,12 +523,18 @@ func (t *Seasons) ofLists(ctx context.Context, season *seasonKey) (map[core.Rati
 		if len(of.keys) == 0 {
 			continue
 		}
+		query, err := t.Store.ranked(ctx, of.query)
+		if err != nil {
+			return nil, err
+		}
 		if err := inChunks(slices.Sorted(maps.Keys(of.keys)), func(in string, args []any) error {
-			return t.Store.each(ctx, of.query+in, func(rows *sql.Rows) error {
+			return t.Store.each(ctx, query+in, func(rows *sql.Rows) error {
 				var key core.RatingKey
 				var rank int
 				err := rows.Scan(&key, &rank)
-				out[key] = rank > 0
+				// The seasons of a show can differ, and its offers have one turn: that of its first.
+				lists, read := out[key]
+				out[key] = rank > 0 && (lists || !read)
 				return err
 			}, args...)
 		}); err != nil {

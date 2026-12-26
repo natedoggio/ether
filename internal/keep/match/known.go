@@ -25,7 +25,7 @@ import (
 // and searches for nothing. It is of one term of the leader, and used by one goroutine.
 type Finder struct {
 	Sources
-	// Known gives a torrent the target of a title: resolver.KnownForKeep.
+	// Known gives a torrent or a stored NZB the target of a title: resolver.KnownForKeep.
 	Known func(context.Context, *core.Title, core.Release) (core.Release, bool, error)
 	// Names lists what the accounts call their torrents: debrid.Service.KeepAccountNames.
 	Names func(context.Context) []debrid.KeepNames
@@ -118,6 +118,7 @@ func (f *Finder) Find(ctx context.Context, wants []keep.ImportWant) (keep.Import
 	p.read(ctx, func() (decision, bool) { return decision{}, false })
 	f.readNames(ctx)
 	var unread untold
+	var asked []lookedFor
 	for _, w := range wants {
 		t, untitled := p.title(ctx, w.Title)
 		if err := cmp.Or(ctx.Err(), untitled.Err); err != nil {
@@ -127,12 +128,23 @@ func (f *Finder) Find(ctx context.Context, wants []keep.ImportWant) (keep.Import
 		if t == nil {
 			continue // whether it is out yet does not matter: a copy that is there is there
 		}
-		p.untold = untold{}
 		if p.refusals, err = p.Store.Refusals(ctx, t.Key); err != nil {
 			out.Close()
 			return nil, err
 		}
-		if err := f.findCopy(ctx, out, t, w.Copy, now); err != nil {
+		asked = append(asked, lookedFor{title: t, copy: w.Copy, loose: w.Loose, refusals: p.refusals})
+	}
+	if err := f.findNZBs(ctx, out, asked); err != nil {
+		out.Close()
+		return nil, err
+	}
+	for _, w := range asked {
+		t := w.title
+		if out.Has(t.Key) {
+			continue
+		}
+		p.untold, p.refusals = w.untold, w.refusals
+		if err := f.findCopy(ctx, out, t, w.copy, now); err != nil {
 			out.Close()
 			return nil, err
 		}
@@ -149,6 +161,15 @@ func (f *Finder) Find(ctx context.Context, wants []keep.ImportWant) (keep.Import
 		return nil, &keep.AccountsUnread{Providers: unread.accounts, Err: unread.why}
 	}
 	return out, ctx.Err()
+}
+
+// lookedFor is a title that an import has looked for.
+type lookedFor struct {
+	title    *core.Title
+	copy     keep.ImportCopy
+	loose    bool // ImportWant.Loose
+	refusals keep.Refusals
+	untold   untold // what is not clear of its NZBs
 }
 
 // findCopy goes the ways there are to a file, the surest first: its torrent's hash, the
@@ -264,7 +285,7 @@ func (f *Finder) fits(ctx context.Context, out *foundCopies, t *core.Title, hash
 	}
 	b := probes{prefix: sha256.New()}
 	b.candidate(r, p)
-	out.hold(p.Vault, hash)
+	out.hold(p.Vault, string(vault.TorrentKey(hash)))
 	d, why, err := p.torrent(ctx, t, r, &b, now)
 	if err == nil && (b.exhausted || b.invalid) {
 		err = core.ErrSourceUnavailable // it did not get to an answer
@@ -356,16 +377,16 @@ type foundCopies struct {
 
 func (f *foundCopies) Unclear() error { return f.unclear }
 
-// hold keeps the record of a torrent from being cleaned up before a title is bound to it.
-func (f *foundCopies) hold(v vault.Store, hash string) {
-	if f.held[hash] {
+// hold keeps a record from being cleaned up before a title is bound to it.
+func (f *foundCopies) hold(v vault.Store, key string) {
+	if f.held[key] {
 		return
 	}
 	if f.held == nil {
 		f.held = map[string]bool{}
 	}
-	f.held[hash] = true
-	f.leave = append(f.leave, vault.Hold(v, string(vault.TorrentKey(hash))))
+	f.held[key] = true
+	f.leave = append(f.leave, vault.Hold(v, key))
 }
 
 func (f *foundCopies) Close() {
@@ -377,7 +398,7 @@ func (f *foundCopies) Close() {
 
 func (f *foundCopies) Has(title core.RatingKey) bool { return len(f.copies[title].routes) > 0 }
 
-// Bindings are the copies of these titles, a torrent at a time and keep.BindMost titles
+// Bindings are the copies of these titles, a torrent or an NZB at a time and keep.BindMost titles
 // at most.
 func (f *foundCopies) Bindings(ctx context.Context, titles []core.RatingKey) ([]keep.ImportBinding, error) {
 	p := f.pass
@@ -405,9 +426,12 @@ func (f *foundCopies) Bindings(ctx context.Context, titles []core.RatingKey) ([]
 					if _, asked := gone[at]; asked {
 						continue
 					}
-					started, err := p.RemovalStarted(ctx, credential(p.accounts, r.ProviderID), r.ItemID, hash)
-					if err != nil {
-						return nil, err
+					started := false
+					if r.ProviderID != keep.UsenetProvider {
+						var err error
+						if started, err = p.RemovalStarted(ctx, credential(p.accounts, r.ProviderID), r.ItemID, hash); err != nil {
+							return nil, err
+						}
 					}
 					if gone[at] = started; !started {
 						routes = append(routes, r)
@@ -423,13 +447,20 @@ func (f *foundCopies) Bindings(ctx context.Context, titles []core.RatingKey) ([]
 					return nil, keep.ErrStale
 				}
 				row := core.Release{ID: d.binding.ReleaseID, Name: d.hold.Name, InfoHash: hash, Protocol: core.ProtocolTorrent}
+				if ofNZB(first) {
+					row.InfoHash, row.ContentID, row.Protocol = "", hash, core.ProtocolUsenet
+				}
 				fills[i] = keep.Fill{Vacancy: keep.Vacancy{TitleKey: title}, Binding: d.binding, Route: d.routes[on], Allowed: func() bool { return p.Bars == nil || !p.Bars(title, row) }}
 				files[i] = &fills[i].Binding
 			}
-			if !keep.Verify(ctx, p.Vault, vault.TorrentKey(hash), files...) || !p.privacyHolds(ctx, first) {
+			check := first.publicationCheck(p.accounts)
+			if ofNZB(first) {
+				check = func() error { return nil } // it is on no account
+			}
+			if !keep.Verify(ctx, p.Vault, vault.Key(first.hold.VaultKey), files...) || !p.privacyHolds(ctx, first) {
 				return nil, keep.ErrStale
 			}
-			out = append(out, keep.ImportBinding{Hold: first.hold, Routes: routes, Fills: fills, Check: first.publicationCheck(p.accounts)})
+			out = append(out, keep.ImportBinding{Hold: first.hold, Routes: routes, Fills: fills, Check: check})
 		}
 	}
 	return out, nil

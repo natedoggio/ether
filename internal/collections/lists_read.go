@@ -27,6 +27,12 @@ type listsRead struct {
 	Gaps bool `json:"gaps,omitempty"`
 	// Had are the lists that had titles (listID).
 	Had []string `json:"had,omitempty"`
+	// At is when TMDB had said a franchise that the collection is made of, in seconds, and 0
+	// if it never had. Later are the films of it that the collection does not show yet.
+	At    int64            `json:"at,omitempty"`
+	Later []core.RatingKey `json:"later,omitempty"`
+	// Out is when its films come out, in seconds, of those for which that is known.
+	Out map[core.RatingKey]int64 `json:"out,omitempty"`
 }
 
 // storedListsRead reads the column. known is false for a build that does not say it.

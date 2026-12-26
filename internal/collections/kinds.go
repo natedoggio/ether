@@ -72,6 +72,7 @@ type Gather struct {
 	Kinds  []string
 	Res    sourceResult
 	now    time.Time
+	build  bool // what is gathered is stored, and nobody waits for a page
 	// Listed and Limit are how many items a paged list source read and
 	// the most it was allowed to read; Listed reaching Limit means the
 	// list may hold more than was synced.
@@ -712,15 +713,24 @@ func (k lookupKind) Gather(g *Gather) {
 			}
 			id, g.Res.resolvedID, g.Res.resolvedLabel = r.ID, r.ID, r.Name
 		}
-		name, items, err := g.Svc.cat.Collection(g.Ctx, id)
+		read, err := g.Svc.franchise(g.Ctx, id, g.build)
 		if err != nil {
 			g.SourceError("TMDB collection %d: %v", id, err)
 			return
 		}
 		if g.Res.resolvedLabel == "" && g.Src.Label == "" {
-			g.Res.resolvedID, g.Res.resolvedLabel = id, name
+			g.Res.resolvedID, g.Res.resolvedLabel = id, read.Name
 		}
-		g.Res.titles = items
+		g.Res.titles = read.Titles
+		if g.Res.lists = (listsRead{Gaps: read.Gaps, Later: read.Later}); !read.At.IsZero() {
+			g.Res.lists.At = read.At.Unix()
+			g.Res.lists.Out = map[core.RatingKey]int64{}
+			for key, out := range read.Out {
+				g.Res.lists.Out[key] = out.Unix()
+			}
+		} else if g.Svc.api.configured() {
+			g.keepFor("TMDB has not said yet what is in the collection %q", firstNonEmpty(g.Src.Label, read.Name))
+		}
 		return
 	}
 	if !g.NeedTMDB() {
@@ -739,6 +749,18 @@ func (k lookupKind) Gather(g *Gather) {
 	for _, kind := range kinds {
 		g.Discover(kind, url.Values{k.param: {strconv.FormatInt(r.ID, 10)}}, k.entity+" "+strconv.Quote(r.Name))
 	}
+}
+
+// franchise reads the films of a TMDB collection for a build, with the time that TMDB said
+// them if the catalogue knows it.
+func (s *Service) franchise(ctx context.Context, id int64, build bool) (core.FranchiseReading, error) {
+	if stored, ok := s.cat.(interface {
+		FranchiseForBuild(context.Context, int64, bool) (core.FranchiseReading, error)
+	}); ok {
+		return stored.FranchiseForBuild(ctx, id, build)
+	}
+	name, items, err := s.cat.Collection(ctx, id)
+	return core.FranchiseReading{Name: name, Titles: items}, err
 }
 
 // ---- watchProvider ----

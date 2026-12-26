@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
@@ -158,6 +160,9 @@ func (h *Handler) keptListsRead(r *http.Request, p keep.Principal, q url.Values)
 		}
 		missing = append(missing, found...)
 	}
+	if versions := h.keptListVersions(lists); versions != nil {
+		out["versions"] = versions
+	}
 	rows := make([]map[string]any, 0, len(lists))
 	for _, l := range lists {
 		row, err := h.keptListRow(ctx, l)
@@ -244,6 +249,40 @@ func (h *Handler) keptListTitles(r *http.Request, p keep.Principal, q url.Values
 	return out, nil
 }
 
+// keptListVersions are the versions that a list can name, by their ids and names: the first one
+// and those that titles are given. Nil in a household with the first one alone, unless one of
+// the lists names it.
+func (h *Handler) keptListVersions(lists []keep.List) (out []map[string]any) {
+	if h.deps.Config == nil {
+		return nil
+	}
+	first := ""
+	settings := h.deps.Config.Read().Keep
+	for _, v := range settings.Versions {
+		if v.ID == config.KeepVersionHousehold {
+			first = v.Name
+		}
+	}
+	out = append(out, map[string]any{"id": config.KeepVersionHousehold, "name": first})
+	for _, v := range settings.Further() {
+		if v.For != config.KeepForNone {
+			out = append(out, map[string]any{"id": v.ID, "name": v.Name})
+		}
+	}
+	if len(out) == 1 && !slices.ContainsFunc(lists, func(l keep.List) bool { return l.On && len(l.Versions) > 0 }) {
+		return nil
+	}
+	return out
+}
+
+// keptNamesOfVersions are the names of the household's further versions by their ids.
+func (h *Handler) keptNamesOfVersions() map[string]string {
+	if h.deps.Config == nil {
+		return nil
+	}
+	return h.deps.Config.Read().Keep.VersionNames()
+}
+
 // listShows is how much of a show a list keeps, as a choice takes it.
 func listShows(p keep.Policy) map[string]any {
 	seasons := "none"
@@ -260,6 +299,9 @@ func (h *Handler) keptListRow(ctx context.Context, l keep.List) (map[string]any,
 	}
 	out := map[string]any{"id": l.ID, "source": l.Source, "on": l.On, "shows": listShows(l.Shows), "first": l.First, "now": l.Now,
 		"revision": l.Revision, "has": l.Had, "titles": titles}
+	if !l.Releases.IsZero() {
+		out["releases"] = true
+	}
 	if l.Name != "" {
 		out["name"] = l.Name
 	}
@@ -284,6 +326,23 @@ func (h *Handler) keptListRow(ctx context.Context, l keep.List) (map[string]any,
 	if l.Trouble != keep.ListFine {
 		out["trouble"] = string(l.Trouble)
 	}
+	if len(l.Versions) > 0 && (l.On || h.keptListVersions(nil) != nil) {
+		ids := make([]string, len(l.Versions))
+		for i, v := range l.Versions {
+			if ids[i] = v.ID; v.ID == keep.AutoSlot {
+				ids[i] = config.KeepVersionHousehold
+			}
+		}
+		out["versions"] = ids
+		if gone, _ := h.deps.Kept.VersionsGone(l.Versions); len(gone) > 0 {
+			names := h.keptNamesOfVersions()
+			rows := make([]map[string]any, len(gone))
+			for i, v := range gone {
+				rows[i] = map[string]any{"id": v.ID, "name": cmp.Or(names[v.ID], v.Name)}
+			}
+			out["versionsGone"] = rows
+		}
+	}
 	return out, nil
 }
 
@@ -299,8 +358,9 @@ func (h *Handler) keptListChoice(r *http.Request, p keep.Principal) (any, error)
 			Future   bool `json:"future"`
 			Specials bool `json:"specials"`
 		} `json:"shows"`
-		Seen     *int   `json:"seen"`
-		Revision *int64 `json:"revision"`
+		Versions []string `json:"versions"`
+		Seen     *int     `json:"seen"`
+		Revision *int64   `json:"revision"`
 	}
 	put := r.Method == http.MethodPut
 	if decodeJSON(r, &body) != nil || body.Source == "" || len(body.Source) > 100 || body.First < 0 || body.First > maxListFirst || body.Now && body.First > 0 ||
@@ -318,6 +378,13 @@ func (h *Handler) keptListChoice(r *http.Request, p keep.Principal) (any, error)
 		default:
 			return nil, errKeptInput
 		}
+	}
+	names := h.keptNamesOfVersions()
+	for _, id := range body.Versions {
+		if id == keep.AutoSlot {
+			return nil, errKeptInput
+		}
+		c.Versions = append(c.Versions, keep.ListVersion{ID: keptVersionID(id), Name: names[id]})
 	}
 	s, ctx := h.deps.Kept, r.Context()
 	if put {
@@ -343,7 +410,12 @@ func (h *Handler) keptListChoice(r *http.Request, p keep.Principal) (any, error)
 		"films": map[string]int{"counts": v.Films, "kept": v.FilmsKept, "held": v.FilmsHeld, "waiting": v.FilmsWaiting},
 		"shows": map[string]int{"counts": v.Shows, "kept": v.ShowsKept, "unknown": v.ShowsUnknown, "uncounted": v.ShowsUncounted,
 			"seasons": v.Seasons, "episodes": v.Episodes, "upcoming": v.Upcoming, "episodesUnknown": v.Unknown}}
-	if also := h.keptAlsoIn(v.Films > 0, v.Shows > 0); len(also) > 0 {
+	if v.Without > 0 {
+		out["without"] = v.Without
+	}
+	_, household := s.VersionsGone(c.Versions)
+	household = household || len(c.Versions) == 0
+	if also := h.keptAlsoIn(v.Films > 0, v.Shows > 0); household && len(also) > 0 {
 		out["versions"] = also
 	}
 	return out, nil

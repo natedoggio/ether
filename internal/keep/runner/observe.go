@@ -25,6 +25,15 @@ func (r Runner) AccountsChanged(ctx context.Context) {
 	}
 }
 
+// UsenetChanged wakes the leader after a change of the Usenet providers: an import that waits for
+// them looks at once.
+func (r Runner) UsenetChanged(ctx context.Context) {
+	if r.Imports != nil {
+		r.Imports.edited.Store(true)
+	}
+	r.Store.Changed(ctx)
+}
+
 // SearchesChanged is called with every edit of the settings. asks names what a search for a
 // kept title asks and goes by: the sources, the Usenet providers, the profiles. When that is
 // another than before, the titles that wait for an account with room search anew. The first

@@ -88,6 +88,7 @@ const (
 	NZBWhySilent   = "no-answer"
 	// Of a row only (NZBCopy.Why): it was not asked for since then.
 	NZBWhyProviders = "providers-changed"
+	NZBWhyUnasked   = "not-checked" // nor was it ever before (NZBUnasked)
 	NZBWhyChanged   = "file-changed"
 )
 
@@ -349,11 +350,17 @@ const (
 	// left, the one on the present set counts, else the newest.
 	nzbFirst  = ` CASE WHEN r.account_fp=? THEN 0 ELSE 1 END,r.checked_at DESC,r.updated_at DESC,r.account_fp`
 	nzbOfFile = ` AND r.hold_id=? AND r.item_id=? ORDER BY` + nzbFirst + ` LIMIT 1`
+	// What cannot wait for a whole library: a second look, and one because of a play or of a
+	// record that changed. A file that an import brought is looked at whole anyway.
+	nzbUrgent = nzbSelect + ` AND r.next_due<=? AND r.status='present' AND (r.first_miss_at IS NOT NULL OR r.check_state LIKE '%"article":%' OR r.account_fp<>'` + NZBUnasked + `' AND r.check_state LIKE '%"whole":true%') ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1`
 	// Never asked of the present set: on both sides of it in the index.
-	nzbUnaskedBelow = nzbSelect + ` AND r.checked_set<? ORDER BY r.checked_set DESC,r.checked_at DESC LIMIT 1`
-	nzbUnaskedAbove = nzbSelect + ` AND r.checked_set>? ORDER BY r.checked_set,r.checked_at LIMIT 1`
-	nzbDue          = nzbSelect + ` AND r.next_due<=? ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1`
-	nzbNextDue      = `SELECT MIN(next_due) FROM keep_routes WHERE next_due IS NOT NULL AND provider_id=' usenet'`
+	nzbUnaskedBelow = nzbSelect + ` AND r.checked_set<? AND r.account_fp<>'` + NZBUnasked + `' ORDER BY r.checked_set DESC,r.checked_at DESC LIMIT 1`
+	nzbUnaskedAbove = nzbSelect + ` AND r.checked_set>? AND r.account_fp<>'` + NZBUnasked + `' ORDER BY r.checked_set,r.checked_at LIMIT 1`
+	nzbDue          = nzbSelect + ` AND r.next_due<=? AND r.account_fp<>'` + NZBUnasked + `' ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1`
+	// What an import brought and nobody found yet fills the time between: it can be thousands.
+	// Said like this SQLite goes by the date, and not through all routes of the account.
+	nzbNew     = nzbSelect + ` AND r.next_due<=? AND NOT (r.account_fp<>'` + NZBUnasked + `') ORDER BY r.next_due,r.hold_id,r.item_id LIMIT 1`
+	nzbNextDue = `SELECT MIN(next_due) FROM keep_routes WHERE next_due IS NOT NULL AND provider_id=' usenet'`
 	// Whom NZBControl takes, from the first of these that have any. Those that were
 	// found when they were last asked for, on the present set. No equality of the two
 	// times: PostgreSQL would expect next to none, and sort them.
@@ -401,8 +408,9 @@ func (s *Store) nzbChecks(ctx context.Context, query string, args ...any) (out [
 	return out, err
 }
 
-// NextNZBCheck returns the file of a kept NZB to look at now: one that was never
-// asked of the present set of providers, else the one that is due longest. ok is
+// NextNZBCheck returns the file of a kept NZB to look at now: one that is urgent, else one that
+// was found on another set of providers and never asked for on the present one, else the one
+// that is due longest, else one that an import brought and nobody has asked for. ok is
 // false while there is none, and then wait is how long; 0 for ever.
 func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait time.Duration, ok bool, err error) {
 	if known, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !known || set == "" {
@@ -416,9 +424,9 @@ func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait 
 		var found []NZBCheck
 		for _, q := range []struct {
 			query string
-			arg   any
-		}{{nzbUnaskedBelow, set}, {nzbUnaskedAbove, set}, {nzbDue, ms(now)}} {
-			if found, err = s.nzbChecks(ctx, q.query, q.arg); err != nil {
+			args  []any
+		}{{nzbUrgent, []any{ms(now)}}, {nzbUnaskedBelow, []any{set}}, {nzbUnaskedAbove, []any{set}}, {nzbDue, []any{ms(now)}}, {nzbNew, []any{ms(now)}}} {
+			if found, err = s.nzbChecks(ctx, q.query, q.args...); err != nil {
 				return c, 0, false, err
 			} else if len(found) > 0 {
 				break
@@ -743,6 +751,42 @@ func (s *Store) scheduleNZB(ctx context.Context, hold int64) error {
 	return nil
 }
 
+// NZBUnasked stands for the set of providers of a file that a title was bound to before
+// anybody asked for it: it is known which file it is, and not whether it is there. No set is
+// called so. So the copy is unconfirmed, comes after all that have a date, and is Ready,
+// or lost, by a look that found every article, or missed one. A look that is not sure leaves
+// it as it is.
+const NZBUnasked = "unasked"
+
+// foundNZB has a title get the file of an NZB that nobody asked for (NZBUnasked). What is
+// known of the file by others who have it stays as it is, and one that is lost, or described
+// otherwise than when it was proven for one of them, is no copy: ErrStale (LostNZB). The hold and
+// its routes are locked.
+func (s *Store) foundNZB(ctx context.Context, r Route) error {
+	now, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	known, err := s.nzbChecks(ctx, nzbRoutes+nzbOfFile, r.HoldID, r.ItemID, NZBUnasked)
+	if err != nil {
+		return err
+	}
+	if len(known) > 0 {
+		if otherwise, err := s.otherwiseNZB(ctx, r.HoldID, known[0].File); err != nil || otherwise || known[0].Status == RouteGone {
+			return cmp.Or(err, ErrStale)
+		}
+		// It can be off the schedule since nobody had it.
+		_, err = s.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=COALESCE(next_due,CAST(? AS BIGINT)) WHERE hold_id=? AND provider_id=? AND item_id=?`, ms(now), r.HoldID, r.ProviderID, r.ItemID)
+		return err
+	}
+	r.AccountFP, r.Origin, r.CheckAgain = NZBUnasked, OriginServed, now
+	if err := s.putRoute(ctx, r, nil); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE keep_routes SET checked_at=0,check_state=? WHERE hold_id=? AND provider_id=? AND item_id=?`, NZBState{Whole: true}.encode(), r.HoldID, r.ProviderID, r.ItemID)
+	return err
+}
+
 // KeptNZB are the files of the stored NZB key that are on the schedule.
 func (s *Store) KeptNZB(ctx context.Context, key vault.Key) (files []string, err error) {
 	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok {
@@ -852,8 +896,8 @@ type NZBCopy struct {
 	CheckedAt time.Time
 	Next      time.Time
 	Why       string
-	// Moved: it was found, but on another set than the present one. The stored NZB
-	// still plays.
+	// Moved: it was found, but on another set than the present one, or is still to be
+	// asked for (NZBUnasked). The stored NZB still plays.
 	Moved bool
 
 	unconfirmed, missed, gone bool
@@ -866,7 +910,7 @@ type NZBCopy struct {
 // for the present set of providers.
 func (s *Store) nzbCopies(ctx context.Context, holds []int64, set string) (map[int64]map[string]NZBCopy, error) {
 	out := map[int64]map[string]NZBCopy{}
-	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok || set == "" {
+	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok {
 		return out, err
 	}
 	for part := range slices.Chunk(holds, 256) {
@@ -878,12 +922,15 @@ func (s *Store) nzbCopies(ctx context.Context, holds []int64, set string) (map[i
 			if err := rows.Scan(&hold, &item, &on, &asked, &status, &seen, &checked, &missed, &state, &due); err != nil {
 				return err
 			}
+			if set == "" && on != NZBUnasked {
+				return nil // without providers only that one says what it waits for
+			}
 			if _, has := out[hold][item]; has {
 				return nil
 			}
 			was := NZBCheck{Set: on, Asked: asked, State: parseNZBState(state), missed: fromMS(missed.Int64)}
 			c := NZBCopy{CheckedAt: fromMS(checked), Next: fromMS(due), Why: was.State.Why, missed: was.Second(set), gone: status == RouteGone}
-			c.Moved = status == RoutePresent && on != set && !c.missed
+			c.Moved = status == RoutePresent && on != set && !c.missed && set != ""
 			if on == set {
 				if c.SeenAt = fromMS(seen); !was.State.Whole {
 					c.found = fromMS(was.State.Found)
@@ -895,6 +942,9 @@ func (s *Store) nzbCopies(ctx context.Context, holds []int64, set string) (map[i
 				if on == set {
 					c.Why = NZBWhyMissing
 				}
+			}
+			if on == NZBUnasked && (asked != set || c.Why == NZBWhyUnproven) {
+				c.Why = NZBWhyUnasked
 			}
 			if out[hold] == nil {
 				out[hold] = map[string]NZBCopy{}

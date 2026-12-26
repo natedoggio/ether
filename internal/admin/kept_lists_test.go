@@ -182,6 +182,109 @@ func TestKeptListsAPI(t *testing.T) {
 
 // Switched off, no list is switched on, changed or answered for. One can still be
 // read, previewed, switched off and have its titles let go.
+// A list says by the ids of the settings which versions it names, and that one is gone. A
+// household with one version hears nothing of versions, and one that names some has no other
+// ones in its preview.
+func TestKeptListVersions(t *testing.T) {
+	f := newKeptFixture(t)
+	f.svc.ListNeeds = func(context.Context) ([]keep.ListNeed, error) { return nil, nil }
+	f.svc.Episodes = func(context.Context, core.RatingKey) (core.EpisodeList, error) {
+		return core.EpisodeList{}, core.ErrNotFound
+	}
+	f.svc.ReadSource = func(context.Context, string) (keep.ListReading, error) {
+		return keep.ListReading{Titles: []core.RatingKey{f.film}}, nil
+	}
+	older := false
+	f.svc.ListVersionsKnown = func(context.Context) (bool, error) { return !older, nil }
+	f.svc.VersionToGive = func(id string) (keep.Version, bool) {
+		for _, v := range f.cfg.Read().Keep.Further() {
+			if v.ID == id && v.For != config.KeepForNone {
+				return keep.Version{ID: v.ID, Profile: v.Profile}, true
+			}
+		}
+		return keep.Version{}, false
+	}
+	revision := 0.0
+	put := func(more string, want int) map[string]any {
+		t.Helper()
+		got := f.lists("owner", "PUT", "", fmt.Sprintf(`{"source":"collection:1","seen":1,"revision":%.0f%s}`, revision, more), want)
+		if want == 200 {
+			got = got["list"].(map[string]any)
+			revision = got["revision"].(float64)
+		}
+		return got
+	}
+	says := func(what, versions, named, gone string) {
+		t.Helper()
+		for _, q := range []string{"", "?source=collection:1"} {
+			got := f.lists(f.read, "GET", q, "", 200)
+			row := got["lists"].([]any)[0].(map[string]any)
+			if fmt.Sprint(got["versions"]) != versions || fmt.Sprint(row["versions"]) != named || fmt.Sprint(row["versionsGone"]) != gone {
+				t.Errorf("%s%s: %v, it names %v, gone %v", what, q, got["versions"], row["versions"], row["versionsGone"])
+			}
+		}
+	}
+	const none = "<nil>"
+	put("", 200)
+	says("with one version", none, none, none)
+
+	phones, uhd := config.KeepVersion{ID: "v_1", Name: "Phones", Profile: "SD"}, config.KeepVersion{ID: "v_2", Name: "4K", Profile: "4K", For: config.KeepForMovies}
+	f.further(config.KeepVersion{ID: config.KeepVersionHousehold, Name: "Living room"}, phones, uhd, config.KeepVersion{ID: "v_3", Name: "Old", Profile: "SD", For: config.KeepForNone})
+	const all = "[map[id:household name:Living room] map[id:v_1 name:Phones] map[id:v_2 name:4K]]"
+	says("it names none", all, none, none)
+	for body, code := range map[string]string{`["auto"]`: "invalid_request", `["v_1","v_1"]`: "invalid_request", `["v_3"]`: "version_gone", `["household","v_9"]`: "version_gone"} {
+		want := 400
+		if code == "version_gone" {
+			want = 409
+		}
+		if got := put(`,"versions":`+body, want); keptCode(got) != code {
+			t.Errorf("%s: %v", body, got)
+		}
+		if got := f.lists("owner", "POST", "/preview", `{"source":"collection:1","versions":`+body+`}`, want); keptCode(got) != code {
+			t.Errorf("a preview of %s: %v", body, got)
+		}
+	}
+	older = true
+	if got := put(`,"versions":["household"]`, 409); keptCode(got) != "older_server" {
+		t.Errorf("beside an older server: %v", got)
+	}
+	older = false
+	if got := put(`,"versions":["household","v_2"]`, 200); fmt.Sprint(got["versions"]) != "[household v_2]" {
+		t.Errorf("named: %v", got)
+	}
+	says("it names two", all, "[household v_2]", none)
+	for body, want := range map[string]string{``: "[map[for: name:Phones] map[for:movie name:4K]]", `,"versions":["household","v_2"]`: none} {
+		if got := f.lists("owner", "POST", "/preview", `{"source":"collection:1"`+body+`}`, 200); fmt.Sprint(got["versions"]) != want {
+			t.Errorf("a preview of %q: kept in %v as well", body, got["versions"])
+		} else if without := map[bool]string{true: none, false: "1"}[body == ""]; fmt.Sprint(got["without"]) != without { // the film is kept in the first alone
+			t.Errorf("a preview of %q: %v lack one, want %s", body, got["without"], without)
+		}
+	}
+	uhd.For, uhd.Name = config.KeepForNone, "Big"
+	f.further(phones, uhd)
+	says("one gets no new titles", "[map[id:household name:] map[id:v_1 name:Phones]]", "[household v_2]", "[map[id:v_2 name:Big]]")
+	preview := func(versions, want string) {
+		t.Helper()
+		if got := f.lists("owner", "POST", "/preview", `{"source":"collection:1","versions":`+versions+`}`, 200); fmt.Sprint(got["versions"]) != want {
+			t.Errorf("a preview of %s: kept in %v as well", versions, got["versions"])
+		}
+	}
+	preview(`["household","v_2"]`, none)
+	put(`,"versions":["v_2"]`, 200)
+	preview(`["v_2"]`, "[map[for: name:Phones]]")
+	f.further()
+	says("it left the settings", "[map[id:household name:]]", "[v_2]", "[map[id:v_2 name:Big]]")
+	put("", 200)
+	says("taken back", none, none, none)
+	// It names the first one alone, and there is no other: that is shown while the list is on.
+	put(`,"versions":["household"]`, 200)
+	says("the only one", "[map[id:household name:]]", "[household]", none)
+	f.lists("owner", "DELETE", "/1", "", 200)
+	says("off", none, none, none)
+	f.further(phones)
+	says("off, with several", "[map[id:household name:] map[id:v_1 name:Phones]]", "[household]", none)
+}
+
 func TestKeptListsOff(t *testing.T) {
 	f := newKeptFixture(t)
 	f.svc.Episodes = func(context.Context, core.RatingKey) (core.EpisodeList, error) {

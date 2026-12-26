@@ -561,9 +561,15 @@ type envOptions struct {
 	opts          []collections.Option
 	noTMDB        bool
 	catalogClient catalog.TMDB
+	now           func() time.Time
 }
 
 func withCatalogClient(c catalog.TMDB) envOpt { return func(e *envOptions) { e.catalogClient = c } }
+
+// withClock has the catalogue and the collections go by now instead of the wall clock.
+func withClock(now func() time.Time) envOpt {
+	return func(e *envOptions) { e.now = now; e.opts = append(e.opts, collections.WithNow(now)) }
+}
 
 func withOpts(o ...collections.Option) envOpt {
 	return func(e *envOptions) { e.opts = append(e.opts, o...) }
@@ -602,6 +608,9 @@ func newEnv(t *testing.T, eo ...envOpt) *env {
 	clock := func() time.Time {
 		if seeding.Load() {
 			return ft.now
+		}
+		if o.now != nil {
+			return o.now()
 		}
 		return time.Now()
 	}

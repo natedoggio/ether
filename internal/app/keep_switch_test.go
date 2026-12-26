@@ -159,6 +159,24 @@ func TestKeepVersionsInTheSettings(t *testing.T) {
 	if len(got) != 1 || got[0].Profile != one || !strings.HasPrefix(got[0].ID, "v_") || len(a.newInVersions(core.ShowKey(1)))+len(a.newInVersions(core.EpisodeKey(1, 1, 1))) != 0 {
 		t.Fatalf("a film is kept in %+v as well", got)
 	}
+	if v, ok := a.versionToGive(got[0].ID); !ok || v != got[0] {
+		t.Errorf("a list can name %+v, %v", v, ok)
+	}
+	for id, step := range map[string]int{config.KeepVersionHousehold: keep.ListVersionsStep, "v_none": keep.ListVersionsStep - 1} {
+		if v, ok := a.versionToGive(id); ok {
+			t.Errorf("a list can name %+v as %s", v, id)
+		}
+		servers.nodes[0].Migrations["keep"] = step
+		if known, err := a.keptListVersionsKnown(t.Context()); err != nil || known != (step == keep.ListVersionsStep) {
+			t.Errorf("a list can name versions beside a server at step %d: %v, %v", step, known, err)
+		}
+	}
+	servers.nodes[0].Migrations["keep"] = keep.VersionStep
+	request(http.MethodPut, "/config/keep", strings.Replace(versions(one, got[0].ID), `"movie"`, `"none"`, 1), 200)
+	if v, ok := a.versionToGive(got[0].ID); ok {
+		t.Errorf("a list can name %+v, which no new title gets", v)
+	}
+	request(http.MethodPut, "/config/keep", versions(one, got[0].ID), 200)
 	if s := a.cfg.Read().Keep.SourcesFor(""); s == nil || s.From != core.SourcesDebrid {
 		t.Errorf("the first version has %+v", s)
 	}
@@ -231,6 +249,23 @@ func TestVersionInUseStaysInTheSettings(t *testing.T) {
 	if e := fmt.Sprint(save(phones(id), 400)["error"]); !strings.Contains(e, "keep.versions[0].id") {
 		t.Errorf("the id of one that is gone: %s", e)
 	}
+	save(phones(""), 200)
+	id = a.cfg.Read().Keep.Further()[0].ID
+	// An import that only was read is in nobody's way, one that runs is.
+	work := func(step int) {
+		if _, err := a.db.ExecContext(t.Context(), `DELETE FROM keep_imports`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.ExecContext(t.Context(), `INSERT INTO keep_imports(source,item,title_key,by_id,step,detail,created_at,version) VALUES('one',1,?,42,?,'{}',0,?)`, core.MovieKey(6), step, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	work(keep.ImportConfirmed)
+	if e := save("", 409)["error"].(map[string]any); e["code"] != "version_in_use" || !strings.Contains(fmt.Sprint(e["message"]), `"Phones" (an import that is running)`) || !strings.Contains(fmt.Sprint(e["message"]), "stop it at its connection") || !strings.Contains(fmt.Sprint(e["versions"]), "importing:1") {
+		t.Errorf("an import that is running: %v", e)
+	}
+	work(keep.ImportReady)
+	save("", 200)
 	save(phones(""), 200)
 	id = a.cfg.Read().Keep.Further()[0].ID
 	if _, err := a.keepRunner.Store.Add(t.Context(), keep.Keep{TitleKey: core.MovieKey(5), Profile: one, Versions: []keep.Version{{ID: keep.AutoSlot, Profile: one}, {ID: id, Profile: one}}}, keep.Reason{Reason: "owner", Source: "42"}); err != nil {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -103,6 +104,14 @@ func (a *App) storedCollection(ctx context.Context, id int64) (keep.ListReading,
 	if err != nil {
 		return keep.ListReading{}, err
 	}
+	if l.Franchise {
+		// Without TMDB's own word a build can have two films of eight, and the others would look
+		// as if they had been added when TMDB speaks. So it is no reading at all.
+		if l.Said == 0 || l.Gaps {
+			return keep.ListReading{}, errNoFranchise
+		}
+		l.Built = l.Said
+	}
 	mark := strconv.FormatInt(l.Built, 10)
 	switch {
 	case l.Partial: // what it lacks is no news
@@ -110,9 +119,12 @@ func (a *App) storedCollection(ctx context.Context, id int64) (keep.ListReading,
 	case l.ByHand && len(l.Titles) == 0: // a build that finds it empty again keeps its time
 		mark = markOfNow()
 	}
-	return keep.ListReading{Name: l.Name, Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial, Longer: l.Longer, InOrder: l.InOrder, Gaps: l.Gaps,
-		Here: l.ByHand, Exact: l.ByHand && !l.Partial && !l.Unnamed, Hidden: l.Hidden}, nil
+	return keep.ListReading{Name: l.Name, Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial, Longer: l.Longer, InOrder: l.InOrder, Gaps: l.Gaps, Here: l.ByHand, Later: l.Later, Out: l.Out,
+		Exact: l.ByHand && !l.Partial && !l.Unnamed, Hidden: l.Hidden}, nil
 }
+
+// errNoFranchise is why a TMDB collection cannot be read yet.
+var errNoFranchise = fmt.Errorf("%w: TMDB has not said what is in the collection", keep.ErrListUnread)
 
 // markOfNow is the mark of what is each time as it is now.
 func markOfNow() string { return strconv.FormatInt(time.Now().UnixNano(), 10) }

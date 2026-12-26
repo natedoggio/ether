@@ -38,9 +38,10 @@ type sourceResult struct {
 	matching    bool // it is incomplete only because titles are still being matched
 	partialList string
 	keepWhy     string // see buildResult.keepWhy
-	silent      bool   // see silentList; its warning is the last one
-	longer      bool   // it is a list that goes on after what was read
-	gaps        bool   // it is a list of which not all came
+	lists       listsRead
+	silent      bool // see silentList; its warning is the last one
+	longer      bool // it is a list that goes on after what was read
+	gaps        bool // it is a list of which not all came
 	// matched is what is done of matching the items of a list (matchedSteps).
 	matched int
 	// assured lists, per title, the rules TMDB guaranteed when the rules
@@ -216,12 +217,12 @@ func stricter(k, a, b string) string {
 
 // gather runs one source through its registered kind. Unknown kinds are
 // skipped silently here; Validate rejects them before a spec is saved.
-func (s *Service) gather(ctx context.Context, sp *core.CollectionSpec, src core.CollectionSource, rules []*rule, now time.Time) sourceResult {
+func (s *Service) gather(ctx context.Context, sp *core.CollectionSpec, src core.CollectionSource, rules []*rule, now time.Time, build bool) sourceResult {
 	kinds := kindsFor(sp.MediaType)
 	if src.MediaType == MediaMovie || src.MediaType == MediaShow {
 		kinds = kindsFor(src.MediaType)
 	}
-	g := &Gather{Ctx: ctx, Svc: s, Spec: sp, Src: src, Rules: rules, Want: wantFor(sp), Kinds: kinds, now: now}
+	g := &Gather{Ctx: ctx, Svc: s, Spec: sp, Src: src, Rules: rules, Want: wantFor(sp), Kinds: kinds, now: now, build: build}
 	if k, ok := s.kindRegistry().Lookup(src.Kind); ok {
 		k.Gather(g)
 	} else if strings.HasPrefix(src.Kind, "plugin:") {

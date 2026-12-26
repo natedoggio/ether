@@ -64,10 +64,13 @@ export function useListPreview(
 /** What the choice would begin. */
 export function KeepListPreview({
   state,
+  only,
   neverRead,
   onRetry,
 }: {
   state: ReturnType<typeof useListPreview>;
+  /** The names of the versions that a choice names, empty for those of the household. */
+  only: (choice: KeptListChoice) => string;
   /** Some of the list was never read: its numbers are of what is known by now. */
   neverRead: boolean;
   onRetry: () => void;
@@ -77,7 +80,7 @@ export function KeepListPreview({
       {state.error ? (
         <ListError error={state.error} onRetry={onRetry} />
       ) : state.current ? (
-        <Begins of={state.current} neverRead={neverRead} />
+        <Begins of={state.current} only={only(state.current.choice)} neverRead={neverRead} />
       ) : (
         <Spinner size={18} label={t("Loading preview")} />
       )}
@@ -85,10 +88,18 @@ export function KeepListPreview({
   );
 }
 
-function Begins({ of, neverRead }: { of: PreviewedChoice; neverRead: boolean }) {
+function Begins({
+  of,
+  only,
+  neverRead,
+}: {
+  of: PreviewedChoice;
+  only: string;
+  neverRead: boolean;
+}) {
   const {
     choice,
-    preview: { titles, counts, stopped, films, shows, versions },
+    preview: { titles, counts, stopped, films, shows, versions, without },
   } = of;
   const kept = films.kept + shows.kept;
   const kinds = [
@@ -96,12 +107,18 @@ function Begins({ of, neverRead }: { of: PreviewedChoice; neverRead: boolean }) 
     shows.counts ? tn(shows.counts, "{count} show", "{count} shows") : "",
   ].filter(Boolean);
   const lines = [
+    only ? t("Kept only in these versions: {names}", { names: only }) : "",
     versions?.length
       ? t("Kept in other versions too: {names}", {
           names: alsoIn(versions, films.counts > 0 && shows.counts > 0),
         })
       : "",
     kept ? tn(kept, "{count} already kept", "{count} already kept") : "",
+    without
+      ? t("Already kept, but not in all of these versions: {count}. They stay as they are.", {
+          count: formatNumber(without),
+        })
+      : "",
     stopped
       ? tn(stopped, "{count} stopped by hand stays so", "{count} stopped by hand stay so")
       : "",
@@ -168,7 +185,9 @@ function Begins({ of, neverRead }: { of: PreviewedChoice; neverRead: boolean }) 
       {lines.length ? (
         <ul className="space-y-1 text-fg">
           {lines.map((line) => (
-            <li key={line}>{line}</li>
+            <li key={line} className="break-words">
+              {line}
+            </li>
           ))}
         </ul>
       ) : null}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admins"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -140,7 +141,7 @@ func TestArrImportSaysWhatItWaitsFor(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 			t.Fatal(err)
 		}
-		if want := (arrImportDTO{State: "running", Off: true, Titles: 3, Read: 3, Waits: 3, WaitsFor: []string{"Real-Debrid"}, NoAdds: !on}); !reflect.DeepEqual(got, want) {
+		if want := (arrImportDTO{State: "running", Import: got.Import, Off: true, Titles: 3, Read: 3, Waits: 3, WaitsFor: []string{"Real-Debrid"}, NoAdds: !on}); !reflect.DeepEqual(got, want) {
 			t.Errorf("%+v, want %+v", got, want)
 		}
 	}
@@ -182,7 +183,7 @@ func TestArrImportWithoutItsServer(t *testing.T) {
 		read()
 		got := ask("GET", "/keep", "", 200)
 		got.Choices = nil
-		if want := (arrImportDTO{State: "ready", NoAdds: true, Titles: 1, Read: 1, Films: 1, HistoryCut: true, Profiles: []arrImportProfile{{ID: 4, Titles: 1}}}); !reflect.DeepEqual(got, want) {
+		if want := (arrImportDTO{State: "ready", Import: got.Import, NoAdds: true, Titles: 1, Read: 1, Films: 1, HistoryCut: true, Profiles: []arrImportProfile{{ID: 4, Titles: 1}}}); !reflect.DeepEqual(got, want) {
 			t.Errorf("off %t: %+v, want %+v", off, got, want)
 		}
 		ask("POST", "/keep", "", map[bool]int{false: 502, true: 404}[off])
@@ -200,6 +201,153 @@ func TestArrImportWithoutItsServer(t *testing.T) {
 		t.Errorf("%d left without its connection, %v", left, err)
 	}
 	ask("GET", "/keep", "", 404)
+}
+
+// arrImportAnswer is what a household with two versions reads of a server for the second one;
+// web/src/test/arr-keep.test.tsx has the page show it.
+const arrImportAnswer = `{"state":"ready","import":%d,"titles":4,"read":4,"noAdds":true,"version":"v_1","versions":[{"id":"household"},{"id":"v_1","name":"Phones","profile":"Small"}],"parts":1,"partEpisodes":8,"partAdded":1,"partsOf":[{"name":"Long Ferry","year":2018,"why":"part","of":7},{"name":"Paper Lighthouse","year":2015,"why":"if-missing","of":1}],"ifFound":1,"added":2,"films":0,"shows":2,"unmonitored":1,"idle":0,"kept":0,"unrecognized":0,"episodes":1,"files":0,"disk":0,"unwanted":1,"unknown":0}`
+
+// A person names the version that a server is read for, by the id the settings give it. With
+// one version there is nothing to name, and nothing is said of any.
+func TestArrImportVersions(t *testing.T) {
+	a := setupTestAppOwnerWith(t, Options{})
+	servers := &serversOf{Cluster: a.cluster, nodes: []cluster.Node{{ID: "old", Live: true, Migrations: map[string]int{"keep": keep.ImportedStep}}}}
+	a.cluster = servers
+	sonarr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v3/qualityprofile" {
+			t.Error("it asks for profiles that nobody can choose from")
+		}
+		fmt.Fprint(w, `[{"id":7,"title":"Signal","tvdbId":5,"monitored":true,"qualityProfileId":4,"path":"/tv/Signal","seasons":[{"seasonNumber":1,"monitored":true}],"statistics":{"episodeFileCount":0}}]`)
+	}))
+	t.Cleanup(sonarr.Close)
+	household := func(further ...config.KeepVersion) {
+		t.Helper()
+		if err := a.cfg.Update(func(c *config.Config) error {
+			small := c.Quality.Profiles[0]
+			if small.Name = "Small"; !slices.ContainsFunc(c.Quality.Profiles, func(q core.QualityProfile) bool { return q.Name == "Small" }) {
+				c.Quality.Profiles = append(c.Quality.Profiles, small)
+			}
+			c.Keep.Enabled, c.Keep.Versions = true, further
+			c.ArrIntegrations = []config.ArrIntegration{{ID: "tv", Kind: "sonarr", URL: sonarr.URL, APIKey: "key"}}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask := func(method, path, body string, code int) string {
+		t.Helper()
+		w := doAdminAPI(t, a, method, "/api/arr-integrations/tv/keep"+path, body)
+		if w.Code != code {
+			t.Fatalf("%s %s %s: %d %s", method, path, body, w.Code, w.Body)
+		}
+		return strings.TrimSpace(w.Body.String())
+	}
+	refused := func(path, body, why string) {
+		t.Helper()
+		if got := ask("POST", path, body, 409); !strings.Contains(got, `"`+why+`"`) {
+			t.Errorf("%s %s: %s, want %s", path, body, got, why)
+		}
+	}
+	stored := func() (version string, whole bool) {
+		t.Helper()
+		if err := a.db.QueryRowContext(t.Context(), `SELECT version,whole FROM keep_imports`).Scan(&version, &whole); err != nil {
+			t.Fatal(err)
+		}
+		return version, whole
+	}
+
+	household()
+	if got := ask("GET", "", "", 200); strings.Contains(got, "ersion") {
+		t.Errorf("with one version: %s", got)
+	}
+	servers.nodes[0].Migrations["keep"] = keep.ImportedStep - 1
+	refused("", "{}", "older_server")
+	servers.nodes[0].Migrations["keep"] = keep.ImportedStep
+	for _, body := range []string{"", "{}"} {
+		got := ask("POST", "", body, 200)
+		if version, _ := stored(); version != "" || strings.Contains(got, "ersion") {
+			t.Errorf("%q: %q, %s", body, version, got)
+		}
+	}
+	refused("", `{"version":"v_1"}`, "import_version")
+
+	phones := config.KeepVersion{ID: "v_1", Name: "Phones", Profile: "Small"}
+	household(phones)
+	servers.nodes[0].Migrations["keep"] = keep.ImportedStep - 1
+	for _, version := range []string{"household", "v_1"} {
+		refused("", `{"version":"`+version+`"}`, "older_server")
+	}
+	servers.nodes[0].Migrations["keep"] = keep.ImportedStep
+	for _, version := range []string{"v_2", "auto", "Phones", " v_1"} {
+		refused("", `{"version":"`+version+`"}`, "import_version")
+	}
+	ask("POST", "", `{"version":1}`, 400)
+	ask("POST", "", `{"versions":["v_1"]}`, 400)
+	if version, _ := stored(); version != "" {
+		t.Errorf("what was refused changed it to %q", version)
+	}
+	for sent, want := range map[string]string{"household": keep.AutoSlot, "v_1": "v_1"} {
+		var got arrImportDTO
+		if err := json.Unmarshal([]byte(ask("POST", "", `{"version":"`+sent+`"}`, 200)), &got); err != nil {
+			t.Fatal(err)
+		}
+		if version, _ := stored(); version != want || got.Version != sent || got.State != "reading" || !slices.Equal(got.Versions, []arrImportVersion{{ID: "household"}, {ID: "v_1", Name: "Phones", Profile: "Small"}}) {
+			t.Errorf("%s: %q, %+v", sent, version, got)
+		}
+	}
+
+	// As the leader leaves it once all is read; Keep's own does not run here.
+	read := func() {
+		t.Helper()
+		if _, err := a.db.ExecContext(t.Context(), `DELETE FROM keep_imports`); err != nil {
+			t.Fatal(err)
+		}
+		for n, detail := range []string{`{"name":"Signal","show":true,"on":true,"episodes":[{"tvdb":1,"s":1,"e":1,"on":true}]}`,
+			`{"name":"Lantern Street","show":true,"on":true,"beside":{"added":2}}`,
+			`{"name":"Paper Lighthouse","year":2015,"show":true,"beside":{},"copies":[{"file":1,"hash":"` + strings.Repeat("a", 40) + `"}],"episodes":[{"tvdb":2,"s":1,"e":1,"file":1,"was":true,"out":true}]}`,
+			`{"name":"Long Ferry","year":2018,"show":true,"on":true,"beside":{"lacks":8,"searched":6,"added":1}}`} {
+			if _, err := a.db.ExecContext(t.Context(), `INSERT INTO keep_imports(source,item,title_key,by_id,step,arr_profile,version,detail,created_at) VALUES('tv',?,?,1,?,4,'v_1',?,?)`, n, core.ShowKey(int64(70+n)), keep.ImportReady, detail, time.Now().UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	read()
+	var first int64
+	if err := a.db.QueryRowContext(t.Context(), `SELECT MIN(id) FROM keep_imports`).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := ask("GET", "", "", 200), fmt.Sprintf(arrImportAnswer, first); got != want {
+		t.Errorf("%s\nwant\n%s", got, want)
+	}
+	// One of its episodes is only on a disk: it is searched for if the person says so.
+	if _, err := a.db.ExecContext(t.Context(), `UPDATE keep_imports SET detail=? WHERE item=0`, `{"name":"Signal","show":true,"on":true,"beside":{},"copies":[{"file":9}],"episodes":[{"tvdb":1,"s":1,"e":1,"on":true,"file":9,"out":true}]}`); err != nil {
+		t.Fatal(err)
+	}
+	for query, added := range map[string]string{"": `"added":2`, "?disk=false": `"added":2`, "?disk=true": `"added":3`} {
+		if got := ask("GET", query, "", 200); !strings.Contains(got, added+",") || !strings.Contains(got, `"disk":1,`) {
+			t.Errorf("%q: %s, want %s", query, got, added)
+		}
+	}
+	household()
+	refused("/confirm", `{}`, "import_version")
+	household(phones)
+	servers.nodes[0].Migrations["keep"] = keep.ImportedStep - 1
+	refused("/confirm", `{}`, "older_server")
+	if got := ask("GET", "", "", 200); !strings.Contains(got, `"olderServer":true`) {
+		t.Errorf("beside an older server: %s", got)
+	}
+	servers.nodes[0].Migrations["keep"] = keep.ImportedStep
+	for body, want := range map[string]bool{`{}`: false, `{"whole":true}`: true} {
+		read()
+		if got := ask("POST", "/confirm", body, 200); !strings.Contains(got, `"state":"running"`) || !strings.Contains(got, `"version":"v_1"`) {
+			t.Errorf("%s: %s", body, got)
+		}
+		var whole int
+		if err := a.db.QueryRowContext(t.Context(), `SELECT COALESCE(SUM(whole),0) FROM keep_imports`).Scan(&whole); err != nil || (whole == 4) != want || whole%4 != 0 {
+			t.Errorf("%s: %d are whole, %v", body, whole, err)
+		}
+		ask("DELETE", "", "", 200)
+	}
 }
 
 // A profile is proposed by its name only if that is the only one it can be.
@@ -264,7 +412,7 @@ func TestArrImport(t *testing.T) {
 			fmt.Fprintf(w, `{"page":1,"pageSize":1000,"sortKey":"date","sortDirection":"descending","totalRecords":1,"records":[{"id":1,"movieId":7,"eventType":"downloadFolderImported","date":"2026-01-02T10:00:00Z","downloadId":%q,"sourceTitle":%q,"data":{"fileId":"3","droppedPath":"/downloads/x/a.mkv","importedPath":"/films/Glass Harbour/a.mkv","size":"6000000000"}}]}`, strings.ToUpper(hash), account.name)
 		case "/api/v3/qualityprofile":
 			fmt.Fprint(w, `[{"id":4,"name":"4K"},{"id":5,"name":"Another"}]`)
-		case "/api/v3/rootfolder", "/api/v3/tag":
+		case "/api/v3/rootfolder", "/api/v3/tag", "/api/v3/collection":
 			fmt.Fprint(w, `[]`)
 		default:
 			http.NotFound(w, r)
@@ -346,7 +494,7 @@ func TestArrImport(t *testing.T) {
 		return got
 	}
 	got := until("ready")
-	want := arrImportDTO{State: "ready", Titles: 3, Read: 3, Films: 1, Idle: 1, Unrecognized: 1, Files: 1, Profiles: []arrImportProfile{{ID: 4, Name: "4K", Titles: 1, Profile: "4K"}}, Unknown: 1, LeftOut: []arrImportLeftOut{{Name: "Nobody Knows", Year: 2020, Why: "unknown"}}}
+	want := arrImportDTO{State: "ready", Import: got.Import, Titles: 3, Read: 3, Films: 1, Idle: 1, Unrecognized: 1, Files: 1, Profiles: []arrImportProfile{{ID: 4, Name: "4K", Titles: 1, Profile: "4K"}}, Unknown: 1, LeftOut: []arrImportLeftOut{{Name: "Nobody Knows", Year: 2020, Why: "unknown"}}}
 	if !slices.Contains(got.Choices, "4K") || got.Off {
 		t.Errorf("choices %v, off %t", got.Choices, got.Off)
 	}
@@ -355,6 +503,7 @@ func TestArrImport(t *testing.T) {
 		t.Fatalf("%+v, want %+v", got, want)
 	}
 	ask("POST", "films/keep/confirm", `{"profiles":{"4":"Not There"}}`, 400)
+	ask("POST", "films/keep/confirm", fmt.Sprintf(`{"profiles":{"4":"4K"},"import":%d}`, got.Import+1), 409) // another one than is there
 	if got := ask("POST", "films/keep/confirm", `{"profiles":{"4":"4K"}}`, 200); got.State != "running" && got.State != "none" {
 		t.Fatalf("%+v", got)
 	}

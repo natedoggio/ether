@@ -306,6 +306,13 @@ type AliasOutcomes interface {
 	AddAliases(ctx context.Context, key Key, aliases []Alias) error
 }
 
+// AliasPage finds many at once.
+type AliasPage interface {
+	// PlayableUnder are the stored NZBs that these aliases name, but for those that a check
+	// proved dead on the present providers. An alias without one is missing.
+	PlayableUnder(ctx context.Context, aliases []Alias) (map[Alias]Key, error)
+}
+
 // NZBIdentityLookup finds an unambiguous exact release name and size.
 type NZBIdentityLookup interface {
 	ByNZBName(ctx context.Context, name string, size int64) (Key, bool, error)

@@ -625,6 +625,13 @@ const SERVER = {
   },
 };
 
+it("says of a version's copy from an import that it is there and still to be checked", async () => {
+  const check = { reason: "not-checked" };
+  open(answer({}, [ready, { ...missing, state: "not-held/unconfirmed", check }]));
+  expect(await screen.findByText(/^The copy is there\. Ether still has to check/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Search" })).toBeNull();
+});
+
 describe("the server's own answers", () => {
   it("of a film: the second version is on its way", async () => {
     open(SERVER.film);

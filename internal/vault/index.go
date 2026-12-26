@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -1645,6 +1646,39 @@ func (v *library) ByNZBName(ctx context.Context, name string, size int64) (Key, 
 	err := v.DB.QueryRowContext(ctx, `SELECT COALESCE(min(key),''),count(*) FROM
 		(SELECT key FROM vault_releases r WHERE kind='usenet' AND dead NOT IN (?,?,?) AND name=? AND size=? AND NOT (`+pluginNZBKeyPredicate+`) LIMIT 2) matches`, quotaEvicted, rejectedDead, rejectedEvicted, name, size).Scan(&key, &matches)
 	return key, err == nil && matches == 1, err
+}
+
+func (v *library) PlayableUnder(ctx context.Context, aliases []Alias) (map[Alias]Key, error) {
+	of, out := map[string][]string{}, map[Alias]Key{}
+	for _, a := range aliases {
+		of[a.Indexer] = append(of[a.Indexer], a.ID)
+	}
+	for _, indexer := range slices.Sorted(maps.Keys(of)) {
+		for ids := range slices.Chunk(of[indexer], 200) {
+			args := []any{indexer}
+			for _, id := range ids {
+				args = append(args, id)
+			}
+			rows, err := v.DB.QueryContext(ctx, `SELECT a.release_id,r.key FROM vault_aliases a JOIN vault_releases r ON a.key=r.key
+ WHERE a.indexer_id=? AND a.release_id IN (?`+strings.Repeat(",?", len(ids)-1)+`) AND r.dead=0 AND r.kind='usenet' AND NOT (r.health=`+strconv.Itoa(int(HealthDead))+` AND r.outcome_scope<>'' AND r.outcome_scope=?)`, append(args, v.providerScope())...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var id string
+				var key Key
+				if err := rows.Scan(&id, &key); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				out[Alias{Indexer: indexer, ID: id}] = key
+			}
+			if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
 }
 
 func (v *library) ByAliases(ctx context.Context, aliases []Alias) (Known, bool, error) {

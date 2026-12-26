@@ -266,7 +266,7 @@ func validateWith(reg *KindRegistry, s *core.CollectionSpec, allowMissing map[st
 	}
 	if s.Name == "" {
 		ve.add("name", "a name is required")
-	} else if len(s.Name) > 120 {
+	} else if len(s.Name) > maxName {
 		ve.add("name", "keep the name under 120 characters")
 	}
 	if len(s.Description) > 2000 {

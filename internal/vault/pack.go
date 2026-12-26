@@ -32,6 +32,7 @@ type quotaCap struct {
 type library struct {
 	Options
 	keepTables      bool
+	importNZBs      bool // keep_import_nzbs is there
 	partsCatalogue  bool
 	cap             atomic.Pointer[quotaCap] // nil = no limit
 	scope           atomic.Pointer[string]   // the Usenet provider set's scope (HealthScope)
@@ -128,6 +129,13 @@ func Open(ctx context.Context, o Options) (Store, error) {
 		query = `SELECT to_regclass('keep_holds') IS NOT NULL AND to_regclass('keep_bindings') IS NOT NULL`
 	}
 	if err := o.DB.QueryRowContext(ctx, query).Scan(&lib.keepTables); err != nil {
+		return nil, err
+	}
+	query = `SELECT count(*)=1 FROM sqlite_master WHERE type='table' AND name='keep_import_nzbs'`
+	if store.DialectOf(o.DB) == store.Postgres {
+		query = `SELECT to_regclass('keep_import_nzbs') IS NOT NULL`
+	}
+	if err := o.DB.QueryRowContext(ctx, query).Scan(&lib.importNZBs); err != nil {
 		return nil, err
 	}
 	catalogue, err := vaultPartsHaveCatalogue(ctx, o.DB, store.DialectOf(o.DB))

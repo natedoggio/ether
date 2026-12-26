@@ -183,8 +183,11 @@ type listFacts struct {
 	imports bool
 	asks    bool // the list grew suddenly
 	now     bool // the list keeps only what is added from now on (List.Now)
-	back    bool // it was gone, for good as far as anybody knew
-	left    bool // the list keeps what is held of it, and wants it no more (ReasonLeft)
+	// releases: of a list that keeps only what comes out after a day (List.Releases). old: the
+	// film came out by then.
+	releases, old bool
+	back          bool // it was gone, for good as far as anybody knew
+	left          bool // the list keeps what is held of it, and wants it no more (ReasonLeft)
 	// Of one that is leaving, asked with its title locked.
 	locked bool
 	others bool // somebody or something else wants it
@@ -200,6 +203,19 @@ const (
 	listRelease          // the list's reason goes, and the keep with the last one
 )
 
+// byRelease has a film of a list with List.Releases judged by the day it comes out, whenever
+// it was read first: one that is out by the day of since was there before, one that comes out
+// later is new, and one without a date waits for one. That is said once: what waits or is kept
+// stays so if its date moves, and so does what was there before.
+func (f *listFacts) byRelease(since, out time.Time) {
+	day := func(t time.Time) time.Time { return t.UTC().Truncate(24 * time.Hour) }
+	f.releases, f.asks = true, false
+	if f.state == "" || f.state == ListBeyond {
+		f.old = !out.IsZero() && !day(out).After(day(since))
+		f.counts = f.counts && !out.IsZero()
+	}
+}
+
 // before reports whether a title is one that such a list had at its beginning, or that
 // has left it, and that was not gone since. What waits was added.
 func (f listFacts) before() bool {
@@ -208,6 +224,8 @@ func (f listFacts) before() bool {
 		return false
 	case f.state == ListBefore:
 		return true
+	case f.releases && f.state != ListLeft && f.state != ListLeaving:
+		return f.on && f.old
 	case f.state == ListLeft || f.state == ListLeaving:
 		return f.on && (f.imports || !f.back)
 	}

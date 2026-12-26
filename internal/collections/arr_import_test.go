@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -120,6 +121,8 @@ func TestArrCameIn(t *testing.T) {
 		{"no scene name", "", []string{historyRecord("3", arrHash, "A.Film-GRP")}, ArrCopy{Name: "A.Film-GRP", Hash: strings.ToLower(arrHash), From: "/downloads/A.Film-GRP/film.mkv"}},
 		{"a newer record of another file", "", []string{historyRecord("4", arrUUID, "new"), historyRecord("3", arrHash, "old")}, ArrCopy{Name: "old", Hash: strings.ToLower(arrHash), From: "/downloads/old/film.mkv"}},
 		{"the newest of its own", "", []string{historyRecord("3", arrUUID, "new"), historyRecord("3", arrHash, "old")}, ArrCopy{Name: "new", Other: true, From: "/downloads/new/film.mkv"}},
+		{"a torrent client that names none", "", []string{strings.Replace(historyRecord("3", "Blackhole_film_1", "A.Film-GRP"), `"downloadClient":"client"`, `"downloadClient":"Torrent Blackhole"`, 1)}, ArrCopy{Name: "A.Film-GRP", From: "/downloads/A.Film-GRP/film.mkv"}},
+		{"a client for both, by its name", "", []string{strings.Replace(historyRecord("3", "x:dbid_4", "post"), `"downloadClient":"client"`, `"downloadClient":"Download Station"`, 1)}, ArrCopy{Name: "post", Other: true, From: "/downloads/post/film.mkv"}},
 		{"no download id", "", []string{historyRecord("3", "", "A.Film-GRP")}, ArrCopy{Name: "A.Film-GRP", From: "/downloads/A.Film-GRP/film.mkv"}},
 		{"40 letters that are no hash", "", []string{historyRecord("3", strings.Repeat("z", 40), "post")}, ArrCopy{Name: "post", Other: true, From: "/downloads/post/film.mkv"}},
 		{"another event", "", []string{strings.Replace(historyRecord("3", arrHash, "A.Film-GRP"), "downloadFolderImported", "grabbed", 1)}, ArrCopy{}},
@@ -236,5 +239,61 @@ func TestResolveArrTitle(t *testing.T) {
 	}
 	if got, err := down.svc.ResolveArrTitle(t.Context(), true, ids); got != 0 || !errors.Is(err, core.ErrSourceUnavailable) {
 		t.Errorf("no answer by its first id: %d, %v", got, err)
+	}
+}
+
+func grabRecord(download, guid string) string {
+	return fmt.Sprintf(`{"id":1,"episodeId":7,"eventType":"grabbed","date":"2026-01-01T10:00:00Z","downloadId":%q,"sourceTitle":"x","data":{"indexer":"News","nzbInfoUrl":"https://news.example/details/%s","guid":%q}}`, download, guid, guid)
+}
+
+// What a server grabbed is told by its own records of that, each download by its newest one, and
+// the history is read no further than to the last of them.
+func TestArrGrabs(t *testing.T) {
+	pause := arrHistoryPause
+	arrHistoryPause = time.Millisecond
+	t.Cleanup(func() { arrHistoryPause = pause })
+	path := func(page int) string { return strings.Replace(historyPath(page), "eventType=3", "eventType=1", 1) }
+	answers := map[string]string{
+		path(1): historyPage(1, 9, grabRecord("one", "a"), grabRecord("one", "a"), grabRecord("else", "b"), `{"eventType":"grabbed","downloadId":"two"}`),
+		path(2): historyPage(2, 9, grabRecord("one", "older"), grabRecord("two", "c")),
+		path(3): historyPage(3, 9, strings.Replace(grabRecord("ferry", ""), `"guid"`, `"protocol":"2","guid"`, 1), grabRecord("three", "d"), grabRecord("four", "e"), grabRecord("five", "f")),
+	}
+	page := func(ids ...string) (out []ArrGrab) {
+		for i := 0; i < len(ids); i += 2 {
+			out = append(out, ArrGrab{ids[i], ids[i+1], "https://news.example/details/" + ids[i+1], map[bool]string{true: ArrTorrent}[ids[i] == "ferry"]})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name  string
+		of    []string
+		drop  int // a page that cannot be read
+		want  [][]ArrGrab
+		pages int
+	}{
+		{"all are found", []string{"one", "two"}, 0, [][]ArrGrab{page("one", "a"), page("two", "c")}, 2},
+		{"one has no record", []string{"one", "nobody"}, 0, [][]ArrGrab{page("one", "a")}, 3},
+		{"a page is missing", []string{"one", "two"}, 2, [][]ArrGrab{page("one", "a")}, 4},
+		{"a torrent of a client with ids of its own", []string{"ferry"}, 0, [][]ArrGrab{page("ferry", "")}, 3},
+		{"nothing to ask for", nil, 0, nil, 0},
+	} {
+		has, downloads := maps.Clone(answers), map[string]bool{}
+		if tc.drop > 0 {
+			delete(has, path(tc.drop))
+		}
+		for _, id := range tc.of {
+			downloads[id] = true
+		}
+		row, asked := arrServer(t, "sonarr", has)
+		var got [][]ArrGrab
+		err := ReadArrGrabs(t.Context(), row, downloads, func(g []ArrGrab) error { got = append(got, g); return nil })
+		if err != nil || !slices.EqualFunc(got, tc.want, slices.Equal) || len(*asked) != tc.pages {
+			t.Errorf("%s: %v, %v, asked for %q", tc.name, got, err, *asked)
+		}
+	}
+	down := errors.New("down")
+	row, _ := arrServer(t, "sonarr", answers)
+	if err := ReadArrGrabs(t.Context(), row, map[string]bool{"one": true}, func([]ArrGrab) error { return down }); err != down {
+		t.Errorf("what is known cannot be read: %v", err)
 	}
 }

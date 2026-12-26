@@ -71,6 +71,7 @@ type Keep struct {
 	// the first one alone, with Profile. One that is kept stays in its own, whoever
 	// keeps it as well. It is not read.
 	Versions []Version
+	chosen   bool  // a person chose them for it, and not the household for all
 	unready  error // why it cannot be kept in them now
 	// Several says that the title has rows of further versions. Get and Find read it.
 	Several bool
@@ -266,6 +267,9 @@ type Store struct {
 	// quiet marks the runner's own view inside Advance: its claims,
 	// renewals and results announce no change.
 	quiet bool
+	// ofImport marks the view in which an import writes (importTx): the reasons that it gives are
+	// its own (importedStep).
+	ofImport bool
 	// clock, when set, replaces the database clock (SetDatabaseClock).
 	clock func(context.Context) (time.Time, error)
 	// stepAt is the clock Advance gave the runner's step. A deadline the
@@ -735,6 +739,11 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 				if _, err := st.setVersions(ctx, []int64{got.ID}, k.Versions); err != nil {
 					return err
 				}
+				if k.chosen {
+					if err := st.versionsSet(ctx, true, got.ID); err != nil {
+						return err
+					}
+				}
 				if got, err = st.Get(ctx, got.ID); err != nil {
 					return err
 				}
@@ -830,7 +839,8 @@ func (s *Store) keptAs(ctx context.Context, k Keep, now Story) error {
 // insertReason adds r, and has the work begin if nobody wished for the title
 // itself before (takeUp, with batch); a show's begins with its pass. A list that
 // left it has its reason back. taken: work began, or the title has a job that is a
-// person's now, a change to notify of. The keep is locked.
+// person's now, a change to notify of. A person who has the reason from an import waits for the
+// title now (markImported). The keep is locked.
 func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, now int64, batch string) (taken bool, err error) {
 	st := s.WithTx(tx)
 	was, err := st.standing(ctx, k.ID)
@@ -844,9 +854,19 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 		}
 	}
 	if back == 0 {
-		n, err := changedRows(tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, k.ID, r.Reason, r.Source, now))
-		if err != nil || n == 0 {
+		insert, args := `keep_id,reason,source,created_at) VALUES(?,?,?,?`, []any{k.ID, r.Reason, r.Source, now}
+		if s.ofImport && r.person() {
+			insert, args = `keep_id,reason,source,created_at,imported) VALUES(?,?,?,?,?`, append(args, now)
+		}
+		n, err := changedRows(tx.ExecContext(ctx, `INSERT INTO keep_reasons(`+insert+`) ON CONFLICT DO NOTHING`, args...))
+		marked := false
+		if err == nil && r.person() && was.any && (n == 0 || s.ofImport) {
+			marked, err = st.markImported(ctx, k, r, now)
+		}
+		if err != nil || n == 0 && !marked {
 			return false, err
+		} else if n == 0 {
+			return st.rerankKeep(ctx, k.ID, k.Scope)
 		}
 	}
 	st.tellList()
@@ -898,6 +918,21 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 		}
 	}
 	return up, nil
+}
+
+// markImported brings the marks of the reasons that k has (importedStep) up to date: that of r, a
+// person's, goes once they press for the title. An import that comes to it brings what it adds
+// now, whoever's import was there before.
+func (s *Store) markImported(ctx context.Context, k Keep, r Reason, now int64) (changed bool, err error) {
+	if ok, err := s.applied(ctx, "keep", importedStep); err != nil || !ok {
+		return false, err
+	}
+	set, args := `imported=0 WHERE imported>0 AND keep_id=? AND reason=? AND source=?`, []any{k.ID, r.Reason, r.Source}
+	if s.ofImport {
+		set, args = `imported=? WHERE imported>0 AND keep_id=?`, []any{now, k.ID}
+	}
+	n, err := changedRows(s.db.ExecContext(ctx, `UPDATE keep_reasons SET `+set, args...))
+	return n > 0, err
 }
 
 // covers reports whether the keep can have a copy of title and a job for it.

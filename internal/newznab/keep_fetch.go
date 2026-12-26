@@ -73,6 +73,11 @@ func (m *Manager) StoredNZB(ctx context.Context, r core.Release) (vault.Key, err
 	if !ok {
 		return "", nil
 	}
+	return m.storedOf(ctx, cl, r)
+}
+
+// storedOf is StoredNZB for a release as cl names it.
+func (m *Manager) storedOf(ctx context.Context, cl *Client, r core.Release) (vault.Key, error) {
 	aliases := cl.releaseAliases(r, cl.legacyNZBIDs(nzbReleaseIDs(r)))
 	if known, ok := m.opts.Vault.(vault.AliasOutcomes); ok {
 		k, found, err := known.ByAliases(ctx, aliases)

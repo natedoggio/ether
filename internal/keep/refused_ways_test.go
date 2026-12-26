@@ -231,7 +231,8 @@ func TestWhoAsksForBlocks(t *testing.T) {
 	const asks = "asks"
 	known := map[string]string{
 		"setChoice":           asks,
-		"bindPage":            asks,
+		"mayBind":             asks,
+		"bindPage":            "mayBind",
 		"replaceChoice":       "setChoice",
 		"bindLocked":          "setChoice",
 		"Bind":                "setChoice",

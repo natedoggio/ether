@@ -20,8 +20,13 @@ import (
 // reasonSQL is whether a reason of the title whose first row an expression names, or of
 // a show that keeps it, is one of the kinds.
 func reasonSQL(title, kinds string) string {
-	return `EXISTS(SELECT 1 FROM keep_reasons w WHERE w.keep_id=` + title + ` AND (w.reason IN (` + kinds + `)
- OR EXISTS(SELECT 1 FROM keep_reasons v WHERE v.keep_id=CASE WHEN w.reason='monitor' THEN CAST(w.source AS BIGINT) END AND v.reason IN (` + kinds + `))))`
+	return reasonThatSQL(title, func(r string) string { return r + `.reason IN (` + kinds + `)` })
+}
+
+// reasonThatSQL is reasonSQL for a condition on the reason that r names.
+func reasonThatSQL(title string, is func(r string) string) string {
+	return `EXISTS(SELECT 1 FROM keep_reasons w WHERE w.keep_id=` + title + ` AND (` + is("w") + `
+ OR EXISTS(SELECT 1 FROM keep_reasons v WHERE v.keep_id=CASE WHEN w.reason='monitor' THEN CAST(w.source AS BIGINT) END AND ` + is("v") + `)))`
 }
 
 const (

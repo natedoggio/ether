@@ -80,13 +80,13 @@ func TestFileSum(t *testing.T) {
 func TestLayoutKeepsNeededFiles(t *testing.T) {
 	old := sumRecord().Layout
 	l := Layout{Container: "rar", Members: []Member{old.Members[1]}, Volumes: []VolumeLayout{{File: 1, Size: 5}}}
-	l.keep(old, []string{"one", "two", "unknown"})
+	l.Keep(old, []string{"one", "two", "unknown"})
 	if len(l.Members) != 2 || l.Members[1].Name != "one" || len(l.Members[1].Extents) != 2 || len(l.Volumes) != 2 || l.Volumes[1].File != 0 {
 		t.Fatalf("%+v", l)
 	}
 	other := Layout{Container: "raw"}
-	other.keep(old, []string{"one"})
-	(&Layout{}).keep(nil, []string{"one"})
+	other.Keep(old, []string{"one"})
+	(&Layout{}).Keep(nil, []string{"one"})
 	if len(other.Members) != 0 {
 		t.Fatalf("%+v", other)
 	}

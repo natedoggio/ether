@@ -5,12 +5,14 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/arrdownload"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -18,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // arrImporter reads a Sonarr or Radarr for the imports of one term of the leader
@@ -25,6 +28,7 @@ import (
 type arrImporter struct {
 	app   *App
 	links map[string]arrLinkReader // by connection
+	whole map[int64][]int64        // collections.WholeFranchises, for the collections of an import
 }
 
 type arrLinkReader struct {
@@ -46,18 +50,28 @@ func (a *App) keptImports(sources func() match.Sources) *runner.Imports {
 		}
 		find := &match.Finder{Sources: with, Known: a.resolver.KnownForKeep, Names: a.debrid.KeepAccountNames}
 		from := &arrImporter{app: a}
-		return &keep.Imports{Store: leader, Takes: with.Takes(false), Read: from.read, Came: from.came, Find: find.Find, Prepare: find.Prepare,
-			Forget: func() { find.Forget(); from.links = nil },
+		i := &keep.Imports{Store: leader, Takes: with.Takes(false), Read: from.read, Came: from.came, Find: find.Find, Prepare: find.Prepare,
+			Forget: func() { find.Forget(); from.links, from.whole = nil, nil },
 			Resolve: func(ctx context.Context, show bool, ids core.IDs) (core.RatingKey, error) {
 				return a.collections.ResolveArrTitle(behind(ctx), show, ids)
 			},
-			Episodes: a.catalog.StoredEpisodeList, Load: a.loadImported, Profile: a.keepProfile, AddsOn: a.canKeep, Known: a.keptImportsKnown}
+			Episodes: a.catalog.StoredEpisodeList, Load: a.loadImported, Profile: a.keepProfile, Version: a.furtherVersion, AddsOn: a.canKeep, Known: a.keptImportsKnown, Follow: from.follow}
+		if s := a.keptService(); s != nil {
+			i.InVersions = s.InVersions
+		}
+		return i
 	}}
 }
 
-// keptImportsKnown reports whether every live server knows imports.
+// keptImportsKnown reports whether every live server knows imports as they are now, to begin
+// one, to confirm it and to bring it in.
 func (a *App) keptImportsKnown(ctx context.Context) (bool, error) {
-	return a.keepKnown(ctx, keep.ImportStep)
+	return a.keepKnown(ctx, keep.ImportedStep) // the newest of what an import writes
+}
+
+// keptImportVersionsKnown is that for imports into a version that a person names.
+func (a *App) keptImportVersionsKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.ImportVersionStep)
 }
 
 // loadImported has the catalogue load these seasons of a show, behind what people ask.
@@ -117,13 +131,91 @@ func (i *arrImporter) came(ctx context.Context, source string, files map[int]boo
 		c.Came(how)
 		out[id] = importCopy(c)
 	}
+	if err == nil {
+		err = i.grabbed(ctx, row, from, out)
+	}
 	return out, whole, err
+}
+
+// grabbed says of the files that name no info hash whether they are from Usenet, by what the
+// server wrote down as it grabbed their release: a client's name tells it only where there is no
+// such record. For those from Usenet it notes the stored NZBs that they can be from: for what
+// Ether itself sent the server by its own record of that, which names the very file, and else by
+// the server's record of what it got from an indexer that Ether has too.
+func (i *arrImporter) grabbed(ctx context.Context, row config.ArrIntegration, from map[int]collections.ArrImport, copies map[int]keep.ImportCopy) error {
+	a := i.app
+	nzbs := a.keepSet() != "" && a.indexers != nil && a.arrDownloads != nil
+	sent, others := map[string]*arrdownload.SentNZB{}, map[string]bool{}
+	for id, how := range from {
+		if how.DownloadID == "" || copies[id].Hash != "" {
+			continue
+		}
+		of, asked := sent[how.DownloadID]
+		if !asked && nzbs {
+			var err error
+			if of, err = a.arrDownloads.Sent(ctx, row.ID, how.DownloadID); err != nil {
+				return err
+			}
+		}
+		if sent[how.DownloadID] = of; of == nil {
+			others[how.DownloadID] = true
+			continue
+		}
+		c := copies[id]
+		c.Other = true
+		if rel, ok := of.File(how.DroppedPath); ok && rel.Target != nil && rel.Target.FileIndex != nil {
+			c.NZBs = []keep.ImportNZB{{Key: string(vault.KeyOf(rel)), Post: *rel.Target.FileIndex + 1, Member: rel.Target.Member}}
+		}
+		copies[id] = c
+	}
+	stored, protocol := map[string][]keep.ImportNZB{}, map[string]string{}
+	if err := collections.ReadArrGrabs(ctx, row, others, func(grabs []collections.ArrGrab) error {
+		var ask [][2]string
+		var of []string
+		for _, g := range grabs {
+			if protocol[g.DownloadID] = g.Protocol; nzbs && g.GUID != "" && g.Protocol != collections.ArrTorrent {
+				ask, of = append(ask, [2]string{g.GUID, g.Page}), append(of, g.DownloadID)
+			}
+		}
+		if len(ask) == 0 {
+			return nil
+		}
+		found, err := a.indexers.StoredGrabs(ctx, ask)
+		for n, keys := range found {
+			for _, key := range keys {
+				stored[of[n]] = append(stored[of[n]], keep.ImportNZB{Key: string(key)})
+			}
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	for id, how := range from {
+		if !others[how.DownloadID] || copies[id].Hash != "" {
+			continue
+		}
+		c := copies[id]
+		switch protocol[how.DownloadID] {
+		case collections.ArrUsenet:
+			c.Other = true
+		case collections.ArrTorrent:
+			c.Other = false
+		}
+		if c.Other {
+			c.NZBs = stored[how.DownloadID]
+		}
+		copies[id] = c
+	}
+	return nil
 }
 
 func importCopy(c collections.ArrCopy) keep.ImportCopy {
 	out := keep.ImportCopy{File: c.FileID, Size: c.Size, Path: c.Path, Hash: c.Hash, Other: c.Other, Name: c.Name}
 	if c.From != "" {
 		out.From = []string{c.From}
+	}
+	if strings.EqualFold(path.Ext(c.Path), ".strm") {
+		out.Size = 0 // it is that of an address
 	}
 	return out
 }
@@ -148,7 +240,11 @@ func importShow(t *keep.ImportTitle, episodes []collections.ArrShowEpisode) {
 // importItems are the titles of a library. For one that is not wanted there and has no file
 // there is nothing to do; it is among them so that the numbers are of the whole library.
 func importItems(kind string, titles []collections.ArrTitle) (out []keep.ImportItem) {
-	for _, t := range titles {
+	for n, t := range titles {
+		if !arrNumber(t.ID) || t.TMDB != 0 && !arrNumber(t.TMDB) || t.TVDB != 0 && !arrNumber(t.TVDB) {
+			out = append(out, notRead(n, keep.ImportTitle{Name: t.Title, Year: t.Year, Show: kind == "sonarr"}))
+			continue
+		}
 		i := keep.ImportItem{Item: t.ID, ArrProfile: t.QualityProfileID, ImportTitle: keep.ImportTitle{Name: t.Title, Year: t.Year,
 			IDs: core.IDs{TMDB: t.TMDB, TVDB: t.TVDB, IMDB: strings.TrimSpace(t.IMDB)}, Wanted: t.Monitored}}
 		has := false
@@ -199,8 +295,11 @@ var importErrors = []struct {
 	{keep.ErrForbidden, http.StatusForbidden, "forbidden", "Only the owner can do this."},
 	{keep.ErrPending, http.StatusConflict, "keep_updating", "Ether is updating what it keeps, or another server is still on an older version. Try again shortly."},
 	{keep.ErrImporting, http.StatusConflict, "import_running", "An import from this server is running already."},
+	{keep.ErrImportChanged, http.StatusConflict, "import_changed", "The server was read again in the meantime. Look at the new numbers and confirm them."},
 	{keep.ErrImportUnread, http.StatusConflict, "import_unread", "Ether is still reading this server."},
 	{keep.ErrImportProfile, http.StatusBadRequest, "import_profile", "One of the chosen quality profiles is not there any more."},
+	{keep.ErrImportVersion, http.StatusConflict, "import_version", "The household does not have this version any more."},
+	{keep.ErrOlderServer, http.StatusConflict, "older_server", "Update all Ether servers first."},
 	{keep.ErrNotFound, http.StatusNotFound, "no_import", "There is no import from this server."},
 }
 
@@ -222,12 +321,47 @@ type arrImportProfile struct {
 	Profile string `json:"profile,omitempty"`
 }
 
+// arrImportVersion is a version of the household that titles can be kept in.
+type arrImportVersion struct {
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"` // empty for the first one if nobody named it
+	Profile string `json:"profile,omitempty"`
+}
+
+// arrImportVersions are those, the first one first; none if there is only that.
+func arrImportVersions(k config.Keep) (out []arrImportVersion) {
+	further := k.Further()
+	if len(further) == 0 {
+		return nil
+	}
+	first := arrImportVersion{ID: config.KeepVersionHousehold}
+	for _, v := range k.Versions {
+		if v.ID == first.ID {
+			first.Name = v.Name
+		}
+	}
+	out = append(out, first)
+	for _, v := range further {
+		out = append(out, arrImportVersion{v.ID, v.Name, v.Profile})
+	}
+	return out
+}
+
+type arrMissingFilm struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+	Year int    `json:"year,omitempty"`
+}
+
 type arrImportLeftOut struct {
 	Name     string   `json:"name"`
 	Year     int      `json:"year,omitempty"`
 	Why      string   `json:"why"`
 	Episodes []string `json:"episodes,omitempty"` // the first of them
 	Of       int      `json:"of,omitempty"`       // how many they are
+	// Usenet is, for a part, how many episodes that the show is kept with have a copy from
+	// Usenet there and so do not come: episodes are the first of these.
+	Usenet int `json:"usenet,omitempty"`
 }
 
 // profileCalled is the profile here that one of that name there stands for: that of the same
@@ -255,16 +389,34 @@ const arrNamesWait = 5 * time.Second
 const arrImportShown = 200
 
 type arrImportDTO struct {
-	State  string `json:"state"`         // none, reading, ready or running
-	Off    bool   `json:"off,omitempty"` // Keep is switched off: nothing goes on
-	Titles int    `json:"titles"`
-	Read   int    `json:"read"`
-	Waits  int    `json:"waits,omitempty"`
+	State string `json:"state"` // none, reading, ready or running
+	// Import is which one it is, for its confirmation: another reading has another one.
+	Import int64 `json:"import,omitempty"`
+	Off    bool  `json:"off,omitempty"` // Keep is switched off: nothing goes on
+	// Older says that a server of an older version is there: nothing goes on until it is not.
+	Older  bool `json:"olderServer,omitempty"`
+	Titles int  `json:"titles"`
+	Read   int  `json:"read"`
+	Waits  int  `json:"waits,omitempty"`
 	// WaitsFor names the accounts that titles wait for because they cannot be read.
 	WaitsFor []string `json:"waitsFor,omitempty"`
 	// NoAdds says that no account takes adds and there is no Usenet: what is not on them waits.
 	NoAdds bool `json:"noAdds,omitempty"`
-	// Each title is in one of these six.
+	// Version is the one that was named for it. Versions are those there are, if several.
+	Version  string             `json:"version,omitempty"`
+	Versions []arrImportVersion `json:"versions,omitempty"`
+	// Parts are shows that are kept already, in other versions, and of which the server has
+	// only a part, with the episodes that would be searched for if they came in; PartsOf names
+	// the first of them. IfFound are kept shows that are such a part too if not all copies of
+	// what the server does not monitor are found.
+	Parts        int                `json:"parts,omitempty"`
+	PartEpisodes int                `json:"partEpisodes,omitempty"`
+	PartAdded    int                `json:"partAdded,omitempty"` // of these, that count for Added too
+	PartsOf      []arrImportLeftOut `json:"partsOf,omitempty"`
+	IfFound      int                `json:"ifFound,omitempty"`
+	// Added are episodes that kept shows get by it, in the versions that they have.
+	Added int `json:"added,omitempty"`
+	// Each title that is no such show is in one of these six.
 	Films        int `json:"films"`
 	Shows        int `json:"shows"`
 	Unmonitored  int `json:"unmonitored"` // with a file to look for
@@ -276,7 +428,35 @@ type arrImportDTO struct {
 	Files      int  `json:"files"`
 	Disk       int  `json:"disk"`
 	Unwanted   int  `json:"unwanted"`
+	Untold     int  `json:"untold,omitempty"`     // of Files, of which the server names no download
 	HistoryCut bool `json:"historyCut,omitempty"` // it was not read to its end
+	// Usenet are films that are wanted there with a copy from Usenet. They are left out, and in
+	// no other number, unless usenet has them searched for. UsenetShows come without the
+	// UsenetEpisodes of the kind, unless these are searched for by that. UsenetOf names the
+	// first of both, shows with their number, and those of parts, which are in neither number.
+	Usenet         int                `json:"usenet,omitempty"`
+	UsenetShows    int                `json:"usenetShows,omitempty"`
+	UsenetEpisodes int                `json:"usenetEpisodes,omitempty"`
+	UsenetParts    int                `json:"usenetParts,omitempty"`
+	UsenetOf       []arrImportLeftOut `json:"usenetOf,omitempty"`
+	// Stopped are titles that a person stopped here. They do not come, and are in no
+	// other number.
+	Stopped int `json:"stopped,omitempty"`
+
+	// Collections are how many collections of films the server follows that no list here is of
+	// yet, or once the import runs how many are still to be switched on. CollectionsOf names
+	// them, and Missing films of them that are out and that the server does not
+	// have. CollectionNeeds is what lists lack here, by the names that a list's page has.
+	Collections       int      `json:"collections,omitempty"`
+	CollectionsOf     []string `json:"collectionsOf,omitempty"`
+	CollectionsUnread bool     `json:"collectionsUnread,omitempty"`
+	// ServerTooOld is, with that, the version of a server that has no such thing yet.
+	ServerTooOld    string          `json:"serverTooOld,omitempty"`
+	CollectionNeeds []keep.ListNeed `json:"collectionNeeds,omitempty"`
+	// CollectionsGivenUp could not be switched on: a POST to /retry has them tried again.
+	CollectionsGivenUp []string         `json:"collectionsGivenUp,omitempty"`
+	Missing            []arrMissingFilm `json:"missing,omitempty"`
+	MissingFilms       int              `json:"missingFilms,omitempty"`
 
 	Profiles []arrImportProfile `json:"profiles,omitempty"`
 	Choices  []string           `json:"choices,omitempty"` // every profile here
@@ -287,8 +467,9 @@ type arrImportDTO struct {
 }
 
 // arrImport serves /api/arr-integrations/{connection}/keep: what a Sonarr or Radarr has
-// comes into Keep. A GET says how far that is, a POST has the server read, one to
-// /confirm brings in what was read, and a DELETE ends it. Only the reading needs the
+// comes into Keep. A GET says how far that is, and with disk=true or usenet=true what it comes to with that, a POST has the server read, one to
+// /confirm brings in what was read, one to /retry tries again what it could not do, and a DELETE ends it, or one of /given-up forgets
+// what it could not do. Only the reading needs the
 // connection: what was read goes on, and can be ended, while that is switched off.
 func (c *librariesConsole) arrImport(w http.ResponseWriter, r *http.Request) {
 	a, ctx := c.app, r.Context()
@@ -312,31 +493,55 @@ func (c *librariesConsole) arrImport(w http.ResponseWriter, r *http.Request) {
 	}
 	var err error
 	switch {
+	case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/given-up"):
+		err = s.DismissImport(ctx, p, id)
 	case r.Method == http.MethodDelete:
 		err = s.StopImport(ctx, p, id)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/retry"):
+		err = s.RetryImport(ctx, p, id)
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/confirm"):
 		var body struct {
 			Profiles map[int]string `json:"profiles"`
 			Disk     bool           `json:"disk"`
+			Usenet   bool           `json:"usenet"`
+			Whole    bool           `json:"whole"`
+			// Collections has the collections kept that the server follows.
+			Collections bool `json:"collections"`
+			// Import is the one that the person saw (arrImportDTO.Import).
+			Import int64 `json:"import"`
 		}
 		if !decodeLibBody(w, r, &body) {
 			return
 		}
-		err = s.ConfirmImport(ctx, p, id, keep.ImportConfirm{Profiles: body.Profiles, Disk: body.Disk})
+		err = s.ConfirmImport(ctx, p, id, keep.ImportConfirm{Profiles: body.Profiles, Disk: body.Disk, Usenet: body.Usenet, Whole: body.Whole, Collections: body.Collections, Which: body.Import})
 	case r.Method == http.MethodPost && !on:
 		gone()
 		return
 	case r.Method == http.MethodPost:
+		var body struct {
+			Version string `json:"version"`
+		}
+		if !admin.EmptyRequestBody(r) && !decodeLibBody(w, r, &body) {
+			return
+		}
+		switch {
+		case body.Version == config.KeepVersionHousehold:
+			body.Version = keep.AutoSlot
+		case body.Version != "" && !config.ValidKeepVersionID(body.Version):
+			writeImportError(w, keep.ErrImportVersion)
+			return
+		}
 		var titles []collections.ArrTitle
 		if titles, err = collections.ReadArrTitles(ctx, row); err == nil {
-			err = s.BeginImport(ctx, p, row.ID, importItems(row.Kind, titles))
+			err = s.BeginImport(ctx, p, row.ID, body.Version, append(importItems(row.Kind, titles), a.importBeside(ctx, row, titles)...))
 		}
 	}
 	if err != nil {
 		writeImportError(w, err)
 		return
 	}
-	out, err := a.arrImportNow(ctx, s, p, id)
+	with := func(name string) bool { return r.URL.Query().Get(name) == "true" }
+	out, err := a.arrImportNow(ctx, s, p, id, keep.ImportConfirm{Disk: with("disk"), Usenet: with("usenet")})
 	if err != nil {
 		writeImportError(w, err)
 		return
@@ -348,17 +553,24 @@ func (c *librariesConsole) arrImport(w http.ResponseWriter, r *http.Request) {
 	libJSON(w, http.StatusOK, out)
 }
 
-func (a *App) arrImportNow(ctx context.Context, s *keep.Service, p keep.Principal, id string) (arrImportDTO, error) {
-	sum, err := s.Import(ctx, p, id)
+func (a *App) arrImportNow(ctx context.Context, s *keep.Service, p keep.Principal, id string, as keep.ImportConfirm) (arrImportDTO, error) {
+	sum, err := s.Import(ctx, p, id, as)
 	if errors.Is(err, keep.ErrNotFound) {
-		return arrImportDTO{State: "none", Off: !a.keepOn()}, nil
+		return arrImportDTO{State: "none", Off: !a.keepOn(), Versions: arrImportVersions(a.cfg.Read().Keep)}, nil
 	}
 	if err != nil {
 		return arrImportDTO{}, err
 	}
-	out := arrImportDTO{State: "reading", Off: !a.keepOn(), Titles: sum.Titles, Read: sum.Read, Waits: sum.Waits, Films: sum.Films, Shows: sum.Shows, Unmonitored: sum.Loose, Idle: sum.Idle, Kept: sum.Kept,
-		Unrecognized: sum.LeftOut, Episodes: sum.Episodes, Files: sum.Files, Disk: sum.Disk, Unwanted: sum.Unwanted, HistoryCut: sum.Unsaid, Unknown: len(sum.Unknown)}
+	out := arrImportDTO{State: "reading", Import: sum.Which, Off: !a.keepOn(), Titles: sum.Titles, Read: sum.Read, Waits: sum.Waits, Films: sum.Films, Shows: sum.Shows, Unmonitored: sum.Loose, Idle: sum.Idle, Kept: sum.Kept,
+		Unrecognized: sum.LeftOut, Episodes: sum.Episodes, Files: sum.Files, Disk: sum.Disk, Unwanted: sum.Unwanted, Untold: sum.Untold, Stopped: sum.Stopped, CollectionsGivenUp: sum.GivenUp, HistoryCut: sum.Unsaid, Unknown: len(sum.Unknown),
+		Version: sum.Version, Versions: arrImportVersions(a.cfg.Read().Keep), Collections: sum.Collecting, CollectionsUnread: sum.Unread, ServerTooOld: sum.Server, Parts: len(sum.Parts), IfFound: len(sum.IfFound), Added: sum.Added}
+	if out.Version == keep.AutoSlot {
+		out.Version = config.KeepVersionHousehold
+	}
 	labels := func(providers []string) (out []string) {
+		if slices.Contains(providers, keep.UsenetProvider) {
+			out = append(out, "Usenet")
+		}
 		for _, of := range a.keptAccounts().Services {
 			if slices.Contains(providers, of.ProviderID) && !slices.Contains(out, of.Label) {
 				out = append(out, of.Label)
@@ -369,13 +581,47 @@ func (a *App) arrImportNow(ctx context.Context, s *keep.Service, p keep.Principa
 	if sum.Running {
 		out.State, out.WaitsFor = "running", labels(sum.WaitsFor)
 	}
+	known, err := a.keptImportsKnown(ctx)
+	if err != nil {
+		return arrImportDTO{}, err
+	}
+	out.Older = !known
 	out.NoAdds = (sum.Running || sum.Ready) && !a.canKeep()
+	if sum.Titles == 0 && !sum.Running && !sum.Ready {
+		out.State = "none" // it is over, but for what it could not do
+	}
 	if !sum.Ready {
 		return out, nil
 	}
 	out.State = "ready"
+	if err := a.importCollections(ctx, sum, &out); err != nil {
+		return arrImportDTO{}, err
+	}
+	for i, t := range sum.Usenet {
+		if t.Part {
+			out.UsenetParts++
+		} else if t.Of > 0 {
+			out.UsenetShows, out.UsenetEpisodes = out.UsenetShows+1, out.UsenetEpisodes+t.Of
+		} else {
+			out.Usenet++
+		}
+		if i < arrImportShown {
+			out.UsenetOf = append(out.UsenetOf, arrImportLeftOut{Name: t.Name, Year: t.Year, Why: "usenet", Of: t.Of})
+		}
+	}
+	for i, t := range append(sum.Parts, sum.IfFound...) {
+		why := "part"
+		if i >= len(sum.Parts) {
+			why = "if-missing"
+		}
+		out.PartAdded += t.Added
+		if out.PartEpisodes += t.Of; i < arrImportShown {
+			out.PartsOf = append(out.PartsOf, arrImportLeftOut{Name: t.Name, Year: t.Year, Why: why, Of: t.Of, Episodes: t.Episodes, Usenet: t.Usenet})
+		}
+	}
+	further := out.Version != "" && out.Version != config.KeepVersionHousehold // it has a profile
 	names := map[int]string{}
-	if row, on := a.arrConnection(id); on {
+	if row, on := a.arrConnection(id); on && !further {
 		ask, stop := context.WithTimeout(ctx, arrNamesWait)
 		profiles, err := collections.ReadArrProfileNames(ask, row)
 		stop()
@@ -386,16 +632,22 @@ func (a *App) arrImportNow(ctx context.Context, s *keep.Service, p keep.Principa
 			names[o.ID] = o.Name
 		}
 	}
+	if further {
+		sum.Profiles = nil
+	}
 	for _, id := range slices.Sorted(maps.Keys(sum.Profiles)) {
 		to := arrImportProfile{ID: id, Name: names[id], Titles: sum.Profiles[id]}
 		to.Profile = profileCalled(a.cfg.Read().Quality.Profiles, to.Name)
 		out.Profiles = append(out.Profiles, to)
 	}
 	for _, q := range a.cfg.Read().Quality.Profiles {
+		if further {
+			break
+		}
 		out.Choices = append(out.Choices, q.Name)
 	}
 	for _, t := range sum.Unknown[:min(len(sum.Unknown), arrImportShown)] {
-		out.LeftOut = append(out.LeftOut, arrImportLeftOut{t.Name, t.Year, string(t.Why), t.Episodes, t.Of})
+		out.LeftOut = append(out.LeftOut, arrImportLeftOut{Name: t.Name, Year: t.Year, Why: string(t.Why), Episodes: t.Episodes, Of: t.Of})
 	}
 	out.Cut = labels(a.debrid.KeepCutLists())
 	return out, nil

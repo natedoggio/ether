@@ -10,6 +10,7 @@ import {
   copyBlock,
   copyOutcome,
   copyStanding,
+  copyUnchecked,
   keptCopyApi,
   outcomeMark,
   type KeptCopyAnswer,
@@ -367,15 +368,21 @@ function copyLines(
   const looking = !!row.working || !!row.upgrade?.searching;
   const busy = looking && !row.follows; // else a search takes the place of what waits
   const block = copyBlock(keep, row);
+  const unchecked = copyUnchecked(row);
   if (row.state !== "ready" || !row.upgrade)
     return {
       lines: [
+        unchecked,
         block?.clearPick ? block.text : "",
         row.noSources ? t("With this profile nobody is left to ask for this version.") : "",
       ].filter(Boolean),
       looking,
       busy,
-      search: !block && row.status !== "ready" && (row.status !== "downloading" || !!row.follows),
+      search:
+        !block &&
+        !unchecked &&
+        row.status !== "ready" &&
+        (row.status !== "downloading" || !!row.follows),
       clearPick: block?.clearPick,
     };
   const words = block

@@ -1,19 +1,33 @@
 import { Button, Select, Switch } from "@braedonsaunders/appkit-ui";
 import { useId, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { Disclosure } from "../../components/Disclosure";
 import { MutationError } from "../../components/feedback";
 import { KeepSwitchLink } from "../../components/keep/KeepCard";
+import { ListNeeds } from "../../components/kept-lists/KeepListDrawer";
 import { t, tn } from "../../i18n";
-import { apiFetch } from "../../lib/api";
+import { ApiError, apiFetch } from "../../lib/api";
 import { formatNumber } from "../../lib/format";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { keepOffLine } from "../../lib/keptLists";
+import { HOUSEHOLD } from "../../lib/keptVersions";
+
+/** A version that titles can be brought in for. The first one has no profile of its own. */
+export interface ArrKeepVersion {
+  id: string;
+  name?: string;
+  profile?: string;
+}
 
 /** What a Sonarr or Radarr has that Keep can take over, and how far that is. */
 export interface ArrKeepAnswer {
   state: "none" | "reading" | "ready" | "running";
+  /** Which import it is: a server that is read again has another one. */
+  import?: number;
   /** Keep is switched off. */
   off?: boolean;
+  /** A server of an older version is there: nothing goes on. */
+  olderServer?: boolean;
   /** Titles still to do, and how many of them are read and were put off. */
   titles: number;
   read: number;
@@ -22,7 +36,31 @@ export interface ArrKeepAnswer {
   waitsFor?: string[];
   /** No account takes adds. */
   noAdds?: boolean;
-  /** Each title is in one of these six. */
+  /** The version it was read for, if one was named, and those there are, if several. */
+  version?: string;
+  versions?: ArrKeepVersion[];
+  /**
+   * Kept shows of which the server has only a part, and what it would be at most to complete
+   * them and those of ifFound (why is "if-missing").
+   */
+  parts?: number;
+  partEpisodes?: number;
+  /** Of these, how many are new to the shows, and so come in their other versions too. */
+  partAdded?: number;
+  partsOf?: {
+    name: string;
+    year?: number;
+    of?: number;
+    why?: string;
+    /** So many episodes of it do not come as they are from Usenet; episodes names the first. */
+    usenet?: number;
+    episodes?: string[];
+  }[];
+  /** Kept shows that are a part too, if not all unmonitored copies of them are found. */
+  ifFound?: number;
+  /** Episodes that kept shows get by it, in each of their versions. */
+  added?: number;
+  /** Each title that is no such show is in one of these six. */
   films: number;
   shows: number;
   unmonitored: number;
@@ -33,6 +71,36 @@ export interface ArrKeepAnswer {
   files: number;
   disk: number;
   unwanted: number;
+  /** Of files, those the server names no download of. */
+  untold?: number;
+  /**
+   * Movies with copies from Usenet, which are left out, and shows that come without so many
+   * episodes of the kind, unless they are to be searched for. usenetOf names both.
+   */
+  usenet?: number;
+  usenetShows?: number;
+  usenetEpisodes?: number;
+  /** Shows of parts with such episodes: they are in neither number, but in usenetOf. */
+  usenetParts?: number;
+  usenetOf?: { name: string; year?: number; of?: number }[];
+  /**
+   * Collections of movies that the server follows and that are no list here yet, or while it
+   * runs how many are still to be switched on. Lists can lack something here (needs), and the
+   * server may not have said them (unread).
+   */
+  collections?: number;
+  collectionsOf?: string[];
+  collectionsUnread?: boolean;
+  /** Its version, if it is too old to say them. */
+  serverTooOld?: string;
+  collectionNeeds?: string[];
+  /** What could not be done after the import, and can be tried again. */
+  collectionsGivenUp?: string[];
+  /** Titles that a person stopped here, which don't come. */
+  stopped?: number;
+  /** Released movies of them that the server does not have. */
+  missingFilms?: number;
+  missing?: { key: string; name: string; year?: number }[];
   /** The history of the server was not read to its end. */
   historyCut?: boolean;
   profiles?: { id: number; name: string; titles: number; profile?: string }[];
@@ -46,6 +114,36 @@ export interface ArrKeepAnswer {
     of?: number;
   }[];
   cut?: string[];
+}
+
+interface Choice {
+  import?: number;
+  profiles: Record<string, string>;
+  disk: boolean;
+  usenet?: boolean;
+  whole?: boolean;
+  collections?: boolean;
+}
+
+const nameOf = (v: ArrKeepVersion) =>
+  v.name || (v.id === HOUSEHOLD ? t("At home") : (v.profile ?? ""));
+
+const versionGone = () => t("The household does not have this version any more.");
+
+/** A refusal in words, where it is one of a version. */
+function inWords(error: unknown): unknown {
+  switch (error instanceof ApiError ? error.code : "") {
+    case "import_version":
+      return new Error(versionGone());
+    case "import_changed":
+      return new Error(
+        t("The server was read again in the meantime. Look at the new numbers and confirm them."),
+      );
+    case "older_server":
+      return new Error(t("Update all Ether servers first."));
+    default:
+      return error;
+  }
 }
 
 /** Has Keep take over the titles of a connection: read, looked at, and then confirmed. */
@@ -63,13 +161,22 @@ export function ArrKeep({
   const answer = useAsync((signal) => apiFetch<ArrKeepAnswer>(path, { signal }), [path]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
+  const [chosen, setChosen] = useState("");
+  const id = useId();
   const now = answer.data;
   useInterval(
     () => void answer.reload(),
     now?.state === "reading" || now?.state === "running" ? 3000 : null,
   );
-  if (!now || ((now.off || disabled) && now.state === "none")) return null;
-  const send = async (method: "POST" | "DELETE", to = "", body?: unknown) => {
+  if (!now) return null;
+  const left = !!now.collectionsGivenUp?.length;
+  if ((now.off || disabled) && now.state === "none" && !left) return null;
+  const versions = now.versions ?? [];
+  const into = versions.find((v) => v.id === chosen);
+  const named = versions.find((v) => v.id === now.version);
+  // Without versions to choose from there is only the first one.
+  const gone = !!now.version && now.version !== HOUSEHOLD && !named;
+  const send = async (method: "GET" | "POST" | "DELETE", to = "", body?: unknown) => {
     setBusy(true);
     setError(undefined);
     try {
@@ -79,9 +186,11 @@ export function ArrKeep({
           body: body === undefined ? undefined : JSON.stringify(body),
         }),
       );
+      return true;
     } catch (e) {
       setError(e);
-      void answer.reload();
+      if (method !== "GET") void answer.reload(); // else what is shown stays as it was
+      return false;
     } finally {
       setBusy(false);
     }
@@ -106,7 +215,18 @@ export function ArrKeep({
           <KeepSwitchLink />
         </div>
       ) : null}
-      {now.state === "none" ? (
+      {now.olderServer && !now.off ? (
+        <p className="text-warning">{t("Update all Ether servers first.")}</p>
+      ) : null}
+      {left ? (
+        <GivenUp
+          now={now}
+          busy={busy || !!now.off}
+          onRetry={() => void send("POST", "/retry")}
+          onDismiss={() => void send("DELETE", "/given-up")}
+        />
+      ) : null}
+      {now.state === "none" && !now.off && !disabled ? (
         <>
           <p className="text-fg-muted">
             {t(
@@ -114,17 +234,71 @@ export function ArrKeep({
               { app },
             )}
           </p>
+          {versions.length ? (
+            <div className="space-y-1">
+              <div className="grid items-center gap-1 sm:grid-cols-2 sm:gap-3">
+                <label htmlFor={id}>{t("Keep them in the version")}</label>
+                <Select
+                  id={id}
+                  value={into?.id ?? ""}
+                  disabled={busy}
+                  onChange={(e) => setChosen(e.currentTarget.value)}
+                >
+                  <option value="">{t("As new titles")}</option>
+                  {versions.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {nameOf(v)}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <p className="text-fg-muted">
+                {into?.profile
+                  ? t("Its quality profile is {profile}.", { profile: into.profile }) + " "
+                  : null}
+                {into
+                  ? t(
+                      "Titles that are kept in another version get this one too. New titles are kept in this version alone. All of them count as chosen by hand, so later changes for all titles pass them over.",
+                    )
+                  : t(
+                      "New titles get the versions that the household keeps new titles in. What is kept already stays as it is.",
+                    )}
+              </p>
+              {app === "Sonarr" ? (
+                <p>{t("With several servers, read the one with the most episodes first.")}</p>
+              ) : null}
+            </div>
+          ) : null}
+          {left ? (
+            <p>
+              {t(
+                "If the titles are read again, the collections above are no longer tried. Those that {app} still monitors are offered again.",
+                { app },
+              )}
+            </p>
+          ) : null}
           <Button
             type="button"
             size="sm"
             variant="outline"
             disabled={busy}
-            onClick={() => void send("POST")}
+            onClick={() => void send("POST", "", into ? { version: into.id } : undefined)}
           >
             {t("Read titles")}
           </Button>
         </>
       ) : null}
+      {now.state !== "none" && named ? (
+        <p className="[overflow-wrap:anywhere]">
+          {named.profile
+            ? t("For the version {version}, with the quality profile {profile}", {
+                version: nameOf(named),
+                profile: named.profile,
+              })
+            : t("For the version {version}", { version: nameOf(named) })}
+        </p>
+      ) : null}
+      {now.state !== "none" && gone ? <p className="text-warning">{versionGone()}</p> : null}
       {now.state === "reading" ? (
         <>
           <p role="status">
@@ -141,9 +315,21 @@ export function ArrKeep({
       {now.state === "running" ? (
         <>
           <p role="status">
-            {tn(now.titles, "{count} title still to do", "{count} titles still to do", {
-              count: formatNumber(now.titles),
-            })}
+            {!now.titles
+              ? null
+              : tn(now.titles, "{count} title still to do", "{count} titles still to do", {
+                  count: formatNumber(now.titles),
+                })}
+            {now.collections ? (
+              <span className="block">
+                {tn(
+                  now.collections,
+                  "{count} collection still to switch on",
+                  "{count} collections still to switch on",
+                  { count: formatNumber(now.collections) },
+                )}
+              </span>
+            ) : null}
           </p>
           <p className="text-fg-muted">
             {t(
@@ -174,14 +360,60 @@ export function ArrKeep({
       ) : null}
       {now.state === "ready" ? (
         <Summary
+          key={now.import} // another one is another question
           now={now}
           app={app}
           busy={busy}
+          gone={gone}
+          onNumbers={(disk, usenet) =>
+            send("GET", `?disk=${disk}` + (usenet ? "&usenet=true" : ""))
+          }
           onConfirm={(choice) => void send("POST", "/confirm", choice)}
           cancel={end(t("Cancel"))}
         />
       ) : null}
-      {error ? <MutationError error={error} /> : null}
+      {error ? <MutationError error={inWords(error)} /> : null}
+    </div>
+  );
+}
+
+/** What an import could not do in a day, and the ways on. */
+function GivenUp({
+  now,
+  busy,
+  onRetry,
+  onDismiss,
+}: {
+  now: ArrKeepAnswer;
+  busy: boolean;
+  onRetry: () => void;
+  onDismiss: () => void;
+}) {
+  const names = now.collectionsGivenUp ?? [];
+  return (
+    <div className="space-y-2" role="status">
+      {names.length ? (
+        <>
+          <p className="text-warning">
+            {t("Ether tried for a day and couldn't switch these collections on:")}
+          </p>
+          <ul className="max-h-64 space-y-1 overflow-y-auto">
+            {names.map((name, i) => (
+              <li key={i} className="[overflow-wrap:anywhere]">
+                {name}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" disabled={busy} onClick={onRetry}>
+          {t("Try again")}
+        </Button>
+        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onDismiss}>
+          {t("Dismiss")}
+        </Button>
+      </div>
     </div>
   );
 }
@@ -189,7 +421,9 @@ export function ArrKeep({
 function NoAdds() {
   return (
     <p className="text-warning">
-      {t("No debrid account takes new torrents now. Titles that aren't on your accounts wait.")}
+      {t(
+        "No debrid account takes new torrents now, and there is no Usenet provider. Titles that aren't on your accounts wait.",
+      )}
     </p>
   );
 }
@@ -212,17 +446,29 @@ function Summary({
   now,
   app,
   busy,
+  gone,
+  onNumbers,
   onConfirm,
   cancel,
 }: {
   now: ArrKeepAnswer;
   app: string;
   busy: boolean;
-  onConfirm: (choice: { profiles: Record<string, string>; disk: boolean }) => void;
+  /** Its version is not there any more, so it can only be cancelled. */
+  gone: boolean;
+  /** Asks for the numbers with what is only on a disk and what came from Usenet, or without. */
+  onNumbers: (disk: boolean, usenet: boolean) => Promise<boolean>;
+  onConfirm: (choice: Choice) => void;
   cancel: ReactNode;
 }) {
   const id = useId();
   const [disk, setDisk] = useState(false);
+  const [usenet, setUsenet] = useState(false);
+  const [whole, setWhole] = useState(false);
+  // For a further version it is not what a list does: that keeps as new titles are kept.
+  const fromUsenet = !!now.usenet || !!now.usenetShows || !!now.usenetParts;
+  const further = !!now.version && now.version !== HOUSEHOLD;
+  const [follow, setFollow] = useState(!further);
   const [profiles, setProfiles] = useState<Record<string, string>>(() =>
     Object.fromEntries((now.profiles ?? []).map((p) => [p.id, p.profile ?? ""])),
   );
@@ -231,7 +477,13 @@ function Summary({
     [t("Shows"), now.shows],
     [t("Unmonitored, kept only if found"), now.unmonitored],
     [t("Unmonitored, nothing to look for"), now.idle],
-    [t("Kept already, left as they are"), now.kept],
+    [
+      now.version
+        ? t("Kept in this version already, left as they are")
+        : t("Kept already, left as they are"),
+      now.kept,
+    ],
+    [t("Stopped here, left out"), now.stopped ?? 0],
     [t("Not recognized"), now.unrecognized],
   ];
   const contents: [string, number][] = [
@@ -242,10 +494,66 @@ function Summary({
   ];
   const leftOut = now.leftOut ?? [];
   const more = now.unknown - leftOut.length;
+  const parts = (now.parts ?? 0) + (now.ifFound ?? 0);
+  const added = (now.added ?? 0) + (whole ? (now.partAdded ?? 0) : 0);
   return (
     <>
       <Counts of={counts} />
       <Counts of={contents} />
+      {now.version ? (
+        <p className="text-fg-muted">
+          {t(
+            "Nothing was looked for on your accounts yet, so these numbers are the most it can come to.",
+          )}
+        </p>
+      ) : null}
+      {added ? (
+        <p>
+          {tn(
+            added,
+            "Shows that are kept already get {count} more episode. It is searched for in the versions that they have already, too.",
+            "Shows that are kept already get {count} more episodes. They are searched for in the versions that they have already, too.",
+            { count: formatNumber(added) },
+          )}
+        </p>
+      ) : null}
+      {now.ifFound ? (
+        <p>
+          {tn(
+            now.ifFound,
+            "{count} unmonitored show that you keep already gets this version only if Ether finds all of its copies.",
+            "{count} unmonitored shows that you keep already get this version only if Ether finds all of their copies.",
+            { count: formatNumber(now.ifFound) },
+          )}
+        </p>
+      ) : null}
+      {parts ? <Parts now={now} app={app} busy={busy} whole={whole} onWhole={setWhole} /> : null}
+      {fromUsenet ? (
+        <Usenet
+          now={now}
+          busy={busy}
+          again={usenet}
+          onAgain={(to) => void onNumbers(disk, to).then((done) => done && setUsenet(to))}
+        />
+      ) : null}
+      <Collections
+        now={now}
+        app={app}
+        busy={busy}
+        further={further}
+        follow={follow}
+        onFollow={setFollow}
+      />
+      {now.untold ? (
+        <p>
+          {tn(
+            now.untold,
+            "{app} doesn't say which download {count} file is from. If it isn't on your accounts, it is searched for.",
+            "{app} doesn't say which downloads {count} files are from. Those that aren't on your accounts are searched for.",
+            { count: formatNumber(now.untold), app },
+          )}
+        </p>
+      ) : null}
       {now.historyCut ? (
         <p>
           {t(
@@ -319,7 +627,12 @@ function Summary({
           <Switch
             checked={disk}
             disabled={busy}
-            onChange={(e) => setDisk(e.currentTarget.checked)}
+            onChange={(e) => {
+              const to = e.currentTarget.checked;
+              // What comes to a kept show depends on it, so the numbers do.
+              const asked = now.version ? onNumbers(to, usenet) : Promise.resolve(true);
+              void asked.then((done) => done && setDisk(to));
+            }}
           />
         </label>
       ) : null}
@@ -349,13 +662,308 @@ function Summary({
         <Button
           type="button"
           size="sm"
-          disabled={busy}
-          onClick={() => onConfirm({ profiles, disk })}
+          disabled={busy || gone}
+          onClick={() =>
+            onConfirm({
+              import: now.import,
+              profiles,
+              disk,
+              ...(fromUsenet ? { usenet } : {}),
+              ...(parts ? { whole } : {}),
+              ...(now.collections && !now.collectionNeeds?.length ? { collections: follow } : {}),
+            })
+          }
         >
           {t("Keep")}
         </Button>
         {cancel}
       </div>
     </>
+  );
+}
+
+/** The titles that have copies from Usenet, and whether they are searched for all the same. */
+function Usenet({
+  now,
+  busy,
+  again,
+  onAgain,
+}: {
+  now: ArrKeepAnswer;
+  busy: boolean;
+  again: boolean;
+  onAgain: (again: boolean) => void;
+}) {
+  const films = now.usenet ?? 0;
+  const shows = now.usenetShows ?? 0;
+  const count = films + shows + (now.usenetParts ?? 0);
+  const shown = now.usenetOf ?? [];
+  return (
+    <div className="space-y-2">
+      {films ? (
+        <p>
+          {tn(
+            films,
+            "{count} title has copies from Usenet, which Ether can't take over. It is left out, and a later import finds it again.",
+            "{count} titles have copies from Usenet, which Ether can't take over. They are left out, and a later import finds them again.",
+            { count: formatNumber(films) },
+          )}
+        </p>
+      ) : null}
+      {shows ? (
+        <p>
+          {tn(
+            shows,
+            "{count} show comes without the episodes that have copies from Usenet: {episodes}. They are switched off there, and you can switch each one on.",
+            "{count} shows come without the episodes that have copies from Usenet: {episodes}. They are switched off there, and you can switch each one on.",
+            { count: formatNumber(shows), episodes: formatNumber(now.usenetEpisodes ?? 0) },
+          )}
+        </p>
+      ) : null}
+      <Disclosure
+        label={t("Titles with copies from Usenet: {count}", { count: formatNumber(count) })}
+      >
+        <ul className="max-h-64 space-y-1 overflow-y-auto">
+          {shown.map((title, i) => (
+            <li key={i} className="[overflow-wrap:anywhere]">
+              {title.year ? `${title.name} (${title.year})` : title.name}
+              {title.of ? (
+                <span className="text-fg-muted">
+                  {" "}
+                  {tn(title.of, "{count} episode", "{count} episodes", {
+                    count: formatNumber(title.of),
+                  })}
+                </span>
+              ) : null}
+            </li>
+          ))}
+          {count > shown.length ? (
+            <li className="text-fg-muted">+{formatNumber(count - shown.length)}</li>
+          ) : null}
+        </ul>
+      </Disclosure>
+      <label className="flex items-center justify-between gap-3">
+        <span>{t("Search for them again")}</span>
+        <Switch
+          checked={again}
+          disabled={busy}
+          onChange={(e) => onAgain(e.currentTarget.checked)}
+        />
+      </label>
+    </div>
+  );
+}
+
+/** The collections whose new movies the server takes in, and what it lacks of them. */
+function Collections({
+  now,
+  app,
+  busy,
+  further,
+  follow,
+  onFollow,
+}: {
+  now: ArrKeepAnswer;
+  app: string;
+  busy: boolean;
+  /** It is for a version beside the first one. */
+  further: boolean;
+  follow: boolean;
+  onFollow: (follow: boolean) => void;
+}) {
+  const count = now.collections ?? 0;
+  const names = now.collectionsOf ?? [];
+  const missing = now.missingFilms ?? 0;
+  const films = now.missing ?? [];
+  if (now.collectionsUnread)
+    return (
+      <p className="text-warning">
+        {now.serverTooOld
+          ? t(
+              "{app} {version} is too old to say which collections it monitors. Its titles come over without the collections.",
+              { app, version: now.serverTooOld },
+            )
+          : t(
+              "{app} didn't say which collections it monitors. Its titles come over without the collections. Cancel and read the titles again to bring them too.",
+              { app },
+            )}
+      </p>
+    );
+  return (
+    <>
+      {count ? (
+        <div className="space-y-2">
+          <p>
+            {tn(
+              count,
+              "{count} movie collection is monitored there. Ether can keep its new movies from now on. What {app} has unmonitored stays out.",
+              "{count} movie collections are monitored there. Ether can keep their new movies from now on. What {app} has unmonitored stays out.",
+              { count: formatNumber(count), app },
+            )}
+          </p>
+          <Disclosure label={t("Monitored collections: {count}", { count: formatNumber(count) })}>
+            <ul className="max-h-64 space-y-1 overflow-y-auto">
+              {names.map((name, i) => (
+                <li key={i} className="[overflow-wrap:anywhere]">
+                  {name}
+                </li>
+              ))}
+              {count > names.length ? (
+                <li className="text-fg-muted">+{formatNumber(count - names.length)}</li>
+              ) : null}
+            </ul>
+          </Disclosure>
+          {now.collectionNeeds?.length ? (
+            <div>
+              <p className="text-warning">
+                {t("Without these the collections are not brought over:")}
+              </p>
+              <ListNeeds missing={now.collectionNeeds} />
+            </div>
+          ) : (
+            <label className="flex items-center justify-between gap-3">
+              <span>
+                {t("Keep their new movies")}
+                <span className="block text-fg-muted">
+                  {t("Only movies that come out from now on")}
+                </span>
+                <span className="block text-fg-muted">
+                  {t("Ether adds collections for this that your apps don't show.")}
+                  {further
+                    ? " " +
+                      t(
+                        "They are kept in the versions that new titles get, not in this one, so this is off.",
+                      )
+                    : null}
+                </span>
+              </span>
+              <Switch
+                checked={follow}
+                disabled={busy}
+                onChange={(e) => onFollow(e.currentTarget.checked)}
+              />
+            </label>
+          )}
+        </div>
+      ) : null}
+      {missing ? (
+        <Disclosure
+          label={t("Released, not in {app}: {count}", {
+            count: formatNumber(missing),
+            app,
+          })}
+        >
+          <ul className="max-h-64 overflow-y-auto">
+            {films.map((film) => (
+              <li key={film.key}>
+                <Link
+                  to={`/libraries?title=${encodeURIComponent(film.key)}`}
+                  className="inline-flex min-h-10 items-center underline underline-offset-2 [overflow-wrap:anywhere]"
+                >
+                  {film.year ? `${film.name} (${film.year})` : film.name}
+                </Link>
+              </li>
+            ))}
+            {missing > films.length ? (
+              <li className="text-fg-muted">+{formatNumber(missing - films.length)}</li>
+            ) : null}
+          </ul>
+        </Disclosure>
+      ) : null}
+    </>
+  );
+}
+
+/** The kept shows of which the server has only a part, and whether they come in too. */
+function Parts({
+  now,
+  app,
+  busy,
+  whole,
+  onWhole,
+}: {
+  now: ArrKeepAnswer;
+  app: string;
+  busy: boolean;
+  whole: boolean;
+  onWhole: (whole: boolean) => void;
+}) {
+  const parts = now.parts ?? 0;
+  const maybe = now.ifFound ?? 0;
+  const shown = now.partsOf ?? [];
+  const more = parts + maybe - shown.length;
+  const missing = (n: number) =>
+    tn(n, "{count} episode to search for", "{count} episodes to search for", {
+      count: formatNumber(n),
+    });
+  const upTo = (n: number) =>
+    tn(n, "Up to {count} episode to search for", "Up to {count} episodes to search for", {
+      count: formatNumber(n),
+    });
+  return (
+    <div className="space-y-2">
+      {parts ? (
+        <p>
+          {tn(
+            parts,
+            "{count} show is kept already, and {app} has only a part of it. It gets this version only if you say so here.",
+            "{count} shows are kept already, and {app} has only a part of them. They get this version only if you say so here.",
+            { count: formatNumber(parts), app },
+          )}
+        </p>
+      ) : null}
+      <Disclosure
+        label={
+          maybe
+            ? t("Shows that may have only a part: {count}", { count: formatNumber(parts + maybe) })
+            : t("Shows with only a part: {count}", { count: formatNumber(parts) })
+        }
+      >
+        <ul className="max-h-64 space-y-1 overflow-y-auto">
+          {shown.map((show, i) => (
+            <li key={i} className="[overflow-wrap:anywhere]">
+              {show.year ? `${show.name} (${show.year})` : show.name}
+              {show.why === "if-missing" ? (
+                <span className="text-fg-muted">
+                  {" "}
+                  {show.of ? `${upTo(show.of)}. ` : null}
+                  {t("Only if copies are missing")}
+                </span>
+              ) : show.of ? (
+                <span className="text-fg-muted"> {missing(show.of)}</span>
+              ) : null}
+              {show.usenet ? (
+                <span className="block text-fg-muted">
+                  {t("Not brought over, from Usenet: {episodes}", {
+                    episodes:
+                      (show.episodes ?? []).join(", ") +
+                      (show.usenet > (show.episodes ?? []).length
+                        ? ` +${formatNumber(show.usenet - (show.episodes ?? []).length)}`
+                        : ""),
+                  })}
+                </span>
+              ) : null}
+            </li>
+          ))}
+          {more > 0 ? <li className="text-fg-muted">+{formatNumber(more)}</li> : null}
+        </ul>
+      </Disclosure>
+      <label className="flex items-center justify-between gap-3">
+        <span>
+          {t("Keep these shows whole in this version")}
+          {now.partEpisodes ? (
+            <span className="block text-fg-muted">
+              {(maybe ? upTo : missing)(now.partEpisodes)}.{" "}
+              {t("What {app} doesn't monitor is searched for too.", { app })}
+            </span>
+          ) : null}
+        </span>
+        <Switch
+          checked={whole}
+          disabled={busy}
+          onChange={(e) => onWhole(e.currentTarget.checked)}
+        />
+      </label>
+    </div>
   );
 }

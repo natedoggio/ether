@@ -288,7 +288,7 @@ func (s *Service) Add(ctx context.Context, c Connection, g Grab) (Job, error) {
 			data = []byte(g.URL)
 		}
 		hash := sha256.Sum256(data)
-		job.ID = "SABnzbd_nzo_" + hex.EncodeToString(hash[:16])
+		job.ID = usenetIDPrefix + hex.EncodeToString(hash[:16])
 	} else {
 		prepared, prepareErr = s.Source.Prepare(ctx, g)
 		job.ID = prepared.ID

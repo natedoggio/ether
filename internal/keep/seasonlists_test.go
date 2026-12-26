@@ -72,6 +72,62 @@ func TestSeasonsPeopleFirst(t *testing.T) {
 	}
 }
 
+// The season of an episode that came out after its show was imported comes before all others of
+// imports and lists, however many there are and however new those of lists are; so do the offers
+// for its show. An old episode without a date, which counts as out since the show brought it, does
+// not have its season there.
+func TestSeasonOfAnEpisodeAfterItsImport(t *testing.T) {
+	h := newHousehold(t)
+	ctx, at := t.Context(), h.clock.db
+	for n := range 50 {
+		h.airs(1, n+1, 1, at.AddDate(0, 0, -400+n))
+	}
+	h.airs(2, 1, 1, at.AddDate(0, 0, -300))
+	h.airs(2, 1, 2, at.AddDate(0, 0, 2))
+	h.airs(2, 2, 1, at.AddDate(0, 0, -200))
+	h.airs(4, 1, 1, at.AddDate(0, 0, -300))
+	h.airs(4, 1, 2, time.Time{})
+	h.airs(4, 1, 3, at.AddDate(0, 0, -290))
+	var shows []Keep
+	for _, n := range []int64{1, 2, 4} {
+		k := must(wishes(h.s).KeepShow(ctx, keeper, core.ShowKey(n), nil))
+		must(h.db.ExecContext(ctx, `UPDATE keep_reasons SET imported=? WHERE keep_id=?`, ms(h.clock.t), k.ID))
+		shows = append(shows, k)
+	}
+	for _, k := range shows {
+		h.pass(k)
+	}
+	h.clock.t, h.clock.db = h.clock.t.AddDate(0, 0, 3), at.AddDate(0, 0, 3)
+	h.airs(3, 1, 1, h.clock.db.Add(-time.Hour))
+	h.pass(h.wish(3))
+	h.pass(shows[1])
+	for range 200 {
+		if did, _, err := h.seasons.Next(ctx); err != nil || len(h.searches) > 0 || !did {
+			check(t, err)
+			break
+		}
+	}
+	if len(h.searches) == 0 || h.searches[0] != "2/1" {
+		t.Errorf("searched %v, want 2/1 first", h.searches)
+	}
+	check(t, h.s.each(ctx, `SELECT show_key,season,`+seasonRankSQL+` FROM keep_seasons`, func(rows *sql.Rows) error {
+		var show core.RatingKey
+		var season, rank int
+		err := rows.Scan(&show, &season, &rank)
+		if front := show == core.ShowKey(2) && season == 1; front != (rank == 0) {
+			t.Errorf("show %d, season %d: rank %d", show.TMDB(), season, rank)
+		}
+		h.seasons.hints.hint(seasonKey{show, season}, h.clock.db)
+		return err
+	}))
+	lists := must(h.seasons.ofLists(ctx, nil))
+	for n, want := range map[int64]bool{1: true, 2: false, 3: true, 4: true} {
+		if lists[core.ShowKey(n)] != want {
+			t.Errorf("offers for show %d are a list's %t", n, !want)
+		}
+	}
+}
+
 // Only a lead that waits for an account to take its release has one of the five places.
 // One that downloads has none, however long that lasts, so any number of them holds up no
 // other season; nor has one whose job is over while its add is still open.

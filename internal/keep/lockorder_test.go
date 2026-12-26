@@ -344,6 +344,10 @@ func TestWritersOfVersionsLockInOrder(t *testing.T) {
 		s.Store = w.s.WithTx(tx)
 		return s
 	}
+	listed := core.EpisodeList{Listed: true, Episodes: []core.ListedEpisode{{Key: ep(1), IDs: core.IDs{TMDB: 10}, Season: 2, Episode: 1, AirDate: day(1)}, {Key: ep(2), IDs: core.IDs{TMDB: 11}, Season: 2, Episode: 2, AirDate: day(1)}}}
+	found := w.foundTorrent(4, ep(1))
+	w.descriptor(4, 5) // as it is held
+	found.Routes[0].ItemID, found.Fills[0].Route.ItemID, found.Fills[0].Binding.proof.crc = "item3", "item3", 5
 	const further = `(SELECT id FROM keep_titles WHERE version_of IS NOT NULL)`
 	for _, tc := range []struct {
 		name   string
@@ -355,7 +359,52 @@ func TestWritersOfVersionsLockInOrder(t *testing.T) {
 			_, err := w.s.WithTx(tx).setVersions(ctx, []int64{one.ID, two.ID}, first)
 			return err
 		}, []string{"keep_jobs", "keep_routes", "keep_losses", "keep_season_candidates"}},
-		{"an episode is switched off", []string{`UPDATE keep_bindings SET story='tmdb:10'`}, func(ctx context.Context, tx *sql.Tx) error {
+		// To the end, onto a torrent that another title has and has lost.
+		{"an import binds a third one", nil, func(ctx context.Context, tx *sql.Tx) error {
+			st := w.s.WithTx(tx)
+			row, err := st.keepImportedFilm(ctx, importRow{key: ep(1), by: 7, version: "sd", profile: "SD"}, []ImportBinding{found})
+			if err != nil {
+				return err
+			}
+			bound, err := st.bindFound(ctx, 0, found, must(st.Vacancies(ctx, []int64{row})), nil)
+			if err == nil && len(bound) != 1 {
+				err = errors.New("nothing is bound")
+			}
+			return err
+		}, []string{"keep_holds", "keep_routes", "keep_losses", "keep_season_candidates"}},
+		{"an import binds a copy that another title lost", []string{`UPDATE keep_bindings SET hold_id=NULL WHERE keep_id=` + fmt.Sprint(rows[3].ID)}, func(ctx context.Context, tx *sql.Tx) error {
+			st := w.s.WithTx(tx)
+			row, err := st.keepImportedFilm(ctx, importRow{key: ep(1), by: 7, version: "sd", profile: "SD"}, []ImportBinding{found})
+			if err != nil {
+				return err
+			}
+			bound, err := st.bindFound(ctx, 0, found, must(st.Vacancies(ctx, []int64{row})), nil)
+			if err == nil && len(bound) != 1 {
+				err = errors.New("nothing is bound")
+			}
+			return err
+		}, []string{"keep_holds", "keep_routes", "keep_losses", "keep_season_candidates"}},
+		{"an import joins a show", []string{`UPDATE keep_bindings SET hold_id=named_hold`}, func(ctx context.Context, tx *sql.Tx) error {
+			r := importRow{ImportTitle: ImportTitle{Show: true, Wanted: true, Shows: Policy{All: true, Specials: true}, Beside: &ImportBeside{was: map[core.RatingKey]bool{ep(1): true, ep(2): true}}}, key: show.TitleKey, by: 7, version: "sd", profile: "SD"}
+			_, err := w.s.WithTx(tx).keepImported(ctx, &r, listed, map[core.RatingKey]bool{ep(1): true, ep(2): true}, false, w.clock.db)
+			return err
+		}, []string{"keep_jobs", "keep_losses", "keep_season_candidates", "keep_seasons"}},
+		{"an import ends a show", nil, func(ctx context.Context, tx *sql.Tx) error {
+			r := importRow{ImportTitle: ImportTitle{Show: true, Wanted: true, Only: []importOnly{{ep(1), "tmdb:10"}, {ep(2), "tmdb:11"}}}, key: show.TitleKey, by: 7, version: "sd", profile: "SD"}
+			return w.s.WithTx(tx).endShowImport(ctx, r)
+		}, []string{"keep_jobs", "keep_losses", "keep_season_candidates", "keep_seasons"}},
+		{"an import lets go of a show", []string{`UPDATE keep_titles SET monitor='{"seasons":[],"future":false}' WHERE scope='show'`, `UPDATE keep_reasons SET source='7' WHERE keep_id=` + fmt.Sprint(show.ID)}, func(ctx context.Context, tx *sql.Tx) error {
+			r := importRow{ImportTitle: ImportTitle{Show: true, Only: []importOnly{{ep(1), "tmdb:10"}, {ep(2), "tmdb:11"}}}, key: show.TitleKey, by: 7, version: "sd", profile: "SD"}
+			st := w.s.WithTx(tx)
+			if err := st.endShowImport(ctx, r); err != nil {
+				return err
+			}
+			if left := must(st.Reasons(ctx, show.ID)); len(left) != 0 {
+				return fmt.Errorf("kept by %+v", left)
+			}
+			return nil
+		}, []string{"keep_seasons"}},
+		{"an episode is switched off", []string{`UPDATE keep_titles SET monitor='` + string(show.Monitor) + `' WHERE scope='show'`, `UPDATE keep_reasons SET source='' WHERE keep_id=` + fmt.Sprint(show.ID), `UPDATE keep_bindings SET story='tmdb:10'`}, func(ctx context.Context, tx *sql.Tx) error {
 			_, err := w.s.WithTx(tx).chooseEpisode(ctx, keeper, show.TitleKey, ep(1), "tmdb:10", false, nil)
 			return err
 		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},
@@ -388,6 +437,12 @@ func TestWritersOfVersionsLockInOrder(t *testing.T) {
 			_, err := w.s.WithTx(tx).addExisting(ctx, Keep{TitleKey: ep(1), Scope: ScopeTitle, Slot: AutoSlot, Profile: "HD"}, owner)
 			return err
 		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},
+		// A requested film goes this way too. Versions that are named count only for a title without
+		// rows, which nobody can wait for: one that has rows keeps those it has.
+		{"one that somebody asked for, in versions that are named", nil, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).add(ctx, Keep{TitleKey: two.TitleKey, Profile: "HD", Versions: both, chosen: true}, Reason{ReasonRequest, "7"}, "a press")
+			return err
+		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},
 		{"an episode is switched on", []string{`UPDATE keep_reasons SET reason='list' WHERE reason='owner'`}, func(ctx context.Context, tx *sql.Tx) error {
 			_, err := w.s.WithTx(tx).chooseEpisode(ctx, keeper, show.TitleKey, ep(1), "tmdb:10", true, nil)
 			return err
@@ -406,6 +461,14 @@ func TestWritersOfVersionsLockInOrder(t *testing.T) {
 			}
 			return err
 		}, []string{"keep_holds", "keep_routes", "keep_losses"}},
+		{"an import has the first one again", nil, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).keepImportedFilm(ctx, importRow{key: ep(1), by: 7, version: AutoSlot, profile: "HD"}, nil)
+			return err
+		}, []string{"keep_holds", "keep_routes", "keep_losses"}},
+		{"an import brings a third one", nil, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).keepImportedFilm(ctx, importRow{key: ep(1), by: 7, version: "sd", profile: "SD"}, nil)
+			return err
+		}, []string{"keep_holds", "keep_routes", "keep_losses", "keep_season_candidates"}},
 		{"nobody keeps it", []string{`DELETE FROM keep_reasons WHERE keep_id=` + fmt.Sprint(two.ID),
 			`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(` + fmt.Sprint(two.ID) + `,'left','3',0),(` + fmt.Sprint(two.ID) + `,'request','7',0)`}, func(ctx context.Context, tx *sql.Tx) error {
 			_, err := in(tx).Stop(ctx, keeper, ep(2))
@@ -416,6 +479,19 @@ func TestWritersOfVersionsLockInOrder(t *testing.T) {
 			_, err := w.s.WithTx(tx).chooseEpisode(ctx, keeper, show.TitleKey, ep(1), "tmdb:10", true, nil)
 			return err
 		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},
+		// As a list does that names them. A title that nobody has kept has no rows yet that anybody
+		// waits for; a show has those of before, and its episodes.
+		{"a show again in versions that are named", []string{`DELETE FROM keep_reasons WHERE keep_id=` + fmt.Sprint(show.ID)}, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := w.s.WithTx(tx).keepShow(ctx, Keep{TitleKey: show.TitleKey, Scope: ScopeShow, Profile: "HD", Versions: both, chosen: true}, ShowPolicy{Policy: Policy{All: true}}, Reason{ReasonList, "1"}, nil)
+			if err != nil {
+				return err
+			}
+			var set int
+			if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_titles WHERE COALESCE(version_of,id)=? AND (version_of IS NOT NULL OR versions_set=1)`, show.ID).Scan(&set); err == nil && set != 2 {
+				err = errors.New("not in both, as somebody chose")
+			}
+			return err
+		}, []string{"keep_titles", "keep_seasons"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, q := range tc.before {

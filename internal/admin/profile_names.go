@@ -62,12 +62,16 @@ type versionInUse struct {
 }
 
 func (e *versionInUse) Error() string {
-	parts := make([]string, len(e.uses))
+	parts, imports := make([]string, len(e.uses)), ""
 	for i, u := range e.uses {
 		what := profileUseText(keep.ProfileUse{Titles: u.Films + u.Episodes, Shows: u.Shows})
+		if u.Importing > 0 {
+			what = strings.TrimPrefix(what+", an import that is running", ", ")
+			imports = " Wait for the import to end, or stop it at its connection."
+		}
 		parts[i] = fmt.Sprintf("%q (%s)", e.names[u.ID], cmp.Or(what, "episodes of shows"))
 	}
-	return "Titles are still kept in versions that would be gone: " + strings.Join(parts, ", ") + ". Nothing was saved. Take the version from them first. If this page does not show it, reload it."
+	return "Titles are still kept in versions that would be gone: " + strings.Join(parts, ", ") + ". Nothing was saved. Take the version from them first." + imports + " If this page does not show it, reload it."
 }
 
 // ProfileMoves is what kept titles with a former profile's name get in its place.

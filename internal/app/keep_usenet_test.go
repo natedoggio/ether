@@ -675,6 +675,35 @@ func TestKeptEpisodesOfOnePost(t *testing.T) {
 	}
 }
 
+// Usenet alone is enough for lists and for an import, as it is for a press.
+func TestUsenetAloneIsEnough(t *testing.T) {
+	srv := nntptest.Start(t, nntptest.Options{})
+	for _, on := range []bool{true, false} {
+		var providers []config.UsenetProvider
+		if on {
+			providers = []config.UsenetProvider{srv.Provider("p", 1)}
+		}
+		a := usenetApp(t, providers...)
+		needs, err := a.keptListNeeds(t.Context())
+		if err != nil || slices.Contains(needs, keep.ListNeedAccount) == on {
+			t.Errorf("Usenet %t: lists need %v, %v", on, needs, err)
+		}
+		store := a.keepRunner.Store
+		if got := a.keepRunner.Lists(store).AddsOn(); got != on {
+			t.Errorf("Usenet %t: lists go on %t", on, got)
+		}
+		if got := a.keptImports(func() match.Sources { return match.Sources{} }).Term(store).AddsOn(); got != on {
+			t.Errorf("Usenet %t: an import goes on %t", on, got)
+		}
+		if _, err := a.db.ExecContext(t.Context(), `INSERT INTO keep_imports(source,item,title_key,by_id,step,detail,created_at) VALUES('films',1,70,1,?,'{"name":"A"}',1)`, keep.ImportMissing); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := a.arrImportNow(t.Context(), a.keptService(), keep.Principal{ID: 1, Owner: true}, "films", keep.ImportConfirm{}); err != nil || got.NoAdds == on {
+			t.Errorf("Usenet %t: %+v, %v", on, got, err)
+		}
+	}
+}
+
 // A play keeps Keep from the Usenet providers only if it reads from them.
 func TestUsenetPlays(t *testing.T) {
 	a := usenetApp(t)

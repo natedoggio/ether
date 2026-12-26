@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"time"
 )
 
 var (
@@ -58,6 +59,12 @@ type StoredList struct {
 	// add-on could name.
 	Hidden  []core.RatingKey
 	Unnamed bool
+	// Franchise: it is a TMDB collection. Said is when TMDB had said what the build has, in
+	// seconds, 0 if it never had, and Later are its films that are not shown yet.
+	Franchise bool
+	Said      int64
+	Later     []core.RatingKey
+	Out       map[core.RatingKey]time.Time // when its films come out, where that is known
 }
 
 // listKinds are the sources that are lists somebody keeps.
@@ -68,13 +75,14 @@ var listKinds = map[string]bool{
 
 // KeepableList is nil for a collection that is made of lists only and shows every
 // viewer the same titles until it is built again, else why it is not that (ErrNoList).
+// A TMDB collection is a list by itself, not beside another: it has a time of its own.
 // A viewer's own collection is nobody else's.
 func KeepableList(sp core.CollectionSpec) error {
 	perViewer := func(r core.CollectionRule) bool { return ruleFields[r.Field] == classBool }
 	switch {
 	case sp.OwnerUserID != 0:
 		return ErrPrivateList
-	case len(sp.Sources) == 0 || slices.ContainsFunc(sp.Sources, func(src core.CollectionSource) bool { return !listKinds[src.Kind] }):
+	case !franchiseAlone(sp) && (len(sp.Sources) == 0 || slices.ContainsFunc(sp.Sources, func(src core.CollectionSource) bool { return !listKinds[src.Kind] })):
 		return ErrOtherSources
 	case sp.Sort == "personal" || slices.ContainsFunc(sp.Rules, perViewer) || slices.ContainsFunc(sp.Exclude, perViewer):
 		return ErrPerViewer
@@ -82,6 +90,11 @@ func KeepableList(sp core.CollectionSpec) error {
 		return ErrChangingList
 	}
 	return nil
+}
+
+// franchiseAlone reports whether a collection is made of a TMDB collection and nothing else.
+func franchiseAlone(sp core.CollectionSpec) bool {
+	return len(sp.Sources) == 1 && sp.Sources[0].Kind == "tmdbCollection"
 }
 
 // WithReader names who reads collections as lists. mayChange is asked before a
@@ -133,6 +146,10 @@ func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, err
 	out.Partial = partial != 0
 	out.Origin, out.ByHand = listOrigin(sp.Sources)
 	lists, known := storedListsRead(read)
+	out.Franchise, out.Said, out.Later, out.Out = franchiseAlone(sp), lists.At, lists.Later, map[core.RatingKey]time.Time{}
+	for key, at := range lists.Out {
+		out.Out[key] = time.Unix(at, 0)
+	}
 	// A build of an older version does not say how far it read, nor how many members it has.
 	out.Gaps = lists.Gaps || !known && !out.ByHand
 	goesOn := lists.GoesOn || out.Gaps

@@ -108,6 +108,7 @@ import { createKeptVersionsMock, withVersionIDs, withVersionNames } from "./kept
 import { createKeptCopyMock, type KeptCopyScene } from "./keptCopy";
 import { createKeptRequestsMock } from "./keptRequests";
 import type { KeptProfileUse } from "../lib/keptProfiles";
+import { HOUSEHOLD, furtherVersions } from "../lib/keptVersions";
 import { KEPT_LIST_COLLECTION, createKeptListsMock, type KeptListScene } from "./keptLists";
 import { createCalendarMock } from "./calendar";
 import { createFlowsMock } from "./flows";
@@ -1333,7 +1334,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
   );
   const sites = createSitesMock();
   const preloadPreview = previewParams.get("preloadPreview");
-  const keptListsMock = createKeptListsMock(opts.keptLists);
+  const keptListsMock = createKeptListsMock(
+    opts.keptLists,
+    () => state.config.keep?.versions ?? [],
+  );
   const keptSearchesMock = createKeptSearchesMock();
   const keptVersionsMock = createKeptVersionsMock(() => state.config);
   const keptCopyMock = createKeptCopyMock(opts.keptCopy, () => state.config.keep?.versions ?? []);
@@ -3581,7 +3585,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const mockArrTitles = new Set<string>();
   /** How far Keep is with the titles of a connection; each question brings it on. */
   const mockArrKeep = new Map<string, "reading" | "ready" | "running">();
-  function arrKeep(row: { id: string; kind: string }, method: string, to?: string) {
+  /** The version each was read for. */
+  const mockArrKeepIn = new Map<string, string>();
+  function arrKeep(
+    row: { id: string; kind: string },
+    method: string,
+    to?: string,
+    body?: { version?: string },
+  ) {
     const { config } = state;
     const was = mockArrKeep.get(row.id);
     if (method === "DELETE") mockArrKeep.delete(row.id);
@@ -3590,7 +3601,29 @@ export function createFakeServer(opts: FakeOptions = {}) {
     else if (was === "running") mockArrKeep.delete(row.id);
     const step = (method === "GET" && was) || mockArrKeep.get(row.id) || "none";
     const show = row.kind === "sonarr";
-    const answer = { state: step, titles: 0, read: 0, films: 0, shows: 0, episodes: 0, files: 0 };
+    if (method === "POST" && to !== "confirm") mockArrKeepIn.set(row.id, body?.version ?? "");
+    const further = furtherVersions(config);
+    const first = config.keep?.versions?.find((v) => v.id === HOUSEHOLD);
+    const version = step === "none" ? "" : mockArrKeepIn.get(row.id);
+    const beside = further.some((v) => v.id === version);
+    const answer = {
+      state: step,
+      titles: 0,
+      read: 0,
+      films: 0,
+      shows: 0,
+      episodes: 0,
+      files: 0,
+      ...(version ? { version } : {}),
+      ...(further.length
+        ? {
+            versions: [
+              { id: HOUSEHOLD, name: first?.name },
+              ...further.map(({ id, name, profile }) => ({ id, name, profile })),
+            ],
+          }
+        : {}),
+    };
     const rest = {
       disk: 0,
       unwanted: 0,
@@ -3617,20 +3650,76 @@ export function createFakeServer(opts: FakeOptions = {}) {
       ...answer,
       titles: 420,
       read: 420,
-      ...(show ? { shows: 390, episodes: 4210 } : { films: 390 }),
+      ...(show ? { shows: 390 + (beside ? 1 : 0), episodes: 4210 } : { films: 390 }),
       unmonitored: 8,
       idle: 9,
       unrecognized: 1,
       files: 371,
       disk: 6,
       unwanted: 8,
-      kept: 12,
+      kept: 12 - (beside && show ? 3 : 0),
       noAdds,
-      profiles: [
-        { id: 1, name: "HD-1080p", titles: 300, profile: "1080p" },
-        { id: 2, name: "Ultra-HD", titles: 98 },
-      ],
-      choices: (config.quality.profiles ?? []).map((p) => p.name),
+      ...(beside
+        ? {
+            added: show ? 14 : undefined,
+            ...(show
+              ? {
+                  parts: 2,
+                  partEpisodes: 43,
+                  partAdded: 5,
+                  ifFound: 1,
+                  partsOf: [
+                    { name: "Lantern Street", year: 2021, why: "part", of: 24 },
+                    {
+                      name: "The Long Ferry",
+                      year: 2018,
+                      why: "part",
+                      of: 7,
+                      usenet: 2,
+                      episodes: ["S01E02", "S01E05"],
+                    },
+                    { name: "Paper Lighthouse", year: 2015, why: "if-missing", of: 12 },
+                  ],
+                }
+              : {}),
+          }
+        : {
+            profiles: [
+              { id: 1, name: "HD-1080p", titles: 300, profile: "1080p" },
+              { id: 2, name: "Ultra-HD", titles: 98 },
+            ],
+            choices: (config.quality.profiles ?? []).map((p) => p.name),
+          }),
+      ...(show
+        ? {}
+        : {
+            collections: 3,
+            collectionsOf: [
+              "Glass Harbour Collection",
+              "Lantern Street and Other Tales from the Old Town Collection",
+              "The Long Ferry Collection",
+            ],
+            missingFilms: 2,
+            missing: [
+              { key: "1000000000009001", name: "Glass Harbour Returns", year: 2021 },
+              { key: "1000000000009002", name: "The Last Ferry", year: 2016 },
+            ],
+          }),
+      ...(show
+        ? { usenetShows: 2, usenetEpisodes: 9, usenetParts: beside ? 1 : undefined }
+        : { usenet: 2 }),
+      excluded: 14,
+      stopped: 1,
+      usenetOf: show
+        ? [
+            { name: "Signal Hill", year: 2020, of: 8 },
+            { name: "Night Train", year: 2017, of: 1 },
+          ]
+        : [
+            { name: "Signal Hill", year: 2020 },
+            { name: "Night Train", year: 2017 },
+          ],
+      untold: 4,
       unknown: 1,
       leftOut: [
         show
@@ -4627,7 +4716,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     if (seg[0] === "arr-integrations") {
       const id = seg[1];
       const stored = mockArr.find((row) => row.id === id);
-      if (stored && seg[2] === "keep") return json(arrKeep(stored, method, seg[3]));
+      if (stored && seg[2] === "keep") return json(arrKeep(stored, method, seg[3], b));
       if (method === "GET") return json(mockArr);
       if (method === "POST" && id === "options") {
         return json({
@@ -6684,7 +6773,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
     const kept = keptListsMock(method, "/" + seg.join("/"), body, url.searchParams);
     if (kept)
       return json(
-        kept.status === 200 && seg.join("/") === "kept-lists/preview"
+        kept.status === 200 &&
+          seg.join("/") === "kept-lists/preview" &&
+          !(body as { versions?: string[] }).versions?.length
           ? withVersionNames(kept.body, state.config, "preview")
           : kept.body,
         kept.status,

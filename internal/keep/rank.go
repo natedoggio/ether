@@ -14,9 +14,9 @@ import (
 )
 
 // People come first. A job has the rank of its title (jobRankSQL): 0 when a person wants the
-// title, or a show it belongs to, and 1 when only lists do or an import. The leader does all
-// due jobs of rank 0 before those of rank 1, and looks for new ones between two of
-// these (WalkDueJobs).
+// title, or a show it belongs to, and 1 when only lists do or an import (importedStep). The
+// leader does all due jobs of rank 0 before those of rank 1, and looks for new ones between two
+// of these (WalkDueJobs).
 
 // The longest wait of a title that has no release, for one that a person wants and for
 // one that only lists want.
@@ -42,14 +42,68 @@ func NoReleaseWait(listOnly bool, since, now time.Time) time.Duration {
 	return wait
 }
 
-// rankSQL is the rank of the keep that an expression names, from its reasons.
-func rankSQL(keep string) string {
+// importedStep marks the reasons that an import wrote in the name of the person who began it, with
+// the time when one last did (keep_reasons.imported; 0 for any other). Such a reason is that
+// person's in all else: the title does not leave with a list, and the person can take it back. But
+// nobody waits for one title of hundreds, so for the rank it is as that of a list, until somebody
+// presses for the title (insertReason).
+const importedStep = importIntoStep
+
+const importedColumn = `
+ALTER TABLE keep_reasons ADD COLUMN imported BIGINT NOT NULL DEFAULT 0;`
+
+// ImportedStep is the version of Keep's schema that every server has to know before there is an
+// import: an older one would write its reasons without the mark, search for what came from Usenet,
+// and go by when it read a film of a collection first, and not by when that came out.
+const ImportedStep = importedStep
+
+// afterImportSQL is whether an episode m came out after an import last came to the show of the reason
+// r. Then the person waits for it, as with a show that they kept themselves; what was out by then
+// is of the import, however late the show brings it. Most dates are whole days, and an episode that
+// is dated the day of the import counts as after it, as for a policy (Policy.Since). One without a
+// date (keep_members.dated, out) counts as out already. The rank of a job does not change if the
+// date is corrected later: it has the new one with the next change of who wants the title, or with
+// the next job.
+func afterImportSQL(r string) string {
+	return `m.dated=1 AND m.out=0 AND m.airs_at>=` + r + `.imported-` + r + `.imported%86400000`
+}
+
+// rankSQL is the rank of the keep that an expression names, from its reasons. A statement with it
+// goes through ranked.
+func rankSQL(keep string) string { return rankButSQL(keep, `0=1`) }
+
+// rankButSQL is rankSQL, but where the condition front holds an import's reason w of the title
+// itself is the person's.
+func rankButSQL(keep, front string) string {
+	// w is a reason of the title itself, v that of a show for which it is kept.
+	of := map[string]string{
+		"w": `(w.imported>0 AND NOT ` + front + `)`,
+		"v": `(v.imported>0 AND NOT EXISTS(SELECT 1 FROM keep_members m WHERE m.show_id=v.keep_id AND m.title_key=(SELECT mt.title_key FROM keep_titles mt WHERE mt.id=w.keep_id) AND ` + afterImportSQL("v") + `))`,
+	}
 	title := titleSQL(keep)
-	return `CASE WHEN ` + reasonSQL(title, listReasons) + ` AND NOT ` + reasonSQL(title, peopleReasons) + ` THEN 1 ELSE 0 END`
+	return `CASE WHEN ` + reasonThatSQL(title, func(r string) string {
+		return `(` + r + `.reason IN (` + listReasons + `) OR ` + r + `.reason IN (` + peopleReasons + `) AND ` + of[r] + `)`
+	}) + ` AND NOT ` + reasonThatSQL(title, func(r string) string {
+		return r + `.reason IN (` + peopleReasons + `) AND NOT ` + of[r]
+	}) + ` THEN 1 ELSE 0 END`
+}
+
+var noneImported = strings.NewReplacer(`w.imported`, `0`, `v.imported`, `0`)
+
+// ranked is a statement with rankSQL in it as it can be asked now: before importedStep has run no
+// reason is an import's.
+func (s *Store) ranked(ctx context.Context, query string) (string, error) {
+	ok, err := s.applied(ctx, "keep", importedStep)
+	if !ok {
+		query = noneImported.Replace(query)
+	}
+	return query, err
 }
 
 // importRankSQL is the rank of the keep that an expression names, for the job of an import
-// (onlyLists).
+// (onlyLists). It differs from rankSQL where one person kept the title before, and waits for it:
+// a further version of hundreds that somebody kept already would all go before what people
+// press for. So one person who wants the title counts for nothing here, and a second one does.
 func importRankSQL(keep string) string {
 	title := titleSQL(keep)
 	return `CASE WHEN (SELECT COUNT(*) FROM keep_reasons w WHERE w.keep_id=` + title + ` AND w.reason IN (` + peopleReasons + `))
@@ -148,14 +202,17 @@ var jobRankSQL = `CASE WHEN keep_jobs.kind='` + string(JobPutBack) + `' OR keep_
  WHEN keep_jobs.kind IN ('` + string(JobRetry) + `','` + string(JobUpgrade) + `') OR substr(keep_jobs.batch,1,6)='` + pressBatch + `' THEN 0
  WHEN keep_jobs.kind='` + string(JobAdd) + `' AND substr(keep_jobs.batch,1,7)='` + importBatch + `' THEN ` + importRankSQL("keep_jobs.keep_id") + ` ELSE ` + rankSQL("keep_jobs.keep_id") + ` END`
 
-// ListOnly reports whether only lists want the title of keep id. Its rank then is
+// ListOnly reports whether only lists want the title of keep id, or an import. Its rank then is
 // 1, that of every other 0.
 func (s *Store) ListOnly(ctx context.Context, id int64) (bool, error) {
 	if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
 		return false, err
 	}
 	var rank int
-	err := s.db.QueryRowContext(ctx, `SELECT `+rankSQL("CAST(? AS BIGINT)"), id, id).Scan(&rank)
+	query, err := s.ranked(ctx, `SELECT `+rankSQL("CAST(? AS BIGINT)"))
+	if err == nil {
+		err = s.db.QueryRowContext(ctx, query, id, id).Scan(&rank)
+	}
 	return rank == 1, err
 }
 
@@ -173,8 +230,12 @@ func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool,
 	if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
 		return false, err
 	}
+	query, err := s.ranked(ctx, `SELECT id,rank FROM keep_jobs WHERE status IN ('queued','running','waiting') AND rank<>`+jobRankSQL+` AND `+where+` ORDER BY id`+store.ForUpdate(store.DialectOf(s.pool)))
+	if err != nil {
+		return false, err
+	}
 	moved := map[bool][]int64{}
-	if err := s.each(ctx, `SELECT id,rank FROM keep_jobs WHERE status IN ('queued','running','waiting') AND rank<>`+jobRankSQL+` AND `+where+` ORDER BY id`+store.ForUpdate(store.DialectOf(s.pool)), func(rows *sql.Rows) error {
+	if err := s.each(ctx, query, func(rows *sql.Rows) error {
 		var id int64
 		var rank int
 		err := rows.Scan(&id, &rank)

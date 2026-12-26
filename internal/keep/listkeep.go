@@ -26,6 +26,10 @@ type ListChoice struct {
 	// Now keeps only what is added to the list from now on. It does not go with
 	// First, for what is among the first ones changes without anything being added.
 	Now bool
+	// Versions are the versions that new titles of the list are kept in, no others;
+	// none has the household decide. What is kept already stays in its own, and so does what
+	// the list brought before this choice.
+	Versions []ListVersion
 	// Seen is how many titles the list had in the preview that was shown, nil
 	// without one. A list that grew suddenly since is refused (ErrListChanged).
 	Seen *int
@@ -149,6 +153,13 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 			return List{}, err
 		}
 	}
+	if c.Versions, err = s.mayName(ctx, c.Versions, was); err != nil {
+		return List{}, err
+	}
+	versions, err := storedVersions(c.Versions)
+	if err != nil {
+		return List{}, err
+	}
 	in, err := s.confirmed(ctx, c, was)
 	if err != nil {
 		return List{}, err
@@ -162,7 +173,7 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 		if err != nil {
 			return err
 		}
-		n, err := changedRows(st.db.ExecContext(ctx, `INSERT INTO keep_lists(source,by_id,policy,most,now_on,look_at,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source) DO NOTHING`, c.Source, p.ID, string(policy), c.First, store.BoolInt(c.Now), ms(at), ms(at)))
+		n, err := changedRows(st.db.ExecContext(ctx, `INSERT INTO keep_lists(source,by_id,policy,most,now_on,versions,look_at,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source) DO NOTHING`, c.Source, p.ID, string(policy), c.First, store.BoolInt(c.Now), versions, ms(at), ms(at)))
 		if err != nil {
 			return err
 		}
@@ -180,7 +191,7 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 			if c.Revision != nil && *c.Revision != l.Revision || was.On && !l.On {
 				return ErrStale
 			}
-			if err := st.choose(ctx, &l, p, c, string(policy), at); err != nil {
+			if err := st.choose(ctx, &l, p, c, string(policy), versions, at); err != nil {
 				return err
 			}
 		}
@@ -197,6 +208,95 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 		return st.countTitles(ctx, map[int64]*List{id: &l}, ` WHERE list_id=?`, id)
 	})
 	return l.shownTo(p), err
+}
+
+// ErrListVersion refuses a version that the household does not give to titles, or no more.
+var ErrListVersion = errors.New("keep: the household does not give this version to titles")
+
+// mayName refuses versions that the list was cannot name, and returns them as they are stored.
+// What it names already while it is on is not judged: that stays while something else is changed.
+func (s Service) mayName(ctx context.Context, want []ListVersion, was List) ([]ListVersion, error) {
+	var out, named []ListVersion
+	if was.On {
+		named = was.Versions
+	}
+	anew := false
+	for _, v := range want {
+		of := func(o ListVersion) bool { return o.ID == v.ID }
+		if !VersionID(v.ID) || slices.ContainsFunc(out, of) {
+			return nil, ErrListQuery
+		}
+		if i := slices.IndexFunc(named, of); i >= 0 {
+			v.Name = cmp.Or(v.Name, named[i].Name)
+		} else if _, gone := s.named([]ListVersion{v}, ""); len(gone) > 0 {
+			return nil, ErrListVersion
+		} else {
+			anew = true
+		}
+		out = append(out, v)
+	}
+	if !anew || s.ListVersionsKnown == nil {
+		return out, nil
+	}
+	known, err := s.ListVersionsKnown(ctx)
+	if err == nil && !known {
+		err = ErrOlderServer
+	}
+	return out, err
+}
+
+// VersionsGone are those of the versions that a list names which the household does not give to
+// titles any more. all: none is left, so its new titles go by the household.
+func (s Service) VersionsGone(of []ListVersion) (gone []ListVersion, all bool) {
+	left, gone := s.named(of, "")
+	return gone, len(gone) > 0 && len(left) == 0
+}
+
+// storedVersions are the versions of a list as keep_lists has them.
+func storedVersions(of []ListVersion) (string, error) {
+	if len(of) == 0 {
+		return "", nil
+	}
+	out, err := json.Marshal(of)
+	return string(out), err
+}
+
+// follow switches on the list source for the person by, to keep of its films what comes out
+// after today (List.Releases), and takes in in, its first reading. Those of its films that leave
+// says are left alone whenever they come out, also ones that it does not show yet. A list that is
+// there, on or off, stays as a person left it.
+func (s *Store) follow(ctx context.Context, by int64, source string, in ListReading, leave func(core.RatingKey) bool) error {
+	films := distinct(slices.Concat(in.Titles, in.Later))
+	if len(films) == 0 || !in.Settled || in.Gaps || in.Longer || in.Stamp.unread() {
+		return fmt.Errorf("%w: not all of the collection is known yet", ErrListUnread)
+	}
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	policy, err := json.Marshal(ShowPolicy{Policy: ListChoice{}.shows(), Feeds: true, Auto: true})
+	if err != nil {
+		return err
+	}
+	n, err := changedRows(s.db.ExecContext(ctx, `INSERT INTO keep_lists(source,by_id,policy,now_on,releases,look_at,created_at) VALUES(?,?,?,1,?,?,?) ON CONFLICT(source) DO NOTHING`, source, by, string(policy), ms(at), ms(at), ms(at)))
+	if err != nil || n == 0 {
+		return err
+	}
+	l, err := scanList(s.db.QueryRowContext(ctx, `SELECT `+listColumns+` FROM keep_lists WHERE source=?`, source))
+	if err != nil {
+		return err
+	}
+	var rows []titleOnList
+	for _, key := range films {
+		if leave(key) {
+			rows = append(rows, titleOnList{key: key, state: ListBefore})
+		}
+	}
+	if err := s.writeListed(ctx, l.ID, rows, nil); err != nil {
+		return err
+	}
+	_, err = s.takeIn(ctx, l, in, l.lookAt, true)
+	return err
 }
 
 // confirmed is the reading that whoever chooses c says yes to, once it is as they saw
@@ -221,7 +321,7 @@ func (s Service) confirmed(ctx context.Context, c ListChoice, was List) (*ListRe
 }
 
 // choose writes another choice for the list l, which is locked.
-func (s *Store) choose(ctx context.Context, l *List, p Principal, c ListChoice, policy string, at time.Time) error {
+func (s *Store) choose(ctx context.Context, l *List, p Principal, c ListChoice, policy, versions string, at time.Time) error {
 	again := !l.On
 	if again {
 		l.By, l.stamp, l.SettledAt, l.Had = p.ID, nil, time.Time{}, 0
@@ -252,12 +352,18 @@ func (s *Store) choose(ctx context.Context, l *List, p Principal, c ListChoice, 
 			return err
 		}
 	}
+	releases := int64(0)
+	if c.Now && !l.Releases.IsZero() { // it goes on by the films, from today if it was off
+		if releases = ms(l.Releases); again {
+			releases = ms(at)
+		}
+	}
 	stamp, err := json.Marshal(l.stamp)
 	if err != nil {
 		return err
 	}
-	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=1,by_id=?,policy=?,most=?,now_on=?,stamp=?,settled_at=?,had=?,look_at=?,rest_until=0,trouble='',revision=revision+1 WHERE id=?`,
-		l.By, policy, c.First, store.BoolInt(c.Now), string(stamp), ms(l.SettledAt), l.Had, ms(at), l.ID)); err != nil {
+	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_lists SET enabled=1,by_id=?,policy=?,most=?,now_on=?,versions=?,releases=?,stamp=?,settled_at=?,had=?,look_at=?,rest_until=0,trouble='',revision=revision+1 WHERE id=?`,
+		l.By, policy, c.First, store.BoolInt(c.Now), versions, releases, string(stamp), ms(l.SettledAt), l.Had, ms(at), l.ID)); err != nil {
 		return err
 	}
 	*l, err = s.lockList(ctx, l.ID)
@@ -430,7 +536,7 @@ func (s Service) stop(ctx context.Context, p Principal, key core.RatingKey) (sti
 	err = s.changeLists(ctx, p, func(st *Store) error {
 		stillKept = false
 		// The lists before the title (locks.go).
-		lists, err := st.readIDs(ctx, `SELECT id FROM keep_lists WHERE id IN (SELECT list_id FROM keep_list_titles WHERE title_key=?) ORDER BY id`+store.ForUpdate(store.DialectOf(st.pool)), key)
+		lists, err := st.lockListsOf(ctx, key)
 		if err != nil {
 			return err
 		}
@@ -477,6 +583,12 @@ func (s Service) stop(ctx context.Context, p Principal, key core.RatingKey) (sti
 		return nil
 	})
 	return stillKept && err == nil, err
+}
+
+// lockListsOf locks the lists that have a title, before any row of titles (locks.go): what they
+// say of it changes under that lock alone.
+func (s *Store) lockListsOf(ctx context.Context, key core.RatingKey) ([]int64, error) {
+	return s.readIDs(ctx, `SELECT id FROM keep_lists WHERE id IN (SELECT list_id FROM keep_list_titles WHERE title_key=?) ORDER BY id`+store.ForUpdate(store.DialectOf(s.pool)), key)
 }
 
 // LookAtList has a list read as soon as may be: something changed at its source.

@@ -33,8 +33,61 @@ func (s Service) inVersions(ctx context.Context, k Keep) Keep {
 	return k
 }
 
-// InVersions is inVersions for a list, whose new titles wait while something is in the way.
-func (s Service) InVersions(ctx context.Context, k Keep) Keep { return s.inVersions(ctx, k) }
+// InVersions is k with the versions that the list l keeps such a title in: just those that it
+// names and that are left, whatever titles the household has them for, and by that a person
+// chose them. If it names none, or none is left, it goes by the household. The list
+// waits while something is in the way (ListsWait).
+func (s Service) InVersions(ctx context.Context, k Keep, l List) Keep {
+	of, _ := s.named(l.Versions, k.Profile)
+	if len(of) == 0 {
+		return s.inVersions(ctx, k)
+	}
+	k.Versions, k.chosen, k.unready = of, true, s.versionsKnown(ctx, of)
+	return k
+}
+
+// ListsWait are the lists that keep nothing for now: an older server runs beside this one, and
+// they keep new titles, or some of them, in a version that it does not know. Each waits as a
+// whole, so that nothing is tried in vain title by title.
+func (s Service) ListsWait(ctx context.Context) (wait []int64, err error) {
+	if s.VersionsKnown == nil {
+		return nil, nil
+	}
+	household := s.Further != nil && len(s.Further(core.MovieKey(1)))+len(s.Further(core.ShowKey(1))) > 0
+	err = s.Store.each(ctx, `SELECT `+listColumns+` FROM keep_lists WHERE enabled=1 ORDER BY id`, func(rows *sql.Rows) error {
+		l, err := scanList(rows)
+		of, _ := s.named(l.Versions, "")
+		if len(of) == 0 && household || slices.ContainsFunc(of, func(v Version) bool { return v.ID != AutoSlot }) {
+			wait = append(wait, l.ID)
+		}
+		return err
+	})
+	if err != nil || len(wait) == 0 {
+		return nil, err
+	}
+	if known, err := s.VersionsKnown(ctx); err != nil || known {
+		return nil, err
+	}
+	return wait, nil
+}
+
+// named are the versions that a list names, the first one with the profile, and apart those that
+// are gone: the household does not have them any more, or gives them to no title. The first one
+// always stays.
+func (s Service) named(list []ListVersion, profile string) (of []Version, gone []ListVersion) {
+	for _, one := range list {
+		v, ok := Version{AutoSlot, profile}, one.ID == AutoSlot
+		if !ok && s.VersionToGive != nil {
+			v, ok = s.VersionToGive(one.ID)
+		}
+		if ok {
+			of = append(of, v)
+		} else {
+			gone = append(gone, one)
+		}
+	}
+	return of, gone
+}
 
 // ErrOwner is a change of the versions of all that is kept, by somebody who is not the owner.
 var ErrOwner = errors.New("keep: only the owner can change the versions of all titles")
@@ -275,6 +328,7 @@ type VersionUse struct {
 	Left                   int
 	Chosen                 int // of all these, for how many somebody chose the versions (versionsChosenSQL)
 	Only                   int // and how many others are kept in this one alone
+	Importing              int // titles that an import under way has still to keep in it
 }
 
 var versionUsesSQL = `SELECT r.slot,r.profile,q.title_key,CASE WHEN ` + versionsChosenSQL + ` THEN 1 WHEN ` + aloneSQL("r.slot") + ` THEN 2 ELSE 0 END,CASE WHEN ` + ownVersionsSQL + ` THEN 0 WHEN ` + ofShowSQL + ` THEN 1 ELSE 2 END
@@ -327,6 +381,14 @@ func (s *Store) VersionUses(ctx context.Context) (out []VersionUse, err error) {
 		}
 		return nil
 	})
+	if err == nil {
+		err = s.importsInto(ctx, func(id string, titles int) {
+			if uses[id] == nil {
+				uses[id] = &VersionUse{ID: id}
+			}
+			uses[id].Importing = titles
+		})
+	}
 	for _, id := range slices.Sorted(maps.Keys(uses)) {
 		out = append(out, *uses[id])
 	}

@@ -258,12 +258,12 @@ func TestImportUnderRename(t *testing.T) {
 		} else {
 			turn.Profile = func(context.Context, int64, core.RatingKey) (string, error) { return "Best", nil }
 		}
-		check(t, svc.BeginImport(ctx, keeper, "one", []ImportItem{importFilm(1)}))
+		check(t, svc.BeginImport(ctx, keeper, "one", "", []ImportItem{importFilm(1)}))
 		turnImports(t, turn)
 		check(t, svc.ConfirmImport(ctx, keeper, "one", confirm))
 		move, woken := []ProfileMove{{From: "Best", To: "Better", Renamed: true}}, 0
 		defer s.OnChange(func(context.Context) { woken++ })()
-		r, _, err := s.nextImport(ctx, must(s.DatabaseTime(ctx)), true)
+		r, _, err := s.nextImport(ctx, must(s.DatabaseTime(ctx)), true, true)
 		check(t, err)
 		check(t, s.MoveProfiles(ctx, move))
 		check(t, turn.bring(ctx, r, must(s.DatabaseTime(ctx)), true))

@@ -2,9 +2,11 @@ package arrdownload
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -39,6 +41,9 @@ FROM arr_download_jobs j CROSS JOIN LATERAL
 WHERE jsonb_typeof(f.value->'Release')='object';
 `)
 }
+
+// usenetIDPrefix is what the id of every download from Usenet begins with, as SABnzbd has it.
+const usenetIDPrefix = "SABnzbd_nzo_"
 
 func (s *Service) nextStreamIndex(ctx context.Context, conn, protocol, id string) (int, error) {
 	var index int
@@ -112,7 +117,7 @@ func (s *Service) applyPendingPin(ctx context.Context, conn, protocol string, jo
 
 func (s *Service) release(ctx context.Context, conn, id string, index int) (core.Release, error) {
 	protocol := core.ProtocolTorrent
-	if strings.HasPrefix(id, "SABnzbd_nzo_") {
+	if strings.HasPrefix(id, usenetIDPrefix) {
 		protocol = core.ProtocolUsenet
 	}
 	var data string
@@ -123,4 +128,59 @@ func (s *Service) release(ctx context.Context, conn, id string, index int) (core
 		return core.Release{}, errors.New("Grabbed release not found")
 	}
 	return rel, nil
+}
+
+// SentNZB is a download from Usenet that Ether gave a server.
+type SentNZB struct{ job Job }
+
+// Sent is the download id of a connection, nil if Ether did not send it. Whether the server has
+// removed it since does not matter. Nil it is too if the same id stood for another NZB at some
+// time, by the links that each download got for good: nobody can tell then which one a file was.
+func (s *Service) Sent(ctx context.Context, conn, id string) (*SentNZB, error) {
+	if !strings.HasPrefix(id, usenetIDPrefix) {
+		return nil, nil
+	}
+	job, err := scanJob(s.DB.QueryRowContext(ctx, jobSelect+` AND protocol=? AND id=?`, conn, core.ProtocolUsenet, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	rows, err := s.DB.QueryContext(ctx, `SELECT descriptor FROM arr_download_streams WHERE connection_id=? AND protocol=? AND id=?`, conn, core.ProtocolUsenet, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := map[vault.Key]bool{}
+	for rows.Next() {
+		var data string
+		var rel core.Release
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		if json.Unmarshal([]byte(data), &rel) != nil {
+			return nil, nil
+		}
+		keys[vault.KeyOf(rel)] = true
+	}
+	for _, f := range job.Files {
+		keys[vault.KeyOf(f.Release)] = true
+	}
+	if err := rows.Err(); err != nil || len(keys) != 1 || keys[""] {
+		return nil, err
+	}
+	return &SentNZB{job}, nil
+}
+
+// File is the release that the server imported from path, with the target that names its file in
+// the NZB. The server can have the folder under another name than Ether.
+func (d *SentNZB) File(path string) (rel core.Release, ok bool) {
+	path = strings.ReplaceAll(path, "\\", "/")
+	i := slices.IndexFunc(d.job.Files, func(f File) bool {
+		return strings.HasSuffix(path, "/"+d.job.ID+"/"+d.job.Name+"/"+filepath.ToSlash(streamFilename(f.Name)))
+	})
+	if i < 0 {
+		return rel, false
+	}
+	return d.job.Files[i].Release, true
 }

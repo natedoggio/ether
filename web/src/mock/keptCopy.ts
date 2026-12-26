@@ -18,6 +18,8 @@ const STANDINGS = {
   picked: { state: "below", why: "quality" },
   frozen: { state: "below", why: "quality" },
   better: { state: "below", why: "quality" },
+  // From an import, and not asked for yet.
+  unchecked: { state: "reached" },
 } satisfies Record<string, Upgrade>;
 export type KeptCopyScene = keyof typeof STANDINGS;
 export const KEPT_COPY_SCENES = Object.keys(STANDINGS) as KeptCopyScene[];
@@ -103,6 +105,14 @@ export function createKeptCopyMock(
       upgrade: left ? { ...upgrade, searching: true } : upgrade,
       release: { name: release },
       ...(picked ? { pick: { status: "failed" } } : {}),
+      ...(scene === "unchecked"
+        ? {
+            state: "not-held/unconfirmed",
+            status: "waiting",
+            upgrade: undefined,
+            check: { reason: "not-checked" },
+          }
+        : {}),
     };
     const titles = !is
       ? [title]

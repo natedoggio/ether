@@ -221,7 +221,7 @@ func (a *App) keptLists(leader *keep.Store, with match.Sources) *keep.Lists {
 	with.Store = leader
 	l := &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: a.canKeep, Takes: with.Takes(true), Known: a.keptShowsKnown, MaySee: a.maySeeStored, Active: a.viewerActive, ViewerOf: keptListViewer}
 	if s := a.keptService(); s != nil {
-		l.InVersions = s.InVersions
+		l.InVersions, l.Waits = s.InVersions, s.ListsWait
 	}
 	return l
 }
@@ -238,8 +238,28 @@ func furtherVersions(of []config.KeepVersion) (out []keep.Version) {
 // title gets.
 func (a *App) keptVersions() []keep.Version { return furtherVersions(a.cfg.Read().Keep.Further()) }
 
+// furtherVersion is a further version by its id (Service.FurtherVersion).
+func (a *App) furtherVersion(id string) (keep.Version, bool) {
+	of := a.keptVersions()
+	i := slices.IndexFunc(of, func(v keep.Version) bool { return v.ID == id })
+	if i < 0 {
+		return keep.Version{}, false
+	}
+	return of[i], true
+}
+
 func (a *App) newInVersions(key core.RatingKey) []keep.Version {
 	return furtherVersions(a.cfg.Read().Keep.FurtherFor(key.Kind() != core.KindMovie))
+}
+
+// versionToGive is a further version of the household by its id, while titles are given it.
+func (a *App) versionToGive(id string) (keep.Version, bool) {
+	for _, v := range a.cfg.Read().Keep.Further() {
+		if v.ID == id && v.For != config.KeepForNone {
+			return keep.Version{ID: v.ID, Profile: v.Profile}, true
+		}
+	}
+	return keep.Version{}, false
 }
 
 // profileNames are the names of c's profiles and what the former ones lead to.
@@ -489,6 +509,11 @@ func (a *App) keptTriesKnown(ctx context.Context) (bool, error) {
 // versionSourcesKnown is that for sources of its own at a further version.
 func (a *App) versionSourcesKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.VersionSourcesStep)
+}
+
+// keptListVersionsKnown is that for lists that name versions.
+func (a *App) keptListVersionsKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.ListVersionsStep)
 }
 
 // keptWalksKnown is that for lists of titles that are searched for.
@@ -815,8 +840,9 @@ func (a *App) keptService() *keep.Service {
 	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
 		s.Tracks = ts.TracksMany
 	}
-	s.UpgradesKnown, s.ImportKnown = a.keptUpgradesKnown, a.keptImportsKnown
-	s.RequestsKnown, s.VersionsKnown, s.Further = a.keptRequestsKnown, a.keptVersionsKnown, a.newInVersions
+	s.UpgradesKnown, s.ImportKnown, s.ImportVersionsKnown = a.keptUpgradesKnown, a.keptImportsKnown, a.keptImportVersionsKnown
+	s.RequestsKnown, s.VersionsKnown, s.Further, s.FurtherVersion = a.keptRequestsKnown, a.keptVersionsKnown, a.newInVersions, a.furtherVersion
+	s.VersionToGive, s.ListVersionsKnown = a.versionToGive, a.keptListVersionsKnown
 	s.VersionSourcesKnown = a.versionSourcesKnown
 	s.WalksKnown, s.ListShares, s.Source = a.keptWalksKnown, a.keptListShares, a.aloneSource
 	s.AddsOn = a.canKeep

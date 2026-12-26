@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 type fakeSources struct{ pin func() }
@@ -317,4 +318,97 @@ func TestSABImportTimeoutCanBeRetried(t *testing.T) {
 	if got := request(); got["status"] != true {
 		t.Fatalf("retry response = %v", got)
 	}
+}
+
+// Which file of the NZB a server imported is known by where it lay, by Ether's own record of
+// the download, also after the server removed that.
+func TestDroppedFile(t *testing.T) {
+	ctx := t.Context()
+	row := config.ArrIntegration{ID: "home", Kind: "sonarr", Mode: "full",
+		DownloadClient: config.ArrDownloadClient{CompletedPath: t.TempDir(), RemotePath: "/downloads", EtherURL: "http://ether.test"}}
+	db := store.OpenTest(t)
+	lib, err := vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nzb := func(name string) string {
+		t.Helper()
+		key, err := lib.Put(ctx, vault.PutRequest{Release: core.Release{ID: name, IndexerID: "news", Name: name}, NZB: []byte(`<nzb><file subject="post" poster="A"><groups><group>test</group></groups><segments><segment bytes="512" number="1">` + name + `@x</segment></segments></file></nzb>`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(key)
+	}
+	svc := &Service{DB: db, Source: packSources{key: nzb("one")}, Lookup: func(id string) (config.ArrIntegration, bool) { return row, id == row.ID }}
+	if _, err := svc.Secret(ctx, row.ID); err != nil {
+		t.Fatal(err)
+	}
+	c, ok := svc.Connection(ctx, row.ID)
+	if !ok {
+		t.Fatal("no download connection")
+	}
+	job, err := svc.Add(ctx, c, Grab{Protocol: core.ProtocolUsenet, URL: "magnet:pack"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := "/downloads/home/" + job.ID + "/" + job.Name + "/"
+	check := func(when string) {
+		t.Helper()
+		for path, want := range map[string]int{
+			at + "Example.S01E01.1080p.mkv.strm":                                          0,
+			at + "Example.S01E02.1080p.mkv.strm":                                          1,
+			`D:\media\home\` + job.ID + `\` + job.Name + `\Example.S01E02.1080p.mkv.strm`: 1,
+			at + "Example.S01E03.1080p.mkv.strm":                                          -1,
+			"/downloads/other/Example.S01E02.1080p.mkv.strm":                              -1,
+			"": -1,
+		} {
+			sent, err := svc.Sent(ctx, row.ID, job.ID)
+			if err != nil || sent == nil {
+				t.Fatalf("%s: %v, %v", when, sent, err)
+			}
+			rel, ok := sent.File(path)
+			if ok != (want >= 0) || ok && (rel.Target == nil || *rel.Target.FileIndex != want) {
+				t.Errorf("%s, %s: %t, %+v, %v", when, path, ok, rel.Target, err)
+			}
+		}
+	}
+	check("grabbed")
+	if err := svc.Delete(ctx, c, core.ProtocolUsenet, []string{job.ID}, true); err != nil {
+		t.Fatal(err)
+	}
+	check("removed")
+	if _, err := svc.Add(ctx, c, Grab{Protocol: core.ProtocolUsenet, URL: "magnet:pack"}); err != nil {
+		t.Fatal(err)
+	}
+	check("grabbed again")
+	for _, of := range [][2]string{{"other", job.ID}, {row.ID, job.ID + "0"}, {row.ID, strings.TrimPrefix(job.ID, usenetIDPrefix)}, {row.ID, ""}} {
+		if sent, err := svc.Sent(ctx, of[0], of[1]); sent != nil || err != nil {
+			t.Errorf("%q: %v, %v", of, sent, err)
+		}
+	}
+	// The same address can give another NZB the next time, under the same id and file names.
+	svc.Source = packSources{key: nzb("two")}
+	if err := svc.Delete(ctx, c, core.ProtocolUsenet, []string{job.ID}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Add(ctx, c, Grab{Protocol: core.ProtocolUsenet, URL: "magnet:pack"}); err != nil {
+		t.Fatal(err)
+	}
+	if sent, err := svc.Sent(ctx, row.ID, job.ID); sent != nil || err != nil {
+		t.Errorf("after another NZB: %v, %v", sent, err)
+	}
+}
+
+// packSources has every file of a pack with its own number.
+type packSources struct {
+	fakeSources
+	key string // the vault's of the NZB
+}
+
+func (s packSources) Resolve(ctx context.Context, conn string, grab Prepared) ([]File, error) {
+	files, err := s.fakeSources.Resolve(ctx, conn, grab)
+	for i := range files {
+		files[i].Release = core.Release{ID: "vault-" + s.key, IndexerID: vault.IndexerID, GUID: "vault:" + s.key, Target: &core.ReleaseTarget{FileIndex: &i}}
+	}
+	return files, err
 }

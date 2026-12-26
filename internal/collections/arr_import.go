@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -62,7 +63,7 @@ type ArrCopy struct {
 	Size   int64
 	Name   string // the release's
 	Hash   string // of the torrent, in lower case
-	Other  bool   // it was downloaded by a client that names no torrent
+	Other  bool   // it came from Usenet, as far as the server says
 	From   string // the file it was in the download's folder
 }
 
@@ -81,6 +82,7 @@ type ArrImport struct {
 	DownloadID  string
 	SourceTitle string
 	DroppedPath string
+	Client      string // what kind of client downloaded it, as the server calls it
 }
 
 // ReadArrTitles reads the whole library.
@@ -185,12 +187,15 @@ func (c *ArrCopy) Came(from ArrImport) {
 		c.Name = strings.TrimSpace(from.SourceTitle)
 	}
 	c.From = strings.TrimSpace(from.DroppedPath)
-	// A torrent client names a download by its info hash, any other by an id of its own.
+	// A torrent client names a download by its info hash, any other by an id of its own. The
+	// few torrent clients that do that too have it in their name, but for one that is called
+	// the same for both.
 	id := strings.TrimSpace(from.DownloadID)
 	if _, err := hex.DecodeString(id); err == nil && len(id) == 40 {
 		c.Hash = strings.ToLower(id)
 	} else {
-		c.Other = id != ""
+		client := strings.ToLower(from.Client)
+		c.Other = id != "" && !strings.Contains(client, "torrent") && !strings.Contains(client, "freebox")
 	}
 }
 
@@ -208,15 +213,7 @@ func ReadArrImports(ctx context.Context, a config.ArrIntegration, files map[int]
 		if page > arrHistoryPages {
 			return out, false, nil
 		}
-		total, records, err := readArrHistory(ctx, a, page)
-		for try := 1; err != nil && try < 3; try++ {
-			select {
-			case <-ctx.Done():
-				return nil, false, ctx.Err()
-			case <-time.After(arrHistoryPause * time.Duration(try)):
-			}
-			total, records, err = readArrHistory(ctx, a, page)
-		}
+		total, records, err := readArrHistory(ctx, a, arrImported, page)
 		if err != nil {
 			return out, false, ctx.Err()
 		}
@@ -228,6 +225,7 @@ func ReadArrImports(ctx context.Context, a config.ArrIntegration, files map[int]
 				Data        struct {
 					FileID      json.RawMessage `json:"fileId"` // a string, or a number
 					DroppedPath string          `json:"droppedPath"`
+					Client      string          `json:"downloadClient"`
 				} `json:"data"`
 			}
 			if json.Unmarshal(raw, &r) != nil {
@@ -238,7 +236,7 @@ func ReadArrImports(ctx context.Context, a config.ArrIntegration, files map[int]
 				continue
 			}
 			if _, known := out[id]; !known {
-				out[id] = ArrImport{DownloadID: r.DownloadID, SourceTitle: r.SourceTitle, DroppedPath: r.Data.DroppedPath}
+				out[id] = ArrImport{DownloadID: r.DownloadID, SourceTitle: r.SourceTitle, DroppedPath: r.Data.DroppedPath, Client: r.Data.Client}
 			}
 		}
 		if read += len(records); len(records) == 0 || read >= total {
@@ -248,9 +246,84 @@ func ReadArrImports(ctx context.Context, a config.ArrIntegration, files map[int]
 	return out, true, nil
 }
 
-func readArrHistory(ctx context.Context, a config.ArrIntegration, page int) (total int, records []json.RawMessage, _ error) {
-	// 3 is an import of a download, with both servers.
-	data, err := arrRequest(ctx, a, http.MethodGet, fmt.Sprintf("%s/api/v3/history?page=%d&pageSize=%d&sortKey=date&sortDirection=descending&eventType=3", a.URL, page, arrHistoryPage), nil, arrHistoryLimit)
+// ArrGrab is what the server wrote down when it sent a release out: how its indexer calls
+// that, and the address of its page there. Both can hold a key of the indexer.
+type ArrGrab struct {
+	DownloadID, GUID, Page string
+	Protocol               string // ArrUsenet or ArrTorrent, else the server does not say it
+}
+
+// How the servers write down what a release was grabbed from.
+const (
+	ArrUsenet  = "1"
+	ArrTorrent = "2"
+)
+
+// ReadArrGrabs reads what the server sent out for these downloads and gives it to read, a page
+// of its history at a time and each download once, by its newest record. It stops with the last
+// of them. A download that read does not hear of has no record, or it could not be read. The
+// only errors are those of ctx and read.
+func ReadArrGrabs(ctx context.Context, a config.ArrIntegration, downloads map[string]bool, read func([]ArrGrab) error) error {
+	seen := map[string]bool{}
+	for page, n := 1, 0; len(seen) < len(downloads) && page <= arrHistoryPages; page++ {
+		total, records, err := readArrHistory(ctx, a, arrGrabbed, page)
+		if err != nil {
+			return ctx.Err()
+		}
+		var grabs []ArrGrab
+		for _, raw := range records {
+			var r struct {
+				EventType  string `json:"eventType"`
+				DownloadID string `json:"downloadId"`
+				Data       struct {
+					GUID string `json:"guid"`
+					Page string `json:"nzbInfoUrl"`
+					// Protocol is 1 for Usenet and 2 for a torrent, as text.
+					Protocol json.RawMessage `json:"protocol"`
+				} `json:"data"`
+			}
+			bad := json.Unmarshal(raw, &r) != nil
+			protocol := strings.Trim(string(r.Data.Protocol), `"`)
+			if bad || r.Data.GUID == "" && protocol != ArrUsenet && protocol != ArrTorrent || !downloads[r.DownloadID] || seen[r.DownloadID] || !strings.EqualFold(r.EventType, "grabbed") {
+				continue // each episode of a pack has one
+			}
+			seen[r.DownloadID] = true
+			grabs = append(grabs, ArrGrab{r.DownloadID, r.Data.GUID, r.Data.Page, protocol})
+		}
+		if len(grabs) > 0 {
+			if err := read(grabs); err != nil {
+				return err
+			}
+		}
+		if n += len(records); len(records) == 0 || n >= total {
+			break
+		}
+	}
+	return nil
+}
+
+// The events of a history that are read, as both servers number them.
+const (
+	arrGrabbed  = 1
+	arrImported = 3
+)
+
+// readArrHistory reads a page of one kind of event, and asks again if it fails.
+func readArrHistory(ctx context.Context, a config.ArrIntegration, event, page int) (total int, records []json.RawMessage, err error) {
+	total, records, err = askArrHistory(ctx, a, event, page)
+	for try := 1; err != nil && try < 3; try++ {
+		select {
+		case <-ctx.Done():
+			return 0, nil, ctx.Err()
+		case <-time.After(arrHistoryPause * time.Duration(try)):
+		}
+		total, records, err = askArrHistory(ctx, a, event, page)
+	}
+	return total, records, err
+}
+
+func askArrHistory(ctx context.Context, a config.ArrIntegration, event, page int) (total int, records []json.RawMessage, _ error) {
+	data, err := arrRequest(ctx, a, http.MethodGet, fmt.Sprintf("%s/api/v3/history?page=%d&pageSize=%d&sortKey=date&sortDirection=descending&eventType=%d", a.URL, page, arrHistoryPage, event), nil, arrHistoryLimit)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -279,4 +352,55 @@ func readArrLibrary[T any](ctx context.Context, a config.ArrIntegration) ([]T, e
 	}
 	// Reject malformed, truncated or null responses before changing membership.
 	return decodeArrList[T](data, fmt.Errorf("%s didn't return a valid library", a.Brand()))
+}
+
+// ArrCollection is a collection of films as Radarr has it.
+type ArrCollection struct {
+	TMDB      int64  `json:"tmdbId"`
+	Title     string `json:"title"`
+	Monitored bool   `json:"monitored"` // its new films are taken in
+	Movies    []struct {
+		TMDB       int64  `json:"tmdbId"`
+		Title      string `json:"title"`
+		Year       int    `json:"year"`
+		Status     string `json:"status"`
+		IsExisting bool   `json:"isExisting"`
+		IsExcluded bool   `json:"isExcluded"` // it is never taken in
+	} `json:"movies"`
+}
+
+// ArrVersion is the version that a server says it has.
+func ArrVersion(ctx context.Context, a config.ArrIntegration) (string, error) {
+	data, err := arrRequest(ctx, a, http.MethodGet, a.URL+"/api/v3/system/status", nil, arrDetailLimit)
+	if err != nil {
+		return "", err
+	}
+	var is struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(data, &is) != nil || !arrVersion.MatchString(is.Version) {
+		return "", fmt.Errorf("%s returned an invalid response", a.Brand())
+	}
+	return is.Version, nil
+}
+
+// ArrWithoutCollections is the version of a Radarr that is too old to have collections, "" if it is
+// not, or if nobody can tell: it had them first in 4.2.
+func ArrWithoutCollections(ctx context.Context, a config.ArrIntegration) string {
+	version, err := ArrVersion(ctx, a)
+	var major, minor int
+	if err != nil {
+		return ""
+	}
+	if n, _ := fmt.Sscanf(version, "%d.%d", &major, &minor); n != 2 || major > 4 || major == 4 && minor >= 2 {
+		return ""
+	}
+	return version
+}
+
+var arrVersion = regexp.MustCompile(`^[0-9]{1,6}(\.[0-9]{1,8}){1,3}$`)
+
+// ReadArrCollections reads the collections of a Radarr.
+func ReadArrCollections(ctx context.Context, a config.ArrIntegration) ([]ArrCollection, error) {
+	return readArrList[ArrCollection](ctx, a, "collection", maxArrBodyBytes)
 }

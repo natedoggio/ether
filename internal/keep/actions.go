@@ -212,7 +212,7 @@ func (s Service) actIn(ctx context.Context, tx *sql.Tx, key core.RatingKey, a Ac
 	} else if _, err = ofVersion([]Keep{k}, s.version); err != nil {
 		return Job{}, err
 	} else if err = st.eligible(ctx, k.ID); err == nil && ask.missing {
-		if err = st.replaceable(ctx, k.ID, k.TitleKey); err == nil || errors.Is(err, ErrAccountFrozen) {
+		if err = st.replaceable(ctx, k.ID, k.TitleKey); err == nil || errors.Is(err, ErrAccountFrozen) || errors.Is(err, errUnchecked) {
 			return Job{}, errCopied
 		} else if !errors.Is(err, errNoCopy) {
 			return Job{}, err
@@ -252,6 +252,11 @@ func (st *Store) act(ctx context.Context, tx *sql.Tx, k Keep, a Action, ask sear
 		return Job{}, ErrBusy
 	}
 	if a == ActionSearch && (err == nil || errors.Is(err, ErrNotFound)) {
+		if ask.list { // nobody pressed for this title: a copy that is still to be checked is one
+			if uerr := st.replaceable(ctx, k.ID, k.TitleKey); errors.Is(uerr, errUnchecked) {
+				return Job{}, errCopied
+			}
+		}
 		// Search never drops a pick, waiting or failed: ClearPick does.
 		if _, picked, perr := st.latestPick(ctx, k.ID, k.TitleKey); perr != nil || picked {
 			return Job{}, cmp.Or(perr, ErrPicked)
@@ -330,13 +335,15 @@ func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, all, 
 		if givenUp {
 			rows = all
 		}
-		var missing []Keep
+		var missing, unchecked []Keep
 		for _, r := range rows {
 			if givenUp { // a copy it has is of the episode before
 				missing = append(missing, r)
 				continue
 			}
 			switch err := st.replaceable(ctx, r.ID, r.TitleKey); {
+			case errors.Is(err, errUnchecked):
+				unchecked = append(unchecked, r)
 			case errors.Is(err, errNoCopy):
 				missing = append(missing, r)
 			case err != nil && !errors.Is(err, ErrAccountFrozen):
@@ -344,6 +351,9 @@ func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, all, 
 			case !ask.missing:
 				held = append(held, r)
 			}
+		}
+		if len(missing) == 0 && !ask.missing {
+			missing = unchecked
 		}
 		if rows = slices.Concat(missing, held); len(rows) == 0 {
 			return Job{}, errCopied
@@ -377,7 +387,7 @@ func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, all, 
 // refusesOne reports that a Search is refused for a version, which keeps no other from it.
 func refusesOne(err error) bool {
 	return slices.ContainsFunc([]error{ErrBusy, ErrNotEligible, ErrPicked, ErrProfileGone, // of any
-		ErrUpgradesOff, ErrUnknownTarget, ErrUnknownCopy, ErrAccountFrozen, ErrReached, ErrOlderServer, // of one that has its copy
+		ErrUpgradesOff, ErrUnknownTarget, ErrUnknownCopy, ErrAccountFrozen, ErrReached, ErrOlderServer, errCopied, // of one that has its copy
 	}, func(no error) bool { return errors.Is(err, no) })
 }
 

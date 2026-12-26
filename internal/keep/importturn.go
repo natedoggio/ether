@@ -41,20 +41,49 @@ type Imports struct {
 	Find    func(context.Context, []ImportWant) (ImportFound, error)
 	Prepare func(context.Context)
 	Forget  func()
-	// Profile is Service.ProfileFor, AddsOn as with Lists, Known whether every live server
-	// knows ImportStep.
+	// Profile is Service.ProfileFor, Version Service.FurtherVersion, AddsOn as with Lists,
+	// Known whether every live server knows ImportedStep, the newest of what an import writes: an older
+	// one that leads would search for what came from Usenet, say.
 	Profile ProfileFor
-	AddsOn  func() bool
-	Known   func(context.Context) (bool, error)
+	Version func(id string) (Version, bool)
+	// InVersions is Service.InVersions, for an import into no version; optional.
+	InVersions func(context.Context, Keep, List) Keep
+	// Follow makes a collection of films here, if there is none that is all of it, and reads it.
+	// It may be asked again for one that it had begun with.
+	Follow func(ctx context.Context, name string, c ImportCollection) (ImportList, error)
+	AddsOn func() bool
+	Known  func(context.Context) (bool, error)
 
 	filling   filling
 	forgotten time.Time // when what was never confirmed was last looked for
+	library   importLibrary
+}
+
+// ImportList is a collection here that is to be a list.
+type ImportList struct {
+	Source string
+	// There: it is a list already, on or off, and stays as a person left it. Nothing below is
+	// of such a one.
+	There   bool
+	Reading ListReading
+	// Still reports, in the transaction that switches it on, whether it is still all of the
+	// collection and nothing else.
+	Still func(context.Context, *sql.Tx) (bool, error)
+}
+
+// importLibrary are the films that a server has, of the row they were read from.
+type importLibrary struct {
+	row int64
+	has map[core.RatingKey]bool
 }
 
 // ImportWant is a title to look for by what a server knows of its file.
 type ImportWant struct {
 	Title core.RatingKey
 	Copy  ImportCopy
+	// Loose is an episode that is not monitored there: the show does not wait for Usenet to
+	// say what only that one can be from.
+	Loose bool
 }
 
 // ImportFound is what is on the accounts, until it is closed.
@@ -68,7 +97,7 @@ type ImportFound interface {
 	Close()
 }
 
-// ImportBinding binds titles to one torrent that was found. Of the vacancy of each only
+// ImportBinding binds titles to one torrent or NZB that was found. Of the vacancy of each only
 // the title is known.
 type ImportBinding struct {
 	Hold   Hold
@@ -97,6 +126,42 @@ func (s *Store) bindFound(ctx context.Context, show int64, b ImportBinding, vaca
 	return s.bindPage(ctx, show, SeasonSeen{}, []*boundTo{{hold: b.Hold, routes: b.Routes, fills: fills}}, b.Check)
 }
 
+// canBind notes which titles of b can be bound to it in a version, as bindPage will see it.
+func (s *Store) canBind(ctx context.Context, b ImportBinding, slot string, can map[core.RatingKey]bool) error {
+	h := b.Hold
+	if there, err := s.holdOf(ctx, h); err == nil {
+		h.ID, h.Name = there.ID, cmp.Or(there.Name, h.Name) // blocks may name it by that
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	var keys []any
+	for _, f := range b.Fills {
+		keys = append(keys, f.TitleKey)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	rows := map[core.RatingKey]int64{} // it can have had a copy there
+	if err := s.each(ctx, `SELECT id,title_key FROM keep_titles WHERE scope='title' AND slot=? AND title_key IN (`+marks(len(keys))+`)`, func(q *sql.Rows) error {
+		var id int64
+		var key core.RatingKey
+		err := q.Scan(&id, &key)
+		rows[key] = id
+		return err
+	}, append([]any{slot}, keys...)...); err != nil {
+		return err
+	}
+	may, err := s.mayBind(ctx, h, b.Fills)
+	if err != nil {
+		return err
+	}
+	for _, f := range b.Fills {
+		f.KeepID = rows[f.TitleKey]
+		can[f.TitleKey] = can[f.TitleKey] || may(f) // one of its copies is enough
+	}
+	return b.Check()
+}
+
 const (
 	// importWait is how long a title is put off whose account or server did not answer,
 	// importSoon after a first failure of another kind. For an account it is twice as long
@@ -110,6 +175,8 @@ const (
 	// importTurns is how often in a row bringing a title in can fail before its copies are
 	// looked for no more (importRow.after).
 	importTurns = 10
+	// importLasts is how long what is no title is tried without any of it done.
+	importLasts = 24 * time.Hour
 	// importForget is how long an import waits for its confirmation.
 	importForget = 7 * 24 * time.Hour
 	// importForgets is how often that is looked at.
@@ -136,8 +203,33 @@ type importRow struct {
 	step   int
 	tries  int
 	disk   bool
+	whole  bool
+	again  bool
 	ImportTitle
-	profile string
+	// profile is the one of its version, home that of the title's first version: the same
+	// but for a further one.
+	profile, home string
+	version       string
+	// further are the versions that a title gets beside the first one if none was named
+	// (Imports.InVersions).
+	further []Version
+	// over: the row went as it was judged (importTx).
+	over bool
+}
+
+// slot is the row of a title that the import is for.
+func (r importRow) slot() string { return cmp.Or(r.version, AutoSlot) }
+
+// into is what the title is kept in if nobody keeps it yet.
+func (r importRow) into(scope Scope) Keep {
+	k := Keep{TitleKey: r.key, Scope: scope, Slot: AutoSlot, Profile: r.home}
+	switch {
+	case r.slot() != AutoSlot:
+		k.Versions = []Version{{r.version, r.profile}}
+	case len(r.further) > 0:
+		k.Versions = append([]Version{{AutoSlot, r.home}}, r.further...)
+	}
+	return k
 }
 
 // importTurn is what comes after a title that was confirmed could not be brought in.
@@ -151,15 +243,20 @@ const (
 
 // after says what comes after r failed because of why. An account is waited for as long as
 // it takes, until it can be read, or a person removes it or stops the import: what is still
-// there of that (ImportTitle.Stopped) waits for nothing. Anything else
+// there of that (ImportTitle.Stopped) waits for nothing. So is an older server, and whoever
+// plays while Usenet would have to be asked. Anything else
 // may fail importTurns times in a row, and once more without the look. (What is unclear of
 // one torrent never comes that far: look goes on without it before.)
-func (r importRow) after(why error) importTurn {
+func (r importRow) after(now time.Time, why error) importTurn {
 	var unread *AccountsUnread
 	switch {
 	case r.Stopped:
 		return letGo
-	case errors.As(why, &unread) || r.tries+1 < importTurns:
+	case r.step > ImportKept && r.Since != 0 && now.Sub(fromMS(r.Since)) >= importLasts:
+		return letGo
+	case r.step > ImportKept:
+		return tryAgain
+	case errors.As(why, &unread) || noTry(why) || r.tries+1 < importTurns:
 		return tryAgain
 	case r.tries+1 == importTurns && r.step != ImportKept:
 		return lookNoMore
@@ -167,11 +264,16 @@ func (r importRow) after(why error) importTurn {
 	return letGo
 }
 
-const importColumns = `id,source,item,title_key,by_id,step,tries,disk,profile,detail`
+// noTry reports what a title waits for that has nothing to do with it.
+func noTry(why error) bool {
+	return errors.Is(why, ErrOlderServer) || errors.Is(why, core.ErrPlaybackFirst)
+}
 
-func scanImport(row interface{ Scan(...any) error }) (r importRow, err error) {
+const importColumns = `id,source,item,title_key,by_id,step,tries,disk,whole,usenet,profile,version,detail`
+
+func scanImport(row interface{ Scan(...any) error }, more ...any) (r importRow, err error) {
 	var detail string
-	if err = row.Scan(&r.id, &r.source, &r.item, &r.key, &r.by, &r.step, &r.tries, &r.disk, &r.profile, &detail); err == nil {
+	if err = row.Scan(append([]any{&r.id, &r.source, &r.item, &r.key, &r.by, &r.step, &r.tries, &r.disk, &r.whole, &r.again, &r.profile, &r.version, &detail}, more...)...); err == nil {
 		err = json.Unmarshal([]byte(detail), &r.ImportTitle)
 	}
 	return r, err
@@ -214,11 +316,12 @@ func (i *Imports) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		}
 		return false, 0, err
 	}
-	var some bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_imports)`).Scan(&some); err != nil {
+	var some, beside bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_imports WHERE step<?),EXISTS(SELECT 1 FROM keep_imports WHERE step>? AND step<?)`, ImportGivenUp, ImportKept, ImportGivenUp).Scan(&some, &beside); err != nil {
 		return false, 0, err
 	}
 	if !some {
+		i.library = importLibrary{}
 		i.Forget()
 		return false, 0, nil
 	}
@@ -241,7 +344,7 @@ func (i *Imports) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	if err != nil {
 		return false, 0, err
 	}
-	r, next, err := s.nextImport(ctx, now, room)
+	r, next, err := s.nextImport(ctx, now, room, beside)
 	if err != nil {
 		return false, 0, err
 	}
@@ -256,6 +359,8 @@ func (i *Imports) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		err = i.read(ctx, *r)
 	case ImportHistory:
 		err = i.history(ctx, *r)
+	case ImportCollecting:
+		err = i.collect(ctx, r)
 	default:
 		err = i.bring(ctx, r, now, room)
 	}
@@ -267,6 +372,60 @@ func (i *Imports) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	}
 	told, later := s.putOffImport(ctx, *r, now, err)
 	return later == nil, 0, errors.Join(told, later)
+}
+
+// collect switches on the list of a collection, with its first reading: what the server has of
+// the films of that one, or never takes in, is left alone, and so is what is out by then.
+func (i *Imports) collect(ctx context.Context, r *importRow) error {
+	s := i.Store
+	has, err := i.has(ctx, r.source)
+	if err != nil {
+		return err
+	}
+	l, err := i.Follow(ctx, r.Name, *r.Collection)
+	if err != nil {
+		return err
+	}
+	return s.importTx(ctx, r, func(st *Store) error {
+		if !l.There {
+			if tx, ok := st.db.(*sql.Tx); ok && l.Still != nil {
+				if still, err := l.Still(ctx, tx); err != nil || !still {
+					return cmp.Or(err, errImportMoved) // it is looked for once more
+				}
+			}
+			if err := st.follow(ctx, r.by, l.Source, l.Reading, func(key core.RatingKey) bool { return has[key] || slices.Contains(r.Collection.Excluded, key) }); err != nil {
+				return err
+			}
+		}
+		if err := st.endImport(ctx, *r); err != nil {
+			return err
+		}
+		return st.dropLibrary(ctx, r.source)
+	})
+}
+
+// has are the films that the server of an import has. They are read once for all of its
+// collections: they do not change while the import has its row.
+func (i *Imports) has(ctx context.Context, source string) (map[core.RatingKey]bool, error) {
+	var row int64
+	if err := i.Store.db.QueryRowContext(ctx, `SELECT id FROM keep_imports WHERE source=? AND item=?`, source, ImportLibraryItem).Scan(&row); errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("keep: nobody knows what the server has")
+	} else if err != nil || row == i.library.row {
+		return i.library.has, err
+	}
+	var detail string
+	var t ImportTitle
+	if err := i.Store.db.QueryRowContext(ctx, `SELECT detail FROM keep_imports WHERE id=?`, row).Scan(&detail); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(detail), &t); err != nil {
+		return nil, err
+	}
+	i.library = importLibrary{row, make(map[core.RatingKey]bool, len(t.Library))}
+	for _, id := range t.Library {
+		i.library.has[core.MovieKey(id)] = true
+	}
+	return i.library.has, nil
 }
 
 // room reports whether a title may be kept now that is not on the accounts: while there
@@ -282,9 +441,14 @@ const importNextSQL = `SELECT MIN(after_at) FROM keep_imports WHERE step=? AND a
 
 // nextImport is the row whose turn it is, or when there is one again: what a person waits
 // to see first, then a show that is half brought in, then what is to be looked for, then
-// what waits for room. A server's history is read once all of its titles are.
-func (s *Store) nextImport(ctx context.Context, now time.Time, room bool) (*importRow, time.Time, error) {
+// what waits for room. A server's history is read once all of its titles are. beside: there are
+// rows that are no titles.
+func (s *Store) nextImport(ctx context.Context, now time.Time, room, beside bool) (*importRow, time.Time, error) {
 	order := []int{ImportRead, ImportHistory, ImportKept, ImportConfirmed}
+	waits := []int{ImportRead, ImportHistory, ImportConfirmed, ImportMissing, ImportKept}
+	if beside {
+		order, waits = append(order, ImportCollecting), append(waits, ImportCollecting)
+	}
 	if room {
 		order = append(order, ImportMissing)
 	}
@@ -299,7 +463,7 @@ func (s *Store) nextImport(ctx context.Context, now time.Time, room bool) (*impo
 		}
 	}
 	var next sql.NullInt64
-	for _, step := range []int{ImportRead, ImportHistory, ImportConfirmed, ImportMissing, ImportKept} {
+	for _, step := range waits {
 		var at sql.NullInt64
 		if err := s.db.QueryRowContext(ctx, importNextSQL, step, ms(now)).Scan(&at); err != nil {
 			return nil, time.Time{}, err
@@ -322,24 +486,37 @@ func (s *Store) nextImport(ctx context.Context, now time.Time, room bool) (*impo
 // errImportMoved is work for a title of an import that is not as it was when it began.
 var errImportMoved = fmt.Errorf("keep: the import is not as it was: %w", ErrStale)
 
-// importTx has do write what becomes of a row in a transaction of the leader, with the
-// import of its server locked before any title (locks.go). errImportMoved if a person
-// stopped the import meanwhile. r gets the profile that its row has now: it can have been
-// renamed since r was read.
+// importTx has do write what becomes of a row, and is the one way for that: all that was read or
+// judged before is a proposal. It is a transaction of the leader, with the import of its server
+// locked and then the lists that have the title, which whoever stops it holds (locks.go).
+// errImportMoved if a person stopped the import meanwhile. A title that was not begun with and
+// that somebody stopped does not come: its row goes, and r is over without do. r gets
+// the profile that its row has now: it can have been renamed since r was read.
 func (s *Store) importTx(ctx context.Context, r *importRow, do func(*Store) error) error {
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
-		st.quiet = true
+		st.quiet, st.ofImport = true, true
 		if err := st.lockImport(ctx, tx, r.source); err != nil {
 			return err
 		}
-		now, err := scanImport(tx.QueryRowContext(ctx, `SELECT `+importColumns+` FROM keep_imports WHERE id=? AND step=?`, r.id, r.step))
+		begins, stopped := r.step == ImportConfirmed || r.step == ImportMissing, false
+		if begins {
+			if _, err := st.lockListsOf(ctx, r.key); err != nil {
+				return err
+			}
+		}
+		now, err := scanImport(tx.QueryRowContext(ctx, `SELECT `+importColumns+`,`+importStoppedSQL+` FROM keep_imports i WHERE id=? AND step=?`, r.id, r.step), &stopped)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && now.Stopped != r.Stopped {
 			return errImportMoved
 		} else if err != nil {
 			return err
 		}
-		r.profile = cmp.Or(now.profile, r.profile)
+		if r.over = begins && stopped; r.over {
+			return st.endImport(ctx, *r)
+		}
+		if now.profile != "" {
+			r.profile, r.home = now.profile, now.profile // only the first version's is there
+		}
 		return do(st)
 	})
 }
@@ -368,8 +545,10 @@ func (s *Store) forgetImports(ctx context.Context, now time.Time) error {
 			if err := s.lockImport(ctx, tx, source); err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, `DELETE`+old+` AND source=?`, append(overBy(now), source)...)
-			return err
+			if _, err := tx.ExecContext(ctx, `DELETE`+old+` AND source=?`, append(overBy(now), source)...); err != nil {
+				return err
+			}
+			return s.WithTx(tx).dropLibrary(ctx, source)
 		}); err != nil {
 			return err
 		}
@@ -384,8 +563,10 @@ func (s *Store) endImport(ctx context.Context, r importRow) error {
 
 // endShowImport ends the row of a show that is kept. An episode that is on for nothing but
 // its copy, and has none after all, is switched off, and a show that is kept for such ones
-// alone is not kept any more if none has: nothing of them may be searched for. So it is let
-// go of right here (chooseEpisode): before its pass the season could have its turn.
+// alone is not kept any more if none has: nothing of them may be searched for. The copies from
+// Usenet are noted like that unless a person has them searched for (ImportConfirm.Usenet). So it is let
+// go of right here (chooseEpisode): before its pass the season could have its turn. A show
+// that was kept before has none of these (ImportTitle.brings).
 func (s *Store) endShowImport(ctx context.Context, r importRow) error {
 	if err := s.endImport(ctx, r); err != nil || len(r.Only) == 0 {
 		return err
@@ -402,12 +583,12 @@ func (s *Store) endShowImport(ctx context.Context, r importRow) error {
 	}
 	bound := map[core.RatingKey]bool{}
 	if err := inChunks(keys, func(in string, args []any) error {
-		return s.each(ctx, `SELECT title_key FROM keep_bindings WHERE hold_id IS NOT NULL AND title_key`+in, func(rows *sql.Rows) error {
+		return s.each(ctx, `SELECT title_key FROM keep_bindings WHERE hold_id IS NOT NULL AND title_key`+in+` AND (SELECT vu.slot FROM keep_titles vu WHERE vu.id=keep_id)=?`, func(rows *sql.Rows) error {
 			var key core.RatingKey
 			err := rows.Scan(&key)
 			bound[key] = true
 			return err
-		}, args...)
+		}, append(args, r.slot())...)
 	}); err != nil {
 		return err
 	}
@@ -455,7 +636,7 @@ func (s *Store) endShowImport(ctx context.Context, r importRow) error {
 }
 
 func (s *Store) stepImport(ctx context.Context, r importRow, step int) error {
-	r.Waits, r.Waited = nil, 0
+	r.Waits, r.Waited, r.Since = nil, 0, 0
 	detail, err := json.Marshal(r.ImportTitle)
 	if err != nil {
 		return err
@@ -509,12 +690,17 @@ func (s *Store) putOffImport(ctx context.Context, r importRow, now time.Time, wh
 	}
 	waited := r.Waited
 	told, r.Waits, r.Waited = why, nil, 0
+	if r.step > ImportKept && r.Since == 0 {
+		r.Since = ms(now)
+	}
 	if r.step >= ImportConfirmed {
-		next = r.after(why)
+		next = r.after(now, why)
 		var unread *AccountsUnread
 		if errors.As(why, &unread) {
 			wait = min(importWait<<min(waited, 10), importWaitMost)
 			r.Waits, r.Waited, try = unread.Providers, waited+1, 0
+		} else if noTry(why) {
+			try = 0
 		}
 	}
 	switch { // without %w: one that was stale is told of too
@@ -531,6 +717,8 @@ func (s *Store) putOffImport(ctx context.Context, r importRow, now time.Time, wh
 		switch at := ms(now.Add(wait)); {
 		case next == letGo && r.step == ImportKept:
 			return st.endShowImport(ctx, r)
+		case next == letGo && r.step > ImportKept:
+			return st.stepImport(ctx, r, ImportGivenUp)
 		case next == letGo:
 			return st.endImport(ctx, r)
 		case next == lookNoMore:
@@ -567,14 +755,16 @@ func (i *Imports) read(ctx context.Context, r importRow) error {
 		return err
 	}
 	r.key = key
-	if kept, err := i.Store.keptAlready(ctx, key); err != nil {
+	if kept, err := i.Store.keptAlready(ctx, key, r.version); err != nil {
 		return err
 	} else if kept {
 		return i.Store.importTx(ctx, &r, func(st *Store) error { return st.stepImport(ctx, r, ImportReady) })
 	}
 	t, err := i.Read(ctx, r.source, r.item, r.ImportTitle)
 	if err == nil && key.Kind() == core.KindShow {
-		err = i.tell(ctx, key, &t)
+		if err = i.tell(ctx, key, &t); err == nil && r.version != "" {
+			err = i.beside(ctx, key, &t)
+		}
 	}
 	if err != nil {
 		if last && ctx.Err() == nil {
@@ -588,6 +778,62 @@ func (i *Imports) read(ctx context.Context, r importRow) error {
 		step = ImportHistory
 	}
 	return i.Store.importTx(ctx, &r, func(st *Store) error { return st.stepImport(ctx, r, step) })
+}
+
+// beside marks what a show is kept with that is kept in other versions, and compares it with
+// what the server does not list. It clears the marks of one that is not kept.
+func (i *Imports) beside(ctx context.Context, key core.RatingKey, t *ImportTitle) error {
+	list, err := i.Episodes(ctx, key)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		return err
+	}
+	s := i.Store
+	now, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	t.Beside = nil
+	sh, err := s.findShow(ctx, key)
+	if err != nil || !sh.kept {
+		return err
+	}
+	before, err := s.wantedBefore(ctx, sh, list)
+	if err != nil {
+		return err
+	}
+	at, lost := map[core.RatingKey]int{}, false
+	for n, m := range importedEpisodes(t.Episodes, list.Episodes) {
+		if m >= 0 {
+			at[list.Episodes[m].Key] = n
+		}
+		lost = lost || m < 0
+		t.Episodes[n].Was, t.Episodes[n].Out, t.Episodes[n].Lost = false, false, m < 0
+	}
+	out := &ImportBeside{was: map[core.RatingKey]bool{}}
+	policy := t.Shows.since(Policy{}, now)
+	for _, m := range before.members {
+		member := Member{Season: m.season, AirsAt: fromMS(m.airsAt), Out: m.out}
+		was, aired := before.on(m), member.Aired(now)
+		out.was[m.key] = was
+		if n, listed := at[m.key]; listed {
+			t.Episodes[n].Was, t.Episodes[n].Out = was, aired
+			continue
+		}
+		wanted := false
+		if t.Wanted && len(t.Episodes) > 0 && !(lost && aired) { // any of those can be this one
+			wanted, _ = Monitored(policy, member)
+		}
+		switch {
+		case was && !wanted:
+			if out.Lacks++; aired {
+				out.Searched++
+			}
+		case !was && wanted && aired:
+			out.Added++
+		}
+	}
+	t.Beside = out
+	return nil
 }
 
 // tell notes which episodes of t nobody here can tell. Those of a season that the
@@ -620,8 +866,9 @@ func (i *Imports) tell(ctx context.Context, show core.RatingKey, t *ImportTitle)
 	}
 }
 
-func (s *Store) keptAlready(ctx context.Context, key core.RatingKey) (kept bool, err error) {
-	return kept, s.db.QueryRowContext(ctx, `SELECT `+strings.Replace(importKeptSQL, `i.title_key`, `?`, 1), key).Scan(&kept)
+// keptAlready reports whether somebody keeps a title in that version.
+func (s *Store) keptAlready(ctx context.Context, key core.RatingKey, version string) (kept bool, err error) {
+	return kept, s.db.QueryRowContext(ctx, `SELECT `+importKeptSQL+` FROM (SELECT CAST(? AS BIGINT) AS title_key,CAST(? AS TEXT) AS version) i`, key, version).Scan(&kept)
 }
 
 // history has all titles of a server know how their files came in.
@@ -648,14 +895,14 @@ func (i *Imports) history(ctx context.Context, first importRow) error {
 				for n, c := range r.Copies {
 					how, said := came[c.File]
 					r.Unsaid = r.Unsaid || !said && !whole
-					c.Hash, c.Other = how.Hash, how.Other
+					c.Hash, c.Other, c.NZBs = how.Hash, how.Other, how.NZBs
 					if c.Name == "" {
 						c.Name = how.Name
 					}
 					c.From = append(how.From, c.From...)
 					r.Copies[n] = c
 				}
-				if err := st.stepImport(ctx, r, ImportReady); err != nil {
+				if err := errors.Join(st.stepImport(ctx, r, ImportReady), st.holdNZBs(ctx, r)); err != nil {
 					return err
 				}
 			}
@@ -667,24 +914,63 @@ func (i *Imports) history(ctx context.Context, first importRow) error {
 	return nil
 }
 
+// holdNZBs has the vault keep the NZBs that the files of r can be from.
+func (s *Store) holdNZBs(ctx context.Context, r importRow) error {
+	keys := map[string]bool{}
+	for _, c := range r.Copies {
+		for _, n := range c.NZBs {
+			keys[n.Key] = true
+		}
+	}
+	for part := range slices.Chunk(slices.Sorted(maps.Keys(keys)), 256) {
+		var args []any
+		for _, key := range part {
+			args = append(args, r.id, key)
+		}
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_import_nzbs(import_id,vault_key) VALUES `+values(len(part), 2)+` ON CONFLICT DO NOTHING`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // bring looks for the copies of a title and then keeps it: what is found is bound, and
 // what is not is missing like that of any other title. One that is not wanted there is
-// kept only for what is found of it, and one that is kept here already stays as it is.
+// kept only for what is found of it, and one that is kept here already, in the version of the
+// import, stays as it is.
 func (i *Imports) bring(ctx context.Context, r *importRow, now time.Time, room bool) error {
 	s := i.Store
 	// The row has no name of its own, so only the leader's next turn follows a rename.
 	named := r.profile == ""
 	if r.step != ImportKept {
-		if kept, err := s.keptAlready(ctx, r.key); err != nil {
+		if kept, err := s.keptAlready(ctx, r.key, r.version); err != nil {
 			return err
 		} else if kept {
 			return s.importTx(ctx, r, func(st *Store) error { return st.endImport(ctx, *r) })
 		}
-		if r.profile == "" {
+		if r.home = r.profile; r.home == "" {
 			var err error
-			if r.profile, err = (Service{ProfileFor: i.Profile}).profile(ctx, Principal{ID: r.by}, r.key); err != nil {
+			if r.home, err = (Service{ProfileFor: i.Profile}).profile(ctx, Principal{ID: r.by}, r.key); err != nil {
 				return err
 			}
+			r.profile = r.home
+		}
+		if r.slot() != AutoSlot {
+			v, there := Version{}, false
+			if i.Version != nil {
+				v, there = i.Version(r.version)
+			}
+			if !there {
+				return errors.Join(fmt.Errorf("keep: the import from %q ends: the version that it is for is not there any more", r.source), s.dropImport(ctx, r))
+			}
+			r.profile = v.Profile
+		} else if r.version == "" && r.Wanted && i.InVersions != nil {
+			// What is not monitored there is kept for its copy alone.
+			k := i.InVersions(ctx, r.into(scopeOf(r.key)), List{})
+			if k.unready != nil {
+				return k.unready
+			}
+			r.further = slices.DeleteFunc(k.Versions, func(v Version) bool { return v.ID == AutoSlot })
 		}
 	}
 	if r.key.Kind() == core.KindShow {
@@ -694,17 +980,19 @@ func (i *Imports) bring(ctx context.Context, r *importRow, now time.Time, room b
 	if len(r.Copies) > 0 {
 		c = r.Copies[0]
 	}
-	found, err := i.look(ctx, *r, []ImportWant{{r.key, c}})
+	found, err := i.look(ctx, *r, []ImportWant{{Title: r.key, Copy: c}})
 	if err != nil {
 		return err
 	}
 	defer found.Close()
-	missing := !found.Has(r.key)
+	missing, several := !found.Has(r.key), len(r.further) > 0
 	wanted := r.Wanted && (r.disk || len(r.Copies) == 0 || c.Known())
 	switch {
+	case missing && wanted && c.Other && !r.again:
+		return s.leaveOut(ctx, r)
 	case missing && !wanted:
 		return s.importTx(ctx, r, func(st *Store) error { return st.endImport(ctx, *r) })
-	case missing && !room && r.step != ImportMissing:
+	case (missing || several) && !room && r.step != ImportMissing: // something is searched for
 		return s.importTx(ctx, r, func(st *Store) error { return st.stepImport(ctx, *r, ImportMissing) })
 	}
 	var bs []ImportBinding
@@ -713,48 +1001,184 @@ func (i *Imports) bring(ctx context.Context, r *importRow, now time.Time, room b
 			return err
 		}
 	}
+	removals, err := s.importRemovals(ctx, *r)
+	if err != nil {
+		return err
+	}
 	err = s.importTx(ctx, r, func(st *Store) error {
-		if kept, err := st.keptAlready(ctx, r.key); err != nil || kept {
-			return cmp.Or(err, errImportMoved)
-		}
-		k, err := st.add(ctx, Keep{TitleKey: r.key, Scope: ScopeTitle, Slot: AutoSlot, Profile: r.profile}, Principal{ID: r.by}.reason(), "")
-		if errors.Is(err, ErrAlreadyKept) {
-			return errImportMoved // at another profile
-		}
+		st.removals = removals
+		row, err := st.keepImportedFilm(ctx, *r, bs)
 		if err != nil {
 			return err
 		}
-		if reasons, err := st.Reasons(ctx, k.ID); err != nil || len(reasons) > 1 {
-			return cmp.Or(err, errImportMoved) // somebody kept it just now
+		if row == 0 {
+			return st.endImport(ctx, *r)
 		}
-		if missing {
+		search := func(rows []int64) error {
 			// Due now it comes after what people asked for before.
 			at, err := st.DatabaseTime(ctx)
 			if err != nil {
 				return err
 			}
-			if _, err := st.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: importBatch + rand.Text(), RetryAt: at}); err != nil {
-				return err
+			batch := importBatch + rand.Text()
+			for _, id := range rows {
+				if _, err := st.AddJob(ctx, Job{KeepID: id, Kind: JobAdd, Batch: batch, RetryAt: at}); err != nil {
+					return err
+				}
 			}
 			return st.endImport(ctx, *r)
 		}
-		vacant, err := st.Vacancies(ctx, []int64{k.ID})
+		rows := []int64{row}
+		if several {
+			if rows, err = st.allRows(ctx, rows); err != nil {
+				return err
+			}
+		}
+		if missing {
+			return search(rows)
+		}
+		vacant, err := st.Vacancies(ctx, []int64{row})
 		if err != nil {
 			return err
 		}
 		for _, b := range bs {
 			if bound, err := st.bindFound(ctx, 0, b, vacant, map[core.RatingKey]bool{r.key: !r.Wanted}); err != nil && !errors.Is(err, errBindsNobody) {
 				return err
+			} else if len(bound) > 0 && several {
+				return search(slices.DeleteFunc(rows, func(id int64) bool { return id == row }))
 			} else if len(bound) > 0 {
 				return st.endImport(ctx, *r)
 			}
 		}
 		return ErrStale // and nothing of it is written
 	})
-	if err == nil && (missing || named) {
+	if err == nil && (missing || several || named) {
 		s.wake(ctx) // its job is due, or its profile can have another name since
 	}
 	return err
+}
+
+// leaveOut ends the row of a film that nobody keeps yet, for a copy from Usenet that cannot
+// be brought over: the person has it, and nobody searches for that again unasked. A later
+// import finds it anew.
+func (s *Store) leaveOut(ctx context.Context, r *importRow) error {
+	if err := s.importTx(ctx, r, func(st *Store) error { return st.endImport(ctx, *r) }); err != nil {
+		return err
+	}
+	return fmt.Errorf("keep: the import leaves out %q: its copy is from Usenet, and Ether cannot tell which one it is", r.Name)
+}
+
+// dropImport ends the import that r is of, but for a show that it has kept already.
+func (s *Store) dropImport(ctx context.Context, r *importRow) error {
+	return s.importTx(ctx, r, func(st *Store) error {
+		_, err := st.db.ExecContext(ctx, `DELETE FROM keep_imports WHERE source=? AND step<>?`, r.source, ImportKept)
+		return err
+	})
+}
+
+// importRemovals is lookForRemovals for a film whose first version an import has stand again.
+func (s *Store) importRemovals(ctx context.Context, r importRow) (map[accountItem]removal, error) {
+	if r.version != AutoSlot {
+		return nil, nil
+	}
+	ids, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE title_key=? AND scope='title' AND slot='`+AutoSlot+`' AND has_version=0`, r.key)
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	return s.lookForRemovals(ctx, ids)
+}
+
+// keepImportedFilm keeps the film of r in the version of its import, beside those it is kept
+// in, and returns the row that is to get a copy: none if the version has its former one again.
+// found is the copy that it is to be bound to then.
+func (s *Store) keepImportedFilm(ctx context.Context, r importRow, found []ImportBinding) (row int64, err error) {
+	if kept, err := s.keptAlready(ctx, r.key, r.version); err != nil || kept {
+		return 0, cmp.Or(err, errImportMoved)
+	}
+	by := Principal{ID: r.by}.reason()
+	var k Keep
+	if err = ErrNotFound; r.version != "" {
+		k, err = s.Find(ctx, r.key, ScopeTitle, AutoSlot)
+	}
+	switch {
+	case errors.Is(err, ErrNotFound):
+		if k, err = s.add(ctx, r.into(ScopeTitle), by, ""); errors.Is(err, ErrAlreadyKept) {
+			return 0, errImportMoved // at another profile
+		} else if err != nil {
+			return 0, err
+		}
+		if reasons, err := s.Reasons(ctx, k.ID); err != nil || len(reasons) > 1 {
+			return 0, cmp.Or(err, errImportMoved) // somebody kept it just now
+		}
+		if r.version == "" {
+			return k.ID, nil
+		}
+		if err := s.versionsSet(ctx, true, k.ID); err != nil {
+			return 0, err
+		}
+		rows, err := s.inVersion(ctx, []int64{k.ID}, r.slot())
+		if err != nil || len(rows) == 0 {
+			return 0, cmp.Or(err, ErrStale)
+		}
+		return rows[0], nil
+	case err != nil:
+		return 0, err
+	}
+	tx, ok := s.db.(*sql.Tx)
+	if !ok {
+		return 0, errors.New("keep: an import keeps a title in a transaction")
+	}
+	if k, err = lockKeep(ctx, tx, k.ID); err != nil {
+		return 0, err
+	}
+	locks := titleLocks{found: found}
+	if r.slot() == AutoSlot {
+		locks.back = []int64{k.ID}
+	}
+	if _, err := s.lockTitles(ctx, []int64{k.ID}, locks); err != nil {
+		return 0, err
+	}
+	if _, err := s.insertReason(ctx, tx, k, by, ms(s.now()), ""); err != nil {
+		return 0, err
+	}
+	there := false
+	did, err := s.changeVersions(ctx, []int64{k.ID}, func(now []Version) []Version {
+		if there = slices.ContainsFunc(now, func(v Version) bool { return v.ID == r.slot() }); there {
+			return now
+		}
+		return with(Version{r.slot(), r.profile})(now)
+	})
+	if err == nil && there {
+		return 0, errImportMoved // a person gave it that version just now, with a profile of their own
+	}
+	if err == nil {
+		err = s.versionsSet(ctx, true, k.ID)
+	}
+	if err == nil {
+		err = s.recordVersions(ctx, did, r.by)
+	}
+	if err == nil {
+		err = s.evidence(ctx, tx, EvidenceKeep(k.ID))
+	}
+	if err != nil || len(did.missing) == 0 {
+		return 0, err
+	}
+	return did.missing[0], nil
+}
+
+// inVersion are the rows for one version of the titles with these first rows.
+func (s *Store) inVersion(ctx context.Context, titles []int64, slot string) (out []int64, err error) {
+	if slot == AutoSlot {
+		return titles, nil
+	}
+	for part := range slices.Chunk(titles, 256) {
+		ids, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE version_of IN (`+marks(len(part))+`) AND slot=? ORDER BY id`, append(anys(part), slot)...)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ids...)
+	}
+	return out, nil
 }
 
 // look is Find without the titles there is nothing to look for by. It finds nothing for a
@@ -794,12 +1218,18 @@ func (i *Imports) bringShow(ctx context.Context, r *importRow, now time.Time, ro
 	if err != nil {
 		return err
 	}
+	r.Beside = nil
+	if r.step != ImportKept && r.version != "" {
+		if err := i.beside(ctx, r.key, &r.ImportTitle); err != nil { // by what it is kept with now
+			return err
+		}
+	}
 	var wants []ImportWant
 	at := importedEpisodes(r.Episodes, list.Episodes)
 	copies := r.copies()
 	for n, e := range r.Episodes {
 		if c := copies[e.File]; c != nil && at[n] >= 0 {
-			wants = append(wants, ImportWant{list.Episodes[at[n]].Key, *c})
+			wants = append(wants, ImportWant{list.Episodes[at[n]].Key, *c, !r.Wanted || !e.Wanted})
 		}
 	}
 	found, err := i.look(ctx, *r, wants)
@@ -807,23 +1237,61 @@ func (i *Imports) bringShow(ctx context.Context, r *importRow, now time.Time, ro
 		return err
 	}
 	defer found.Close()
+	has := func(key core.RatingKey) bool { return found.Has(key) }
+	var bs []ImportBinding
 	if r.step != ImportKept {
+		joined := r.Beside != nil
+		if r.version != "" {
+			// What it is kept with gets the version for good, also an episode that a person
+			// keeps by itself. So the copies are proven before. What is not monitored, and new
+			// to a show that is kept, does not come for its copy (ImportTitle.brings).
+			var keys []core.RatingKey
+			for n, m := range at {
+				if m >= 0 && found.Has(list.Episodes[m].Key) && (!joined || r.Episodes[n].Was || r.Wanted && r.Episodes[n].Wanted) {
+					keys = append(keys, list.Episodes[m].Key)
+				}
+			}
+			if bs, err = found.Bindings(ctx, keys); err != nil {
+				return err
+			}
+			proven := map[core.RatingKey]bool{}
+			for _, b := range bs {
+				if err := s.canBind(ctx, b, r.slot(), proven); err != nil {
+					return err
+				}
+			}
+			has = func(key core.RatingKey) bool { return proven[key] }
+		}
+		if !r.again { // the person has it, and nobody searches for that again unasked
+			here := map[int]bool{} // files
+			for n, e := range r.Episodes {
+				here[e.File] = here[e.File] || at[n] >= 0 && has(list.Episodes[at[n]].Key)
+			}
+			r.switchOff(func(c ImportCopy) bool { return c.Other && !here[c.File] })
+		}
 		on, only, lacks := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}, false
-		none := !slices.ContainsFunc(wants, func(w ImportWant) bool { return found.Has(w.Title) })
+		none, part := true, false
 		for n, e := range r.Episodes {
 			if at[n] < 0 {
 				continue
 			}
-			key, c := list.Episodes[at[n]].Key, copies[e.File]
-			has := found.Has(key)
-			wanted := r.Wanted && e.Wanted && (c == nil || r.disk || c.Known())
-			on[key], only[key] = has || wanted, has && !wanted
+			key, has := list.Episodes[at[n]].Key, has(list.Episodes[at[n]].Key)
+			wanted := r.wants(e, copies[e.File], r.disk)
+			none = none && !has
+			// One that is kept for its copy alone is searched for in every other version.
+			// So is one from Usenet by nobody unasked, whatever comes between this and its binding.
+			on[key], only[key] = wanted || has && len(r.further) == 0, has && (!wanted || !r.again && copies[e.File] != nil && copies[e.File].Other)
 			aired := list.Episodes[at[n]].AirDate
-			lacks = lacks || on[key] && !has && !aired.IsZero() && !aired.After(now)
+			lacks = lacks || (on[key] || e.Was) && !has && !aired.IsZero() && !aired.After(now)
+		}
+		if joined {
+			is := r.brings(r.disk, func(n int) bool { return at[n] >= 0 && has(list.Episodes[at[n]].Key) })
+			part, lacks = is.Lacks > 0, lacks || is.Searched > 0
 		}
 		// What is there is kept and bound at once. What such a show lacks takes its turn like
 		// that of any other: only one of which nothing is there waits for room.
-		end, waits := !r.Wanted && none, lacks && none && !room && r.step != ImportMissing
+		end := part && !r.whole || !part && !r.Wanted && none
+		waits := lacks && none && !room && r.step != ImportMissing
 		if err := s.importTx(ctx, r, func(st *Store) error {
 			if end {
 				return st.endImport(ctx, *r)
@@ -831,15 +1299,20 @@ func (i *Imports) bringShow(ctx context.Context, r *importRow, now time.Time, ro
 			if waits {
 				return st.stepImport(ctx, *r, ImportMissing)
 			}
-			kept, err := st.keepImported(ctx, *r, list, on, slices.Contains(at, -1), now)
-			if errors.Is(err, ErrStale) {
+			kept, err := st.keepImported(ctx, r, list, on, slices.Contains(at, -1), now)
+			if errors.Is(err, ErrStale) && r.version == "" {
 				return st.endImport(ctx, *r) // somebody keeps it since
 			} else if err != nil {
 				return err
 			}
+			if !r.again {
+				if err := st.leaveUntold(ctx, r.key, r.ImportTitle, at); err != nil {
+					return err
+				}
+			}
 			r.Only = slices.DeleteFunc(kept, func(o importOnly) bool { return !only[o.Key] })
 			return st.stepImport(ctx, *r, ImportKept)
-		}); err != nil || end || waits {
+		}); err != nil || end || waits || r.over {
 			return err
 		}
 		if r.step = ImportKept; r.tries < importTurns {
@@ -860,8 +1333,11 @@ func (i *Imports) bringShow(ctx context.Context, r *importRow, now time.Time, ro
 	if !sh.kept { // or it was let go meanwhile
 		return end()
 	}
-	for done := false; !done; {
-		if _, done, err = s.ReconcileShow(ctx, sh.id, i.Episodes, importPage); err != nil {
+	for done, again := false, 0; !done; {
+		_, done, err = s.ReconcileShow(ctx, sh.id, i.Episodes, importPage)
+		if errors.Is(err, ErrStale) && again < 3 {
+			again++ // it came to an episode that somebody keeps in fewer versions
+		} else if err != nil {
 			return err
 		}
 	}
@@ -875,6 +1351,9 @@ func (i *Imports) bringShow(ctx context.Context, r *importRow, now time.Time, ro
 			ids = append(ids, k.id)
 		}
 	}
+	if ids, err = s.inVersion(ctx, ids, r.slot()); err != nil {
+		return err
+	}
 	vacant, err := s.Vacancies(ctx, ids)
 	if err != nil {
 		return err
@@ -884,17 +1363,20 @@ func (i *Imports) bringShow(ctx context.Context, r *importRow, now time.Time, ro
 		open = append(open, v.TitleKey)
 	}
 	slices.Sort(open)
-	bs, err := found.Bindings(ctx, open)
-	if err != nil {
-		return err
+	if bs == nil {
+		if bs, err = found.Bindings(ctx, open); err != nil {
+			return err
+		}
 	}
-	alone := map[core.RatingKey]bool{}
-	for _, o := range r.Only {
-		alone[o.Key] = true
+	alone := map[core.RatingKey]bool{} // whatever the show was kept with before
+	for n, e := range r.Episodes {
+		if at[n] >= 0 && !(r.Wanted && e.Wanted) {
+			alone[list.Episodes[at[n]].Key] = true
+		}
 	}
 	for _, b := range bs {
-		if err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-			_, err := s.WithTx(tx).bindFound(ctx, sh.id, b, vacant, alone)
+		if err := s.importTx(ctx, r, func(st *Store) error {
+			_, err := st.bindFound(ctx, sh.id, b, vacant, alone)
 			return err
 		}); err != nil && !errors.Is(err, errBindsNobody) {
 			return err
@@ -903,28 +1385,91 @@ func (i *Imports) bringShow(ctx context.Context, r *importRow, now time.Time, ro
 	return end()
 }
 
+// showBefore is what a show was kept with.
+type showBefore struct {
+	members []memberRow
+	on      func(memberRow) bool
+	stored  map[core.RatingKey]memberRow
+	choices map[string]saying
+}
+
+// wantedBefore says which episodes, of the list and of those it knows, a show is kept with.
+func (s *Store) wantedBefore(ctx context.Context, sh showRow, list core.EpisodeList) (out showBefore, err error) {
+	out.stored, out.choices = map[core.RatingKey]memberRow{}, map[string]saying{}
+	if err := errors.Join(s.readMembers(ctx, out.stored, sh.id, ``), s.readChoices(ctx, out.choices, sh.id, ``)); err != nil {
+		return out, err
+	}
+	policy, _ := sh.wants(nil)
+	e := sh.with(list, out.stored, out.choices)
+	out.members, out.on = inOrder(e.members), func(m memberRow) bool { return e.wants(policy, m) }
+	return out, nil
+}
+
 // keepImported keeps the show of r as it is wanted there. on are the episodes of the list
 // that the server has, and whether each comes: one that the policy says something else of
 // is switched on or off by itself. If it has some that nobody can tell (lost), any other
 // one of the list that is out can be one of those, so it does not come either. It returns
-// the episodes that come. ErrStale if somebody keeps the show since.
-func (s *Store) keepImported(ctx context.Context, r importRow, list core.EpisodeList, on map[core.RatingKey]bool, lost bool, now time.Time) (come []importOnly, _ error) {
-	want := ShowPolicy{Feeds: true, Auto: true}
+// the episodes that come. ErrStale if somebody keeps the show since, in the version of r.
+//
+// A show that is kept in other versions gets this one beside them, in the same transaction, and
+// wants what it wanted and what the server wants, whichever came first: the policies are
+// joined, and an episode that was on stays on. errImportMoved if it is not kept any more as it
+// was when it was compared (beside).
+func (s *Store) keepImported(ctx context.Context, r *importRow, list core.EpisodeList, on map[core.RatingKey]bool, lost bool, now time.Time) (come []importOnly, _ error) {
+	want, by := ShowPolicy{Feeds: true, Auto: true}, Principal{ID: r.by}.reason()
 	if r.Wanted {
 		want.Policy = r.Shows.since(Policy{}, now)
 	}
-	k, err := s.keepShowAs(ctx, Keep{TitleKey: r.key, Scope: ScopeShow, Slot: AutoSlot, Profile: r.profile}, want, Principal{ID: r.by}.reason(), nil, true)
+	sh := showRow{key: r.key, by: list.Order.Normalized().Source, policy: want, kept: true}
+	before, joined := showBefore{on: func(memberRow) bool { return false }}, r.Beside != nil
+	if r.version != "" {
+		was, err := s.lockShow(ctx, `title_key=? AND slot=?`, r.key, AutoSlot)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return nil, err
+		} else if (err == nil) != joined {
+			return nil, errImportMoved
+		}
+		if kept, err := s.keptAlready(ctx, r.key, r.version); err != nil || kept {
+			return nil, cmp.Or(err, errImportMoved)
+		}
+		if joined {
+			if before, err = s.wantedBefore(ctx, was, list); err != nil {
+				return nil, err
+			}
+			if slices.ContainsFunc(before.members, func(m memberRow) bool { return r.Beside.was[m.key] != before.on(m) }) {
+				return nil, errImportMoved
+			}
+			if err := s.lockShowWrite(ctx, was); err != nil {
+				return nil, err
+			}
+		}
+	}
+	k, err := s.keepShowAs(ctx, r.into(ScopeShow), want, by, nil, !joined)
 	if err != nil {
 		return nil, err
 	}
-	e := showRow{key: r.key, by: list.Order.Normalized().Source, policy: want, kept: true}.with(list, nil, nil)
+	if joined {
+		if sh, err = s.readShow(ctx, k.ID); err != nil {
+			return nil, err
+		}
+		if err := s.changeShowVersions(ctx, sh, r.by, with(Version{r.slot(), r.profile})); err != nil {
+			return nil, err
+		}
+	}
+	if r.version != "" {
+		if err := s.versionsSet(ctx, true, k.ID); err != nil {
+			return nil, err
+		}
+	}
+	e := sh.with(list, before.stored, before.choices)
 	for _, m := range inOrder(e.members) {
 		yes, there := on[m.key]
-		if yes {
+		was := before.on(m)
+		if yes && !was {
 			come = append(come, importOnly{m.key, m.who()})
 		}
 		out := Member{AirsAt: fromMS(m.airsAt), Out: m.out}.Aired(now)
-		if !there && !(lost && out) || yes == e.wants(want.Policy, m) {
+		if yes = yes || was; !there && !(lost && out) || yes == e.wants(sh.policy.Policy, m) {
 			continue
 		}
 		choice := choiceOff
@@ -936,6 +1481,29 @@ func (s *Store) keepImported(ctx context.Context, r importRow, list core.Episode
 		}
 	}
 	return come, nil
+}
+
+// leaveUntold switches the episodes of a show off that nobody here can tell yet and whose copy
+// is from Usenet: once the catalogue has them they would be searched for. That goes by the
+// server's own id of them, which is the show's as long as TheTVDB numbers it.
+func (s *Store) leaveUntold(ctx context.Context, show core.RatingKey, t ImportTitle, at []int) error {
+	copies := t.copies()
+	var sh showRow
+	for n, e := range t.Episodes {
+		if c := copies[e.File]; at[n] >= 0 || e.TVDB <= 0 || c == nil || !c.Other {
+			continue
+		}
+		if sh.id == 0 {
+			var err error
+			if sh, err = s.lockShow(ctx, `title_key=? AND slot=?`, show, AutoSlot); err != nil {
+				return err
+			}
+		}
+		if err := s.say(ctx, sh.id, Story{By: core.MetadataTVDB, ID: e.TVDB}.id(), choiceOff); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // importedEpisodes says which episode of the show's list each of from is: the one with

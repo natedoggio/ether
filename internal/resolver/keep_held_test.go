@@ -238,6 +238,22 @@ func TestKnownForKeep(t *testing.T) {
 	if _, ok, err := unloaded.KnownForKeep(t.Context(), numbered, low); ok || !errors.Is(err, core.ErrSourceUnavailable) {
 		t.Errorf("without its numbers: %t, %v", ok, err)
 	}
+	// One from Usenet needs to be stored, and a strict pin on anything else keeps it out.
+	nzb := heldPack("nzb", "Boundary.Bay.S01.1080p.WEB-DL.x264-GRP", "")
+	nzb.Protocol, nzb.InfoHash, nzb.IndexerID = core.ProtocolUsenet, "", vault.IndexerID
+	if _, ok, err := heldService(t, nil, nil).KnownForKeep(t.Context(), heldEpisode(4), nzb); ok || err != nil {
+		t.Errorf("an NZB that is not stored: %t, %v", ok, err)
+	}
+	nzb.GUID = "vault:nzb:" + strings.Repeat("0", 40)
+	for name, on := range map[string]*core.Release{"": nil, "another": &other, "it": &nzb} {
+		title, s := heldEpisode(4), heldService(t, nil, nil)
+		if on != nil {
+			pin(t, s, title, *on, false)
+		}
+		if r, ok, err := s.KnownForKeep(t.Context(), title, nzb); err != nil || ok != (name != "another") || ok && (r.Target == nil || r.Target.Episode != 4) {
+			t.Errorf("a stored NZB, pinned to %q: %t, %+v, %v", name, ok, r.Target, err)
+		}
+	}
 	film, s := &core.Title{Key: core.MovieKey(7), Type: core.TypeMovie, Title: "A Film", Year: 2020}, heldService(t, nil, nil)
 	if r, ok, _ := s.KnownForKeep(t.Context(), film, low); !ok || r.InfoHash != low.InfoHash || r.Target != nil && r.Target.Episode != 0 {
 		t.Errorf("a film: %t, %+v", ok, r)

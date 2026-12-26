@@ -1201,7 +1201,7 @@ func (a *App) applyConfig(c config.Config) {
 		a.keepMirror.MarkAll() // the kept list follows it
 	}
 	if providersChanged && a.keepRunner.Store != nil {
-		a.keepRunner.Store.Changed(context.Background()) // nobody has asked these for the kept NZBs
+		a.keepRunner.UsenetChanged(context.Background()) // nobody has asked these for the kept NZBs
 	}
 	a.resolver.UpdateConfig(sources)
 	a.keptSources(sources)

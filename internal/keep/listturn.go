@@ -29,7 +29,9 @@ type Lists struct {
 	// Profile is Service.ProfileFor.
 	Profile ProfileFor
 	// InVersions is Service.InVersions; optional.
-	InVersions func(context.Context, Keep) Keep
+	InVersions func(context.Context, Keep, List) Keep
+	// Waits is Service.ListsWait, asked once a turn; optional.
+	Waits func(context.Context) ([]int64, error)
 	// AddsOn reports whether some account takes an add, or there is Usenet. While none does, nothing
 	// new is kept: it would only be searched for.
 	AddsOn func() bool
@@ -67,6 +69,9 @@ const (
 	listTitleRetry   = 24 * time.Hour
 	listProfileRetry = time.Hour
 	listErrorRetry   = 10 * time.Minute
+	// listWaitsRetry is when it is asked again whether an older server is still there that
+	// lists wait for (Waits).
+	listWaitsRetry = time.Minute
 )
 
 // Next does one piece of work, if there is any: it sees to a title that has left its
@@ -120,7 +125,7 @@ func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duratio
 	if err != nil {
 		return false, 0, err
 	}
-	piece, next, err := s.nextListPiece(ctx, now, l.room, all)
+	piece, next, err := s.nextListPiece(ctx, now, l.room, l.Waits, all)
 	if err != nil {
 		return false, 0, err
 	}
@@ -151,15 +156,13 @@ func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duratio
 		k := Keep{TitleKey: piece.title, Scope: scopeOf(piece.title), Slot: AutoSlot}
 		if k.Profile, err = (Service{ProfileFor: l.Profile}).profile(ctx, Principal{ID: piece.list.By}, piece.title); err == nil {
 			if l.InVersions != nil {
-				k = l.InVersions(ctx, k)
+				k = l.InVersions(ctx, k, piece.list)
 			}
 			var viewer int64
 			if l.ViewerOf != nil {
 				viewer = l.ViewerOf(piece.list.Source)
 			}
-			if err = s.keepListed(ctx, *piece, k, viewer); errors.Is(err, ErrOlderServer) {
-				return false, listErrorRetry, nil // the list waits with it
-			}
+			err = s.keepListed(ctx, *piece, k, viewer)
 		}
 	}
 	switch {
@@ -167,6 +170,8 @@ func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duratio
 		return true, 0, nil
 	case ctx.Err() != nil || errors.Is(err, ErrNotLeader):
 		return false, 0, err
+	case errors.Is(err, ErrOlderServer): // it came since the choice, and from the next turn on its list waits
+		return false, listWaitsRetry, nil
 	}
 	later := s.putOffListed(ctx, *piece, err)
 	return later == nil, 0, errors.Join(err, later)
@@ -198,10 +203,12 @@ const (
 	dueListSQL      = `SELECT id FROM keep_lists WHERE look_at IS NOT NULL AND look_at<=? ORDER BY look_at,id LIMIT 1`
 	leavingTitleSQL = `SELECT list_id,title_key FROM keep_list_titles WHERE state='leaving' AND after_at<=? ORDER BY list_id,title_key LIMIT 1`
 	// One that waits does so for the time its list rests, too.
-	waitingTitleSQL = `SELECT t.list_id,t.title_key FROM keep_list_titles t WHERE t.state='waiting' AND t.after_at<=?
- AND NOT EXISTS(SELECT 1 FROM keep_lists x WHERE x.id=t.list_id AND x.rest_until>?) ORDER BY t.place,t.list_id LIMIT 1`
-	nextListSQL  = `SELECT look_at,rest_until FROM keep_lists WHERE look_at IS NOT NULL OR rest_until>0`
-	nextAfterSQL = `SELECT after_at FROM keep_list_titles WHERE after_at>0 AND after_at>? ORDER BY after_at LIMIT 1`
+	ofListsSQL = `SELECT t.list_id,t.title_key FROM keep_list_titles t WHERE t.state='waiting' AND t.after_at<=?
+ AND NOT EXISTS(SELECT 1 FROM keep_lists x WHERE x.id=t.list_id AND x.rest_until>?)`
+	firstWaitingSQL = ` ORDER BY t.place,t.list_id LIMIT 1`
+	waitingTitleSQL = ofListsSQL + firstWaitingSQL
+	nextListSQL     = `SELECT look_at,rest_until FROM keep_lists WHERE look_at IS NOT NULL OR rest_until>0`
+	nextAfterSQL    = `SELECT after_at FROM keep_list_titles WHERE after_at>0 AND after_at>? ORDER BY after_at LIMIT 1`
 )
 
 // Departures reports whether titles that have left their lists are to be seen to
@@ -220,9 +227,10 @@ func (s *Store) Departures(ctx context.Context) (due bool, err error) {
 }
 
 // nextListPiece is the next piece of work, or when there is one again. room is
-// asked only for a title that waits. Without all it is a title that is leaving, or
+// asked only for a title that waits, and waits, which may be nil, says which lists keep
+// nothing just now. Without all it is a title that is leaving, or
 // nothing.
-func (s *Store) nextListPiece(ctx context.Context, now time.Time, room func(context.Context, time.Time) (bool, time.Time, error), all bool) (*listPiece, time.Time, error) {
+func (s *Store) nextListPiece(ctx context.Context, now time.Time, room func(context.Context, time.Time) (bool, time.Time, error), waits func(context.Context) ([]int64, error), all bool) (*listPiece, time.Time, error) {
 	of := func(id int64, title core.RatingKey, state ListState) (*listPiece, time.Time, error) {
 		l, err := scanList(s.db.QueryRowContext(ctx, `SELECT `+listColumns+` FROM keep_lists WHERE id=?`, id))
 		return &listPiece{list: l, title: title, state: state}, time.Time{}, err
@@ -243,14 +251,25 @@ func (s *Store) nextListPiece(ctx context.Context, now time.Time, room func(cont
 		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		if err = s.db.QueryRowContext(ctx, waitingTitleSQL, ms(now), ms(now)).Scan(&id, &title); err == nil {
+		query, args := waitingTitleSQL, []any{ms(now), ms(now)}
+		if waits != nil {
+			lists, err := waits(ctx)
+			if err != nil {
+				return nil, time.Time{}, err
+			}
+			if len(lists) > 0 {
+				query, args = ofListsSQL+` AND t.list_id NOT IN (`+marks(len(lists))+`)`+firstWaitingSQL, append(args, anys(lists)...)
+				next = now.Add(listWaitsRetry)
+			}
+		}
+		if err = s.db.QueryRowContext(ctx, query, args...).Scan(&id, &title); err == nil {
 			ok, from, err := room(ctx, now)
 			if err != nil {
 				return nil, time.Time{}, err
 			} else if ok {
 				return of(id, title, ListWaiting)
 			}
-			next = from
+			next = earliest(next, from)
 		}
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -434,7 +453,11 @@ func (s *Store) openWork(ctx context.Context, takes bool, now time.Time, of func
 		query string
 		args  []any
 	}{{listShowsDueSQL, []any{ms(now), listAhead}}, {listShowsSQL[0], []any{ms(now), listAhead}}, {listShowsSQL[1], []any{listAhead}}, {listShowsSQL[2], []any{listAhead}}} {
-		if err := s.each(ctx, of(q.query), func(rows *sql.Rows) error {
+		query, err := s.ranked(ctx, of(q.query))
+		if err != nil {
+			return 0, err
+		}
+		if err := s.each(ctx, query, func(rows *sql.Rows) error {
 			var show core.RatingKey
 			err := rows.Scan(&show)
 			titles[show] = true

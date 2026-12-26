@@ -204,46 +204,17 @@ func (s arrDownloadSource) usenetFiles(ctx context.Context, rel core.Release, sp
 	if s.app.releaseHealth != nil && s.app.releaseHealth.CheckBlocklist(rel, rec.XML) != nil {
 		return nil, errors.New("Ether has blocked this NZB")
 	}
-	files, _, err := s.app.engine.ListFilesWith(ctx, rel.ID, rec.XML, true)
+	videos, err := s.app.postedVideos(ctx, rel.ID, rec.XML)
 	if err != nil {
-		return nil, errors.New("Ether could not read the NZB's file list")
+		return nil, err
 	}
-	var archives bool
 	var out []arrdownload.File
-	for _, f := range files {
-		if arrVideo(f.Path) {
-			target := &core.ReleaseTarget{FileIndex: &f.Index, AllowNonVideo: true}
-			out = append(out, arrdownload.File{Name: f.Path, Size: f.Size, Release: arrTarget(rel, f.Index, target)})
+	for _, v := range videos {
+		exact := arrTarget(rel, v.post, &core.ReleaseTarget{FileIndex: &v.post, Member: v.member, AllowNonVideo: true})
+		if v.member != "" {
+			exact.ID += "-member-" + strconv.Itoa(v.index)
 		}
-		archives = archives || nzb.Classify(f.Path).Kind.IsArchive()
-	}
-	if archives {
-		sets, err := s.app.engine.ListArchiveSets(ctx, rec.XML)
-		if err != nil {
-			return nil, arrReadError{"Ether could not read the NZB archives", err}
-		}
-		for _, f := range files {
-			set, ok := sets[f.Index]
-			if !ok || arrBonus(set.Path, nzb.Classify(f.Path).SetName) {
-				continue
-			}
-			if set.Err != nil {
-				message := "Ether could not read all the files in the NZB archives"
-				if errors.Is(set.Err, core.ErrArticleMissing) || errors.Is(set.Err, archive.ErrMissingVolume) {
-					message = "The NZB is missing playable Usenet articles"
-				}
-				return nil, arrReadError{message, set.Err}
-			}
-			for _, member := range set.Members {
-				if !arrVideo(member.Path) {
-					continue
-				}
-				target := &core.ReleaseTarget{FileIndex: &f.Index, Member: member.Path, AllowNonVideo: true}
-				exact := arrTarget(rel, f.Index, target)
-				exact.ID += "-member-" + strconv.Itoa(member.Index)
-				out = append(out, arrdownload.File{Name: member.Path, Size: member.Size, Release: exact})
-			}
-		}
+		out = append(out, arrdownload.File{Name: v.name, Size: v.size, Release: exact})
 	}
 	if len(out) == 0 {
 		for _, name := range sparseFiles {
@@ -255,6 +226,58 @@ func (s arrDownloadSource) usenetFiles(ctx context.Context, rel core.Release, sp
 	}
 	if err := checkArrUsenetFiles(ctx, rec.XML, out, s.app.engine.CheckRelease); err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+// postedVideo is a video of a posting: the posted file at post, or the member of the archive that
+// begins there.
+type postedVideo struct {
+	post, index int // index is the member's
+	member      string
+	name        string
+	size        int64
+	about       bool // the size is an estimate
+}
+
+// postedVideos are all videos of a posting but samples and extras, also those in its archives.
+// An error says that they are not known to the last one.
+func (a *App) postedVideos(ctx context.Context, id string, data []byte) (out []postedVideo, _ error) {
+	files, _, err := a.engine.ListFilesWith(ctx, id, data, true)
+	if err != nil {
+		return nil, errors.New("Ether could not read the NZB's file list")
+	}
+	archives := false
+	for _, f := range files {
+		if arrVideo(f.Path) {
+			out = append(out, postedVideo{post: f.Index, name: f.Path, size: f.Size, about: f.SizeApproximate})
+		}
+		archives = archives || nzb.Classify(f.Path).Kind.IsArchive()
+	}
+	if !archives {
+		return out, nil
+	}
+	sets, err := a.engine.ListArchiveSets(ctx, data)
+	if err != nil {
+		return nil, arrReadError{"Ether could not read the NZB archives", err}
+	}
+	for _, f := range files {
+		set, ok := sets[f.Index]
+		if !ok || arrBonus(set.Path, nzb.Classify(f.Path).SetName) {
+			continue
+		}
+		if set.Err != nil {
+			message := "Ether could not read all the files in the NZB archives"
+			if errors.Is(set.Err, core.ErrArticleMissing) || errors.Is(set.Err, archive.ErrMissingVolume) {
+				message = "The NZB is missing playable Usenet articles"
+			}
+			return nil, arrReadError{message, set.Err}
+		}
+		for _, m := range set.Members {
+			if arrVideo(m.Path) {
+				out = append(out, postedVideo{post: f.Index, index: m.Index, member: m.Path, name: m.Path, size: m.Size})
+			}
+		}
 	}
 	return out, nil
 }

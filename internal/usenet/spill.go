@@ -82,6 +82,12 @@ func (f *Fetcher) EveryProviderServes() bool {
 	return len(pools) > 0 && !slices.ContainsFunc(pools, func(p *pool) bool { return !p.serves() })
 }
 
+// AnyProviderServes reports whether one can be asked at all.
+func (f *Fetcher) AnyProviderServes() bool {
+	pools, _ := f.providerSet()
+	return slices.ContainsFunc(pools, (*pool).serves)
+}
+
 // spare is how many more requests at prio this pool could start right now
 // without queueing: free semaphore slots minus queued BODY work at the same
 // or a more urgent priority. It is zero when the pool cannot serve (see

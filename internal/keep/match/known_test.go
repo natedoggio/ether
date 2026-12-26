@@ -32,6 +32,7 @@ type arrWorld struct {
 	loads    [][]int
 	came     map[int]keep.ImportCopy
 	shows    map[int][]keep.ImportEpisode
+	sizes    map[int]int64 // of the server's files, else their numbers
 	barred   map[string]bool
 	cut      bool             // the server's history is not read to its end
 	unread   map[string]error // why nobody says a torrent's files
@@ -86,7 +87,7 @@ func newArrWorld(t *testing.T) *arrWorld {
 		}
 		for _, e := range w.episodes.Episodes {
 			if e.Key == key {
-				return &core.Title{Key: key, Type: core.TypeEpisode, ShowKey: arrShow, ShowTitle: "Signal", Season: e.Season, Episode: e.Episode, IDs: e.IDs, Released: e.AirDate}, nil
+				return &core.Title{Key: key, Type: core.TypeEpisode, ShowKey: arrShow, ShowTitle: "Signal", Season: e.Season, Episode: e.Episode, EpisodeOrder: w.episodes.Order, IDs: e.IDs, Released: e.AirDate}, nil
 			}
 		}
 		return nil, core.ErrNotFound
@@ -120,10 +121,10 @@ func (w *arrWorld) has(hash, name string, files ...debrid.KeepFile) {
 // term is a new term of the leader: nothing but the database is left of the one before.
 func (w *arrWorld) term() {
 	find := &Finder{Sources: w.Sources, Names: func(context.Context) []debrid.KeepNames { return w.names }, Known: func(_ context.Context, t *core.Title, r core.Release) (core.Release, bool, error) {
-		if w.barred[r.InfoHash] {
+		if w.barred[cmp.Or(r.InfoHash, r.ContentID)] {
 			return core.Release{}, false, nil
 		}
-		if w.unnumbered[r.InfoHash] {
+		if w.unnumbered[cmp.Or(r.InfoHash, r.ContentID)] {
 			return core.Release{}, false, core.ErrSourceUnavailable
 		}
 		if r.Target = nil; t.Type == core.TypeEpisode && r.InfoHash != hashOf("c") {
@@ -154,7 +155,7 @@ func (w *arrWorld) term() {
 				t.Episodes = w.shows[item]
 				for _, e := range t.Episodes {
 					if e.File != 0 && !slices.ContainsFunc(t.Copies, func(c keep.ImportCopy) bool { return c.File == e.File }) {
-						t.Copies = append(t.Copies, keep.ImportCopy{File: e.File, Size: int64(e.File)})
+						t.Copies = append(t.Copies, keep.ImportCopy{File: e.File, Size: cmp.Or(w.sizes[e.File], int64(e.File))})
 					}
 				}
 			}
@@ -189,9 +190,9 @@ func (w *arrWorld) next() {
 
 func (w *arrWorld) begin(source string, items ...keep.ImportItem) keep.ImportSummary {
 	w.Helper()
-	check(w.T, w.service.BeginImport(w.Context(), arrOwner, source, items))
+	check(w.T, w.service.BeginImport(w.Context(), arrOwner, source, "", items))
 	w.next()
-	return must(w.service.Import(w.Context(), arrOwner, source))
+	return must(w.service.Import(w.Context(), arrOwner, source, keep.ImportConfirm{}))
 }
 
 func (w *arrWorld) confirm(source string, c keep.ImportConfirm) {
@@ -202,7 +203,7 @@ func (w *arrWorld) confirm(source string, c keep.ImportConfirm) {
 
 // left is how many titles of source are still to do.
 func (w *arrWorld) left(source string) int {
-	sum, err := w.service.Import(w.Context(), arrOwner, source)
+	sum, err := w.service.Import(w.Context(), arrOwner, source, keep.ImportConfirm{})
 	if errors.Is(err, keep.ErrNotFound) {
 		return 0
 	}
@@ -491,7 +492,7 @@ func TestImportWaitsForAccounts(t *testing.T) {
 				w.begin("radarr", arrFilm(7, 70, true, keep.ImportCopy{File: 3, Size: 9}))
 				tc.setup(w)
 				w.confirm("radarr", keep.ImportConfirm{})
-				sum, _ := w.service.Import(t.Context(), arrOwner, "radarr")
+				sum, _ := w.service.Import(t.Context(), arrOwner, "radarr", keep.ImportConfirm{})
 				// What the account says of one item is not the account.
 				unread := tc.waits && !strings.HasPrefix(tc.name, "in an") && !strings.HasPrefix(tc.name, "its files")
 				if got := w.of(film); got != tc.want || (sum.Waits == 1) != tc.waits || unread != slices.Equal(sum.WaitsFor, []string{arrOne}) {
@@ -523,7 +524,8 @@ func TestImportWhatIsWanted(t *testing.T) {
 	}{
 		{"wanted, no file", true, false, nil, false, false, "missing", [4]int{1, 0, 0, 0}},
 		{"wanted, there", true, true, &known, true, false, hashOf("a"), [4]int{1, 1, 0, 0}},
-		{"wanted, by a client without torrents", true, true, &keep.ImportCopy{Other: true}, false, false, "missing", [4]int{1, 1, 0, 0}},
+		{"wanted, by a torrent client that names none", true, true, &keep.ImportCopy{Name: "A.Film-GRP"}, false, false, "missing", [4]int{1, 1, 0, 0}},
+		{"wanted, from Usenet", true, true, &keep.ImportCopy{Other: true}, false, false, "not kept", [4]int{}},
 		{"wanted, only on a disk", true, true, nil, false, false, "not kept", [4]int{1, 0, 1, 0}},
 		{"wanted, only on a disk, asked for", true, true, nil, false, true, "missing", [4]int{1, 0, 1, 0}},
 		{"not wanted, there", false, true, &known, true, false, hashOf("a"), [4]int{0, 0, 0, 1}},
@@ -987,7 +989,7 @@ func TestImportGoesOnWithoutOneTorrent(t *testing.T) {
 			for turn := range 10 {
 				w.next()
 				if turn < 9 {
-					if sum := must(w.service.Import(t.Context(), arrOwner, "one")); sum.Titles != 3 || sum.Waits != 3 || sum.WaitsFor != nil {
+					if sum := must(w.service.Import(t.Context(), arrOwner, "one", keep.ImportConfirm{})); sum.Titles != 3 || sum.Waits != 3 || sum.WaitsFor != nil {
 						t.Fatalf("after %d: %+v", turn+1, sum)
 					}
 				}
@@ -1070,8 +1072,8 @@ func TestImportAgainAndFromTwo(t *testing.T) {
 	w.has(hashOf("a"), "x", sized("a.mkv", 9))
 	w.came[3] = keep.ImportCopy{Hash: hashOf("a")}
 	one := arrFilm(7, 70, true, keep.ImportCopy{File: 3, Size: 9})
-	check(t, w.service.BeginImport(t.Context(), arrOwner, "hd", []keep.ImportItem{one}))
-	check(t, w.service.BeginImport(t.Context(), arrOwner, "uhd", []keep.ImportItem{one}))
+	check(t, w.service.BeginImport(t.Context(), arrOwner, "hd", "", []keep.ImportItem{one}))
+	check(t, w.service.BeginImport(t.Context(), arrOwner, "uhd", "", []keep.ImportItem{one}))
 	w.next()
 	w.confirm("hd", keep.ImportConfirm{Profiles: map[int]string{4: "First"}})
 	w.confirm("uhd", keep.ImportConfirm{Profiles: map[int]string{4: "Second"}})
@@ -1157,7 +1159,7 @@ func TestImportWhatGoesOnFailing(t *testing.T) {
 			var sum keep.ImportSummary
 			for range 3 * turns {
 				w.next()
-				if s, err := w.service.Import(t.Context(), arrOwner, "one"); err == nil {
+				if s, err := w.service.Import(t.Context(), arrOwner, "one", keep.ImportConfirm{}); err == nil {
 					sum = s
 				}
 				at = at.Add(11 * time.Minute)
@@ -1214,7 +1216,7 @@ func TestImportGoesOnAfterARestart(t *testing.T) {
 			return nil
 		}
 		defer w.Store.OnEvidenceTx(func(context.Context, *sql.Tx, []string) error { return w.ask() })()
-		check(t, w.service.BeginImport(ctx, arrOwner, "both", []keep.ImportItem{signalItem(true, keep.Policy{All: true, Future: true}), arrFilm(7, 70, true, keep.ImportCopy{File: 3, Size: 9})}))
+		check(t, w.service.BeginImport(ctx, arrOwner, "both", "", []keep.ImportItem{signalItem(true, keep.Policy{All: true, Future: true}), arrFilm(7, 70, true, keep.ImportCopy{File: 3, Size: 9})}))
 		confirmed := false
 		for range 60 {
 			w.term()
@@ -1295,7 +1297,7 @@ func TestImportSummaryIsTheLibrary(t *testing.T) {
 		arrFilm(15, 75, true, of(3)), arrFilm(16, 0, true, of(4)), idle(arrFilm(17, 77, false)),
 	}
 	sum := w.begin("all", items...)
-	want := keep.ImportSummary{Titles: 13, Read: 13, Ready: true, Films: 3, Shows: 1, Loose: 2, Idle: 4, Kept: 1, LeftOut: 2,
+	want := keep.ImportSummary{Which: sum.Which, Titles: 13, Read: 13, Ready: true, Films: 3, Shows: 1, Loose: 2, Idle: 4, Kept: 1, LeftOut: 2,
 		Episodes: 2, Files: 2, Disk: 2, Unwanted: 3, Profiles: map[int]int{0: 2, 4: 4},
 		Unknown: []keep.ImportLeftOut{{Name: "Signal", Why: keep.ImportUnknown, Episodes: []string{"S07E01"}, Of: 1}, {Name: "Signal", Why: keep.ImportUnknown}, {Name: "A Film", Year: 2020, Why: keep.ImportUnknown}}}
 	if fmt.Sprintf("%+v", sum) != fmt.Sprintf("%+v", want) {
@@ -1408,5 +1410,96 @@ func TestImportLeavesNothingOnWithoutItsCopy(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// What came from Usenet cannot be taken over, and is not searched for unasked: its titles are
+// left out as they are, also a show that has the rest of its copies, and the next import finds
+// them again. Everything else of the library comes as always.
+func TestImportLeavesUsenetOut(t *testing.T) {
+	library := func(w *arrWorld) []keep.ImportItem {
+		w.signal(1)
+		a, b := hashOf("a"), hashOf("b")
+		w.has(a, "A.Film", sized("a.film.mkv", 9))
+		w.has(b, "Signal.S01E01", sized("Signal.S01E01.mkv", 11))
+		w.came = map[int]keep.ImportCopy{1: {Hash: a}, 2: {Other: true, Name: "B.Film"}, 3: {Other: true}, 4: {Name: "D.Film"}, 11: {Hash: b}, 12: {Other: true}, 13: {Other: true}}
+		w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 1, true, 11), arrEpisode(1, 2, true, 12), arrEpisode(1, 3, false, 13)}
+		of := func(file int) keep.ImportCopy { return keep.ImportCopy{File: file, Size: 9} }
+		return []keep.ImportItem{signalItem(true, keep.Policy{All: true, Future: true}),
+			arrFilm(10, 70, true, of(1)), arrFilm(11, 71, true, of(2)), arrFilm(12, 72, false, of(3)), arrFilm(13, 73, true, of(4)), arrFilm(14, 74, true)}
+	}
+	for _, tc := range []struct {
+		name     string
+		as       keep.ImportConfirm
+		films    int
+		episodes string // the states of the show's
+		usenet   string // that of its film
+	}{
+		{"unasked", keep.ImportConfirm{}, 3, hashOf("b") + " not kept not kept", "not kept"},
+		{"asked for", keep.ImportConfirm{Usenet: true}, 4, hashOf("b") + "  not kept", "missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newArrWorld(t)
+			items := library(w)
+			w.begin("one", items...)
+			sum := must(w.service.Import(t.Context(), arrOwner, "one", tc.as))
+			want := []keep.ImportLeftOut{{Name: "Signal", Of: 1}, {Name: "A Film", Year: 2020}}
+			if !slices.EqualFunc(sum.Usenet, want, func(a, b keep.ImportLeftOut) bool { return fmt.Sprint(a) == fmt.Sprint(b) }) || sum.Films != tc.films || sum.Untold != 1 {
+				t.Errorf("%+v", sum)
+			}
+			n := sum.Films + sum.Shows + sum.Loose + sum.Idle + sum.Kept + sum.LeftOut
+			if !tc.as.Usenet {
+				n++ // the film
+			}
+			if n != len(items) {
+				t.Errorf("%d titles in the numbers of %d", n, len(items))
+			}
+			w.confirm("one", tc.as)
+			var states []string
+			for e := 1; e <= 3; e++ {
+				states = append(states, w.of(core.EpisodeKey(5, 1, e)))
+			}
+			if got := strings.Join(states, " "); got != tc.episodes {
+				t.Errorf("the show: %s", got)
+			}
+			for id, want := range map[int64]string{70: hashOf("a"), 71: tc.usenet, 72: "not kept", 73: "missing", 74: "missing"} {
+				if got := w.of(core.MovieKey(id)); got != want {
+					t.Errorf("film %d: %s, want %s", id, got, want)
+				}
+			}
+			if w.left("one") != 0 {
+				t.Errorf("%d left", w.left("one"))
+			}
+			again := w.begin("one", items...)
+			if n := map[bool]int{false: 1}[tc.as.Usenet]; len(again.Usenet) != n || again.Kept != map[bool]int{false: 4, true: 5}[tc.as.Usenet] {
+				t.Errorf("a second import: %+v", again)
+			}
+		})
+	}
+}
+
+// A show whose files are all from Usenet comes in all the same, for what is new of it. The
+// episodes are there and switched off, and a person can switch each on.
+func TestImportShowAllFromUsenet(t *testing.T) {
+	w := newArrWorld(t)
+	w.signal(1)
+	w.came = map[int]keep.ImportCopy{11: {Other: true}, 12: {Other: true}, 13: {Other: true}}
+	w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 1, true, 11), arrEpisode(1, 2, true, 12), arrEpisode(1, 3, true, 13)}
+	show := signalItem(true, keep.Policy{All: true, Future: true})
+	if sum := w.begin("one", show); sum.Shows != 1 || sum.Episodes != 0 || sum.Files != 0 || len(sum.Usenet) != 1 || sum.Usenet[0].Of != 3 {
+		t.Fatalf("%+v", sum)
+	}
+	w.confirm("one", keep.ImportConfirm{})
+	for e := 1; e <= 3; e++ {
+		if got := w.of(core.EpisodeKey(5, 1, e)); got != "not kept" {
+			t.Errorf("episode %d: %s", e, got)
+		}
+	}
+	policy, choices := w.wanted()
+	if !strings.Contains(policy, `"future":true`) && !strings.Contains(policy, `"all":true`) || len(choices) != 3 {
+		t.Errorf("%s, %v", policy, choices)
+	}
+	if sum := w.begin("one", show); sum.Kept != 1 || len(sum.Usenet) != 0 {
+		t.Errorf("a second import: %+v", sum)
 	}
 }

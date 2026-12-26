@@ -70,7 +70,8 @@ func TestNewTitlesInVersions(t *testing.T) {
 		{"a show of a list", series, listed(series), "auto small, small SD"},
 	} {
 		w := newWatchWorld(t)
-		w.profile[keeper.ID], w.leader.InVersions = "large", func(ctx context.Context, k Keep) Keep { return w.svc.InVersions(ctx, k) }
+		w.leader.Waits = func(ctx context.Context) ([]int64, error) { return w.svc.ListsWait(ctx) }
+		w.profile[keeper.ID], w.leader.InVersions = "large", func(ctx context.Context, k Keep, l List) Keep { return w.svc.InVersions(ctx, k, l) }
 		w.svc.Episodes = func(context.Context, core.RatingKey) (core.EpisodeList, error) {
 			return core.EpisodeList{Episodes: []core.ListedEpisode{{Key: episode, Season: 1, Episode: 1, AirDate: day(1)}}}, nil
 		}
@@ -94,7 +95,6 @@ func TestNewTitlesInVersions(t *testing.T) {
 				check(t, w.svc.AnswerRequest(t.Context(), keeper, q.ID, a))
 			}
 		} else if strings.Contains(tc.name, "list") {
-			w.clock.db = w.clock.db.Add(listErrorRetry)
 			w.turn()
 		} else {
 			check(t, tc.keep(w))
@@ -750,20 +750,25 @@ func TestAddedToATurnThatBegan(t *testing.T) {
 	}
 }
 
-// A list waits for an older server only with a title that nobody keeps yet.
-func TestListGoesOnWithWhatIsKept(t *testing.T) {
+// A list whose titles get a version that an older server does not know waits as a whole, also
+// with a title that somebody keeps already, and goes on once that server is gone.
+func TestListWaitsForAnOlderServer(t *testing.T) {
 	w := newWatchWorld(t)
-	w.leader.InVersions = func(ctx context.Context, k Keep) Keep { return w.svc.InVersions(ctx, k) }
+	w.leader.InVersions = func(ctx context.Context, k Keep, l List) Keep { return w.svc.InVersions(ctx, k, l) }
+	w.leader.Waits = func(ctx context.Context) ([]int64, error) { return w.svc.ListsWait(ctx) }
 	must(w.svc.Keep(t.Context(), keeper, film))
-	w.svc.Further, w.svc.VersionsKnown = furtherOf, func(context.Context) (bool, error) { return false, nil }
+	known := false
+	w.svc.Further, w.svc.VersionsKnown = furtherOf, func(context.Context) (bool, error) { return known, nil }
 	must(w.svc.SwitchOnList(t.Context(), Principal{ID: child, Owner: true}, ListChoice{Source: watchlistOf(child)}))
 	w.add(child, film)
-	if n := w.count(`SELECT COUNT(*) FROM keep_reasons WHERE reason='list'`); n != 1 {
-		t.Errorf("the title that is kept has %d reasons of the list", n)
-	}
 	w.add(child, core.MovieKey(777))
-	if n := w.count(`SELECT COUNT(*) FROM keep_titles`); n != 1 {
-		t.Errorf("%d titles are kept beside an older server", n)
+	if kept, reasons := w.count(`SELECT COUNT(DISTINCT title_key) FROM keep_titles`), w.count(`SELECT COUNT(*) FROM keep_reasons WHERE reason='list'`); kept != 1 || reasons != 0 {
+		t.Errorf("beside an older server %d titles are kept, %d for the list", kept, reasons)
+	}
+	known = true
+	w.turn()
+	if kept, reasons := w.count(`SELECT COUNT(DISTINCT title_key) FROM keep_titles`), w.count(`SELECT COUNT(*) FROM keep_reasons WHERE reason='list'`); kept != 2 || reasons != 2 {
+		t.Errorf("once it is gone %d titles are kept, %d for the list", kept, reasons)
 	}
 }
 

@@ -37,7 +37,7 @@ func TestImportLoopHearsOfTheAccounts(t *testing.T) {
 	h.step = func(context.Context, keep.Job) Result { return Result{Verdict: NoRelease} }
 	until := func(what string, done func(keep.ImportSummary) bool) {
 		t.Helper()
-		for end := time.Now().Add(hang); !done(must(svc.Import(t.Context(), person, "one"))); time.Sleep(time.Millisecond) {
+		for end := time.Now().Add(hang); !done(must(svc.Import(t.Context(), person, "one", keep.ImportConfirm{}))); time.Sleep(time.Millisecond) {
 			if time.Now().After(end) {
 				t.Fatal("never " + what)
 			}
@@ -53,7 +53,7 @@ func TestImportLoopHearsOfTheAccounts(t *testing.T) {
 		until("waits "+what, func(sum keep.ImportSummary) bool { return len(sum.WaitsFor) == 1 })
 	}
 	h.start()
-	check(t, svc.BeginImport(t.Context(), person, "one", []keep.ImportItem{{Item: 1, ImportTitle: keep.ImportTitle{IDs: core.IDs{TMDB: 1}, Wanted: true,
+	check(t, svc.BeginImport(t.Context(), person, "one", "", []keep.ImportItem{{Item: 1, ImportTitle: keep.ImportTitle{IDs: core.IDs{TMDB: 1}, Wanted: true,
 		Copies: []keep.ImportCopy{file}}}}))
 	until("read", func(sum keep.ImportSummary) bool { return sum.Ready })
 	check(t, svc.ConfirmImport(t.Context(), person, "one", keep.ImportConfirm{}))
@@ -68,6 +68,8 @@ func TestImportLoopHearsOfTheAccounts(t *testing.T) {
 	}
 	Runner{Store: h.s, Imports: h.imports}.AccountsChanged(t.Context())
 	look("after the accounts were edited")
+	Runner{Store: h.s, Imports: h.imports}.UsenetChanged(t.Context())
+	look("after the Usenet providers were edited")
 	h.stop()
 }
 
@@ -93,9 +95,9 @@ func TestImportLoop(t *testing.T) {
 	for n := range films {
 		items = append(items, keep.ImportItem{Item: n + 1, ImportTitle: keep.ImportTitle{IDs: core.IDs{TMDB: int64(n + 1)}, Wanted: true}})
 	}
-	check(t, svc.BeginImport(t.Context(), person, "one", items))
+	check(t, svc.BeginImport(t.Context(), person, "one", "", items))
 	h.idle()
-	if sum := must(svc.Import(t.Context(), person, "one")); sum.Read != 0 {
+	if sum := must(svc.Import(t.Context(), person, "one", keep.ImportConfirm{})); sum.Read != 0 {
 		t.Fatalf("read while off: %+v", sum)
 	}
 	h.off.Store(false)
@@ -108,7 +110,7 @@ func TestImportLoop(t *testing.T) {
 			}
 		}
 	}
-	until("read", func() bool { return must(svc.Import(t.Context(), person, "one")).Ready })
+	until("read", func() bool { return must(svc.Import(t.Context(), person, "one", keep.ImportConfirm{})).Ready })
 	check(t, svc.ConfirmImport(t.Context(), person, "one", keep.ImportConfirm{}))
 	until("brought in and searched for", func() bool {
 		h.mu.Lock()

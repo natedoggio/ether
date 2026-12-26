@@ -8,10 +8,12 @@ import "github.com/braedonsaunders/ether/internal/store"
 // other files, as walkStep or RefusedStep, say what of a group somebody asks for. Whoever changes
 // the order changes the numbers here, and nothing else.
 const (
-	searchesStep = 64 // searches of many titles, refused copies, what a job waits for, NZBs of seasons
-	sharedStep   = 65 // the versions of a title look at the copies of one another
+	searchesStep   = 64 // searches of many titles, refused copies, what a job waits for, NZBs of seasons
+	sharedStep     = 65 // the versions of a title look at the copies of one another
+	importIntoStep = 66 // imports into a version, their marks, and lists that name versions
 )
 
 func init() {
 	store.Register("keep", searchesStep, refusedColumns+walkTables+seasonCountsColumn+waitNeedColumns+othersUntilColumn)
+	store.Register("keep", importIntoStep, importVersionColumns+importNZBTables+listVersionColumns+importedColumn)
 }

@@ -26,6 +26,8 @@ export interface KeptCopyTitle {
   /** With details only: "pick" for a copy that a person picked. */
   boundBy?: string;
   release?: { name: string; nameHidden?: boolean };
+  /** Why a copy from Usenet has to be asked for again. */
+  check?: { reason: string };
 }
 
 export interface KeptCopyKeep {
@@ -77,6 +79,12 @@ export function copyBlock(
   if (pinned || boundBy === "pick") return { text: chosen() };
   return null;
 }
+
+/** Said of a copy that came with an import and that nobody has asked Usenet for yet. */
+export const copyUnchecked = ({ check }: KeptCopyTitle): string =>
+  check?.reason === "not-checked"
+    ? t("The copy is there. Ether still has to check that Usenet has all of it.")
+    : "";
 
 /** Where a copy is with its profile, and whether a search could change that. */
 export function copyStanding(

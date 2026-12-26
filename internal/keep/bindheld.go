@@ -140,13 +140,30 @@ func (s *Store) bindAll(ctx context.Context, show int64, seen SeasonSeen, of []H
 
 var errTooMany = fmt.Errorf("keep: more than %d titles to bind at once", BindMost)
 
-// boundTo is a torrent that titles are to be bound to. With routes it was found there, and Keep may
-// not hold it yet: it does from then on, and nobody else can make its hold meanwhile.
+// boundTo is a torrent, or the file of an NZB, that titles are to be bound to. With routes it was
+// found there, and Keep may not hold it yet: it does from then on, and nobody else can make its hold
+// meanwhile.
 type boundTo struct {
 	hold   Hold
 	routes []Route
 	fills  []Fill
 	called string // what blocks may name it by
+}
+
+// mayBind is whether a title may have the copy in h: by its own rules, and by what persons
+// refuse it. Who gives a title something for a copy, before that is bound, asks this too
+// (ImportBinding), so that what was decided and what is bound cannot differ.
+func (s *Store) mayBind(ctx context.Context, h Hold, page []Fill) (func(Fill) bool, error) {
+	var titles []core.RatingKey
+	for _, f := range page {
+		titles = append(titles, f.TitleKey)
+	}
+	refusals, err := s.Refusals(ctx, titles...)
+	return func(f Fill) bool {
+		b := f.Binding
+		b.KeepID, b.TitleKey, b.HoldID = f.KeepID, f.TitleKey, h.ID
+		return (f.Allowed == nil || f.Allowed()) && !refusals.Covers(f.KeepID, f.TitleKey, b.release(h), b.ChosenAt) && !refusals.stays(b)
+	}, err
 }
 
 // bindPage locks the show, so that no edit and no stop of it comes in between,
@@ -203,7 +220,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, of []
 	for _, w := range of {
 		w.called = w.hold.Name
 		if len(w.routes) == 0 {
-			if w.hold, err = s.torrentHold(ctx, w.hold.ContentKey); errors.Is(err, ErrNotFound) {
+			if w.hold, err = s.holdOf(ctx, w.hold); errors.Is(err, ErrNotFound) {
 				return nil, ErrStale
 			} else if err != nil {
 				return nil, err
@@ -228,11 +245,11 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, of []
 		}
 		// The content after its descriptor, and before any hold, as Publish does.
 		if err := s.tx(ctx, func(tx *sql.Tx) error {
-			return s.lockContentKey(ctx, tx, core.ProtocolTorrent, w.hold.ContentKey)
+			return s.lockContentKey(ctx, tx, w.hold.protocol(), w.hold.ContentKey)
 		}); err != nil {
 			return nil, err
 		}
-		if there, err := s.torrentHold(ctx, w.hold.ContentKey); err == nil {
+		if there, err := s.holdOf(ctx, w.hold); err == nil {
 			if w.hold.ID = there.ID; there.Name != "" {
 				w.called = there.Name
 				w.hold.Name = "" // it keeps the one it has, by which it was chosen
@@ -282,30 +299,21 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, of []
 	if err != nil {
 		return nil, err
 	}
-	var titles []core.RatingKey
-	for _, w := range of {
-		for _, f := range w.fills {
-			titles = append(titles, f.TitleKey)
-		}
-	}
-	refusals, err := s.Refusals(ctx, titles...)
-	if err != nil {
-		return nil, err
-	}
 	for _, w := range of {
 		over, err := s.replacedBy(ctx, w.hold.ContentKey, w.fills)
 		if err != nil {
 			return nil, err
 		}
-		refused := func(f Fill) bool {
-			b, is := f.Binding, w.hold
-			if b.KeepID, b.TitleKey, b.HoldID = f.KeepID, f.TitleKey, w.hold.ID; len(w.routes) > 0 {
-				is.Name = w.called
-			}
-			return refusals.Covers(f.KeepID, f.TitleKey, b.release(is), b.ChosenAt) || refusals.stays(b)
+		is := w.hold
+		if len(w.routes) > 0 {
+			is.Name = w.called
+		}
+		may, err := s.mayBind(ctx, is, w.fills)
+		if err != nil {
+			return nil, err
 		}
 		w.fills = slices.DeleteFunc(w.fills, func(f Fill) bool {
-			return f.Over == nil && vacant[f.KeepID] != f.Vacancy || f.Over != nil && !over[f.KeepID] || !slices.Contains(its, f.KeepID) || slices.Contains(not, f.KeepID) || f.Allowed != nil && !f.Allowed() || refused(f)
+			return f.Over == nil && vacant[f.KeepID] != f.Vacancy || f.Over != nil && !over[f.KeepID] || !slices.Contains(its, f.KeepID) || slices.Contains(not, f.KeepID) || !may(f)
 		})
 	}
 	if of = slices.DeleteFunc(of, func(w *boundTo) bool { return len(w.fills) == 0 }); len(of) == 0 {
@@ -350,7 +358,11 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, of []
 			}
 			s.touchKeep(f.KeepID)
 			ids, bound[h.ID] = append(ids, f.KeepID), append(bound[h.ID], f.KeepID)
-			events = append(events, HistoryEvent{Title: f.TitleKey, Keep: f.KeepID, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
+			tied := HistoryEvent{Title: f.TitleKey, Keep: f.KeepID, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID}
+			if f.Route.ProviderID == UsenetProvider {
+				tied.Account, tied.Service = "", UsenetProtocol
+			}
+			events = append(events, tied)
 		}
 	}
 	if len(ids) == 0 && found {
@@ -359,10 +371,11 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, of []
 		return nil, nil
 	}
 	for _, w := range of {
-		if len(w.routes) == 0 {
+		if len(w.routes) == 0 || w.hold.protocol() != core.ProtocolTorrent {
 			continue
 		}
-		// Only now is there a title that the routes are followed for.
+		// Only now is there a title that the routes are followed for. The file of an NZB has
+		// its date already, and nobody has seen it (NZBUnasked).
 		if err := s.trackHold(ctx, w.hold.ID, at); err != nil {
 			return nil, err
 		}
@@ -443,16 +456,17 @@ func (s *Store) replacedBy(ctx context.Context, content string, page []Fill) (ma
 	return out, nil
 }
 
-// errBindsNobody is a torrent that was found and that no title takes.
+// errBindsNobody is a copy that was found and that no title takes.
 var errBindsNobody = errors.New("keep: no title takes what was found")
 
-func (s *Store) torrentHold(ctx context.Context, key string) (Hold, error) {
-	return scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=?`, core.ProtocolTorrent, key))
+// holdOf is what Keep holds the content of w by, ErrNotFound if it does not yet.
+func (s *Store) holdOf(ctx context.Context, w Hold) (Hold, error) {
+	return scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=?`, w.protocol(), w.ContentKey))
 }
 
-// found has Keep hold the torrent h, which is on these accounts and was added by
-// somebody else. Its descriptor, its content, and its hold with the routes, if there are
-// any, are locked.
+// found has Keep hold h: a torrent that is on these accounts and was added by somebody
+// else, or an NZB with these files of it. Its descriptor, its content, and its hold with the
+// routes, if there are any, are locked.
 func (s *Store) found(ctx context.Context, h Hold, routes []Route) (Hold, error) {
 	h, err := s.putHold(ctx, h, 0)
 	if err != nil {
@@ -460,7 +474,12 @@ func (s *Store) found(ctx context.Context, h Hold, routes []Route) (Hold, error)
 	}
 	for _, r := range routes {
 		r.HoldID, r.Origin, r.Status = h.ID, OriginMatched, RoutePresent
-		if err := s.putRoute(ctx, r, nil); err != nil {
+		if r.ProviderID == UsenetProvider {
+			err = s.foundNZB(ctx, r)
+		} else {
+			err = s.putRoute(ctx, r, nil)
+		}
+		if err != nil {
 			return Hold{}, err
 		}
 	}

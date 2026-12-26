@@ -97,6 +97,20 @@ describe("a kept copy", () => {
   });
 });
 
+it("says of a copy from an import that it is there and still to be checked", async () => {
+  show(
+    answer({
+      state: "not-held/unconfirmed",
+      status: "waiting",
+      upgrade: undefined,
+      check: { reason: "not-checked" },
+    }),
+  );
+  expect(await screen.findByText(/^The copy is there\. Ether still has to check/)).toBeVisible();
+  expect(screen.getByText("Film.2026.720p.WEB-DL")).toBeVisible();
+  expect(screen.queryByRole("button")).toBeNull();
+});
+
 describe("a search for a better copy", () => {
   it.each<[string, RegExp, boolean]>([
     ["upgrades_off", /^The profile HD does not replace kept copies/, true],

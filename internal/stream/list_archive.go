@@ -266,6 +266,9 @@ func (e *Engine) scanArchiveSets(ctx context.Context, nzbData []byte) (map[int]A
 	listCtx = context.WithValue(listCtx, archiveListWorkKey{}, true)
 
 	b := &builder{e: e, rel: rel, prio: core.PriorityLive}
+	if core.IsBackgroundCheck(ctx) {
+		b.prio = core.PriorityPrefetch
+	}
 	var remaining atomic.Int64
 	remaining.Store(archiveListMaxBytes)
 	wrap := func(r io.ReaderAt) io.ReaderAt {

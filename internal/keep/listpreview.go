@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -93,7 +94,9 @@ type ListPreview struct {
 	// Kept are kept already, and FilmsHeld those films of them that have a copy or
 	// had one. Nothing below counts what is kept.
 	FilmsKept, FilmsHeld, ShowsKept int
-	FilmsWaiting                    int // not out yet, without a date, or only in cinemas
+	// Without are those kept that lack a version which the choice names. They stay as they are.
+	Without      int
+	FilmsWaiting int // not out yet, without a date, or only in cinemas
 	// Of the shows: Seasons have episodes to search for now, Episodes; Upcoming are
 	// kept once they are out, and Unknown not stored. ShowsUnknown have nothing
 	// stored, and ShowsUncounted are beyond those that were looked at.
@@ -128,6 +131,15 @@ func (s Service) PreviewList(ctx context.Context, p Principal, c ListChoice) (ou
 	if err := s.mayChoose(ctx, p, c.Source); err != nil {
 		return ListPreview{}, err
 	}
+	if len(c.Versions) > 0 {
+		was, err := s.Store.ListAt(ctx, c.Source)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return ListPreview{}, err
+		}
+		if _, err := s.mayName(ctx, c.Versions, was); err != nil {
+			return ListPreview{}, err
+		}
+	}
 	in, err := s.ReadSource(ctx, c.Source)
 	if err != nil {
 		return ListPreview{}, err
@@ -151,6 +163,9 @@ func (s Service) PreviewList(ctx context.Context, p Principal, c ListChoice) (ou
 	out.Stopped = out.Counts - len(titles)
 	kept, err := s.Store.keptAmong(ctx, titles)
 	if err != nil {
+		return ListPreview{}, err
+	}
+	if out.Without, err = s.Store.without(ctx, slices.Collect(maps.Keys(kept)), s.left(c.Versions)); err != nil {
 		return ListPreview{}, err
 	}
 	now, err := s.Store.DatabaseTime(ctx)
@@ -279,6 +294,36 @@ func (s *Store) keptAmong(ctx context.Context, keys []core.RatingKey) (map[core.
 		}
 	}
 	return out, nil
+}
+
+// left are the ids of the versions that a list names and that are left (named).
+func (s Service) left(list []ListVersion) (ids []string) {
+	of, _ := s.named(list, "")
+	for _, v := range of {
+		ids = append(ids, v.ID)
+	}
+	return ids
+}
+
+// without is how many of the films and shows, which are kept, lack one of the versions.
+func (s *Store) without(ctx context.Context, keys []core.RatingKey, versions []string) (int, error) {
+	if len(versions) == 0 {
+		return 0, nil
+	}
+	all := 0 // that have each of them
+	for part := range store.Chunks(keys, 200) {
+		if err := s.each(ctx, withAllSQL(len(part), len(versions)), func(*sql.Rows) error {
+			all++
+			return nil
+		}, append(append(anys(part), anys(versions)...), len(versions))...); err != nil {
+			return 0, err
+		}
+	}
+	return len(keys) - all, nil
+}
+
+func withAllSQL(titles, versions int) string {
+	return `SELECT title_key FROM keep_titles WHERE title_key IN (` + marks(titles) + `) AND slot IN (` + marks(versions) + `) AND has_version=1 GROUP BY title_key HAVING COUNT(*)=?`
 }
 
 // ListAt is the list of a source, if one was ever switched on for it.

@@ -1655,3 +1655,15 @@ type DelegationAuth interface {
 type AuthoritativeTitleRefresher interface {
 	RefreshTitle(ctx context.Context, key RatingKey, persist bool) (*Title, error)
 }
+
+// FranchiseReading is a TMDB franchise as TMDB said it at At. A zero At is that TMDB was never
+// heard of it: Titles are then those that the catalogue happens to know.
+type FranchiseReading struct {
+	Name   string
+	Titles []Title     // those that can be shown, by their release
+	Later  []RatingKey // the others, most of them not out yet
+	// Out is when they come out, all of them for which that is known.
+	Out  map[RatingKey]time.Time
+	At   time.Time
+	Gaps bool // of some of its films the catalogue has nothing, and they are in neither
+}

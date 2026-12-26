@@ -1,4 +1,5 @@
-import type { KeptList, KeptListPreview, KeptListsAnswer } from "../lib/keptLists";
+import type { KeptList, KeptListPreview, KeptListVersion, KeptListsAnswer } from "../lib/keptLists";
+import type { KeepVersion } from "../lib/types";
 
 /** `?keptLists=`: how the demo's lists start. Without it the server keeps no lists. */
 export const KEPT_LIST_SCENES = [
@@ -36,7 +37,24 @@ const refuse = (status: number, code: string): Answer => ({
 });
 
 /** The kept lists of docs/admin-api.md, with one row for each source that is switched on. */
-export function createKeptListsMock(scene?: KeptListScene) {
+export function createKeptListsMock(scene?: KeptListScene, household = (): KeepVersion[] => []) {
+  /** Those that a list can name, none while there is the first one alone. */
+  const versions = (): KeptListVersion[] => {
+    const first = household().find((v) => v.id === "household")?.name ?? "";
+    const further = household().filter((v) => v.id !== "household" && v.for !== "none");
+    return further.length
+      ? [{ id: "household", name: first }, ...further.map(({ id, name = "" }) => ({ id, name }))]
+      : [];
+  };
+  const names = new Map<string, string>();
+  const shown = (list: KeptList): KeptList => {
+    versions().forEach(({ id, name }) => names.set(id, name));
+    const gone = (list.versions ?? []).filter(
+      (id) => id !== "household" && !versions().some((v) => v.id === id),
+    );
+    const versionsGone = gone.map((id) => ({ id, name: names.get(id) ?? "" }));
+    return gone.length ? { ...list, versionsGone } : list;
+  };
   const rows = new Map<string, KeptList>();
   // `requests`: one watchlist asks for what is added to it.
   const asking = new Set(scene === "requests" ? ["watchlist:2"] : []);
@@ -129,7 +147,8 @@ export function createKeptListsMock(scene?: KeptListScene) {
       const answer: KeptListsAnswer = {
         ready: missing.length === 0,
         missing,
-        lists: source ? (row ? [row] : []) : [...rows.values()],
+        lists: (source ? (row ? [row] : []) : [...rows.values()]).map(shown),
+        ...(versions().length ? { versions: versions() } : {}),
         asking: [...asking]
           .filter((asks) => !source || asks === source)
           .map((asks) => ({
@@ -166,6 +185,9 @@ export function createKeptListsMock(scene?: KeptListScene) {
         titles: TITLES,
         counts,
         stopped: 0,
+        ...(choice.versions?.some((id) => id !== "household") && counts
+          ? { without: Math.min(counts, 35) }
+          : {}),
         films: {
           counts: films,
           kept: Math.min(films, 32),
@@ -200,13 +222,14 @@ export function createKeptListsMock(scene?: KeptListScene) {
       const was = rows.get(source);
       if (!was?.on && missing.length) return refuse(409, "lists_not_ready");
       if ((was?.revision ?? 0) !== (choice.revision ?? 0)) return refuse(409, "changed");
-      const { first = 0, now = false, shows } = choice;
+      const { first = 0, now = false, shows, versions } = choice;
       const list = begin(source, {
         ...was,
         on: true,
         first,
         now,
         shows,
+        versions,
         revision: (was?.revision ?? 0) + 1,
         titles: was?.titles ?? { waiting: now ? 0 : first || TITLES },
       });

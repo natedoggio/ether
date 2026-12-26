@@ -58,10 +58,10 @@ func FileSum(rec *Record, name string) (member int, sum int64, ok bool) {
 	return member, int64(binary.LittleEndian.Uint64(h[:8])), true
 }
 
-// keep adds the needed files of the old layout that l does not name, with
+// Keep adds the needed files of the old layout that l does not name, with
 // their volumes: another play may have looked at one episode of a pack only.
 // Two layouts of different containers have nothing in common.
-func (l *Layout) keep(old *Layout, needed []string) {
+func (l *Layout) Keep(old *Layout, needed []string) {
 	if old == nil || old.Container != l.Container {
 		return
 	}

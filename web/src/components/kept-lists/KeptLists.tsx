@@ -12,6 +12,7 @@ import {
   keptListsApi,
   offListLine,
   troubleLine,
+  versionsGoneLine,
   type KeptList,
 } from "../../lib/keptLists";
 import { Drawer } from "../Drawer";
@@ -112,7 +113,7 @@ function Rows({ lists, onOpen }: { lists: KeptList[]; onOpen: (source: string) =
   return (
     <ul className="divide-y divide-border">
       {lists.map((list) => {
-        const trouble = list.on ? troubleLine(list) : null;
+        const trouble = list.on ? [troubleLine(list), versionsGoneLine(list)].filter(Boolean) : [];
         return (
           <li key={list.id}>
             <button
@@ -126,9 +127,11 @@ function Rows({ lists, onOpen }: { lists: KeptList[]; onOpen: (source: string) =
                 <span className="mt-0.5 block break-words text-xs text-fg-muted">
                   {list.on ? keptListLine(list) : offListLine(list)}
                 </span>
-                {trouble ? (
-                  <span className="mt-0.5 block break-words text-xs text-fg-muted">{trouble}</span>
-                ) : null}
+                {trouble.map((line) => (
+                  <span key={line} className="mt-0.5 block break-words text-xs text-fg-muted">
+                    {line}
+                  </span>
+                ))}
               </span>
               <ChevronRight size={14} aria-hidden className="shrink-0 text-fg-subtle" />
             </button>

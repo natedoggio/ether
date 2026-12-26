@@ -128,7 +128,7 @@ func TestRuntimeSourceKindRegistration(t *testing.T) {
 	if err := s.validate(&sp); err != nil {
 		t.Fatalf("valid fake kind: %v", err)
 	}
-	res := s.gather(context.Background(), &sp, sp.Sources[0], nil, time.Time{})
+	res := s.gather(context.Background(), &sp, sp.Sources[0], nil, time.Time{}, true)
 	if !res.all {
 		t.Fatal("fake kind did not gather")
 	}

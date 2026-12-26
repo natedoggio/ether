@@ -69,7 +69,7 @@ var keptErrors = []struct {
 	{[]error{errRequestRevision}, http.StatusConflict, "changed", "This request has changed since it was loaded. Load it again."},
 	{[]error{errRequestTitle}, http.StatusConflict, "unknown_title", "This title is not in the catalogue now, so nothing can be kept."},
 	{[]error{errKeptVersion}, http.StatusNotFound, "not_found", "There is no such version."},
-	{[]error{errKeptVersionGone}, http.StatusConflict, "version_gone", "The household does not give this version to titles any more."},
+	{[]error{errKeptVersionGone, keep.ErrListVersion}, http.StatusConflict, "version_gone", "The household does not give this version to titles any more."},
 	{[]error{errKeptVersionsWere}, http.StatusConflict, "changed", "The versions of this title have changed since they were loaded. Load them again."},
 	{[]error{errKeptVersionNew}, http.StatusConflict, "for_new_titles", "New titles still get this version. Say first that none does."},
 	{[]error{keep.ErrNoVersion}, http.StatusBadRequest, "no_version", "A title is kept in one version at least. To keep it in none, let it go."},

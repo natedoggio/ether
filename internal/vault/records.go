@@ -915,6 +915,9 @@ func (v *library) retainedIDRows() string {
 	if v.keepTables {
 		pinRows += ` UNION SELECT h.vault_key FROM keep_holds h JOIN keep_bindings b ON b.hold_id=h.id WHERE h.vault_key<>''`
 	}
+	if v.importNZBs { // what an import can still bind a title to
+		pinRows += ` UNION SELECT vault_key FROM keep_import_nzbs`
+	}
 	return pinRows
 }
 
@@ -1021,7 +1024,7 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 			if needed, e = v.NeededFiles(ctx, tx, k); e != nil {
 				return e
 			}
-			l.keep(r.Layout, needed)
+			l.Keep(r.Layout, needed)
 		}
 		r.Layout = &l
 		sums := map[int]int64{}

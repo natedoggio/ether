@@ -241,7 +241,7 @@ var tierUntouchedTables = []string{
 	"keep_walks",                            // The list of keep_walk_titles, and how far it is.
 	"keep_request_people", "keep_ask_lists", // Whoever asks for a title of keep_requests, and whose watchlist asks.
 	"keep_losses", "keep_repairs", "keep_replaced", // A loss names a keep, a repair its torrent, a replaced copy both.
-	"keep_grabs", // Download receipts name releases, not titles.
+	"keep_grabs", "keep_import_nzbs", // Download receipts and what an import can bind to name releases, not titles.
 	// Per-viewer Home generations hold no title references.
 	"state_watch_listing", "state_continue_hidden_revision", "state_playlists_revision", "watchlist_items_revision",
 	// Continue Watching projects episode keys from history and watch state,

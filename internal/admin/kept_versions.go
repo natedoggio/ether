@@ -196,7 +196,11 @@ func (h *Handler) keptAlsoIn(films, shows bool) (out []map[string]any) {
 }
 
 func keptUse(u keep.VersionUse) map[string]any {
-	return map[string]any{"films": u.Films, "episodes": u.Episodes, "shows": u.Shows, "chosen": u.Chosen}
+	m := map[string]any{"films": u.Films, "episodes": u.Episodes, "shows": u.Shows, "chosen": u.Chosen}
+	if u.Importing > 0 {
+		m["importing"] = u.Importing
+	}
+	return m
 }
 
 // keptVersionNames returns what adds the name of a further version beside its id: what the

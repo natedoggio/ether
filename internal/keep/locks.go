@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -34,7 +35,11 @@ import (
 //
 // An import (keep_imports) is locked before every title too, all rows of a server by
 // one key (lockImport): by a person's change of it, and by the leader for what becomes
-// of a row.
+// of a row (importTx). It comes before a list too, for a row can switch one on,
+// and takes those that have its title, so that nobody stops that meanwhile (lockListsOf). The
+// collection that is switched on is locked right after the import (ImportList.Still): whoever
+// changes one takes none of these locks with it. So whoever has a list or a title
+// locked never waits for an import.
 //
 // A list of titles that are searched for (keep_walks and the rows of keep_walk_titles) is
 // locked before every title by one key (lockWalk): by a person's change of it, and by the
@@ -309,9 +314,10 @@ func (s *Store) lockSeasons(ctx context.Context, where string, args ...any) erro
 
 // titleLocks is what lockTitles is told of a write.
 type titleLocks struct {
-	rows     []int64 // all rows of the titles, if those are locked already
-	back     []int64 // the first rows that can have the copy again that they had (standUp)
-	oneByOne bool    // it changes one title after another
+	rows     []int64         // all rows of the titles, if those are locked already
+	back     []int64         // the first rows that can have the copy again that they had (standUp)
+	oneByOne bool            // it changes one title after another
+	found    []ImportBinding // copies that they are bound to after it (bindFound)
 }
 
 // lockTitles locks what a write can come to need of titles, films or episodes, whose first
@@ -354,6 +360,22 @@ func (s *Store) lockTitles(ctx context.Context, titles []int64, w titleLocks) (a
 	if err != nil {
 		return nil, err
 	}
+	for _, b := range w.found { // as bindPage takes them
+		if live, _, err := s.lockLive(ctx, b.Hold); err != nil || !live {
+			return nil, cmp.Or(err, ErrStale)
+		}
+		if err := s.tx(ctx, func(tx *sql.Tx) error {
+			return s.lockContentKey(ctx, tx, b.Hold.protocol(), b.Hold.ContentKey)
+		}); err != nil {
+			return nil, err
+		}
+		if h, err := s.holdOf(ctx, b.Hold); err == nil {
+			holds = append(holds, h.ID)
+			losses, of = losses+` OR hold_id=? OR keep_id IN (SELECT keep_id FROM keep_bindings WHERE hold_id=?)`, append(slices.Clone(of), h.ID, h.ID)
+		} else if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+	}
 	slices.Sort(holds)
 	holds = slices.Compact(holds)
 	if err := s.lockHolds(ctx, holds...); err != nil {
@@ -391,4 +413,43 @@ func (s *Store) lockTitles(ctx context.Context, titles []int64, w titleLocks) (a
 		return all, err
 	}
 	return all, s.lockSeasons(ctx, `show_key IN (SELECT title_key FROM keep_titles WHERE scope='show' AND id IN (`+marks(len(shows))+`))`, shows...)
+}
+
+// lockShowWrite locks what a write takes that changes a show's reasons, policy and versions one
+// after the other, for one that is locked: its further rows, the jobs, bindings and losses
+// of its episodes, and its seasons with their searches.
+func (s *Store) lockShowWrite(ctx context.Context, sh showRow) error {
+	if store.DialectOf(s.pool) != store.Postgres {
+		return nil
+	}
+	all, err := s.allRows(ctx, []int64{sh.id})
+	if err == nil {
+		err = s.lockKeeps(ctx, all[1:])
+	}
+	if err != nil {
+		return err
+	}
+	of := `keep_id IN (` + showRowsSQL + `)`
+	source := showReason(sh.id).Source
+	if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND `+of, source); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `SELECT 1 FROM keep_bindings WHERE `+of+` ORDER BY keep_id,title_key FOR UPDATE`, source); err != nil {
+		return err
+	}
+	if ok, err := s.lossesKnown(ctx); err != nil {
+		return err
+	} else if ok {
+		if _, err := s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND `+of, source); err != nil {
+			return err
+		}
+	}
+	const seasons = `show_key=?`
+	if err := s.lockSearches(ctx, seasons, sh.key); err != nil {
+		return err
+	}
+	if err := s.lockSeasonEpisodes(ctx, seasons, sh.key); err != nil {
+		return err
+	}
+	return s.lockSeasons(ctx, seasons, sh.key)
 }

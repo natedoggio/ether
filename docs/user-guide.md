@@ -1232,8 +1232,41 @@ that only its show keeps goes with the versions of the show. One that is also ke
 gets the versions that its show has, and a version you switch off at the show stays with such
 an episode until you switch it off there.
 
+A list that you keep can have versions of its own: open **Keep titles** on a collection, or
+the kept list and **Change**, then **Choose**, and take **Only in these versions**. Titles
+that Keep takes from the list from then on are kept in just these, also those that wait their
+turn already. What is kept already stays as it is, and the preview says how much of it lacks
+one of these versions. The choice itself searches for nothing. If one of these versions gets no new titles any more,
+the list names it and goes on with the others. With none left it goes by the household.
+
 A version leaves the settings when no title has it any more. Titles that are kept in it alone
 stay: give them another version or let them go first.
+
+If you have a second Sonarr or Radarr for another quality, bring each one's titles in for its own
+version: open the connection under **Integrations**, choose the version beside **Keep them in the
+version** and press **Read titles**. Titles you keep already get this version beside those they
+have. New titles are kept in this version alone. All of them count as chosen by hand, so later
+changes for all titles pass them over. **As new titles** names no version: new titles get what the
+household gives any new title, and what you keep already stays as it is.
+
+Read the server with the most episodes first. A show is kept in a version as a whole, so if a
+server has only a part of a show you keep, the show stays as it is. That is also so if some
+episodes there aren't monitored and Ether doesn't find their copies on your accounts, or are only
+on a disk. The summary names these shows and says how many episodes would be searched for; **Keep
+these shows whole in this version** brings them in too. If a server has more of a show than you
+keep, the show gets these episodes in each of its versions, also in those it has already; the
+summary says how many.
+
+Copies from Usenet are taken over if Ether downloaded the same post before. Titles with other copies
+from Usenet are not searched for: such movies are left out, and shows come without these episodes,
+which you can switch on at the show. **Search for them again** brings all of them in with a search.
+
+From Radarr you can bring its monitored collections too: with **Keep their new movies** Ether keeps
+the movies of them that come out from now on. What Radarr has by then, monitored or not, or
+excludes from the collection stays out. That needs what every kept list needs, and the summary says
+what is missing. A collection counts from the day it is switched on here. If TMDB doesn't answer,
+Ether asks again for a day and then names the collections that are left, for you to try again.
+Reading the titles again forgets those, and offers what Radarr still monitors.
 
 ### Let Ether handle Radarr and Sonarr downloads
 

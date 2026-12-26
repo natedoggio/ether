@@ -87,9 +87,12 @@ type Service struct {
 	// UpgradesKnown reports that for upgrades (UpgradeStep); nil for yes. Until then
 	// none is started.
 	UpgradesKnown func(context.Context) (bool, error)
-	// ImportKnown reports that for imports (ImportStep); nil for yes. Until then none
-	// begins.
+	// ImportKnown reports that for imports (ImportedStep); nil for yes. Until then none
+	// begins or is confirmed.
 	ImportKnown func(context.Context) (bool, error)
+	// ImportVersionsKnown reports that for imports into a version that a person names
+	// (ImportVersionStep); nil for yes. Until then none of them begins or is confirmed.
+	ImportVersionsKnown func(context.Context) (bool, error)
 	// RequestsKnown reports that for requests (RequestStep); nil for yes. Until then none
 	// is answered with yes.
 	RequestsKnown func(context.Context) (bool, error)
@@ -105,6 +108,12 @@ type Service struct {
 	// Further are the versions beside the first one that the household keeps a new title
 	// with this key in; optional.
 	Further func(core.RatingKey) []Version
+	// VersionToGive is a further version by its id while the household gives it to titles;
+	// optional.
+	VersionToGive func(id string) (Version, bool)
+	// ListVersionsKnown reports that for lists that name versions (ListVersionsStep); nil for
+	// yes. Until then none does.
+	ListVersionsKnown func(context.Context) (bool, error)
 	// WalksKnown reports that for lists of titles that are searched for (WalkStep); nil for
 	// yes. Until then none begins.
 	WalksKnown func(context.Context) (bool, error)
@@ -152,6 +161,8 @@ type Service struct {
 	Episodes func(context.Context, core.RatingKey) (core.EpisodeList, error)
 	// KnownProfile reports whether there is a library profile of that name; nil: any.
 	KnownProfile func(string) bool
+	// FurtherVersion is a further version of the household by its id.
+	FurtherVersion func(id string) (Version, bool)
 	// ReadSource is what a list has (Lists.Read), for its preview.
 	ReadSource func(ctx context.Context, source string) (ListReading, error)
 	// ViewerOf is the viewer whose own list a source is, 0 for none: what another
