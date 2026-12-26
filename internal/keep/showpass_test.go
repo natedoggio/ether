@@ -26,6 +26,8 @@ type showWorld struct {
 	list  core.EpisodeList
 	// reading runs while the catalogue is read, once.
 	reading func()
+	// layout changes what the comparison reads of the catalogue.
+	layout func(*Layout)
 	// failing is the catalogue's answer instead of the list.
 	failing error
 	// unproven are the episodes, by their TMDB ids, whose id at the other provider

@@ -838,6 +838,13 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 			}
 			warning["blockedBy"] = blocked
 		}
+		if pk := row.EndedPick; pk != nil {
+			picked := map[string]any{"name": pk.Name}
+			if pk.NameHidden {
+				picked["nameHidden"] = true
+			}
+			warning["picked"] = picked
+		}
 		out["warning"] = warning
 	}
 	if details && j != nil {

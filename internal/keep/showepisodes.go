@@ -152,15 +152,12 @@ func (e *showEpisodes) choice(r memberRow) *bool {
 
 // works reports whether there is work for a keep: for a marked one the episode
 // at its key now (About), if that is its first place and no other title is kept
-// for it, or a pick that rests (Story.picked), for any other its own. One with a copy that nobody can tell the
+// for it, for any other its own. One with a copy that nobody can tell the
 // episode of gets none; where nobody has ids the key tells it. While a show goes over to
 // another order, its list is the one before and what it wants goes by that, also for a
 // keep that has its new id already: until the list is written each is at its old key.
 func (e *showEpisodes) works(p Policy, k showKeep, elsewhere func(Story) (bool, error)) (bool, error) {
 	if k.marked {
-		if k.picked {
-			return true, nil // its job does nothing for now, and does not end
-		}
 		r, there := e.members[k.key]
 		if !there || e.places[r.who()].key != r.key || !e.wants(p, r) {
 			return false, nil
@@ -312,7 +309,7 @@ func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 		if err := changed(s.db.ExecContext(ctx, `DELETE FROM keep_show_choices WHERE show_id=? AND episode=?`, sh.id, from)); err != nil {
 			return err
 		}
-		if _, err := s.write(ctx, sh.id, p.renamed[from], p.said[from]); err != nil {
+		if err := s.write(ctx, sh.id, p.renamed[from], p.said[from]); err != nil {
 			return err
 		}
 	}
@@ -324,27 +321,31 @@ func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 	return changed(s.db.ExecContext(ctx, `UPDATE keep_titles SET order_by=?,looks=looks+1 WHERE id=?`, p.by, sh.id))
 }
 
-// say writes down what a person says of an episode now, and reports whether it is
-// another choice than before. The same one said again is the last word all the same.
-func (s *Store) say(ctx context.Context, show int64, who, choice string) (bool, error) {
+// say writes down what a person says of an episode now. The same word said again is the
+// last one all the same: whoever calls it has the show changed (showChanged), so that a
+// pass that read the choices before does not write over it.
+func (s *Store) say(ctx context.Context, show int64, who, choice string) error {
 	at, err := s.DatabaseTime(ctx)
 	if err != nil {
-		return false, err
+		return err
 	}
 	return s.write(ctx, show, who, saying{choice, ms(at)})
 }
 
-func (s *Store) write(ctx context.Context, show int64, who string, said saying) (bool, error) {
-	n, err := changedRows(s.db.ExecContext(ctx, `INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,?,?)
- ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice WHERE keep_show_choices.choice<>excluded.choice`, show, who, said.choice))
+// write has a choice keep the time at which it was said.
+func (s *Store) write(ctx context.Context, show int64, who string, said saying) error {
+	ok, err := s.applied(ctx, "keep", saidAtStep)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if ok, err := s.applied(ctx, "keep", saidAtStep); err != nil || !ok {
-		return n > 0, err
+	if !ok {
+		_, err = s.db.ExecContext(ctx, `INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,?,?)
+ ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice`, show, who, said.choice)
+		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE keep_show_choices SET said_at=? WHERE show_id=? AND episode=?`, said.at, show, who)
-	return n > 0, err
+	_, err = s.db.ExecContext(ctx, `INSERT INTO keep_show_choices(show_id,episode,choice,said_at) VALUES(?,?,?,?)
+ ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice,said_at=excluded.said_at`, show, who, said.choice, said.at)
+	return err
 }
 
 // keptFrom reads what of a show is kept, in its slot, for the episodes with ids:
@@ -427,14 +428,13 @@ func (s *Store) unwantedNow(ctx context.Context, ids []int64) (not []int64, same
 	for part := range slices.Chunk(ids, membersPage) {
 		if err := s.each(ctx, `SELECT k.id,k.title_key,r.source,COALESCE((SELECT b.story FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key),''),
  EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key AND `+currentRenumbered+`),
- `+titleHeldSQL("r.keep_id")+`,COALESCE((SELECT looks FROM keep_titles WHERE id=CAST(r.source AS BIGINT)),0),`+pickedSQL+`
+ `+titleHeldSQL("r.keep_id")+`,COALESCE((SELECT looks FROM keep_titles WHERE id=CAST(r.source AS BIGINT)),0)
  FROM keep_titles k JOIN keep_reasons r ON r.keep_id=COALESCE(k.version_of,k.id) WHERE k.id IN (`+marks(len(part))+`) AND `+showOnlySQL, func(rows *sql.Rows) error {
 			var k showKeep
-			var source, story, record string
+			var source, story string
 			var at int64
-			err := rows.Scan(&k.id, &k.key, &source, &story, &k.marked, &k.held, &at, &record)
+			err := rows.Scan(&k.id, &k.key, &source, &story, &k.marked, &k.held, &at)
 			k.about = parseStory(story, "")
-			k.picked = k.about.picked(record)
 			show := ShowOf([]Reason{{ReasonMonitor, source}})
 			if keeps[show] = append(keeps[show], k); len(keeps[show]) == 1 {
 				looks[show] = at

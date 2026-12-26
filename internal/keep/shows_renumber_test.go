@@ -45,6 +45,9 @@ func (w *showWorld) follower() Follower {
 				l.Whole[s.Season] = s.Whole
 			}
 			l.All = core.AllThere(w.list.Listed, w.list.Seasons)
+			if w.layout != nil {
+				w.layout(&l)
+			}
 			return l, nil
 		},
 	}}

@@ -441,11 +441,10 @@ func (s *Store) endShowImport(ctx context.Context, r importRow) error {
 		if bound[o.Key] {
 			continue
 		}
-		did, err := s.say(ctx, sh.id, o.Who, choiceOff)
-		if err != nil {
+		if err := s.say(ctx, sh.id, o.Who, choiceOff); err != nil {
 			return err
 		}
-		changed = changed || did
+		changed = true
 	}
 	if len(off) > 0 {
 		if err := s.letGo(ctx, sh, off, false); err != nil {
@@ -935,7 +934,7 @@ func (s *Store) keepImported(ctx context.Context, r importRow, list core.Episode
 		if yes {
 			choice = choiceOn
 		}
-		if _, err := s.say(ctx, k.ID, m.who(), choice); err != nil {
+		if err := s.say(ctx, k.ID, m.who(), choice); err != nil {
 			return nil, err
 		}
 	}

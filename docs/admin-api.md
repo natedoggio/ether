@@ -332,7 +332,10 @@ does not take it. The warning ends when the title is right again, when `search`
 binds another copy, or at once with `search` when the title has none) and `at`, since when. A
 `renumbered` one has `blockedBy` when the title has a place to go to and
 another kept title has it: `key` of the first one in the way, and `season` and
-`episode` when the key says them. `media` says what the file is, as far as it is known: `height`,
+`episode` when the key says them. It has `picked` when a person had picked a release for
+the title and that was still waited for: `name` of the release (or
+`nameHidden: true`, by the same rule as `release`). That pick has ended, because nobody can tell which episode it
+was for, and the title has to be picked for again. `media` says what the file is, as far as it is known: `height`,
 `source` (`cam`, `screener`, `dvd`, `hdtv`, `webrip`, `webdl`, `bluray` or
 `remux`), `hdr10` and `dolbyVision`. It comes from the release name until a probe has measured the
 kept file; then `measured` is true, though `source` is still the name's. The
@@ -501,7 +504,10 @@ is nothing to tell:
   `pick`; `result: "unproven"` when a Usenet provider denies articles of it that it
   may well have, so that not all of them could be proven), `replaced` (a better release
   took the place of the title's copy, here `name` and `size`; `result` says why:
-  `quality`, `score` or `revision`, a repair by its own group), `picked`, `pick-cleared`, `switched-on` and `switched-off` (the
+  `quality`, `score` or `revision`, a repair by its own group), `picked`, `pick-cleared`, `pick-ended` (the
+  pick of the release `name` ended with `result: "renumbered"`: the show's episodes have other numbers now, and nobody can
+  tell which one it was for; `was` is that episode's id at the provider it was picked with. If the show lets go of the title, because that never had a copy,
+  the show's history has the event as well), `switched-on` and `switched-off` (the
   episode by itself, in a kept show), `show-changed` (of a show: what of it is
   kept, or how; `result: "narrowed"` when a part was taken away),
   `season-searched` (of a show: Ether searched the `season` by itself; `result`
@@ -1075,7 +1081,8 @@ release, when the provider refuses the release, the add fails or does not
 arrive, the job's sends run out, or a complete search no longer lists the
 release. On a title marked `renumbered` it also fails, with `wrong-file`, when
 the release is the torrent the title was marked with, unless an account has that
-with another file for the title. A search that misses some sources keeps
+with another file for the title. A pick that is still waited for when its title is marked
+ends with that (see `picked` of the warning). A search that misses some sources keeps
 waiting. On a title that is already `ready` the bound release stays bound until the picked one
 is verified and bound in its place; nothing is deleted from any account.
 
