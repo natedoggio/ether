@@ -321,6 +321,8 @@ func TestNZBEvidenceOfAnotherTitle(t *testing.T) {
 		unproven string
 		refused  bool // nobody else gets it without proof
 		due      bool // a look that was due is still made
+		// The same after another title got the file with proof, if that says less of it.
+		first string
 	}{
 		{name: "seen", before: func(*posts, vault.Key) {}, unproven: "ready 'unproven' before"},
 		{name: "unproven", before: func(p *posts, key vault.Key) {
@@ -351,6 +353,8 @@ func TestNZBEvidenceOfAnotherTitle(t *testing.T) {
 			p.look(key, "a.mkv", "o", unsure)
 			p.look(key, "a.mkv", "o", NZBResult{Answer: NZBUnread})
 		}, unproven: "ready 'unproven' before", due: true},
+		{name: "described otherwise", before: func(p *posts, key vault.Key) { p.describe(key, "a.mkv", 7) },
+			unproven: "not-held/unconfirmed 'unproven' before", refused: true, due: true, first: "not-held/unconfirmed 'file-changed' now"},
 		{name: "two more routes", before: func(p *posts, _ vault.Key) { p.routes("s", "a", "z") }, unproven: "ready 'unproven' before"},
 		{name: "two more routes, all on others", before: func(p *posts, key vault.Key) {
 			p.look(key, "a.mkv", "o", NZBResult{Answer: NZBThere, Whole: true})
@@ -396,12 +400,19 @@ func TestNZBEvidenceOfAnotherTitle(t *testing.T) {
 						if proven {
 							r.Answer = NZBThere
 						}
+						if tc.name == "described otherwise" {
+							r.Proof = p.proof(key, "a.mkv")
+						}
 						p.look(key, "a.mkv", "s", r)
 					} else if err := p.bind(other, key, "a.mkv", "s", proven); !proven && tc.refused != errors.Is(err, ErrStale) || (proven || !tc.refused) && err != nil {
 						t.Fatal("bound:", err)
 					}
-					if got := says(films[0]); got != want {
-						t.Errorf("%s, want %s", got, want)
+					first := want
+					if by == "a binding" && proven && tc.first != "" {
+						first = tc.first
+					}
+					if got := says(films[0]); got != first {
+						t.Errorf("%s, want %s", got, first)
 					}
 					if by == "a binding" && !proven && tc.refused {
 						if got := says(other); got != "not-held/looking" {
@@ -511,6 +522,57 @@ func TestNZBFoundWhole(t *testing.T) {
 	}
 }
 
+// Of one that is described otherwise than when a title got it, nobody takes the new
+// description without proof. The title that proves it has it, and the look that follows at
+// once is for all who have it, whichever was kept first.
+func TestNZBDescribedOtherwise(t *testing.T) {
+	for _, later := range []bool{true, false} {
+		ctx, p := t.Context(), newPosts(t)
+		title := func() Keep {
+			p.n++
+			return must(p.s.Add(ctx, Keep{TitleKey: core.MovieKey(p.n)}, owner))
+		}
+		first := title()
+		key, films := p.keep("s", "a.mkv")
+		second := title()
+		if !later {
+			first, second = second, first
+		}
+		barred := func(want bool) {
+			t.Helper()
+			if lost, here, err := p.s.LostNZB(ctx, key, "a.mkv", "s"); err != nil || lost != want || here {
+				t.Errorf("kept later %v: lost %v, here %v, %v", later, lost, here, err)
+			}
+		}
+		barred(false)
+		p.describe(key, "a.mkv", 7)
+		barred(true)
+		if err := p.bind(second, key, "a.mkv", "s", false); !errors.Is(err, ErrStale) {
+			t.Errorf("kept later %v: taken without proof: %v", later, err)
+		}
+		check(t, p.bind(second, key, "a.mkv", "s", true))
+		p.state(films[0], "s", "not-held/unconfirmed")
+		p.state(second, "s", "ready")
+		c, _, ok := p.next("s")
+		if !ok || c.Described || p.proof(key, "a.mkv").DescribedBy(c.Sum) {
+			t.Fatalf("kept later %v: next %v: %+v", later, ok, c)
+		}
+		if !must(p.s.RecordChanged(ctx, key)) {
+			t.Errorf("kept later %v: one of them has it as something else", later)
+		}
+		c, _, _ = p.next("s")
+		check(t, p.s.WriteNZBCheck(ctx, c, "s", NZBResult{Answer: NZBThere, Whole: true, Proof: p.proof(key, "a.mkv")}, 1))
+		for _, k := range []Keep{films[0], second} {
+			p.state(k, "s", "ready")
+		}
+		if c, _, ok := p.next("s"); ok || must(p.s.RecordChanged(ctx, key)) {
+			t.Errorf("kept later %v: looked at again: %+v", later, c)
+		}
+		barred(false)
+		check(t, p.bind(first, key, "a.mkv", "s", false))
+	}
+}
+
 // A file that has several routes is what the one on the present providers says, else the
 // newest, whoever reads it, and has that one alone after the next check.
 func TestNZBOneRoute(t *testing.T) {
@@ -599,6 +661,22 @@ func (p *posts) keep(set string, files ...string) (key vault.Key, films []Keep) 
 func (p *posts) publish(k Keep, key vault.Key, file, set string) {
 	p.t.Helper()
 	check(p.t, p.bind(k, key, file, set, true))
+}
+
+// describe has the stored NZB say that the file begins elsewhere.
+func (p *posts) describe(key vault.Key, file string, at int64) {
+	p.t.Helper()
+	check(p.t, p.v.SetLayout(p.t.Context(), key, vault.Layout{Container: "raw", Members: []vault.Member{postedFile(file, at)}}))
+}
+
+// proof is the file as the stored NZB describes it now.
+func (p *posts) proof(key vault.Key, file string) *Binding {
+	p.t.Helper()
+	b := &Binding{FilePath: file, FileSize: 1 << 20}
+	if !b.Verify(p.t.Context(), p.v, key) {
+		p.t.Fatal("not covered")
+	}
+	return b
 }
 
 // routes gives the file with a route on one set older ones on others, where it was lost.

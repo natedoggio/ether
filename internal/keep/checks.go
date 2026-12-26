@@ -147,7 +147,7 @@ type NZBCheck struct {
 	File      string
 	Size      int64
 	Sum       int64 // the file's description when it was bound or last proven (payload_crc)
-	Described bool  // the vault still describes it so
+	Described bool  // the vault still describes it so, for every title that has it
 	Title     core.RatingKey
 	Story     Story
 
@@ -369,6 +369,16 @@ const (
 	nzbControls = ` AND r.status='present' AND r.check_state NOT LIKE '%"doubt":true%' AND r.check_state NOT LIKE '%"unread":%' AND r.hold_id<>?`
 )
 
+// nzbOtherwise: the NZB h says something else of the file of b than when it was proven for
+// that title.
+const nzbOtherwise = `NOT EXISTS(SELECT 1 FROM vault_members m WHERE m.key=h.vault_key AND m.file_sum=b.payload_crc)`
+
+// otherwiseNZB reports whether that is so for any title that has the file.
+func (s *Store) otherwiseNZB(ctx context.Context, hold int64, file string) (yes bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.hold_id=? AND b.file_path=? AND `+nzbOtherwise+`)`, hold, file).Scan(&yes)
+	return yes, err
+}
+
 func (s *Store) nzbChecks(ctx context.Context, query string, args ...any) (out []NZBCheck, err error) {
 	err = s.each(ctx, query, func(rows *sql.Rows) error {
 		var c NZBCheck
@@ -429,10 +439,13 @@ func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait 
 		}
 		c = found[0]
 		var story string
-		err = s.db.QueryRowContext(ctx, `SELECT b.title_key,b.file_size,COALESCE(b.payload_crc,0),b.story,EXISTS(SELECT 1 FROM vault_members m WHERE m.key=? AND m.file_sum=b.payload_crc)
- FROM keep_bindings b WHERE b.hold_id=? AND b.file_path=? ORDER BY b.keep_id LIMIT 1`, c.Key, c.Hold, c.File).Scan(&c.Title, &c.Size, &c.Sum, &story, &c.Described)
+		var otherwise int
+		// A title that has it as something else goes first: what is proven for it then is
+		// written for all of them (proveNZB).
+		err = s.db.QueryRowContext(ctx, `SELECT b.title_key,b.file_size,COALESCE(b.payload_crc,0),b.story,CASE WHEN `+nzbOtherwise+` THEN 1 ELSE 0 END AS otherwise
+ FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.hold_id=? AND b.file_path=? ORDER BY otherwise DESC,b.keep_id LIMIT 1`, c.Hold, c.File).Scan(&c.Title, &c.Size, &c.Sum, &story, &otherwise)
 		if err == nil {
-			c.Story = parseStory(story, "")
+			c.Story, c.Described = parseStory(story, ""), otherwise == 0
 			return c, 0, true, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -578,8 +591,10 @@ func (s *Store) writeNZB(ctx context.Context, c NZBCheck, n nzbNext, at, now tim
 
 // boundNZB writes what the check found that was made before a title is bound to the file
 // of r: every article (SeenAt), or no proof. It is a look like any other, so without proof
-// what is known of the file stays, and it is no copy for another title if it is lost
-// (ErrStale). The hold and its routes are locked.
+// what is known of the file stays, and it is no copy for another title if it is lost, or
+// described otherwise than when it was proven for one (ErrStale). A proof is this title's
+// alone, for the others' rows come before the hold (locks.go): they get theirs by the next
+// look, which is due at once. The hold and its routes are locked.
 func (s *Store) boundNZB(ctx context.Context, r Route, selection string, now time.Time, told ...string) error {
 	found, err := s.nzbChecks(ctx, nzbRoutes+nzbOfFile, r.HoldID, r.ItemID, r.AccountFP)
 	if err != nil {
@@ -602,8 +617,15 @@ func (s *Store) boundNZB(ctx context.Context, r Route, selection string, now tim
 		at = now
 	}
 	n := c.next(r.AccountFP, result, at, 1)
-	if n.status == RouteGone {
+	otherwise, err := s.otherwiseNZB(ctx, c.Hold, c.File)
+	if err != nil {
+		return err
+	}
+	if n.status == RouteGone || otherwise && result.Answer != NZBThere {
 		return ErrStale
+	}
+	if otherwise {
+		n.due = now
 	}
 	if !c.due.IsZero() && !c.due.After(now) { // a look that is due is still made, for what it was to find out
 		n.due, n.state.Whole, n.state.Article = c.due, c.State.Whole, c.State.Article
@@ -635,9 +657,10 @@ func (s *Store) proveNZB(ctx context.Context, c NZBCheck, b Binding) error {
 	return err
 }
 
-// LostNZB reports whether a file of the stored NZB key is lost: only a check that finds it
-// ends that. here: it was found missing on set, not longer ago than such a one is asked for
-// again, so no title has to ask for it.
+// LostNZB reports whether no title gets a file of the stored NZB key without proof, as
+// boundNZB has it: it is lost, or described otherwise than when it was proven for a title
+// that has it. Only a check that finds it ends that. here: it was found missing on set, not
+// longer ago than such a one is asked for again, so no title has to ask for it.
 func (s *Store) LostNZB(ctx context.Context, key vault.Key, file, set string) (lost, here bool, err error) {
 	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok {
 		return false, false, err
@@ -653,10 +676,14 @@ func (s *Store) LostNZB(ctx context.Context, key vault.Key, file, set string) (l
 		return false, false, err
 	}
 	found, err := s.nzbChecks(ctx, nzbRoutes+nzbOfFile, hold, NZBItem(file), set)
-	if err != nil || len(found) == 0 || found[0].Status != RouteGone {
+	if err != nil || len(found) == 0 {
 		return false, false, err
 	}
 	c := found[0]
+	if c.Status != RouteGone {
+		lost, err = s.otherwiseNZB(ctx, hold, file)
+		return lost, false, err
+	}
 	return true, c.Set == set && c.Asked == set && c.CheckedAt.After(now.Add(-nzbLostAgain)), nil
 }
 
@@ -759,17 +786,17 @@ func (s *Store) lookAtNZB(ctx context.Context, key vault.Key, due func(c NZBChec
 		if err := tx.QueryRowContext(ctx, `SELECT health_at FROM vault_releases WHERE key=? AND dead=0 AND health=? AND SUBSTR(outcome_scope,1,2)<>?`, key, vault.HealthDead, vault.PlaybackScopePrefix).Scan(&marked); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		described := map[string]bool{}
-		if err := st.each(ctx, `SELECT DISTINCT b.file_path FROM keep_bindings b JOIN vault_members m ON m.key=? AND m.file_sum=b.payload_crc WHERE b.hold_id=?`, func(rows *sql.Rows) error {
+		otherwise := map[string]bool{}
+		if err := st.each(ctx, `SELECT DISTINCT b.file_path FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.hold_id=? AND `+nzbOtherwise, func(rows *sql.Rows) error {
 			var file string
 			err := rows.Scan(&file)
-			described[file] = true
+			otherwise[file] = true
 			return err
-		}, key, hold); err != nil {
+		}, hold); err != nil {
 			return err
 		}
 		for _, c := range checks {
-			c.Described = described[c.File]
+			c.Described = !otherwise[c.File]
 			state, look := due(c, marked != 0 && marked*1000 >= ms(c.CheckedAt))
 			if !look {
 				continue

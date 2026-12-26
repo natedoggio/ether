@@ -296,7 +296,7 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	case neverTold(got.Why) == "":
 		return wait(got.Why) // a provider is locked, slow or full, or somebody plays
 	case lost:
-		return ended(keep.NZBIncomplete) // without a proof it stays that
+		return ended(keep.NZBIncomplete) // without a proof no title gets it
 	case !accept:
 		return ended(keep.NZBUnproven)
 	}
