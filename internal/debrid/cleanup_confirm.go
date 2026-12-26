@@ -139,7 +139,9 @@ func (p *CleanupPreview) over(now time.Time) bool {
 }
 
 // sameTurn reports that the clean-up was not switched off since the preview.
-func (p *CleanupPreview) sameTurn() bool { return p.turn == p.service.cleanupTurn.Load() }
+func (p *CleanupPreview) sameTurn() bool {
+	return p.replaced != nil || p.turn == p.service.cleanupTurn.Load()
+}
 
 // Confirm takes the owner's choice and gives the token that confirms it, and
 // until when it is good. A row that cannot be removed as asked refuses the

@@ -205,7 +205,7 @@ type CleanupSources struct {
 // KeptItem is an item that Keep is asked about by its hash and names.
 type KeptItem struct {
 	Hash, Name string
-	Files      []string // the paths of its files, where they were read
+	Files      []KeepFile // where they were read
 	// Goes: it is about to be removed. Its names are asked in the way that finds most, which
 	// is too slow for a whole list.
 	Goes bool
@@ -216,7 +216,9 @@ type KeptItem struct {
 type cleanupReading struct {
 	number uint64
 	goes   bool
-	files  []string
+	files  []KeepFile
+	// replaced: it is the removal of a replaced copy, which no switch of the clean-up is about.
+	replaced bool
 }
 
 // KeptNames is what Keep knows of torrents without an item.
@@ -307,6 +309,11 @@ func (s *Service) cleanupReady(ctx context.Context) error {
 	if s.cleanupTurn.Load()%2 == 0 {
 		return ErrCleanupOff
 	}
+	return s.removalsReady(ctx)
+}
+
+// removalsReady refuses a removal that could not see every use of its item.
+func (s *Service) removalsReady(ctx context.Context) error {
 	if s.clusterNode() != nil {
 		return ErrCleanupCluster
 	}
@@ -328,8 +335,8 @@ func (s *Service) cleanupReady(ctx context.Context) error {
 	return nil
 }
 
-// cleanupRows is the one rule for a removal the owner asked for: the
-// preview, and both checks of a removal, ask it. It returns one result per
+// cleanupRows is the one rule for a removal the owner asked for, and for that of
+// a replaced copy: the preview, and both checks of a removal, ask it. It returns one result per
 // row, in order, and an error when anything could not be read. claim is the
 // removal's own record, which is no reason. beside are finished copies of the
 // rows' torrents that are on the account now and are not among the rows. No
@@ -348,7 +355,11 @@ func (s *Service) cleanupReady(ctx context.Context) error {
 // What Keep has, the pins and the choices are read last. One written between that
 // read and the delete is not locked out.
 func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []ObservedItem, src CleanupSources, claim string, used bool, reading cleanupReading) (uses []CleanupUse, unnamed CleanupUnnamed, err error) {
-	if err := s.cleanupReady(ctx); err != nil {
+	ready := s.cleanupReady
+	if reading.replaced {
+		ready = s.removalsReady
+	}
+	if err := ready(ctx); err != nil {
 		return nil, unnamed, err
 	}
 	e, err := s.cleanupAccount(o.ProviderID)
@@ -522,13 +533,13 @@ func cleanupTorrentsSQL(n int) string {
 	return `SELECT DISTINCT info_hash FROM debrid_torrents WHERE info_hash IN (` + store.Placeholders(n) + `) AND torrent_id<>'' AND checked_at>0`
 }
 
-// The owner's own removals record no use.
+// Removals by themselves record no use.
 func cleanupItemClaimsSQL(accounts, n int) string {
-	return `SELECT DISTINCT item_id FROM debrid_claims WHERE account_fp IN (` + store.Placeholders(accounts) + `) AND item_kind='torrent' AND item_id IN (` + store.Placeholders(n) + `) AND purpose<>'` + string(reasonOwnerConfirmed) + `'`
+	return `SELECT DISTINCT item_id FROM debrid_claims WHERE account_fp IN (` + store.Placeholders(accounts) + `) AND item_kind='torrent' AND item_id IN (` + store.Placeholders(n) + `) AND purpose NOT IN ` + removalsAlone
 }
 
 func cleanupHashClaimsSQL(accounts, n int) string {
-	return `SELECT DISTINCT info_hash FROM debrid_claims WHERE account_fp IN (` + store.Placeholders(accounts) + `) AND info_hash IN (` + store.Placeholders(n) + `) AND purpose<>'` + string(reasonOwnerConfirmed) + `' AND NOT (state='refused' AND evidence=?)`
+	return `SELECT DISTINCT info_hash FROM debrid_claims WHERE account_fp IN (` + store.Placeholders(accounts) + `) AND info_hash IN (` + store.Placeholders(n) + `) AND purpose NOT IN ` + removalsAlone + ` AND NOT (state='refused' AND evidence=?)`
 }
 
 // cleanupKept asks Keep about every row: CleanupKept for the item it

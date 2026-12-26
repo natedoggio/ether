@@ -18,7 +18,8 @@ import (
 )
 
 // ownerAPIServer is a started server with a local owner and one owner API
-// token, returned as its secret.
+// token, returned as its secret. It also has a kept copy of which it counted
+// who had it.
 func ownerAPIServer(t *testing.T, dataDir string) (*App, string) {
 	t.Helper()
 	ctx := context.Background()
@@ -48,6 +49,9 @@ func ownerAPIServer(t *testing.T, dataDir string) (*App, string) {
 	if _, _, err := grants.ResolveOwnerAPI(ctx, token); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := a.db.Exec(`INSERT INTO keep_holds(protocol,content_key,created_at,verified_at,attached) VALUES('torrent','x',0,0,1)`); err != nil {
+		t.Fatal(err)
+	}
 	return a, token
 }
 
@@ -63,6 +67,11 @@ func ownerAPIRefused(t *testing.T, a *App, token string) {
 	var live, revoked int
 	if err := a.db.QueryRow(`SELECT COALESCE(SUM(1-revoked),0),COALESCE(SUM(revoked),0) FROM identity_grants WHERE surface='owner-api'`).Scan(&live, &revoked); err != nil || live != 0 || revoked != 1 {
 		t.Fatalf("owner API rows after the restore: live=%d revoked=%d %v", live, revoked, err)
+	}
+	// Nor is a kept copy from the backup one that a better one may remove.
+	var counted int
+	if err := a.db.QueryRow(`SELECT COUNT(attached) FROM keep_holds`).Scan(&counted); err != nil || counted != 0 {
+		t.Fatalf("%d copies still have their count after the restore: %v", counted, err)
 	}
 }
 

@@ -95,7 +95,12 @@ func (a *App) initKeep(installID string) {
 		}},
 		Repairs: &runner.Repairs{Known: a.keptLossesKnown, RefusedKnown: a.keptRefusalsKnown},
 		Alerts:  &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
-		Lists:   func(leader *keep.Store) *keep.Lists { return a.keptLists(leader, sources()) },
+		Replaced: &runner.Replaced{Playing: a.somebodyPlays, Set: a.keepSet,
+			Goes: func(provider string) (bool, bool) { return a.debrid.ReplacedGoes(provider) },
+			Remove: func(ctx context.Context, c debrid.Replaced) (debrid.CleanupResult, error) {
+				return a.debrid.RemoveReplaced(ctx, c, a.replacedSources())
+			}},
+		Lists: func(leader *keep.Store) *keep.Lists { return a.keptLists(leader, sources()) },
 		Checks: &runner.Checks{Set: a.keepSet, Playing: a.usenetPlays, Known: a.keptNZBsKnown, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
 			with := sources()
 			with.Store = leader
@@ -1022,6 +1027,40 @@ func (a *App) cleanupSources() debrid.CleanupSources {
 	return debrid.CleanupSources{DatabaseTime: a.keepRunner.Store.DatabaseTime, Kept: kept, Choices: a.cleanupChoices, Held: a.keepProtectedItems}
 }
 
+// replacedSources is cleanupSources for a copy that a better one took the place of. Whose it is
+// Keep knows by its own add, and that all of it was replaced by its files: so nothing is asked
+// of the names of titles, by which it could be of one that has no copy yet, nor of what
+// searches looked at. An import that still looks for a file of such a size keeps it.
+func (a *App) replacedSources() debrid.CleanupSources {
+	src := a.cleanupSources()
+	src.Kept = func(ctx context.Context, _ uint64, items []debrid.KeptItem) (out debrid.KeptNames, err error) {
+		if err := a.keepNamesReady(ctx); err != nil {
+			return out, err
+		}
+		hashes := make([]string, len(items))
+		for i, item := range items {
+			hashes[i] = item.Hash
+		}
+		out.Looking = make([]bool, len(items))
+		if out.Wanted, _, err = a.keepRunner.Store.WantedTorrents(ctx, hashes); err != nil {
+			return out, err
+		}
+		for _, item := range items {
+			var sizes []int64
+			for _, f := range item.Files {
+				sizes = append(sizes, f.Size)
+			}
+			if named, err := a.keepRunner.Store.ImportNames(ctx, item.Hash, sizes); err != nil {
+				return out, err
+			} else if named {
+				out.Wanted[item.Hash] = true
+			}
+		}
+		return out, nil
+	}
+	return src
+}
+
 // cleanupChoices are the pins and the choices of viewers for an account clean-up
 // (debrid.CleanupSources.Choices): those of the asked torrents, each once, and every pin
 // that could be of any.
@@ -1111,25 +1150,37 @@ func (a *App) importsInTheWay(under []keep.ImportUnderWay) error {
 	return out
 }
 
+// keepNamesReady is an error while Keep's records cannot say what it has a use for: an upgrade
+// has not finished, or an import of titles is under way.
+func (a *App) keepNamesReady(ctx context.Context) error {
+	for _, version := range []int{18, keep.ImportStep, keep.CleanupStep} { // 18: keep_jobs_latest
+		if ready, err := store.Applied(ctx, a.db, "keep", version); err != nil {
+			return err
+		} else if !ready {
+			return debrid.ErrCleanupNotReady
+		}
+	}
+	if under, err := a.keepRunner.Store.Importing(ctx); err != nil {
+		return err
+	} else if len(under) > 0 {
+		return a.importsInTheWay(under)
+	}
+	return nil
+}
+
 // keepNames is what Keep's records say of torrents without an item
 // (CleanupSources.Kept). They are written whether Keep is on or off.
 func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, reading uint64, items []debrid.KeptItem) (out debrid.KeptNames, err error) {
-	for _, version := range []int{18, keep.ImportStep, keep.CleanupStep} { // 18: keep_jobs_latest
-		if ready, err := store.Applied(ctx, a.db, "keep", version); err != nil {
-			return out, err
-		} else if !ready {
-			return out, debrid.ErrCleanupNotReady
-		}
+	if err := a.keepNamesReady(ctx); err != nil {
+		return out, err
 	}
 	s := a.keepRunner.Store
-	if under, err := s.Importing(ctx); err != nil {
-		return out, err
-	} else if len(under) > 0 {
-		return out, a.importsInTheWay(under)
-	}
 	hashes, asked := make([]string, len(items)), make([]keep.LookedForItem, len(items))
 	for i, item := range items {
-		hashes[i], asked[i] = item.Hash, keep.LookedForItem{Torrent: item.Hash, Name: item.Name, Files: item.Files, Goes: item.Goes}
+		hashes[i], asked[i] = item.Hash, keep.LookedForItem{Torrent: item.Hash, Name: item.Name, Goes: item.Goes}
+		for _, f := range item.Files {
+			asked[i].Files = append(asked[i].Files, f.Path)
+		}
 	}
 	found, err := looked.Of(ctx, reading, asked)
 	if err != nil {

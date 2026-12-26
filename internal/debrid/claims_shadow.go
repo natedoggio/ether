@@ -107,8 +107,11 @@ func snapshotRemoval(ctx context.Context, att *claimAttempt, reason claimReason,
 		facts.shared = att.scope.sharingPossible(ctx, id, att.offCaller())
 	}
 	policy, why := gateWouldRemove(reason, facts)
-	if reason == reasonOwnerConfirmed && att != nil && att.confirmed != nil && !facts.mismatch && facts.ownInstall && !facts.queued {
+	if removalAlone(string(reason)) && att != nil && att.confirmed != nil && !facts.mismatch && facts.ownInstall && !facts.queued {
 		policy, why = !att.scope.sharingPossible(ctx, id, false), "owner confirmed"
+		if reason == reasonBetterCopy {
+			why = "replaced by a better copy"
+		}
 	}
 	return removalSnapshot{att: att, known: known, pending: pending, facts: facts, reason: reason, key: ClaimShadowKey{
 		Reason: string(reason), Policy: policy, Why: why, Committed: committed,

@@ -214,3 +214,41 @@ func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 	}, append([]any{ImportKept, ImportMissing, ImportCollecting, ImportGivenUp, ImportLibrary}, overBy(now)...)...)
 	return out, err
 }
+
+// ImportNames reports whether an import that is not done with a title (as with ImportMissing)
+// could still take its copy from this torrent. It finds one by the torrent, or by a name and the
+// very size of a file. The name can be of any folder there and is not asked about: a file of such
+// a size is enough. files are the sizes of the torrent's files; none if nobody knows them, and
+// then it can have any.
+func (s *Store) ImportNames(ctx context.Context, hash string, files []int64) (named bool, err error) {
+	err = s.each(ctx, `SELECT LOWER(detail) LIKE ?,detail FROM keep_imports WHERE step<>?`, func(rows *sql.Rows) error {
+		var hashed bool
+		var detail sql.RawBytes
+		if named {
+			return nil
+		}
+		err := rows.Scan(&hashed, &detail)
+		named = hashed || namesSize(detail, files)
+		return err
+	}, "%"+strings.ToLower(hash)+"%", ImportKept)
+	return named, err
+}
+
+// namesSize reports whether the record of an import has one of these sizes, or any if there are
+// none. It reads the text: to decode all records takes too long where this is asked, with the
+// database's one writer held. In a text of the record itself a quote has a backslash before it.
+func namesSize(detail []byte, files []int64) bool {
+	for {
+		_, rest, found := bytes.Cut(detail, []byte(`"size":`))
+		if !found {
+			return false
+		}
+		var size int64
+		for detail = rest; len(detail) > 0 && detail[0] >= '0' && detail[0] <= '9'; detail = detail[1:] {
+			size = size*10 + int64(detail[0]-'0')
+		}
+		if size > 0 && (len(files) == 0 || slices.Contains(files, size)) {
+			return true
+		}
+	}
+}

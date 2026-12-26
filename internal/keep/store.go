@@ -331,7 +331,8 @@ type changeHook struct {
 	listLocal []*func()
 	listLeft  []*func()
 	listShows []*func([]int64)
-	told      atomic.Uint64 // Store.Told
+	told      atomic.Uint64  // Store.Told
+	replaced  replacedCopies // displaced, NextReplaced
 	asked     nextAsked
 }
 
@@ -399,7 +400,7 @@ func (s *Store) Changed(ctx context.Context) {
 		s.changes.applyEvidence(ctx, keys)
 	}
 	if s.caller != nil {
-		s.adds.apply(s.caller.measures)
+		s.measured(s.caller.measures)
 		s.caller.measures = measures{}
 	}
 	local, _ := s.changes.snapshot()
@@ -1420,7 +1421,7 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	}
 	s.changes.applyList(&owned.list)
 	if err == nil {
-		s.adds.apply(measured)
+		s.measured(measured)
 	}
 	return err
 }

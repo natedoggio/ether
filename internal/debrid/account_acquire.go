@@ -25,7 +25,9 @@ type acquireKey struct{ kind, hash string }
 // (ownerSends), and an acquisition that comes after the delete left waits
 // here until it is answered, a Play too. It could otherwise be given the
 // item that is about to go. The delete has removalTimeout for its answer;
-// the wait ends after that time by itself, as core.ErrWaitingForSlot.
+// the wait ends after that time by itself, as core.ErrWaitingForSlot. While a
+// replaced copy is removed it is that at once: Ether itself wanted it gone, and
+// no Play is to wait for that.
 func (s *Service) beginAcquire(ctx context.Context, kind, hash string) (end func(), err error) {
 	if hash == "" || !cleanupRemoves(kind) {
 		return func() {}, nil
@@ -34,10 +36,11 @@ func (s *Service) beginAcquire(ctx context.Context, kind, hash string) (end func
 	var limit <-chan time.Time
 	for {
 		var gone chan struct{}
+		alone := false
 		s.playTrialsMu.Lock()
 		for _, p := range s.pendingRemovals {
 			if p.owner && p.sent && p.kind == key.kind && p.hash == key.hash {
-				gone = p.gone
+				gone, alone = p.gone, p.alone
 			}
 		}
 		if gone == nil {
@@ -55,6 +58,9 @@ func (s *Service) beginAcquire(ctx context.Context, kind, hash string) (end func
 			}), nil
 		}
 		s.playTrialsMu.Unlock()
+		if alone {
+			return nil, errBeingRemoved
+		}
 		if limit == nil {
 			t := time.NewTimer(removalTimeout)
 			defer t.Stop()
@@ -63,12 +69,14 @@ func (s *Service) beginAcquire(ctx context.Context, kind, hash string) (end func
 		select {
 		case <-gone:
 		case <-limit:
-			return nil, fmt.Errorf("debrid: the item is being removed: %w", core.ErrWaitingForSlot)
+			return nil, errBeingRemoved
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
 }
+
+var errBeingRemoved = fmt.Errorf("debrid: the item is being removed: %w", core.ErrWaitingForSlot)
 
 // acquisitions is how many acquisitions of a torrent are registered.
 func (s *Service) acquisitions(kind, hash string) int {

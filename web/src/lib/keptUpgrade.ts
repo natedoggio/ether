@@ -37,10 +37,20 @@ export interface KeptCopyKeep {
   titles: KeptCopyTitle[];
 }
 
+export interface KeptCopyEvent {
+  event: string;
+  at?: string;
+  result?: string;
+  version?: string;
+  account?: string;
+  /** The same in "replaced" and in what became of the copy that had its place. */
+  replacement?: string;
+}
+
 export interface KeptCopyAnswer {
   keeps: KeptCopyKeep[];
   /** With details only, the newest first. */
-  history?: { event: string; at?: string; result?: string; version?: string }[];
+  history?: KeptCopyEvent[];
   /** There if the household or the title has several. */
   versions?: VersionsOfTitle;
 }
@@ -196,6 +206,73 @@ export function outcomeMark(history: KeptCopyAnswer["history"]): string {
 }
 
 /**
+ * What became of the copy that was replaced then, once for each of its items; "" while nobody
+ * knows. Where the items have different ends, each is told with its account.
+ */
+function oldCopy(history: KeptCopyAnswer["history"], replacement?: string): string {
+  if (!replacement) return "";
+  const ends = (history ?? [])
+    .filter((is) => is.replacement === replacement && is.event !== "replaced")
+    .reverse()
+    .map((is) => ({ account: is.account, words: oldCopyEnd(is) }));
+  const several = new Set(ends.map(({ words }) => words)).size > 1;
+  return ends
+    .map(({ account, words }) => (several && account ? `${account}: ${words}` : words))
+    .filter((words, i, all) => all.indexOf(words) === i)
+    .join(" ");
+}
+
+function oldCopyEnd({ event, result }: KeptCopyEvent): string {
+  if (event === "old-removed") return t("Removed the old copy.");
+  switch (result) {
+    case "shared-item":
+      return t("The old copy stayed: its service can share it with other people.");
+    case "not-by-keep":
+      return t("The old copy stayed: Ether cannot tell for certain that it added it.");
+    case "other-files":
+      return t("The old copy stayed: it has more videos than those that were replaced.");
+    case "from-before":
+    case "had-by-others":
+    case "still-used":
+    case "kept":
+    case "wanted":
+      return t("The old copy stayed: other titles may need it.");
+    case "chosen":
+    case "pinned":
+      return t("The old copy stayed: somebody chose it.");
+    case "somebody-watches":
+      return t("The old copy stayed: somebody was watching.");
+    case "new-copy-gone":
+    case "new-copy-unread":
+    case "account-frozen":
+      return t("The old copy stayed: Ether could not make sure that the new one is there.");
+    case "busy":
+      return t("The old copy stayed: its account was busy.");
+    case "keep-off":
+      return t("The old copy stayed: Keep was switched off.");
+    case "account-off":
+      return t("The old copy stayed: its account is switched off.");
+    case "not-wanted":
+      return t("Nothing was removed, because this title is not kept any more.");
+    case "import-pending":
+      return t("The old copy stayed: an import was under way.");
+    case "open":
+    case "lease":
+    case "being-added":
+    case "download-pending":
+    case "not-settled":
+    case "being-removed":
+      return t("The old copy stayed: it was in use.");
+    case "too-new":
+      return t("The old copy stayed: it was added only a short time before.");
+    case "unclear":
+      return t("The service did not say whether it removed the old copy.");
+    default:
+      return t("The old copy stayed.");
+  }
+}
+
+/**
  * What came of the last search, by the title's history. `since` is the mark from when a search
  * was seen here: then its end is told whatever it was, and no older one in its place. Without it
  * an end that could as well be that of the title's first search is left out.
@@ -208,7 +285,10 @@ export function copyOutcome(
     return t("The search ended without a better copy.");
   const last = newest(history);
   const time = relativeTime(last?.at);
-  if (last?.event === "replaced") return t("Replaced by a better copy {time}.", { time });
+  if (last?.event === "replaced")
+    return [t("Replaced by a better copy {time}.", { time }), oldCopy(history, last.replacement)]
+      .filter(Boolean)
+      .join(" ");
   if (last?.result === "none-better") return t("Nothing better found {time}.", { time });
   if (since === null) return null;
   switch (last?.result) {

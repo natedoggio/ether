@@ -806,7 +806,9 @@ is nothing to tell:
   `pick`; `result: "unproven"` when a Usenet provider denies articles of it that it
   may well have, so that not all of them could be proven), `replaced` (a better release
   took the place of the title's copy, here `name` and `size`; `result` says why:
-  `quality`, `score` or `revision`, a repair by its own group), `picked`, `pick-cleared`, `pick-ended` (the
+  `quality`, `score` or `revision`, a repair by its own group), `old-removed` (that copy, `name`,
+  was removed from its `account`), `old-stays` (it was not; `result` below; `replacement` is the same in these two and in the
+  `replaced` that they belong to, and each item of the copy has its own event), `picked`, `pick-cleared`, `pick-ended` (the
   pick of the release `name` ended with `result: "renumbered"`: the show's episodes have other numbers now, and nobody can
   tell which one it was for; `was` is that episode's id at the provider it was picked with. If the show lets go of the title, because that never had a copy,
   the show's history has the event as well), `switched-on` and `switched-off` (the
@@ -838,6 +840,32 @@ version, or not any more; what is held of it stays) or `renumbered` (the
   latest. `listId` is the list that keeps the title or did, for whoever may see that
   list. The owner alone gets `userId`, who acted, `askedBy`, whose request it was, and
   `approvedBy`, who approved that or switched the list on.
+
+The `result` of `old-stays`. In doubt a copy stays, and it is not asked about again:
+
+| `result` | The old copy stayed because |
+|---|---|
+| `shared-item` | its service can give several people the same item. Only on Real-Debrid is a replaced copy ever removed |
+| `keep-off` | Keep was switched off before it could go |
+| `account-off` | its account is switched off or was taken out |
+| `not-by-keep` | nothing shows that Keep's own add made it |
+| `from-before` | nobody counted who had it: Keep has it from before it counts that, or from a backup |
+| `had-by-others` | another title had it once, or got another copy in its place |
+| `still-used` | another kept title has it, for a day now |
+| `other-files` | it has a video that no replaced copy was |
+| `chosen`, `pinned` | a person chose or pinned it |
+| `not-wanted` | nobody keeps the title any more, so nothing is removed for it |
+| `new-copy-gone` | the title does not have the new copy any more, or its service does not have it |
+| `new-copy-unread` | nobody could say whether the new copy is there |
+| `account-frozen` | the account of the new copy reported too much missing at once |
+| `somebody-watches`, `busy` | somebody was watching, or the account was busy, for a day |
+| `import-pending`, `open`, `lease`, `being-added`, `being-removed` | an import was under way, or something was done with the copy, for a day |
+| `waited` | a day went by before it could be asked about |
+| `another-user`, `cluster` | the account has another user now, or several servers share the database |
+| `unclear` | the service was told to remove it and did not say what became of that. It is not told again |
+| `failed` | it could not be asked about |
+
+Other values are reasons of the clean-up of the account, with `-` for `_`.
 
 The `result` of `renumbered`:
 

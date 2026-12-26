@@ -419,5 +419,9 @@ ON CONFLICT(keep_id,protocol,content_key) DO UPDATE SET name=excluded.name,why=e
 		b.KeepID, was.Hold.Protocol, was.Hold.ContentKey, was.Name, string(b.Better), ms(at)); err != nil {
 		return err
 	}
-	return s.record(ctx, at, HistoryEvent{Title: b.TitleKey, Keep: b.KeepID, Event: EventReplaced, Result: string(b.Better), Name: was.Name, Size: was.FileSize})
+	if err := s.displaced(ctx, b, was, at); err != nil {
+		return err
+	}
+	return s.record(ctx, at, HistoryEvent{Title: b.TitleKey, Keep: b.KeepID, Event: EventReplaced, Result: string(b.Better), Name: was.Name, Size: was.FileSize,
+		Detail: HistoryDetail{Replacement: replacement(was.Hold.ID, b.HoldID, at)}})
 }

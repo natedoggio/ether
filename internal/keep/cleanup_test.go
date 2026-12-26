@@ -228,6 +228,41 @@ func TestCleanupIndexes(t *testing.T) {
 	}
 }
 
+// An import that is not done with a title may take its copy from a torrent by its hash, or from
+// any that has a file of the very size, whatever it is called. One that is done takes nothing.
+func TestImportNamesWhatItCouldTake(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	film := ImportTitle{Name: "Film", Wanted: true, Copies: []ImportCopy{{File: 1, Size: 43, Name: "Old"}}}
+	byHash := ImportTitle{Name: "Film", Wanted: true, Copies: []ImportCopy{{File: 1, Hash: strings.ToUpper(hashOf(10))}}}
+	show := ImportTitle{Name: "Show", Show: true, Copies: []ImportCopy{{File: 1, Size: 11}, {File: 2, Size: 43}}, Episodes: []ImportEpisode{{Season: 1, Episode: 1, File: 1}, {Season: 1, Episode: 2, File: 2}}}
+	sizeless := ImportTitle{Name: "Film", Wanted: true, Copies: []ImportCopy{{File: 1, Name: "Old"}}}
+	for _, tc := range []struct {
+		name  string
+		title ImportTitle
+		files []int64
+		want  bool
+	}{
+		{"a film by its torrent", byHash, []int64{7}, true},
+		{"a film by its size", film, []int64{43}, true},
+		{"a film by the size of a pack's second file", film, []int64{7, 43}, true},
+		{"an episode by its size", show, []int64{43}, true},
+		{"neither", film, []int64{4, 3, 430}, false},
+		{"neither, a show", show, []int64{12}, false},
+		{"a size that nobody knows", sizeless, []int64{43, 0}, false},
+		{"a name that reads like a size", ImportTitle{Name: `{"size":43}`, Copies: []ImportCopy{{File: 1, Name: `"size":43`}}}, []int64{43}, false},
+		{"files that nobody knows", film, nil, true},
+		{"no copy at all", ImportTitle{Name: "Film", Wanted: true}, nil, false},
+	} {
+		for _, step := range []int{ImportRead, ImportHistory, ImportReady, ImportConfirmed, ImportMissing, ImportGivenUp, ImportKept} {
+			must(db.ExecContext(t.Context(), `DELETE FROM keep_imports`))
+			must(db.ExecContext(t.Context(), `INSERT INTO keep_imports(source,item,by_id,step,detail,created_at) VALUES('s',1,1,?,?,1),('s',2,1,?,'{"name":"Another","copies":[{"name":"x"}]}',1)`, step, string(must(json.Marshal(tc.title))), step))
+			if got := must(s.ImportNames(t.Context(), hashOf(10), tc.files)); got != (tc.want && step != ImportKept) {
+				t.Errorf("%s, step %d: %t", tc.name, step, got)
+			}
+		}
+	}
+}
+
 // Until an import is done any item can be the copy of one of its titles. One of a title
 // that nothing was there for has its name (LookedFor).
 func TestImporting(t *testing.T) {

@@ -18,6 +18,19 @@ import (
 // for the row, can make the private attempt carrying its exact protection check.
 const reasonOwnerConfirmed claimReason = "owner-confirmed"
 
+// reasonBetterCopy is that of a copy that a better one took the place of (RemoveReplaced), and
+// grants as little by itself.
+const reasonBetterCopy claimReason = "better-copy"
+
+// removalAlone reports the purpose of a record of a removal by itself, and not of an add:
+// it says nothing about who made the item or used it, and rules out no login of the account.
+func removalAlone(purpose string) bool {
+	return purpose == string(reasonOwnerConfirmed) || purpose == string(reasonBetterCopy)
+}
+
+// removalsAlone is removalAlone for a query.
+const removalsAlone = `('` + string(reasonOwnerConfirmed) + `','` + string(reasonBetterCopy) + `')`
+
 // errCleanupUndecided is a removal its last steps did not allow, without a
 // reason the item has: a lock was not free, or the record of the removal
 // could not be stored.
@@ -38,6 +51,9 @@ type CleanupPreview struct {
 	unnamed CleanupUnnamed
 	expires time.Time
 	turn    uint64 // of the switch (Service.cleanupTurn)
+	// replaced: no person's, but of the one item that RemoveReplaced is about. It goes by
+	// what says that it was replaced, and not by the clean-up's switch.
+	replaced *Replaced
 
 	stopped bool // the removals' own: one runs at a time (Service.cleaning)
 	// removes is the reading of Kept that the removals share. It is not the preview's:
@@ -114,7 +130,7 @@ func (s *Service) PreviewCleanup(ctx context.Context, providerID string, src Cle
 	if src.DatabaseTime == nil {
 		return nil, Observation{}, nil, ErrCleanupUnavailable
 	}
-	unread, err := s.noteAllStored(ctx)
+	private, err := s.noteAllStored(ctx)
 	if err != nil {
 		return nil, Observation{}, nil, err
 	}
@@ -122,20 +138,20 @@ func (s *Service) PreviewCleanup(ctx context.Context, providerID string, src Cle
 	if o.Err != nil {
 		return nil, Observation{}, nil, o.Err
 	}
-	p, uses, err := s.previewCleanup(ctx, o, src, unread, turn)
+	p, uses, err := s.previewCleanup(ctx, o, src, private, turn)
 	return p, o, uses, err
 }
 
 // previewCleanup is the preview by this reading. unread are the torrents of which nobody
 // can tell whether they are private.
-func (s *Service) previewCleanup(ctx context.Context, o Observation, src CleanupSources, unread map[string]bool, turn uint64) (*CleanupPreview, []CleanupUse, error) {
+func (s *Service) previewCleanup(ctx context.Context, o Observation, src CleanupSources, private map[string]bool, turn uint64) (*CleanupPreview, []CleanupUse, error) {
 	o.Rows = slices.Clone(o.Rows)
 	uses, unnamed, err := s.cleanupRows(ctx, o, nil, src, newClaimID(), false, cleanupReading{})
 	if err != nil {
 		return nil, nil, err
 	}
 	for i, r := range o.Rows {
-		if unread[r.Hash] {
+		if private[r.Hash] {
 			uses[i].add(CleanupPrivate) // for all anybody can tell
 		}
 	}
@@ -268,7 +284,11 @@ func (p *CleanupPreview) remove(ctx context.Context, permit *CleanupPermit, inde
 	defer cancel()
 	defer context.AfterFunc(ctx, cancel)()
 	ctx = work
-	if err := s.cleanupReady(ctx); err != nil {
+	ready := s.cleanupReady
+	if p.replaced != nil {
+		ready = s.removalsReady
+	}
+	if err := ready(ctx); err != nil {
 		return res, err
 	}
 	if !p.sameTurn() {
@@ -376,15 +396,23 @@ func (p *CleanupPreview) remove(ctx context.Context, permit *CleanupPermit, inde
 		defer cancel()
 		check := o
 		check.Rows = []ObservedItem{item}
-		paths := make([]string, len(files))
-		for i, f := range files {
-			paths[i] = f.Path
-		}
 		var failed error
-		a = s.cleanupAttempt(e, item, newClaimID())
+		reason := reasonOwnerConfirmed
+		if p.replaced != nil {
+			reason = reasonBetterCopy
+		}
+		a = s.cleanupAttempt(e, item, newClaimID(), reason)
 		a.shown = &shownItem{display: o.Display[item], turn: p.turn}
 		a.confirmed = func(ctx context.Context) bool {
-			uses, _, err := s.cleanupRows(ctx, check, beside, p.sources, a.id, used, cleanupReading{p.removes, true, paths})
+			var private map[string]bool
+			var err error
+			if p.replaced != nil { // a person's clean-up reads all of it with its list
+				private, err = s.noteStoredSince(ctx, p.replaced.stored)
+			}
+			var uses []CleanupUse
+			if err == nil {
+				uses, _, err = s.cleanupRows(ctx, check, beside, p.sources, a.id, used, cleanupReading{p.removes, true, files, p.replaced != nil})
+			}
 			if errors.Is(cmp.Or(ctx.Err(), err), context.DeadlineExceeded) && caller.Err() == nil && !errors.Is(context.Cause(ctx), errKeepReadSlow) {
 				failed = ErrCleanupSlow // nothing is asked of the provider there, and it did not take the time before
 				return false
@@ -393,20 +421,41 @@ func (p *CleanupPreview) remove(ctx context.Context, permit *CleanupPermit, inde
 				failed = cmp.Or(ctx.Err(), err)
 				return false
 			}
-			if uses[0].passes() {
+			if uses[0].passes() && p.replaced == nil {
 				failed = errCleanupInUse
 				return false
+			}
+			if private[item.Hash] {
+				uses[0].add(CleanupPrivate) // for all anybody can tell
 			}
 			if uses[0].Protected() {
 				skip(uses[0])
 				return false
 			}
+			if p.replaced != nil {
+				if made, err := s.keepMade(ctx, *p.replaced, a.id); err != nil {
+					failed = err
+					return false
+				} else if !made {
+					skip(CleanupUse{Reasons: []CleanupReason{ReplacedNotMade}})
+					return false
+				}
+			}
 			return current() && ctx.Err() == nil && caller.Err() == nil
+		}
+		if p.replaced != nil {
+			a.last = func(ctx context.Context, still func(context.Context) bool) bool {
+				err := p.replaced.last(ctx, still)
+				if err != nil && !errors.Is(err, errStillStays) {
+					failed = err
+				}
+				return err == nil
+			}
 		}
 		if err := a.record(ctx); err != nil {
 			return err
 		}
-		snap, err := removeProviderItem(ctx, a, reasonOwnerConfirmed, item.ID, true, nil, e.p.Remove)
+		snap, err := removeProviderItem(ctx, a, reason, item.ID, true, nil, e.p.Remove)
 		if failed != nil {
 			return failed
 		}
@@ -414,7 +463,7 @@ func (p *CleanupPreview) remove(ctx context.Context, permit *CleanupPermit, inde
 			return err
 		}
 		if snap.key.Veto == "" && !snap.deferred {
-			a.removed(reasonOwnerConfirmed)
+			a.removed(reason)
 			res = CleanupResult{Outcome: CleanupRemoved}
 		} else if res.Outcome == "" && a.shown.changed.Load() {
 			res.Outcome = CleanupChanged
@@ -443,9 +492,9 @@ func (p *CleanupPreview) remove(ctx context.Context, permit *CleanupPermit, inde
 
 // cleanupAttempt names one listed item to the removal rules. It claims no
 // creation, and nothing is written until record.
-func (s *Service) cleanupAttempt(e *entry, item ObservedItem, claim string) *claimAttempt {
+func (s *Service) cleanupAttempt(e *entry, item ObservedItem, claim string, reason claimReason) *claimAttempt {
 	cfg := e.config()
-	scope := &claimScope{svc: s, w: s.claims, now: s.now, providerID: cfg.ID, kind: cfg.Kind, accountFP: e.accountFP(), hash: item.Hash, installID: s.opts.InstallID, pacer: e.api, purpose: string(reasonOwnerConfirmed)}
+	scope := &claimScope{svc: s, w: s.claims, now: s.now, providerID: cfg.ID, kind: cfg.Kind, accountFP: e.accountFP(), hash: item.Hash, installID: s.opts.InstallID, pacer: e.api, purpose: string(reason)}
 	return &claimAttempt{scope: scope, id: claim, itemID: item.ID, itemKind: itemTorrent, inline: true, extra: true}
 }
 
@@ -545,13 +594,14 @@ func (s *Service) CleanupSettled(ctx context.Context) error {
 // lock every open and every acquisition takes, either the item was taken up
 // or its torrent is being acquired, or later opens are told that it is gone
 // and later acquisitions wait. The very last question is whether the clean-up
-// was switched off since the preview: once it is, nothing leaves.
+// was switched off since the preview: once it is, nothing leaves. A replaced copy's
+// goes by Keep's last question, asked just before (claimAttempt.last).
 func (a *claimAttempt) ownerSends(id string) bool {
 	s := a.scope.svc
 	s.playTrialsMu.Lock()
 	defer s.playTrialsMu.Unlock()
 	p := s.pendingRemovals[removalKey{a.scope.accountFP, id}]
-	if p == nil || p.taken.Load() || s.acquiring[acquireKey{a.scope.kind, torrentKey(a.scope.hash)}] > 0 || s.cleanupTurn.Load() != a.shown.turn {
+	if p == nil || p.taken.Load() || s.acquiring[acquireKey{a.scope.kind, torrentKey(a.scope.hash)}] > 0 || a.last == nil && s.cleanupTurn.Load() != a.shown.turn {
 		return false
 	}
 	p.sent, p.gone = true, make(chan struct{})

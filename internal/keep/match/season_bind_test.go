@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -324,6 +325,46 @@ func (w *seasonShow) improve(episodes int) (map[int]keep.Filled, error) {
 		out[i+1] = got[id]
 	}
 	return out, err
+}
+
+// Once the episodes got the better pack, which takes a transaction for each few of them, the
+// torrent that they had may leave its account: if they are all that ever had it.
+func TestBetterEpisodesLeaveTheirPack(t *testing.T) {
+	const episodes = 5
+	w := betterShow(t, episodes)
+	ctx := t.Context()
+	db := dbOf(w.Store)
+	goes := func(provider string) (bool, bool) { return provider == "one", true }
+	must(db.ExecContext(ctx, `UPDATE keep_routes SET origin='added',claim_id='claim' WHERE item_id='old'`))
+	if _, ok, _ := w.Store.NextReplaced(time.Now()); ok {
+		t.Fatal("something was replaced before")
+	}
+	for _, half := range [][]int{{1, 3}, {4, 5}} {
+		var ids []int64
+		for _, ep := range half {
+			ids = append(ids, w.of(ep).ID)
+		}
+		if got, err := w.BetterEpisodes(ctx, w.show.ID, fixtureHash, ids); err != nil || got[ids[0]] != keep.FilledBound || got[ids[1]] != keep.FilledBound {
+			t.Fatal(got, err)
+		}
+		c, ok, _ := w.Store.NextReplaced(time.Now())
+		_, why, waits, _, err := w.Store.AskReplaced(ctx, c, "", goes)
+		if check(t, err); !ok || half[0] == 1 && (len(c.Titles) != 2 || why != keep.StaysUsed || !waits) {
+			t.Errorf("after episodes %d: %d titles, %q", half, len(c.Titles), why)
+		}
+		if half[0] == 1 {
+			continue
+		}
+		// The second episode had it too, and lost it in another way (betterShow).
+		if len(c.Titles) != episodes-1 || why != keep.StaysElse || waits {
+			t.Errorf("after all: %d titles, %q", len(c.Titles), why)
+		}
+		must(db.ExecContext(ctx, `UPDATE keep_holds SET attached=attached-1 WHERE id=?`, c.Old))
+		ask, why, _, none, err := w.Store.AskReplaced(ctx, c, "", goes)
+		if check(t, err); why != "" || none || ask.Old.ItemID != "old" || ask.NewHash != fixtureHash {
+			t.Errorf("without that one: %+v, %q", ask, why)
+		}
+	}
 }
 
 // The episodes that have a copy get their own file of a pack that one of them was bound

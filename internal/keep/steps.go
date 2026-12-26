@@ -13,6 +13,7 @@ const (
 	importIntoStep = 66 // imports into a version, their marks, and lists that name versions
 	checkLineStep  = 67 // the index of the line in which kept NZBs are checked
 	feedNZBStep    = 68 // changes no table: NZBs of the feeds
+	replacedStep   = 69 // who ever had a copy, before an old one is removed
 )
 
 func init() {

@@ -1417,8 +1417,11 @@ For an imported profile a sync sets all of this again, except that off stays off
 The page of a kept film or episode shows its copy under **Kept copy**, and what
 the profile still wants. **Look for a better copy** searches once. The title
 keeps its copy until a better one is there, and says afterwards whether there was
-one. The copy that it had before stays on your account: Ether does not remove it
-by itself. If Ether may not replace the copy, it says why: you picked it yourself, for
+one. On Real-Debrid the copy that it had before is then removed, if Ether added it
+itself, everything in it has been replaced by the same new release, and that one is
+there. In any doubt it stays, as it always does on the other services, and the page
+says why. While somebody watches it waits, for a day at most. A copy that Ether kept
+before it had this, or before a backup was restored, stays too. If Ether may not replace the copy, it says why: you picked it yourself, for
 example. This needs permission to manage Sources.
 
 ## How releases are ranked

@@ -213,9 +213,11 @@ var keepPreSendSentinels = []struct {
 	{"ErrCleanupUnconfirmed", ErrCleanupUnconfirmed, KeepPreSendUnnamed},
 	{"ErrCleanupUnknownPin", ErrCleanupUnknownPin, KeepPreSendUnnamed},
 	{"ErrCleanupUnsupported", ErrCleanupUnsupported, KeepPreSendUnnamed},
+	{"errBeingRemoved", errBeingRemoved, KeepPreSendLater},
 	{"errCleanupBusy", errCleanupBusy, KeepPreSendLater},
 	{"errCleanupInUse", errCleanupInUse, KeepPreSendLater},
 	{"errCleanupUndecided", errCleanupUndecided, KeepPreSendLater},
+	{"errStillStays", errStillStays, KeepPreSendUnnamed},
 	// The account restore's own: the matcher makes none of its adds.
 	{"ErrAccountAmbiguous", ErrAccountAmbiguous, KeepPreSendUnnamed},
 	{"ErrRestoreAccount", ErrRestoreAccount, KeepPreSendUnnamed},

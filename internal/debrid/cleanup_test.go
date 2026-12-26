@@ -243,6 +243,7 @@ type cleanupCopy struct {
 	files     string // its file list, as the kind writes it; "" for the usual one
 	gone      bool   // after the listing
 	unread    bool   // its own answer is an error
+	hash      string // of another torrent; "" for the item's own
 }
 
 var cleanupKinds = []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox}
@@ -252,13 +253,13 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 	r := &cleanupRig{t: t, db: db, kind: kind, id: fmt.Sprint(1000 + serial), hash: fmt.Sprintf("%040x", 1000+serial), state: obsHeld(kind), added: obsTime.Add(-24 * time.Hour), user: "owner"}
 	i := slices.IndexFunc(obsRowProviders(), func(p obsRowProvider) bool { return p.kind == kind })
 	rows := obsRowProviders()[i]
-	rowOf := func(id, state string, added time.Time) string {
+	rowOf := func(id, state string, added time.Time, hash ...string) string {
 		date := map[string]string{
 			config.DebridRealDebrid: `"added":"` + added.Format(time.RFC3339Nano) + `"`,
 			config.DebridAllDebrid:  fmt.Sprintf(`"uploadDate":%d`, added.Unix()),
 			config.DebridTorBox:     `"created_at":"` + added.Format(time.RFC3339Nano) + `"`,
 		}[kind]
-		out := strings.TrimSuffix(rows.row(id, r.hash, state), "}")
+		out := strings.TrimSuffix(rows.row(id, cmp.Or(append(hash, r.hash)...), state), "}")
 		if added.IsZero() {
 			return out + "}"
 		}
@@ -301,12 +302,12 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 				return map[string]int{config.DebridAllDebrid: 200}[kind], "", true
 			case q.Method == http.MethodGet:
 				files := cmp.Or(c.files, `"files":[{"id":1,"path":"/a.mkv","name":"a.mkv","bytes":5,"size":5,"selected":1}],"links":["https://p.invalid/1"]`)
-				one := strings.TrimSuffix(rowOf(c.id, c.state, c.added), "}") + "," + files + "}"
+				one := strings.TrimSuffix(rowOf(c.id, c.state, c.added, c.hash), "}") + "," + files + "}"
 				switch kind {
 				case config.DebridTorBox:
 					one = `{"success":true,"data":` + one + `}`
 				case config.DebridAllDebrid:
-					one = rows.list(rowOf(c.id, c.state, c.added))
+					one = rows.list(rowOf(c.id, c.state, c.added, c.hash))
 				}
 				return 200, one, true
 			default:
@@ -396,7 +397,7 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 				if q.URL.Query().Get("id") != "" {
 					break // asked for one
 				}
-				all = append(all, rowOf(c.id, c.state, c.added))
+				all = append(all, rowOf(c.id, c.state, c.added, c.hash))
 			}
 			return 200, rows.list(strings.Join(all, ","))
 		}
@@ -508,7 +509,7 @@ func (r *cleanupRig) sources() CleanupSources {
 			r.asked = append(r.asked, reading)
 			looking := make([]bool, len(items))
 			for i := range looking {
-				looking[i] = r.looking || r.spelled && items[i].Goes || r.ofFile != "" && slices.ContainsFunc(items[i].Files, func(f string) bool { return strings.HasSuffix(f, r.ofFile) })
+				looking[i] = r.looking || r.spelled && items[i].Goes || r.ofFile != "" && slices.ContainsFunc(items[i].Files, func(f KeepFile) bool { return strings.HasSuffix(f.Path, r.ofFile) })
 			}
 			return KeptNames{Wanted: r.wanted, Seen: r.seen, Left: r.left, Looking: looking, Unread: r.unread}, r.keptErr
 		},
@@ -531,13 +532,7 @@ func (r *cleanupRig) claim(account, purpose, state, outcome, remove, item, hash 
 // The one table of reasons: which are final, and which are looked for only
 // where none of those is.
 func TestCleanupReasonKinds(t *testing.T) {
-	liftable := map[CleanupReason]bool{
-		CleanupPlaying: false, CleanupLeased: false, CleanupAcquiring: false, CleanupPending: false, CleanupOpenClaim: false,
-		CleanupUnclearSend: false, CleanupRemoving: false, CleanupKept: false, CleanupPinned: false, CleanupChosen: false,
-		CleanupStays: false, CleanupImport: false, CleanupRecent: false, CleanupUndated: false, CleanupState: false, CleanupFiles: false, CleanupPrivate: false,
-		CleanupWanted: false, CleanupSeen: false, CleanupLooking: false, CleanupUnread: false, CleanupKeptUnread: false, CleanupKeptCopy: true, CleanupUsedBefore: true, CleanupKeptBefore: true,
-	}
-	for why, want := range liftable {
+	for why, want := range cleanupReasons {
 		if why.Liftable() != want {
 			t.Errorf("%s: liftable %t", why, !want)
 		}
@@ -545,6 +540,14 @@ func TestCleanupReasonKinds(t *testing.T) {
 	if CleanupReason("new").Liftable() {
 		t.Error("an unlisted reason is final")
 	}
+}
+
+// cleanupReasons are all of them, and whether each is liftable.
+var cleanupReasons = map[CleanupReason]bool{
+	CleanupPlaying: false, CleanupLeased: false, CleanupAcquiring: false, CleanupPending: false, CleanupOpenClaim: false,
+	CleanupUnclearSend: false, CleanupRemoving: false, CleanupKept: false, CleanupPinned: false, CleanupChosen: false,
+	CleanupStays: false, CleanupImport: false, CleanupRecent: false, CleanupUndated: false, CleanupState: false, CleanupFiles: false, CleanupPrivate: false,
+	CleanupWanted: false, CleanupSeen: false, CleanupLooking: false, CleanupUnread: false, CleanupKeptUnread: false, CleanupKeptCopy: true, CleanupUsedBefore: true, CleanupKeptBefore: true,
 }
 
 type cleanupCase struct {
@@ -652,6 +655,9 @@ func cleanupCases() []cleanupCase {
 		}},
 		{"removed by the owner before", "", nil, func(r *cleanupRig) {
 			r.claim("gone", string(reasonOwnerConfirmed), claimNotAdded, "", removeKept, r.id, r.hash)
+		}},
+		{"removed before since a better copy came", "", nil, func(r *cleanupRig) {
+			r.claim("gone", string(reasonBetterCopy), claimNotAdded, "", removeKept, r.id, r.hash)
 		}},
 		// The same memory with something still open is final.
 		{"played, and claimed now", CleanupAcquiring, nil, func(r *cleanupRig) {
@@ -1642,7 +1648,7 @@ func TestCleanupAgainstAcquire(t *testing.T) {
 			started := make(chan error, 1)
 			// A trial's removal of the same item, still waiting for its record,
 			// is no reason to wait longer than for the owner's delete.
-			other := r.cleanupAttempt(r.entryByID("account"), ObservedItem{Kind: ObservedTorrent, Hash: r.hash, ID: r.id}, newClaimID())
+			other := r.cleanupAttempt(r.entryByID("account"), ObservedItem{Kind: ObservedTorrent, Hash: r.hash, ID: r.id}, newClaimID(), reasonOwnerConfirmed)
 			other.scope.purpose = purposeTrial
 			var release func()
 			r.onDelete = func() {

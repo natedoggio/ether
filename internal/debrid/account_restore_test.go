@@ -2023,6 +2023,7 @@ func TestRestoreUnsent(t *testing.T) {
 		"errKeepPlayWaiting":        {errKeepPlayWaiting, waits},
 		"errKeepRefusalWait":        {errKeepRefusalWait, waits},
 		"errRestoreTaken":           {errRestoreTaken, waits},
+		"errBeingRemoved":           {errBeingRemoved, waits},
 		"errCleanupBusy":            {errCleanupBusy, waits},
 		"entryPausedError":          {&entryPausedError{text: "x"}, waits},
 		"errKeepUnproven":           {errKeepUnproven, waits},
@@ -2076,7 +2077,7 @@ func TestRestoreUnsent(t *testing.T) {
 	ofAccount := strings.Fields(`ErrRateLimited ErrDownloadLimit errRDAddPaused errKeepPaced ErrKeepNoPlace errKeepDownload errKeepPlayWaiting errBackgroundUndecided entryPausedError errKeepAccountPaused core.ErrDownloadLimit
 		core.ErrDebridAddPaced core.ErrDebridThrottled core.ErrWaitingForSlot core.ErrBudgetExhausted
 		ErrAuth ErrStoredLimit errAddsPaused ErrKeepAddsOff
-		errCleanupBusy errRestoreTaken errKeepClosed errKeepLogin errKeepRefusalWait errKeepTrialStays errKeepDownloadOff errRestoreRecord ErrRestoreAccount ErrRestoreDownloads`)
+		errBeingRemoved errCleanupBusy errRestoreTaken errKeepClosed errKeepLogin errKeepRefusalWait errKeepTrialStays errKeepDownloadOff errRestoreRecord ErrRestoreAccount ErrRestoreDownloads`)
 	elsewhere := strings.Fields(`
 		ErrAccountAmbiguous ErrAccountsChanged ErrCleanupBackup ErrCleanupChoice ErrCleanupCluster ErrCleanupImport
 		ErrCleanupNoKeep ErrCleanupNotReady ErrCleanupOff ErrCleanupPins ErrCleanupPreview ErrCleanupSlow ErrCleanupUnavailable
@@ -2092,6 +2093,7 @@ func TestRestoreUnsent(t *testing.T) {
 		errRDNoLink errRemovalKept errRemovalQuery errRestoreChoice errRestoreConverting errRestoreFailed
 		errRestoreNotOurs errRestoreUnfinished errRunCancelled errSelectionMismatch errSpeedDialBusy
 		errKeepDead errKeepLeftover errKeepCacheUnread errCloudCache errRemovalTouched errTrialUnread errKeepReadSlow ErrKeepRequestsSpent errServerAsked errServerStillFails
+		errStillStays
 	`)
 	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
 		run := r.mustBegin()

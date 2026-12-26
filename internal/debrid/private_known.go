@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -97,37 +98,65 @@ const storedPage = 1000
 // stored later is noted as it is stored (savePayload), and another
 // server's is found by StoredPrivate.
 func (s *Service) NoteStoredPrivate(ctx context.Context) error {
-	return s.noteStored(ctx, `CASE WHEN payload LIKE '%"private":true%' THEN payload ELSE '' END`, func(string, string) error { return nil })
+	return s.noteStored(ctx, `CASE WHEN payload LIKE '%"private":true%' THEN payload ELSE '' END`, func(string, string, Payload, error) error { return nil })
 }
 
 // storedHash finds the torrent of a descriptor that is no longer whole.
 var storedHash = regexp.MustCompile(`"infoHash"\s*:\s*"([0-9A-Za-z]+)"`)
 
-// noteAllStored is NoteStoredPrivate for the account clean-up. A descriptor that
-// cannot be read may be a private torrent's: it returns the torrents such ones
-// name. One that names none could be any torrent's, and is an error.
-func (s *Service) noteAllStored(ctx context.Context) (unread map[string]bool, err error) {
-	unread = map[string]bool{}
-	return unread, s.noteStored(ctx, `payload`, func(release, raw string) error {
+// noteAllStored is NoteStoredPrivate for the account clean-up, and says itself which torrents the
+// descriptors call private: what this process notes it can forget (core.PrivateHashSeen). A
+// descriptor that cannot be read may be a private torrent's, so the one it names is among them.
+// One that names none could be any torrent's, and is an error.
+func (s *Service) noteAllStored(ctx context.Context) (private map[string]bool, err error) {
+	private = map[string]bool{}
+	return private, s.noteStored(ctx, `payload`, privateInto(private))
+}
+
+// storedHeard hears what a stored descriptor says, or that it cannot be read.
+type storedHeard func(release, raw string, p Payload, unread error) error
+
+// privateInto puts the torrents that are or may be private into private.
+func privateInto(private map[string]bool) storedHeard {
+	return func(release, raw string, p Payload, unread error) error {
+		if unread == nil {
+			if hash := normalizeBareHash(p.InfoHash); p.Private && hash != "" {
+				private[hash] = true
+			}
+			return nil
+		}
 		found := storedHash.FindStringSubmatch(raw)
 		if found == nil || normalizeBareHash(found[1]) == "" {
 			return fmt.Errorf("debrid: the stored descriptor of release %q cannot be read and names no torrent", release)
 		}
-		unread[normalizeBareHash(found[1])] = true
+		private[normalizeBareHash(found[1])] = true
 		return nil
-	})
+	}
+}
+
+// storedSinceSQL reads the descriptors stored from a time on, by the index on it.
+const storedSinceSQL = `SELECT release_key, payload FROM debrid_payloads WHERE updated_at>=?`
+
+// noteStoredSince is what noteAllStored would find that was not there yet when it began, at
+// began: the few descriptors stored since, in one statement, for a check that holds a
+// transaction up. The margin is for one that was committed late or by another clock.
+func (s *Service) noteStoredSince(ctx context.Context, began time.Time) (private map[string]bool, err error) {
+	private = map[string]bool{}
+	if s.db != nil {
+		_, _, err = s.noteStoredRows(ctx, privateInto(private), storedSinceSQL, began.Add(-cleanupClockMargin).Unix())
+	}
+	return private, err
 }
 
 // noteStored notes the private ones among the stored descriptors, as column
-// gives them; an empty one is passed over. unread decides about one that cannot
-// be read.
-func (s *Service) noteStored(ctx context.Context, column string, unread func(release, raw string) error) error {
+// gives them; an empty one is passed over. heard hears each of the others.
+func (s *Service) noteStored(ctx context.Context, column string, heard storedHeard) error {
 	if s.db == nil {
 		return nil
 	}
 	for after, n := "", storedPage; n == storedPage; {
 		var err error
-		if after, n, err = s.noteStoredPage(ctx, after, column, unread); err != nil {
+		if after, n, err = s.noteStoredPage(ctx, after, column, heard); err != nil {
 			return err
 		}
 	}
@@ -136,9 +165,14 @@ func (s *Service) noteStored(ctx context.Context, column string, unread func(rel
 
 // noteStoredPage notes the page of descriptors after key after, and
 // returns its last key and how many rows it had.
-func (s *Service) noteStoredPage(ctx context.Context, after, column string, unread func(release, raw string) error) (last string, n int, err error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT release_key, `+column+`
+func (s *Service) noteStoredPage(ctx context.Context, after, column string, heard storedHeard) (last string, n int, err error) {
+	return s.noteStoredRows(ctx, heard, `SELECT release_key, `+column+`
 FROM debrid_payloads WHERE release_key>? ORDER BY release_key LIMIT ?`, after, storedPage)
+}
+
+// noteStoredRows notes the descriptors that query gives.
+func (s *Service) noteStoredRows(ctx context.Context, heard storedHeard, query string, args ...any) (last string, n int, err error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return "", 0, err
 	}
@@ -153,12 +187,10 @@ FROM debrid_payloads WHERE release_key>? ORDER BY release_key LIMIT ?`, after, s
 			continue
 		}
 		p, err := DecodePayload([]byte(raw))
-		if err != nil {
-			err = unread(last, raw)
-		} else if p.Private && p.InfoHash != "" {
+		if err == nil && p.Private && p.InfoHash != "" {
 			hashes = append(hashes, p.InfoHash)
 		}
-		if err != nil {
+		if err := heard(last, raw, p, err); err != nil {
 			return "", 0, err
 		}
 	}

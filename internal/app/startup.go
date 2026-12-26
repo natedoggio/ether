@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/backup"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/startup"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -388,6 +389,9 @@ var restoreCheckpoint = store.CheckpointFull
 // held off fails the start, which puts the original data back. With
 // PostgreSQL's default durability settings, commit waits for the local WAL
 // flush, and nothing more is done.
+//
+// It has Keep forget in the same way who had its copies when the backup was made, so that
+// it removes none of them by itself (keep.ForgetAttached).
 func (a *App) revokeRestoredOwnerAPI(ctx context.Context) error {
 	if !a.restoreApplied() && !a.dumpImported {
 		return nil
@@ -395,6 +399,9 @@ func (a *App) revokeRestoredOwnerAPI(ctx context.Context) error {
 	n, err := identity.RevokeAllOwnerAPI(ctx, a.db)
 	if err != nil {
 		return startFail(startup.FailRestore, fmt.Errorf("revoke owner API tokens after the restore: %w", err))
+	}
+	if err := keep.ForgetAttached(ctx, a.db); err != nil {
+		return startFail(startup.FailRestore, fmt.Errorf("forget who had the kept copies after the restore: %w", err))
 	}
 	if a.restoreApplied() && store.DialectOf(a.db) != store.Postgres {
 		if err := restoreCheckpoint(ctx, a.db); err != nil {

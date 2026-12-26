@@ -90,6 +90,14 @@ func (s *Store) AddStatus() AddStatus {
 type measures struct {
 	presses int
 	settled []settledFact
+	// replaced are the copies that got a better one in their place (replaced.go).
+	replaced []Displaced
+}
+
+// measured hands on what a transaction measured, after its commit.
+func (s *Store) measured(m measures) {
+	s.adds.apply(m)
+	s.changes.replaced.add(m.replaced)
 }
 
 type settledFact struct {

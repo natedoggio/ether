@@ -596,7 +596,7 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 		if e.Event == keep.EventSeasonSearched || e.Event == keep.EventSeasonLead {
 			m["season"] = e.Detail.Season
 		}
-		for name, v := range map[string]string{"why": e.Detail.Why, "coverage": e.Detail.Coverage, "reason": e.Detail.Reason, "was": e.Detail.Was, "now": e.Detail.Now} {
+		for name, v := range map[string]string{"why": e.Detail.Why, "coverage": e.Detail.Coverage, "reason": e.Detail.Reason, "was": e.Detail.Was, "now": e.Detail.Now, "replacement": e.Detail.Replacement} {
 			if v != "" {
 				m[name] = v
 			}

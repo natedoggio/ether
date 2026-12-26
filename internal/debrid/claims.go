@@ -193,9 +193,11 @@ func claimOutcome(err error) string {
 
 // claimAttempt is one add request and its row.
 type claimAttempt struct {
-	confirmed func(context.Context) bool // only an owner-confirmed preview
-	scope     *claimScope
-	id        string
+	confirmed func(context.Context) bool // only an owner-confirmed preview, or a replaced copy
+	// Only a replaced copy: Keep's last question. still is the whole last check of the delete.
+	last  func(ctx context.Context, still func(context.Context) bool) bool
+	scope *claimScope
+	id    string
 
 	mu        sync.Mutex
 	site      string

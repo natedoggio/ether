@@ -86,7 +86,13 @@ func (s *Store) putHold(ctx context.Context, h Hold, former int64) (Hold, error)
 				return err
 			}
 		}
-		got, err := scanHold(tx.QueryRowContext(ctx, `INSERT INTO keep_holds(release_id,protocol,content_key,vault_key,name,size,created_at,verified_at) VALUES(?,?,?,?,?,?,?,?)
+		count, none := ``, ``
+		if ok, err := s.WithTx(tx).applied(ctx, "keep", attachedStep); err != nil {
+			return err
+		} else if ok { // nobody had it yet
+			count, none = `,attached`, `,0`
+		}
+		got, err := scanHold(tx.QueryRowContext(ctx, `INSERT INTO keep_holds(release_id,protocol,content_key,vault_key,name,size,created_at,verified_at`+count+`) VALUES(?,?,?,?,?,?,?,?`+none+`)
 ON CONFLICT(protocol,content_key) DO UPDATE SET
  release_id=CASE WHEN excluded.release_id<>'' THEN excluded.release_id ELSE keep_holds.release_id END,
  size=CASE WHEN excluded.size>0 THEN excluded.size ELSE keep_holds.size END,

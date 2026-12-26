@@ -215,6 +215,56 @@ describe("a search for a better copy", () => {
     expect(screen.getByRole("status")).toHaveTextContent(/^Replaced by a better copy/);
   });
 
+  it.each<[string, NonNullable<KeptCopyAnswer["history"]>, RegExp]>([
+    ["nothing yet", [], /^Replaced by a better copy [^.]*\.$/],
+    ["its removal", [{ event: "old-removed" }], /\. Removed the old copy\.$/],
+    [
+      "why it stayed",
+      [{ event: "old-stays", result: "shared-item" }],
+      /\. The old copy stayed: its service can share it with other people\.$/,
+    ],
+    ["another reason", [{ event: "old-stays", result: "new" }], /\. The old copy stayed\.$/],
+    [
+      "that Keep was switched off for",
+      [{ event: "old-stays", result: "keep-off" }],
+      /\. The old copy stayed: Keep was switched off\.$/,
+    ],
+    [
+      "that is no more wanted",
+      [{ event: "old-stays", result: "not-wanted" }],
+      /\. Nothing was removed, because this title is not kept any more\.$/,
+    ],
+    [
+      "on two items with one end",
+      [
+        { event: "old-removed", account: "one" },
+        { event: "old-removed", account: "two" },
+      ],
+      /\. Removed the old copy\.$/,
+    ],
+    [
+      "on two items with an end each",
+      [
+        { event: "old-stays", result: "unclear", account: "two" },
+        { event: "old-removed", account: "one" },
+      ],
+      /\. one: Removed the old copy\. two: The service did not say whether it removed the old copy\.$/,
+    ],
+  ])("tells of the old copy %s", async (_name, of, words) => {
+    // The copy before it has its end last, and the one before that long ago.
+    const other = { event: "old-stays", result: "new-copy-gone", replacement: "1-2-3" };
+    const replaced = { event: "replaced", result: "quality", at, replacement: "2-3-4" };
+    show(
+      answer({}, [
+        other,
+        ...of.map((is) => ({ ...is, replacement: "2-3-4" })),
+        replaced,
+        { event: "old-removed", at: "2026-01-01T00:00:00Z", replacement: "0-1-2" },
+      ]),
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent(words);
+  });
+
   it("does not tell an older end as that of this search", async () => {
     const old = [{ event: "searched", result: "none-better", at: "2026-01-01T00:00:00Z" }];
     const server = show(answer({}, old), () => {

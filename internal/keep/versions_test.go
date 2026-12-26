@@ -1891,7 +1891,7 @@ func TestStatementsOfOneVersion(t *testing.T) {
 	j, d := openAdd(t, s, clock, 7)
 	costs("a settlement", func(ctx context.Context) {
 		must(s.SettleDispatch(ctx, inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptReady, ItemID: "T1"}, Publication: pubFor(d, "T1")}, park))
-	}, [2]int{33, 38})
+	}, [2]int{34, 39})
 }
 
 // And so do the presses on titles in one version, and what a show does with its episodes:

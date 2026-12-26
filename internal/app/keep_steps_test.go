@@ -52,6 +52,8 @@ func TestKeepGatesAskForTheirSteps(t *testing.T) {
 		// A server from before it does not look at the other versions, and each of them finds what
 		// is there when it is searched for.
 		{"", nil, []string{"keep_bindings.beside_at", "keep_bindings.beside_from"}, nil},
+		// The database counts by itself.
+		{"", nil, []string{"keep_holds.attached"}, nil},
 	} {
 		asks := 0
 		for step := last; gate.known != nil && step > 0; step-- {

@@ -84,8 +84,10 @@ const (
 	EventSearched        = "searched" // a search that answered; name is the release it chose
 	EventAddStarted      = "add-started"
 	EventAddEnded        = "add-ended"
-	EventTied            = "tied"     // bound to a copy that was already there
-	EventReplaced        = "replaced" // a better copy took the place of its own; name is the one it had, result why (core.KeepWhy)
+	EventTied            = "tied"        // bound to a copy that was already there
+	EventReplaced        = "replaced"    // a better copy took the place of its own; name is the one it had, result why (core.KeepWhy)
+	EventOldRemoved      = "old-removed" // that one was removed from its account
+	EventOldStays        = "old-stays"   // it was not; result says why (StaysShared and those after it)
 	EventPicked          = "picked"
 	EventPickCleared     = "pick-cleared"
 	EventPickEnded       = "pick-ended"      // nobody can tell which episode it was for (endPicks); of the show, once that lets go of the title
@@ -132,6 +134,8 @@ type HistoryDetail struct {
 	Now      string `json:"now,omitempty"`           // a person has this one looked for in its place
 	Season   int    `json:"season,omitempty"`        // of a show's event that is about one
 	Missing  bool   `json:"sourceMissing,omitempty"` // the search went without a source that did not answer
+	// Replacement is the same in a replaced and in what became of the old copy, and nowhere else.
+	Replacement string `json:"replacement,omitempty"`
 }
 
 // HistoryEvent is one event. A writer sets what it knows; record cleans

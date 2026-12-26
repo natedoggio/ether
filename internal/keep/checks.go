@@ -134,6 +134,13 @@ func (s NZBState) encode() string {
 	return string(b)
 }
 
+// open reports that something was heard of the file since every article of it was found, which a
+// later look is to settle.
+func (s NZBState) open() bool {
+	s.Round, s.Found = 0, 0
+	return s != NZBState{}
+}
+
 func parseNZBState(raw string) (s NZBState) {
 	if raw == "" || json.Unmarshal([]byte(raw), &s) != nil {
 		return NZBState{}
@@ -381,15 +388,19 @@ const (
 	// Whom NZBControl takes, from the first of these that have any. Those that were
 	// found when they were last asked for, on the present set. No equality of the two
 	// times: PostgreSQL would expect next to none, and sort them.
-	nzbGoodOnes = nzbSelect + ` AND r.checked_set=? AND r.account_fp=r.checked_set AND r.seen_at>=r.checked_at AND r.first_miss_at IS NULL` + nzbControls + ` ORDER BY r.checked_at DESC,r.hold_id DESC,r.item_id DESC LIMIT ?`
+	nzbGoodOnes = nzbSelect + ` AND ` + nzbWhole + ` AND r.hold_id<>? ORDER BY r.checked_at DESC,r.hold_id DESC,r.item_id DESC LIMIT ?`
 	// Those it did not find or that nobody answered for.
 	nzbBadOnes = nzbSelect + ` AND r.checked_set=? AND (r.account_fp<>r.checked_set OR r.seen_at<r.checked_at OR r.first_miss_at IS NOT NULL)` + nzbControls + ` ORDER BY r.checked_at DESC,r.hold_id DESC,r.item_id DESC LIMIT ?`
 	// And those it was never asked for.
 	nzbOldBelow = nzbSelect + ` AND r.checked_set<?` + nzbControls + ` ORDER BY r.checked_set DESC,r.checked_at DESC LIMIT ?`
 	nzbOldAbove = nzbSelect + ` AND r.checked_set>? AND r.checked_set<'` + NZBUnasked + `'` + nzbControls + ` ORDER BY r.checked_set,r.checked_at LIMIT ?`
+	// nzbWhole is what whole means for a file of a kept NZB: found when its articles were last
+	// asked for, on the set of providers that it is asked with, whoever that was for.
+	nzbWhole = `r.checked_set=? AND r.account_fp=r.checked_set AND r.seen_at>=r.checked_at AND r.first_miss_at IS NULL` + nzbKnown
 	// A lost copy says nothing of the providers, nor does one that no check can prove
 	// or whose NZB cannot be read (NZBState).
-	nzbControls = ` AND r.status='present' AND r.check_state NOT LIKE '%"doubt":true%' AND r.check_state NOT LIKE '%"unread":%' AND r.hold_id<>?`
+	nzbKnown    = ` AND r.status='present' AND r.check_state NOT LIKE '%"doubt":true%' AND r.check_state NOT LIKE '%"unread":%'`
+	nzbControls = nzbKnown + ` AND r.hold_id<>?`
 )
 
 // nzbOtherwise: the NZB h says something else of the file of b than when it was proven for

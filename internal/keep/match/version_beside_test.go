@@ -3,6 +3,7 @@ package match
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -470,5 +471,46 @@ func TestPutBackIsForTheOtherVersionsToo(t *testing.T) {
 	check(t, db.QueryRowContext(ctx, `SELECT beside_at FROM keep_bindings WHERE keep_id=(SELECT id FROM keep_titles WHERE slot='small')`).Scan(&at))
 	if at == 0 {
 		t.Error("the other version is not to look")
+	}
+}
+
+// Two versions that exchange their copies leave nothing that may be removed: each copy is that of
+// the other one now. The copy that none of them has any more may go.
+func TestExchangedCopiesStay(t *testing.T) {
+	first, small, uhd := profileOf(keep.AutoSlot), profileOf("small"), profileOf("uhd")
+	for _, tc := range []struct {
+		name    string
+		prefers map[string][]string
+		has     string
+		why     map[string]string // of the replaced ones
+	}{
+		{"exchanged", map[string][]string{first: {"8", "7"}, small: {"7", "8"}, uhd: {"9"}}, "8, 7, 9", map[string]string{"item r007": keep.StaysUsed, "item r008": keep.StaysUsed}},
+		{"in a circle", map[string][]string{first: {"8", "7"}, small: {"9", "8"}, uhd: {"7", "9"}}, "8, 9, 7", map[string]string{"item r007": keep.StaysUsed, "item r008": keep.StaysUsed, "item r009": keep.StaysUsed}},
+		{"left by all", map[string][]string{first: {"9", "7"}, small: {"8"}, uhd: {"9"}}, "9, 8, 9", map[string]string{"item r007": ""}},
+	} {
+		w := newVersions(t, keep.AutoSlot, "small", "uhd")
+		w.lists = map[string][]ranked{first: {{7, 1}}, small: {{8, 1}}, uhd: {{9, 1}}}
+		w.RankHeld = func(_ context.Context, _ *core.Title, _ core.KeepAsker, held []core.Release) ([]core.Release, error) {
+			return held, nil // each is good enough
+		}
+		w.better()
+		w.prefers(tc.prefers)
+		must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_bindings SET beside_at=1,beside_from=? WHERE keep_id=?`, w.now.UnixMilli(), w.row("small").ID))
+		must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_routes SET origin='added',claim_id='claim'`))
+		w.looks()
+		got := map[string]string{}
+		for {
+			c, ok, _ := w.Store.NextReplaced(w.now)
+			if !ok {
+				break
+			}
+			ask, why, _, _, err := w.Store.AskReplaced(t.Context(), c, "", func(string) (bool, bool) { return true, true })
+			check(t, err)
+			got[ask.Old.ItemID] = why
+			w.Store.ReplacedLater(c, ask.Old, why, w.now.Add(time.Hour))
+		}
+		if w.has() != tc.has || !maps.Equal(got, tc.why) {
+			t.Errorf("%s: they have %s, and what was replaced stays for %q, want %q", tc.name, w.has(), got, tc.why)
+		}
 	}
 }

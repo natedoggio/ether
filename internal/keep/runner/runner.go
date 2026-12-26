@@ -72,6 +72,9 @@ type Runner struct {
 	Seasons *Seasons
 	// Checks, when set, has the leader look again at kept NZBs. Nil: never.
 	Checks *Checks
+	// Replaced, when set, has the leader remove the copies that better ones took the place of.
+	// Nil: they all stay.
+	Replaced *Replaced
 	// Lists makes, for each term, what has the lists keep their titles, with the
 	// leader's store. Nil: they keep nothing.
 	Lists func(*keep.Store) *keep.Lists
@@ -266,7 +269,7 @@ type verdict struct {
 func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64, shows *showState) {
 	shows.members.Store(true) // another leader's term may have left something
 	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, vain: &Vain{}, addsOn: r.AddsOn, owed: &owedWake{}, tries: new(int), catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, repairs: r.Repairs, repairState: &repairState{}, alerts: r.Alerts, alertState: &alertState{},
-		off: r.off, profiles: r.Profiles, versions: r.Versions}
+		off: r.off, profiles: r.Profiles, versions: r.Versions, replaced: r.Replaced}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
 		if w.epoch == 0 {
@@ -275,6 +278,7 @@ func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGen
 	}
 	// Recoveries commit only under this term's epoch, like job progress.
 	w.store = r.Store.AsLeader(w.node, w.epoch)
+	w.store.ForgetReplaced() // another leader can have done anything with them
 	w.ended = newSignal()
 	if r.Walks != nil {
 		w.walks = r.Walks(w.store)
@@ -582,11 +586,19 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	if errors.Is(alertErr, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: errors.Join(alertErr, ctx.Err())}
 	}
+	// Last, for it asks a service: what this turn replaced goes in the same one.
+	replaced, nextReplaced, replacedErr := w.replaced.Turn(observeCtx, w.store, w.off)
+	if errors.Is(replacedErr, keep.ErrNotLeader) || ctx.Err() != nil {
+		return verdict{err: errors.Join(replacedErr, ctx.Err())}
+	}
+	if replaced {
+		changed++
+	}
 	changed += handled + flags + departed + looked + listed + repaired
 	if changed > 0 && w.ended != nil {
 		w.ended.poke()
 	}
-	reconErr = errors.Join(reconErr, evidenceErr, alertErr)
+	reconErr = errors.Join(reconErr, evidenceErr, alertErr, replacedErr)
 	left := err == nil && reconErr == nil && failed > 0
 	err = errors.Join(err, reconErr)
 	if left {
@@ -641,6 +653,7 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		at, readErr = w.nextShow(ctx, d.Now)
 		dueRecon = due(&d, at) || dueRecon
 		dueRecon = due(&d, nextAlert) || dueRecon
+		dueRecon = due(&d, nextReplaced) || dueRecon
 		if listsWait > 0 {
 			due(&d, d.Now.Add(listsWait))
 		}
@@ -927,14 +940,15 @@ func report(ctx context.Context, err error) {
 }
 
 type worker struct {
-	store *keep.Store
-	node  string
-	epoch int64
-	wake  *signal
-	seams *seams
-	rec   *Reconcile  // nil: no reconciliation
-	rs    *reconState // the term's, with rec
-	off   func() bool // Keep is switched off; nil: never
+	replaced *Replaced
+	store    *keep.Store
+	node     string
+	epoch    int64
+	wake     *signal
+	seams    *seams
+	rec      *Reconcile  // nil: no reconciliation
+	rs       *reconState // the term's, with rec
+	off      func() bool // Keep is switched off; nil: never
 
 	profiles func() []keep.ProfileMove
 	versions func() []keep.Version
