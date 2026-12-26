@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"path"
@@ -27,14 +28,11 @@ var (
 	// "Part 4" is one only if nothing else is.
 	rePartName   = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:Part|Pt)[ ._-]*\d`)
 	reNumberName = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:S\d+[ ._-]*E\d|\d{1,2}x\d{1,3}(?:$|[^\pL\pN])|(?:S|E|EP|Seasons?|Episodes?)[ ._-]*\d)|\s-\s*\d{1,4}(?:v\d)?(?:$|[^\pL\pN])`)
-	// One word at most, and a number.
-	reNumberFolder = regexp.MustCompile(`^(\pL*)[ ._-]*\d+$`)
-	// The whole name of a folder beside the seasons, like "Season 0".
-	reExtraFolder = regexp.MustCompile(`(?i)^(?:Specials?|Extras?|OVAs?)$`)
 )
 
 // KeepFileShow is the show a file's own name says before its number, "" when it
-// says none.
+// says none: what stands there must be a name (releaseparse.ShowIn), and not only a word of
+// quality or a disc.
 func KeepFileShow(file string) string {
 	name := path.Base(strings.ReplaceAll(file, "\\", "/"))
 	name = name[len(reGroupName.FindString(name)):]
@@ -42,7 +40,16 @@ func KeepFileShow(file string) string {
 	if at == nil && strings.IndexFunc(name, unicode.IsNumber) != 0 {
 		at = rePartName.FindStringIndex(name)
 	}
-	if at == nil || strings.IndexFunc(name[:at[0]], unicode.IsLetter) < 0 {
+	if at == nil {
+		return ""
+	}
+	said := name[:at[0]]
+	if !strings.HasPrefix(strings.TrimSpace(name[at[0]:at[1]]), "-") {
+		// With the number: before a season's a number is a name too.
+		rest := name[at[1]:]
+		said = name[:at[1]] + rest[:len(rest)-len(strings.TrimLeft(rest, "0123456789"))]
+	}
+	if releaseparse.ShowIn(said) == "" {
 		return ""
 	}
 	words := strings.FieldsFunc(name[:at[0]], func(r rune) bool { return strings.ContainsRune(" ._-()[]", r) })
@@ -69,11 +76,19 @@ func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title) b
 
 // inAnotherFolder reports whether file, whose name says no show, lies in another show's
 // folder: where its path and that of another video part, that one goes on with a folder of
-// the wanted show and file with one of something else. No less is a proof, for the folders
-// of one show have all kinds of names. What lies anywhere below the show's own folder is
-// the show's.
+// the wanted show and file with one that says a show (releaseparse.ShowIn) and not this one.
+// No less is a proof, for the folders of one show have all kinds of names. What lies
+// anywhere below the show's own folder is the show's.
 func inAnotherFolder(file string, files []File, listed, known []string) bool {
-	wanted := func(folder string) bool { return beginsWithTitle(folder, known) }
+	asked := map[string]bool{} // a pack has many files in few folders
+	wanted := func(folder string) bool {
+		is, ok := asked[folder]
+		if !ok {
+			is = beginsWithTitle(folder, known)
+			asked[folder] = is
+		}
+		return is
+	}
 	own := foldersOf(file)
 	return slices.ContainsFunc(files, func(f File) bool {
 		other, n := foldersOf(f.Path), 0
@@ -83,9 +98,10 @@ func inAnotherFolder(file string, files []File, listed, known []string) bool {
 		if n == len(own) || n == len(other) || !isVideo(f.Path) {
 			return false
 		}
-		// A folder over both is often called as the release, which can name both shows.
-		return wanted(other[n]) && saysMore(own[n]) && !slices.ContainsFunc(own[n:], wanted) &&
-			!slices.ContainsFunc(own[:n], func(folder string) bool { return titled(releaseparse.Parse(folder).Title, listed) })
+		// A folder over both is often called as the release, which can name both shows: it is
+		// the show's only if it says that and no more.
+		return wanted(other[n]) && releaseparse.ShowIn(own[n]) != "" && !slices.ContainsFunc(own[n:], wanted) &&
+			!slices.ContainsFunc(own[:n], func(folder string) bool { return saysOnly(folder, listed) })
 	})
 }
 
@@ -99,28 +115,26 @@ func titled(name string, titles []string) bool {
 	return slices.ContainsFunc(titles, func(title string) bool { return title != "" && releaseparse.TitlesMatch(name, title) })
 }
 
+// saysOnly reports whether the show that a folder's name says is one of the titles, and
+// there is no more in it.
+func saysOnly(folder string, titles []string) bool {
+	show := releaseparse.ShowIn(folder)
+	return show != "" && slices.ContainsFunc(titles, func(title string) bool {
+		// The same words are taken away from both. A title that is only a number stays.
+		return title != "" && releaseparse.TitlesMatch(show, cmp.Or(releaseparse.ShowIn(title), title))
+	})
+}
+
 // beginsWithTitle reports whether a folder's name is one of the titles, or begins with one
-// at the end of a word.
+// at the end of a word, as it is written or without what is no name.
 func beginsWithTitle(folder string, titles []string) bool {
-	words := strings.FieldsFunc(folder[len(reGroupName.FindString(folder)):], func(r rune) bool { return strings.ContainsRune(" ._-()[]", r) })
-	for n := range words {
-		if titled(strings.Join(words[:n+1], " "), titles) {
-			return true
+	for _, name := range []string{folder[len(reGroupName.FindString(folder)):], releaseparse.ShowIn(folder)} {
+		words := strings.FieldsFunc(name, func(r rune) bool { return strings.ContainsRune(" ._-()[]", r) })
+		for n := range words {
+			if titled(strings.Join(words[:n+1], " "), titles) {
+				return true
+			}
 		}
 	}
 	return false
-}
-
-// saysMore reports whether a folder's name has more in it than a season, a disc or a number.
-// "Season 1", "S01", "Disc 2" and "01" have not; any other word before a number is a name
-// ("Station 19"). "Specials" alone is a season.
-func saysMore(folder string) bool {
-	if m := reNumberFolder.FindStringSubmatch(folder); m != nil {
-		return m[1] != "" && !releaseparse.CountsParts(m[1])
-	}
-	if reExtraFolder.MatchString(folder) {
-		return false
-	}
-	p := releaseparse.Parse(folder)
-	return len(p.Seasons) == 0 || len(releaseparse.Parse(p.Title).Seasons) == 0 && strings.IndexFunc(p.Title, unicode.IsNumber) != 0
 }

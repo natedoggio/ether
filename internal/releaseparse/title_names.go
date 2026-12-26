@@ -271,11 +271,4 @@ var discWords = map[string]bool{"disc": true, "disk": true, "disque": true, "cd"
 // countWords stand before the number of a season, a disc or a part, beside partWords and
 // discWords: short forms, plurals and other languages.
 var countWords = map[string]bool{"s": true, "t": true, "e": true, "ep": true, "d": true, "bd": true, "seasons": true, "cour": true, "arc": true,
-	"seizoen": true, "sezon": true, "sezona": true, "sæson": true, "säsong": true, "sesong": true, "kausi": true, "évad": true, "сезон": true, "диск": true, "часть": true, "том": true}
-
-// CountsParts reports whether word, before a number, says which season, disc or part it is
-// and names nothing: "Season 1", but not "Station 19".
-func CountsParts(word string) bool {
-	word = strings.ToLower(word)
-	return partWords[word] || discWords[word] || countWords[word]
-}
+	"seizoen": true, "sezon": true, "sezona": true, "sæson": true, "säsong": true, "sesong": true, "kausi": true, "évad": true, "시즌": true, "сезон": true, "диск": true, "часть": true, "том": true}
