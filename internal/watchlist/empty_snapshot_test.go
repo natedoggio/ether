@@ -254,3 +254,61 @@ func TestWatchlistWithAGap(t *testing.T) {
 		})
 	}
 }
+
+// Whether all of a watchlist came is stored with it, for each way to one, and a sync that
+// fails changes nothing of that.
+func TestStoredGaps(t *testing.T) {
+	plex := func(total int, items ...string) string {
+		return fmt.Sprintf(`{"MediaContainer":{"size":%d,"totalSize":%d,"Metadata":[%s]}}`, len(items), total, strings.Join(items, ","))
+	}
+	community := func(items ...string) string {
+		return fmt.Sprintf(`{"data":{"userV2":{"watchlist":{"nodes":[%s],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`, strings.Join(items, ","))
+	}
+	const film, item = `{"type":"movie","guid":"plex://movie/5d7768265af944001f1f6976","Guid":[{"id":"tmdb://1"}]}`, `{"id":"tmdb://1","type":"MOVIE"}`
+	for _, tc := range []struct{ source, whole, gap string }{
+		{"plex", plex(1, film), plex(2, film, `{"type":"movie"}`)},
+		{"plex-community:77", community(item), community(item, `{"id":"","type":"MOVIE"}`)},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			s, _, _, _, _, _ := setup(t)
+			friend, body := tc.source != "plex", tc.whole
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if asked, _ := io.ReadAll(r.Body); friend && !strings.Contains(string(asked), "userV2") {
+					fmt.Fprint(w, `{"data":{"allFriendsV2":[{"user":{"id":"77","username":"viewer"}}]}}`)
+					return
+				}
+				fmt.Fprint(w, body)
+			}))
+			defer server.Close()
+			user := &core.User{ID: 1, PlexID: 77, Username: "viewer"}
+			s.o.PlexBaseURL, s.o.Trakt, s.o.MDBList = server.URL, nil, nil
+			s.o.Community = &plextv.CommunityClient{URL: server.URL, MinInterval: 1}
+			s.o.Tokens = func(context.Context, int64) (string, error) { return "fixture", nil }
+			s.o.Users = func(context.Context) ([]core.User, error) { return []core.User{*user}, nil }
+			s.o.OwnerToken = func(context.Context) (string, error) { return "owner", nil }
+			s.o.PlexAccount = func(context.Context, int64) (string, bool, error) { return "77", !friend, nil }
+			if err := s.SaveSettings(t.Context(), Settings{Enabled: true, Plex: true, CheckHours: 6}); err != nil {
+				t.Fatal(err)
+			}
+			for n, step := range []struct {
+				body         string
+				gaps, broken bool
+			}{{tc.whole, false, false}, {tc.gap, true, false}, {`{`, true, true}, {tc.whole, false, false}} {
+				body = step.body
+				var err error
+				if friend {
+					err = s.syncCommunityFriends(t.Context(), []core.User{*user}, nil)
+				} else {
+					err = s.Sync(t.Context(), user)
+				}
+				if (err != nil) != step.broken {
+					t.Fatalf("%d: %v", n, err)
+				}
+				got, err := s.ReadStoredList(t.Context(), 1)
+				if err != nil || len(got.Sources) != 1 || got.Sources[0].Name != tc.source || got.Sources[0].Mark == "" || got.Sources[0].Gaps != step.gaps {
+					t.Errorf("%d: %+v, %v", n, got, err)
+				}
+			}
+		})
+	}
+}

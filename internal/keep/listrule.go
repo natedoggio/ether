@@ -4,6 +4,8 @@ import (
 	"maps"
 	"slices"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // ListState is what became of a title of a list.
@@ -80,6 +82,34 @@ func (in ListReading) absent(news listNews, first int, on bool) listNews {
 		return listSame
 	}
 	return news
+}
+
+// counted tells which titles of a reading count: all of them, or the first ones. places
+// are where they are on it, kept is how many the list keeps, and state what became of one.
+//
+// While the reading has a gap nothing is let go, so that what was among the first ones is
+// kept beside those that came before it. Then only so many new ones count that no more than
+// the first ones are kept, from the top; else each reading would add some for good.
+func (l List) counted(in ListReading, places map[core.RatingKey]int, kept int, state func(core.RatingKey) ListState) func(core.RatingKey) bool {
+	first := func(key core.RatingKey) bool {
+		place, on := places[key]
+		return on && (l.First == 0 || place < l.First)
+	}
+	if !in.Gaps || l.First == 0 {
+		return first
+	}
+	room, count := l.First-kept, map[core.RatingKey]bool{}
+	for _, key := range slices.SortedFunc(maps.Keys(places), func(a, b core.RatingKey) int { return places[a] - places[b] }) {
+		switch {
+		case !first(key) || state(key) == ListStopped:
+		case state(key) == ListKept:
+			count[key] = true
+		case room > 0:
+			count[key] = true
+			room--
+		}
+	}
+	return func(key core.RatingKey) bool { return count[key] }
 }
 
 // begins reports whether a reading belongs to the beginning of the list, and since

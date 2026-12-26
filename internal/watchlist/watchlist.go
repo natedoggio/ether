@@ -717,7 +717,7 @@ func (s *Service) applySnapshot(ctx context.Context, u *core.User, source string
 		return err
 	}
 	defer tx.Rollback()
-	apply, err := order.advance(ctx, tx, u.ID, source)
+	apply, err := order.advance(ctx, tx, u.ID, source, !snapshot.Complete)
 	if err != nil {
 		return err
 	}

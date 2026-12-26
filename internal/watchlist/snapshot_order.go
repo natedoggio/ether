@@ -13,6 +13,8 @@ func init() {
 		user_id INTEGER NOT NULL,source TEXT NOT NULL,epoch TEXT NOT NULL,
 		started INTEGER NOT NULL,applied INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY(user_id,source));`)
+	// gaps says of the last stored snapshot that not all of the list came with it.
+	store.Register("watchlist", 19, `ALTER TABLE watchlist_snapshot_order ADD COLUMN gaps INTEGER NOT NULL DEFAULT 0;`)
 	store.RegisterViewerTable("watchlist", "watchlist_snapshot_order", "user_id", store.ViewerMergeDrop)
 }
 
@@ -32,10 +34,10 @@ func (s *Service) startSnapshot(ctx context.Context, uid int64, source string) (
 }
 
 // Advance only with a successful replacement. A newer failed fetch leaves an
-// earlier successful fetch eligible to commit.
-func (o snapshotOrder) advance(ctx context.Context, tx *sql.Tx, uid int64, source string) (bool, error) {
-	res, err := tx.ExecContext(ctx, `UPDATE watchlist_snapshot_order SET applied=?
-		WHERE user_id=? AND source=? AND epoch=? AND applied<?`, o.sequence, uid, source, o.epoch, o.sequence)
+// earlier successful fetch eligible to commit. gaps: not all of the list came.
+func (o snapshotOrder) advance(ctx context.Context, tx *sql.Tx, uid int64, source string, gaps bool) (bool, error) {
+	res, err := tx.ExecContext(ctx, `UPDATE watchlist_snapshot_order SET applied=?,gaps=?
+		WHERE user_id=? AND source=? AND epoch=? AND applied<?`, o.sequence, store.BoolInt(gaps), uid, source, o.epoch, o.sequence)
 	if err != nil {
 		return false, err
 	}
