@@ -50,6 +50,8 @@ var folderNames = []struct {
 	{"[Grp] Harbour Lights [BD 1080p]", "Harbour Lights"},
 	{"\u3010Grp\u3011Harbour Lights", "Harbour Lights"},
 	{"[Grp][Harbour Lights][01-12][1080p]", "Harbour Lights"},
+	{"[Harbour Lights][Season 1][1080p]", "Harbour Lights"},
+	{"[Grp][Season 1]", "Grp"}, // which of the two it is, nobody can tell
 	{"01. Harbour Lights", "Harbour Lights"},
 	{"2 - Harbour Lights", "Harbour Lights"},
 	{"Harbour Lights Final Season", "Harbour Lights"},

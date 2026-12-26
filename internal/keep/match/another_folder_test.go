@@ -3,7 +3,9 @@ package match
 import (
 	"context"
 	"fmt"
+	"path"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -16,9 +18,10 @@ import (
 // takes the other show's file for the episode. A release that a person picked for the
 // title is theirs to judge, and gives what it has.
 func TestAnotherShowsFolder(t *testing.T) {
-	const own = "Signal/S01E02.mkv"
+	// Folders with one for the season in them have it in both shows, and the catalogue
+	// calls the season so too.
 	files := func(folder string) []debrid.KeepFile {
-		return []debrid.KeepFile{file(own), file(folder + "/S01E04.mkv")}
+		return []debrid.KeepFile{file(path.Join("Signal", seasonIn(folder), "S01E02.mkv")), file(folder + "/S01E04.mkv")}
 	}
 	hash := rankedHash(3)
 	finds := func(w *seasonShow, hash string) {
@@ -89,10 +92,15 @@ func TestAnotherShowsFolder(t *testing.T) {
 			return w.run(w.NewPass(), w.arrives(w.run(w.NewPass(), pick(w, hash)), hash))
 		}},
 	} {
-		for _, folder := range []string{"Harbour Lights", "3 Body Problem S01"} {
+		for _, folder := range []string{"Harbour Lights", "3 Body Problem S01", "Harbour Lights/Season 1"} {
 			t.Run(way.name+"/"+folder, func(t *testing.T) {
 				w := newSeasonShow(t, 6, 6)
 				w.files = files(folder)
+				w.Title = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+					title := epTitle(key)
+					title.SeasonTitle = seasonIn(folder)
+					return title, nil
+				}
 				j := way.run(w)
 				if b := w.binding(j); (b.HoldID != 0) != way.pick || way.pick && b.FilePath != folder+"/S01E04.mkv" {
 					t.Fatalf("binding %+v, job %+v", b, j)
@@ -110,8 +118,9 @@ func TestAnotherShowsFolder(t *testing.T) {
 			})
 		}
 	}
-	for _, folder := range []string{"Harbour Lights", "3 Body Problem S01", "Signal"} {
-		mine, title := folder == "Signal", epTitle(core.EpisodeKey(2, 1, 4))
+	for _, folder := range []string{"Harbour Lights", "3 Body Problem S01", "Harbour Lights/Season 1", "Signal", "Signal/Season 1"} {
+		mine, title := strings.HasPrefix(folder, "Signal"), epTitle(core.EpisodeKey(2, 1, 4))
+		title.SeasonTitle = seasonIn(folder)
 		s, _ := fixture(t)
 		var list []vault.TorrentFile
 		var l vault.Layout
@@ -127,4 +136,10 @@ func TestAnotherShowsFolder(t *testing.T) {
 			t.Errorf("a posting with %s: %q", folder, m.Name)
 		}
 	}
+}
+
+// seasonIn is the folder for the season in folder, "" without one.
+func seasonIn(folder string) string {
+	_, season, _ := strings.Cut(folder, "/")
+	return season
 }
