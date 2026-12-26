@@ -53,22 +53,31 @@ func TestListCount(t *testing.T) {
 	}
 	// What came of the entries counts where all of them did.
 	for _, c := range []struct {
-		name                         string
-		entries, blank, titles, left int
-		end                          ListEnd
+		name                          string
+		entries, blank, titles, other int
+		complete, unsaid, fails       bool
 	}{
-		{"titles of all", 2, 0, 2, 0, ListWhole},
-		{"a title of one", 2, 0, 1, 1, ListWhole},
-		{"of none", 2, 0, 0, 2, ListSilent},
-		{"of none, and something else", 2, 0, 0, 1, ListSilent},
-		{"nothing that is a title", 2, 0, 0, 0, ListWhole},
-		{"of none, and one says nothing", 2, 1, 0, 2, ListGaps},
-		{"none says anything", 2, 2, 0, 2, ListUnsure},
+		{"titles of all", 2, 0, 2, 0, true, false, false},
+		{"a title of one", 2, 0, 1, 0, true, false, false},
+		{"of none", 2, 0, 0, 0, true, true, false},
+		{"of none, and something else", 2, 0, 0, 1, true, true, false},
+		{"nothing that is a title", 2, 0, 0, 2, true, false, false},
+		{"of none, and one says nothing", 2, 1, 0, 0, false, false, false},
+		{"none says anything", 2, 2, 0, 0, false, false, true},
 	} {
-		count := ListCount{Titles: c.titles, Left: c.left, Total: &c.entries}
+		count, snapshot := ListCount{Other: c.other, Total: &c.entries}, WatchlistSnapshot{Titles: make([]Title, c.titles)}
 		count.Page(c.entries, c.blank, false)
-		if end, _ := count.End(); end != c.end {
-			t.Errorf("%s: %d, want %d", c.name, end, c.end)
+		if err := snapshot.Finish("a list", &count); (err != nil) != c.fails || snapshot.Complete != c.complete || snapshot.Unsaid != c.unsaid {
+			t.Errorf("%s: %+v, %v", c.name, snapshot, err)
+		}
+	}
+}
+
+func TestListedKind(t *testing.T) {
+	for word, want := range map[string]MediaType{"movie": TypeMovie, "MOVIE": TypeMovie, " Movies ": TypeMovie, "film": TypeMovie, "show": TypeShow, "Tv": TypeShow, "series\n": TypeShow,
+		"": "", "  ": "", "person": "other", "Season": "other", "episode": "other"} {
+		if kind, other := ListedKind(word); other != (want == "other") || !other && kind != want {
+			t.Errorf("%q: %q, other %t", word, kind, other)
 		}
 	}
 }

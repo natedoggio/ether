@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,7 +76,7 @@ type extRef struct {
 	FallbackID       int64 // legacy MDBList id when explicit tmdb_id is absent
 	IMDB             string
 	TVDB             int64
-	Type             string // "movie", "show" or "" (unknown)
+	Type             string // "movie", "show", "" (unknown) or something else (listedType)
 	Title            string
 	Year             int
 	Slug             string // Letterboxd film slug
@@ -433,8 +434,12 @@ func (s *Service) newListReader(name string, want listWant) *listReader {
 }
 
 // add takes one entry and reports whether there was room for it. An entry of
-// which the list says the same as of one before needs none.
+// which the list says the same as of one before needs none, and none is given to what is
+// neither a film nor a show.
 func (l *listReader) add(r extRef) bool {
+	if r.Type == otherType {
+		return true
+	}
 	if l.want.sample {
 		l.refs = append(l.refs, r)
 		return true
@@ -456,6 +461,23 @@ func (l *listReader) pages(most int) int {
 		return maxExternalPages
 	}
 	return max(maxExternalPages, most/max(l.want.share, 1))
+}
+
+// otherType is the type of an entry that is said to be neither a film nor a show. It is
+// none of the list's titles (listReader.add).
+const otherType = "other"
+
+// untold is that of one that a list whose ids need it does not say of what it is: no title
+// comes of it.
+const untold = "untold"
+
+// listedType is the type of an entry that its list calls word.
+func listedType(word string) string {
+	kind, other := core.ListedKind(word)
+	if other {
+		return otherType
+	}
+	return string(kind)
 }
 
 // blank reports whether a list says nothing by which a title can be found.
@@ -552,19 +574,19 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 		blank := 0
 		for _, it := range items {
 			var ref extRef
+			typ := listedType(it.Type)
 			switch {
-			case it.Movie != nil && (it.Type == "movie" || it.Type == ""):
+			case it.Movie != nil && (typ == MediaMovie || typ == ""):
 				ref = extRef{TMDB: it.Movie.IDs.TMDB, IMDB: it.Movie.IDs.IMDB, Type: "movie", Title: it.Movie.Title, Year: it.Movie.Year}
 			case it.Show != nil:
 				// Seasons and episodes of a show count as the show.
 				ref = extRef{TMDB: it.Show.IDs.TMDB, IMDB: it.Show.IDs.IMDB, TVDB: it.Show.IDs.TVDB, Type: "show", Title: it.Show.Title, Year: it.Show.Year}
 			}
 			if ref.blank() {
-				switch it.Type {
-				case "", "movie", "show":
+				if typ != otherType { // a person, say
 					blank++
 				}
-				continue // a person, say
+				continue
 			}
 			// Trakt says what each entry is. Letterboxd calls everything a
 			// film, so its lists are sorted out after matching.
@@ -897,11 +919,11 @@ func mdbListExtRef(it mdbListItem) extRef {
 			r.FallbackID = legacyID
 		}
 	}
-	switch strings.ToLower(strings.TrimSpace(it.MediaType)) {
-	case "movie":
-		r.Type = "movie"
-	case "show", "tv", "series":
-		r.Type = "show"
+	r.Type = listedType(it.MediaType)
+	if r.Type == otherType && r.IMDB != "" && strings.EqualFold(strings.TrimSpace(it.MediaType), "episode") {
+		// It counts as its show, as on a Trakt list, which its IMDb id leads to. All else
+		// that the list says is about the episode.
+		return extRef{IMDB: r.IMDB, Type: MediaShow}
 	}
 	return r
 }
@@ -1016,6 +1038,11 @@ func (s *Service) fetchMDBList(ctx context.Context, rawURL string) ([]extRef, er
 			}
 			if shared {
 				if refs, ok := s.mdbListShareCards(ctx, path, body, webQuery, token); ok {
+					entries := len(refs)
+					refs = slices.DeleteFunc(refs, func(r extRef) bool { return r.Type == otherType })
+					if len(refs) == 0 && entries > 0 {
+						return nil, errListEmpty
+					}
 					return refs, nil
 				}
 			}

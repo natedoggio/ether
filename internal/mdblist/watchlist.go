@@ -134,8 +134,8 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 		}
 		blank := 0
 		for _, item := range page {
-			if !item.usable() {
-				count.Left++
+			if _, other := item.kind(); other {
+				count.Other++
 			}
 			if item.blank() {
 				blank++
@@ -169,13 +169,12 @@ type watchlistIdentity struct {
 	item watchlistItem
 }
 
-// usable reports whether the item gives a title (watchlistTitles), or is said to be neither
-// a film nor a show.
-func (it watchlistItem) usable() bool {
-	if _, ok := watchlistMediaType(it); !ok {
-		return strings.TrimSpace(it.MediaType+it.Type) != ""
+// kind is what the item is said to be (core.ListedKind).
+func (it watchlistItem) kind() (kind core.MediaType, other bool) {
+	if strings.TrimSpace(it.MediaType) != "" {
+		return core.ListedKind(it.MediaType)
 	}
-	return firstPositiveInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB, it.ID) > 0
+	return core.ListedKind(it.Type)
 }
 
 // blank reports whether the item says nothing by which a title can be found.
@@ -185,7 +184,7 @@ func (it watchlistItem) blank() bool {
 }
 
 func (it watchlistItem) identity() watchlistIdentity {
-	kind, _ := watchlistMediaType(it)
+	kind, _ := it.kind()
 	id := firstPositiveInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB, it.ID)
 	if kind != "" && id > 0 {
 		return watchlistIdentity{kind: kind, id: id}
@@ -209,8 +208,8 @@ func (w *WatchlistSource) watchlistTitles(ctx context.Context, items []watchlist
 		if len(out) >= limit {
 			break
 		}
-		typ, ok := watchlistMediaType(it)
-		if !ok {
+		typ, _ := it.kind()
+		if typ == "" {
 			continue
 		}
 		tmdbID := firstPositiveInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB, it.ID)
@@ -292,21 +291,6 @@ func decodeWatchlistItems(raw []byte) ([]watchlistItem, *int, error) {
 	out = append(out, obj.Movies...)
 	out = append(out, obj.Shows...)
 	return out, obj.Total, nil
-}
-
-func watchlistMediaType(it watchlistItem) (core.MediaType, bool) {
-	raw := strings.ToLower(strings.TrimSpace(it.MediaType))
-	if raw == "" {
-		raw = strings.ToLower(strings.TrimSpace(it.Type))
-	}
-	switch raw {
-	case "movie", "movies":
-		return core.TypeMovie, true
-	case "show", "shows", "tv", "series":
-		return core.TypeShow, true
-	default:
-		return "", false
-	}
 }
 
 func firstPositiveInt64(nums ...json.Number) int64 {

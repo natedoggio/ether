@@ -87,7 +87,7 @@ func readMDBListCards(body []byte) ([]extRef, int) {
 		if mdbHTMLAttr(node, "data-media-id") == "" || !slices.Contains(strings.Fields(mdbHTMLAttr(node, "class")), "card") {
 			continue
 		}
-		ref := extRef{Type: mdbHTMLAttr(node, "data-mediatype")}
+		ref := extRef{Type: listedType(mdbHTMLAttr(node, "data-mediatype"))}
 		for child := range node.Descendants() {
 			href := mdbHTMLAttr(child, "href")
 			if match := mdbIMDbLink.FindStringSubmatch(href); match != nil {

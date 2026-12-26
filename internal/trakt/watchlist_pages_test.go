@@ -176,6 +176,28 @@ func TestWatchlistOfNothingUsable(t *testing.T) {
 	}
 }
 
+// What an entry is told to be, however it is written, and what that makes of a watchlist
+// that has nothing else.
+func TestWatchlistEntryKinds(t *testing.T) {
+	for word, want := range map[string]struct {
+		titles int
+		unsaid bool
+	}{"movie": {1, false}, "MOVIE": {1, false}, " movie ": {1, false}, "movies": {1, false}, "person": {0, false}, " Season ": {0, false}, "": {0, true}, " ": {0, true}} {
+		c, _ := watchlistServer(t, []watchlistItem{{Type: word, Movie: &traktTitle{Title: "A Film", IDs: traktIDs{TMDB: 5}}}}, 0)
+		got, err := c.WatchlistSnapshot(t.Context(), 1)
+		if err != nil || !got.Complete || got.Unsaid != want.unsaid || len(got.Titles) != want.titles {
+			t.Errorf("%q: %+v, %v", word, got, err)
+		}
+		if !strings.Contains(strings.ToLower(word), "movie") {
+			continue
+		}
+		c, _ = watchlistServer(t, []watchlistItem{{Type: word, Movie: &traktTitle{Title: "A Film", IDs: traktIDs{Trakt: 7}}}}, 0)
+		if got, err := c.WatchlistSnapshot(t.Context(), 1); err != nil || !got.Unsaid || len(got.Titles) != 0 {
+			t.Errorf("%q without an id: %+v, %v", word, got, err)
+		}
+	}
+}
+
 // countedTransport has the answers say this count.
 type countedTransport struct {
 	next  http.RoundTripper
