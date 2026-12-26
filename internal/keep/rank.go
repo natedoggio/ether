@@ -66,9 +66,9 @@ func (s *Store) ListOnly(ctx context.Context, id int64) (bool, error) {
 // rerank gives the active jobs of the keeps where selects (a condition on
 // keep_id) the rank their titles have now. It follows every change of reasons, in
 // its transaction, which has the titles, or the show, locked. A title that a
-// person wants from now on is due at once if it waits for its next search; one
-// that waits for an add, an account, a file selection or a source's own time
-// goes on as it was. The revision goes up, so that nobody claims the job by what it
+// person wants from now on is due at once if it waits for its next search or for a
+// download place; one that waits for an add, anything else of an account, a file
+// selection or a source's own time goes on as it was. The revision goes up, so that nobody claims the job by what it
 // was; one at work keeps it, and its lease. up reports whether some job is a
 // person's now that was not before, which is a change to notify of.
 func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool, err error) {
@@ -109,9 +109,11 @@ func (s *Store) rerank(ctx context.Context, where string, args ...any) (up bool,
 }
 
 // hurrySQL ends the wait for the next search, and with it the count of those
-// before (NoReleaseWait).
-const hurrySQL = `UPDATE keep_jobs SET wait_until=0,waiting_since=0,due_at=retry_at,revision=revision+1,updated_at=?
- WHERE status='waiting' AND park='' AND outcome='no-release'`
+// before (NoReleaseWait), and the wait for a download place: the one that is left free
+// is for this title now.
+const hurrySQL = `UPDATE keep_jobs SET wait_until=0,waiting_since=0,retry_at=CASE outcome WHEN 'no-release' THEN retry_at ELSE 0 END,
+ due_at=CASE outcome WHEN 'no-release' THEN retry_at ELSE 0 END,revision=revision+1,updated_at=?
+ WHERE status='waiting' AND park='' AND (outcome='no-release' OR outcome='waiting' AND reason='` + ReasonWaitingForSlot + `')`
 
 // rerankKeep is rerank after a reason of a keep came or went: for a show, of the
 // episodes it keeps, and of each title in all its versions.

@@ -116,6 +116,17 @@ func TestRankFollowsReasons(t *testing.T) {
 		t.Errorf("its job is another one now: %+v", got)
 	}
 
+	// But the last download place is for this title from now on.
+	place := must(s.add(ctx, Keep{TitleKey: core.MovieKey(6), Profile: "HD"}, byList, "b"))
+	held := must(s.Jobs(ctx, place.ID))[0]
+	held.Status, held.Outcome, held.Reason = JobParked, JobWaiting, ReasonWaitingForSlot
+	held.WaitUntil, held.RetryAt, held.WaitingSince = testEpoch.Add(time.Hour), testEpoch.Add(time.Hour), testEpoch
+	held.WaitProviderID, held.WaitAccountFP, held.FlagAt = "p", "user", testEpoch.Add(24*time.Hour)
+	held = must(s.UpdateJob(ctx, held))
+	want("a list's film that waits for a place", held, 1, false)
+	must(svc.Keep(ctx, one, place.TitleKey))
+	want("a press on it", held, 0, true)
+
 	// An episode is as urgent as the shows that keep it.
 	show := must(s.add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow, Profile: "4K"}, byList, ""))
 	e := byShow(t, s, show, 1)
