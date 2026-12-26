@@ -65,21 +65,26 @@ func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title) b
 	if KeepFileShow(file) != "" {
 		return false
 	}
-	known := append([]string{t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle}, t.ShowAlternativeTitles...)
+	catalogue, known := showNames(rel, t)
+	return inAnotherFolder(file, files, catalogue, known)
+}
+
+// showNames are the names of the show of t in the catalogue, and all by which it is known
+// with what the release rel calls it. The show's own titles are its names whatever they say
+// ("1883", "24"). Any other is one only if it says a show (releaseparse.ShowIn), wherever it
+// comes from: a season, a release and what a search calls the show from that can be
+// "Season 1" or "Disc 1", which is every show's.
+func showNames(rel core.Release, t *core.Title) (catalogue, known []string) {
+	saying := func(names ...string) []string {
+		return slices.DeleteFunc(names, func(name string) bool { return releaseparse.ShowIn(name) == "" })
+	}
+	catalogue = append([]string{t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle}, t.ShowAlternativeTitles...)
+	catalogue = append(catalogue, saying(t.SeasonTitle)...)
+	known = append(slices.Clone(catalogue), saying(releaseparse.Parse(rel.Name).Title)...)
 	if rel.Target != nil {
-		known = append(known, rel.Target.ShowTitles...)
+		known = append(known, saying(slices.Clone(rel.Target.ShowTitles)...)...)
 	}
-	// Only the show's own titles are its name whatever they say ("1883", "24"). "Season 1" of
-	// the season or the release is every show's.
-	if releaseparse.ShowIn(t.SeasonTitle) != "" {
-		known = append(known, t.SeasonTitle)
-	}
-	listed := len(known)
-	if released := releaseparse.Parse(rel.Name).Title; releaseparse.ShowIn(released) != "" {
-		known = append(known, released)
-	}
-	known = append(known, KeepFileShow(rel.Name))
-	return inAnotherFolder(file, files, known[:listed], known)
+	return catalogue, append(known, KeepFileShow(rel.Name)) // which asks ShowIn with the number behind it
 }
 
 // inAnotherFolder reports whether file, whose name says no show, lies in another show's
