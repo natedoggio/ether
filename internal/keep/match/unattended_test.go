@@ -162,6 +162,9 @@ func waitStep(t *testing.T, s Sources, j keep.Job, now time.Time) keep.Job {
 	j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "node", now.Add(time.Hour)
 	j = must(s.Store.UpdateJob(ctx, j))
 	r := s.NewPass().Run(ctx, j)
+	if title := must(s.Title(ctx, j.TitleKey)); r.NoPlace && !r.ReleaseDate.Equal(title.Released) {
+		t.Errorf("it waits for a place, released %s, want %s", r.ReleaseDate, title.Released)
+	}
 	must(s.Store.Advance(ctx, j, "node", 0, func(tx *keep.Store, j keep.Job, now time.Time, _ bool) (keep.Job, error) {
 		next, err := runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, now)
 		if err != nil {
@@ -218,6 +221,16 @@ func TestWaitForAPlaceIsToldOf(t *testing.T) {
 		must(dbOf(s.Store).ExecContext(ctx, `UPDATE keep_reasons SET reason=? WHERE keep_id=?`, keep.ReasonList, j.KeepID))
 		h := newHousehold(t, &s, accounts...)
 		s.Download = func() bool { return true }
+		dated := s.Title
+		s.Title = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+			title, err := dated(ctx, key)
+			if err == nil {
+				old := *title
+				old.Released = executionTime.AddDate(0, -2, 0)
+				title = &old
+			}
+			return title, err
+		}
 		searches, looks, place := 0, 0, false
 		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
 			searches++

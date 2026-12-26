@@ -535,7 +535,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			}
 		}
 		if !found && !l.fed && !l.told {
-			if r, waits, err := p.waitsForPlace(ctx, j, now); err != nil {
+			if r, waits, err := p.waitsForPlace(ctx, j, t.Released, now); err != nil {
 				return runner.Result{Err: err}
 			} else if waits {
 				return r
