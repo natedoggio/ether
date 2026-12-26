@@ -1043,6 +1043,48 @@ func TestProofOfAnEpisodeThatChanged(t *testing.T) {
 	}
 }
 
+// The same word said again, while a pass is under way that has read the choices before, is
+// the last one all the same.
+func TestSameWordDuringAPass(t *testing.T) {
+	w := newShowWorld(t, Policy{Seasons: []int{2}}, 1)
+	key := sxe(1, 1)
+	minute := func() { w.clock.db = w.clock.db.Add(time.Minute) }
+	w.pass(20)
+	w.unproven = map[int64]bool{1001: true}
+	w.choose(key, choiceOff)
+	w.pass(20)
+	w.tvdb(numbered(1), true)
+	w.pass(20)
+	minute()
+	w.choose(key, choiceOn)
+	w.pass(20)
+	minute()
+	w.tmdb([]int64{1001}, nil)
+	w.pass(20) // the first order again, and still not proven
+	w.clock.db = w.clock.db.Add(SecondLook)
+	w.pass(20)
+	if sh := must(w.s.readShow(t.Context(), w.show.ID)); sh.by != core.MetadataTMDB || len(w.said()) != 2 {
+		t.Fatalf("the show is by %s, said %v", sh.by, w.said())
+	}
+	w.unproven = nil
+	w.tmdb([]int64{1001, 1002}, nil)
+	w.reading = func() { // the list before the comparison, and then the one after it
+		w.reading = func() { w.choose(key, choiceOff) }
+	}
+	plain := func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
+		l, err := w.episodes(ctx, show)
+		l.Same = nil
+		return l, err
+	}
+	if _, _, err := w.follower().ReconcileShow(t.Context(), w.show.ID, plain, 20); !errors.Is(err, ErrStale) {
+		t.Errorf("the pass wrote by what was said before: %v", err)
+	}
+	w.pass(20)
+	if said := w.said(); !maps.Equal(said, map[string]string{"tmdb:1001": choiceOff}) || w.keptFor("tmdb:1001") != 0 {
+		t.Errorf("said %v, kept %s", said, w.byTheShow())
+	}
+}
+
 // The same in the comparison: the copy stays with its episode, and does not get the id of
 // another one that is at the proven key by now.
 func TestPlacesOfProvenEpisodes(t *testing.T) {

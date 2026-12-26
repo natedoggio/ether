@@ -309,7 +309,7 @@ func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 		if err := changed(s.db.ExecContext(ctx, `DELETE FROM keep_show_choices WHERE show_id=? AND episode=?`, sh.id, from)); err != nil {
 			return err
 		}
-		if _, err := s.write(ctx, sh.id, p.renamed[from], p.said[from]); err != nil {
+		if err := s.write(ctx, sh.id, p.renamed[from], p.said[from]); err != nil {
 			return err
 		}
 	}
@@ -321,27 +321,31 @@ func (s *Store) writeList(ctx context.Context, sh showRow, p showPlan) error {
 	return changed(s.db.ExecContext(ctx, `UPDATE keep_titles SET order_by=?,looks=looks+1 WHERE id=?`, p.by, sh.id))
 }
 
-// say writes down what a person says of an episode now, and reports whether it is
-// another choice than before. The same one said again is the last word all the same.
-func (s *Store) say(ctx context.Context, show int64, who, choice string) (bool, error) {
+// say writes down what a person says of an episode now. The same word said again is the
+// last one all the same: whoever calls it has the show changed (showChanged), so that a
+// pass that read the choices before does not write over it.
+func (s *Store) say(ctx context.Context, show int64, who, choice string) error {
 	at, err := s.DatabaseTime(ctx)
 	if err != nil {
-		return false, err
+		return err
 	}
 	return s.write(ctx, show, who, saying{choice, ms(at)})
 }
 
-func (s *Store) write(ctx context.Context, show int64, who string, said saying) (bool, error) {
-	n, err := changedRows(s.db.ExecContext(ctx, `INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,?,?)
- ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice WHERE keep_show_choices.choice<>excluded.choice`, show, who, said.choice))
+// write has a choice keep the time at which it was said.
+func (s *Store) write(ctx context.Context, show int64, who string, said saying) error {
+	ok, err := s.applied(ctx, "keep", saidAtStep)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if ok, err := s.applied(ctx, "keep", saidAtStep); err != nil || !ok {
-		return n > 0, err
+	if !ok {
+		_, err = s.db.ExecContext(ctx, `INSERT INTO keep_show_choices(show_id,episode,choice) VALUES(?,?,?)
+ ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice`, show, who, said.choice)
+		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE keep_show_choices SET said_at=? WHERE show_id=? AND episode=?`, said.at, show, who)
-	return n > 0, err
+	_, err = s.db.ExecContext(ctx, `INSERT INTO keep_show_choices(show_id,episode,choice,said_at) VALUES(?,?,?,?)
+ ON CONFLICT(show_id,episode) DO UPDATE SET choice=excluded.choice,said_at=excluded.said_at`, show, who, said.choice, said.at)
+	return err
 }
 
 // keptFrom reads what of a show is kept, in its slot, for the episodes with ids:

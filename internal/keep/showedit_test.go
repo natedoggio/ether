@@ -246,7 +246,8 @@ func TestStopShow(t *testing.T) {
 	}
 }
 
-// An episode's own on or off is for one the show knows, and counts once.
+// An episode's own on or off is for one the show knows. The same word again changes the
+// show as well, for it is the last one (say), and is told once.
 func TestChooseEpisode(t *testing.T) {
 	w := newShowWorld(t, Policy{Seasons: []int{1}}, 2, 1)
 	ctx := t.Context()
@@ -263,7 +264,12 @@ func TestChooseEpisode(t *testing.T) {
 	}
 	w.hold(sxe(1, 1))
 	choose(sxe(1, 1), false, 1)
-	choose(sxe(1, 1), false, 0)
+	choose(sxe(1, 1), false, 1)
+	var told int
+	check(t, w.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_history WHERE title_key=? AND event=?`, int64(sxe(1, 1)), EventSwitchedOff).Scan(&told))
+	if told != 1 {
+		t.Errorf("told %d times", told)
+	}
 	choose(sxe(2, 1), true, 1)
 	if w.read().narrowed != nil {
 		t.Error("an episode's own choice narrows the show")
