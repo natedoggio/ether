@@ -512,6 +512,80 @@ func TestKeepAnotherUserBehindTheKey(t *testing.T) {
 	}
 }
 
+// Once the service names another user under the same key, nothing that was read or learned of
+// the first one counts any more, whoever has it in hand and whoever asked: a reading of the
+// account, the matcher's view, one that names the user as Keep had written it down, and how
+// many downloads it has room for. What is read from then on is the other user's.
+func TestKeepAnotherUserEndsWhatWasRead(t *testing.T) {
+	for _, kind := range obsListingKinds {
+		for name, ask := range map[string]func(*Service, *entry) error{
+			"a reading": func(s *Service, e *entry) error { return s.observeKeepAccount(readCtx(t, s), e, e.config(), nil).Err },
+			"a reading whose list fails": func(s *Service, e *entry) error {
+				s.observeKeepAccount(readCtx(t, s), e, e.config(), nil)
+				return nil
+			},
+			"before a removal": func(s *Service, e *entry) error { _, err := s.keepAccountNow(t.Context(), e); return err },
+		} {
+			var other atomic.Bool
+			a, s := breaking(t, kind, []findRow{{"88", testHash, "finished"}}, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+				if !other.Load() || obsAccounts[r.URL.Path] == "" {
+					return false
+				}
+				fmt.Fprint(w, strings.ReplaceAll(obsAccounts[r.URL.Path], "owner", "another"))
+				return true
+			})
+			e := s.active()[0]
+			k := e.keepKnown()
+			clock := func(context.Context) (time.Time, error) { return s.now(), nil }
+			unnamed := s.KeepInventories(t.Context())[0]
+			s.LastKeepReading("account", "add") // it asks for the reading that follows
+			first := s.ObserveKeepAccount(t.Context(), "account", clock)
+			if first.Err != nil || !first.Current() || unnamed.Fingerprint != "" || !unnamed.Current() {
+				t.Fatalf("%s, %s: %+v", kind, name, first.Err)
+			}
+			unnamed.Named(first.AccountFP)
+			review := s.keepReview(t.Context(), e, e.config(), clock)
+			last, ok := s.LastKeepReading("account", "add")
+			views := map[string]func() bool{"the reading": first.Current, "the view": readInventories(s, t.Context())[0].Current, "the review": review.Current,
+				"the last reading": last.Current, "the view named by Keep": unnamed.Current}
+			for of, current := range views {
+				if !ok || !current() {
+					t.Errorf("%s, %s: %s does not count for its own user", kind, name, of)
+				}
+			}
+			k.places, k.noPlace, k.placeWait = 3, s.now().Add(time.Hour), time.Hour
+			k.notePlan(5)
+
+			other.Store(true)
+			if name == "a reading whose list fails" {
+				a.with(func() { a.broken = refusePage(1) })
+			}
+			if err := ask(s, e); err != nil {
+				t.Fatalf("%s, %s: %v", kind, name, err)
+			}
+			for of, current := range views {
+				if current() {
+					t.Errorf("%s, %s: %s of the first user still counts", kind, name, of)
+				}
+			}
+			if _, err := first.Files(t.Context(), testHash, "88"); err == nil {
+				t.Errorf("%s, %s: the files of the first user's item are read", kind, name)
+			}
+			if l := unnamed.State(t.Context(), testHash, "88"); !errors.Is(l.Err, errKeepLookupAccount) {
+				t.Errorf("%s, %s: the first user's item is looked up: %+v", kind, name, l)
+			}
+			if k.places != 0 || !k.noPlaceUntil().IsZero() || k.placeWait != 0 || k.planned == 5 || k.user() == first.AccountFP {
+				t.Errorf("%s, %s: learned of the first user: %d and %d places, none until %s", kind, name, k.places, k.planned, k.noPlace)
+			}
+			a.with(func() { a.broken = nil })
+			a.clock.add(keepPauseMax)
+			if now := s.ObserveKeepAccount(t.Context(), "account", clock); now.Err != nil || !now.Current() || now.AccountFP == first.AccountFP || !readInventories(s, t.Context())[0].Current() {
+				t.Errorf("%s, %s: the other user's reading: %v", kind, name, now.Err)
+			}
+		}
+	}
+}
+
 // An account whose user cannot be read is no account to serve. It counts like
 // its newest page: left out after the third failure, and back with the first
 // good answer. A slot nobody gets is no failure.

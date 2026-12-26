@@ -556,7 +556,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		// Keep's own refusals the search met, recorded with the verdict.
 		d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
 		if d.result.Search != nil {
-			d.result.Search.Coverage = d.result.Coverage
+			d.result.Search.Coverage, d.result.Searched = d.result.Coverage, true
 		}
 		if ctx.Err() != nil {
 			return runner.Result{Err: ctx.Err()}
@@ -1104,7 +1104,9 @@ func (p *pass) load(ctx context.Context, now time.Time) error {
 // as Keep wrote it down for the same key.
 func (p *pass) identify(ctx context.Context, a *debrid.KeepInventory) (err error) {
 	if a.Fingerprint == "" && a.ProviderID != "" && a.CredentialFP != "" {
-		a.Fingerprint, err = p.Store.AccountIdentity(ctx, a.ProviderID, a.CredentialFP)
+		if a.Fingerprint, err = p.Store.AccountIdentity(ctx, a.ProviderID, a.CredentialFP); a.Named != nil {
+			a.Named(a.Fingerprint)
+		}
 	}
 	return err
 }

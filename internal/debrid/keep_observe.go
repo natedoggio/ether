@@ -80,6 +80,7 @@ type ObservedItem struct {
 // CanProveAbsence are false for the zero Observation.
 type Observation struct {
 	refresh          func(context.Context) KeepInventory
+	named            func(user string) // whose Current goes on to ask for (of)
 	ProviderID, Kind string
 	// AccountFP is Keep's user fingerprint; CredentialFP the credential
 	// fingerprint a Keep add's receipt names.
@@ -94,6 +95,8 @@ type Observation struct {
 	Rows    []ObservedItem
 	Display map[ObservedItem]ObservedDisplay `json:"-"`
 	Err     error                            // the original error, retry time included
+	// Current: the entry is there, and the service has named no other user than
+	// AccountFP under its key since. The reading is nobody's otherwise.
 	Current func() bool
 	Files   func(context.Context, string, string) ([]KeepFile, error)
 	// QueueRead: TorBox's queue was read cleanly and every queue row was
@@ -249,6 +252,10 @@ type keepPolicy struct {
 	// AllDebrid reads the account inside its upload, and TorBox answers
 	// "duplicate". Neither is listed before the add as well.
 	settles bool
+	// cacheAlone: an add there can be told to take only what the service holds cached, so
+	// that a wrong hint downloads nothing (AcquireRequest.CachedOnly). Elsewhere the add
+	// begins the download, and is taken off again at best.
+	cacheAlone bool
 	// unnamed: the answer to an item's id does not name its hash. Only the
 	// list does.
 	unnamed bool
@@ -264,7 +271,7 @@ var keepPolicies = map[string]keepPolicy{
 	config.DebridAllDebrid:  {lists: true, absence: true, gone: true, adds: true, settles: true},
 	// Presence only until their walks are shown stable.
 	config.DebridTorrin: {lists: true, gone: true, partial: true},
-	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true},
+	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true, cacheAlone: true},
 	// Its answer to an unknown id is not measured: the ids= list can answer
 	// with the whole account, so an empty answer proves nothing.
 	config.DebridDebridLink: {lists: true},
@@ -400,6 +407,8 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 			if o.AccountFP == "" {
 				return ErrListIncomplete
 			}
+			k.belongs(o.AccountFP, began)
+			o.of(o.AccountFP)
 			k.notePlan(account.places)
 			started = true
 			err = o.list(ctx, e.p)
@@ -442,16 +451,27 @@ func keepHeldBack(caller context.Context, whole *keepWhole, err error) bool {
 	return !whole.asked.Load() || caller.Err() != nil && !errors.Is(context.Cause(caller), errKeepReadSlow) || errors.Is(err, core.ErrForegroundOnly)
 }
 
+// of says whose account the view shows.
+func (o *Observation) of(user string) {
+	if o.AccountFP = user; o.named != nil {
+		o.named(user)
+	}
+}
+
 // keepView is an account with its by-id reads and no listing.
 func (s *Service) keepView(e *entry, cfg config.DebridProvider) Observation {
 	o := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Absence: keepPolicies[cfg.Kind].absence}
 	o.refresh = func(ctx context.Context) KeepInventory { return s.keepInventory(ctx, e, cfg, true) }
-	o.Current = func() bool { return s.entryByID(cfg.ID) == e }
+	k, user := e.keepKnown(), new(atomic.Value)
+	o.named = func(of string) { user.Store(of) }
+	o.Current = func() bool {
+		of, _ := user.Load().(string)
+		return s.entryByID(cfg.ID) == e && k.isUser(of)
+	}
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, o.Current, fn)
 	}
 	o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
-		k := e.keepKnown()
 		err = read(ctx, func(ctx context.Context) error {
 			var err error
 			if files, err = keepFiles(ctx, e.p, hash, id); errors.Is(err, errKeepNoFile) {
@@ -550,7 +570,7 @@ func KeepQueued(id string) (string, bool) { return strings.CutPrefix(id, keepQue
 // uncertain, and spells a queue id "queued:<id>".
 func (o Observation) inventory() KeepInventory {
 	inv := KeepInventory{Refresh: o.refresh, ProviderID: o.ProviderID, Kind: o.Kind, Fingerprint: o.AccountFP, CredentialFP: o.CredentialFP,
-		Items: make(map[string][]KeepItem), Err: o.Err, Current: o.Current, Files: o.Files}
+		Items: make(map[string][]KeepItem), Err: o.Err, Current: o.Current, Named: o.named, Files: o.Files}
 	for _, r := range o.Rows {
 		switch {
 		case r.State.Failed():

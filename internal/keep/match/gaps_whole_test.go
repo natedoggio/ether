@@ -138,6 +138,7 @@ func TestGoesOnAsAfterAWholeSearch(t *testing.T) {
 				if got.ResumeRelease != "" {
 					check(t, json.Unmarshal([]byte(got.ResumeRelease), &m))
 					delete(m, "again")
+					delete(m, "searched") // a time, too
 				}
 				told = append(told, fmt.Sprintf("%s %s %q %v %q", got.Status, got.Outcome, got.Reason, m, outcomes))
 				if got.Status == keep.JobDone {

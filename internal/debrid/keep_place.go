@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -18,6 +16,22 @@ import (
 // waits for, lists, upgrades nobody pressed for, the season loop and repairs, leaves one of
 // them free, so that a title somebody presses for begins at once. On TorBox it leaves one of
 // Keep's downloads of the hour as well (reserveKeepAdd), without which the place is no use.
+//
+// What cannot be known gives no place to what nobody waits for:
+//
+//	             how many there are          how many are taken         a cached hint
+//	Real-Debrid  its count (activeCount)    its count                  frees from nothing
+//	TorBox       an add's answer, the plan  its list, read to the end  the cache alone is asked
+//	AllDebrid    Keep's share of 30         its list, in one answer    frees from nothing
+//	any other    nobody knows               nobody knows: no place     frees from nothing
+//
+// A count without a number or that fails, a list that ends before its end or with a row that
+// cannot be read, is no count. A torrent in a state nobody here knows takes a place. How many
+// places there are may be unknown on TorBox: then it is taken for keepPlacesLeast.
+//
+// A hint that a release is cached can be wrong. Without a place it goes only where the service
+// can be told to take it from its cache or not at all (keepPolicy.cacheAlone), and is sent so.
+// If it is not there, the release waits for a place as any other.
 
 // keepPlaceWait is how long a count that left no place is believed, and keepPlaceMost how
 // long at most: a download can end at any time, so it doubles as long as the places stay
@@ -27,23 +41,25 @@ const (
 	keepPlaceMost = 10 * time.Minute
 )
 
-// keepPlaceFor reports whether an add leaves the free place that it has to. places are the
-// account's, 0 if nobody knows, active how many are taken. A person's add and one that takes
-// no place always may, and on an account with a single place there is none to leave.
-func keepPlaceFor(places, active int, unattended, cached bool) bool {
-	return !unattended || cached || places <= 1 || active < places-1
-}
+// keepPlacesLeast is how many places an account is taken to have if nobody knows: while it
+// downloads nothing one add leaves another place, or there is only one and none to leave.
+const keepPlacesLeast = 2
 
-// keepCached reports whether rel is known or hinted as cached on e: such an add takes no
-// place. What the account said for certain goes before a hint.
+// keepPlaceFor reports whether an add that nobody waits for leaves the free place that it has
+// to. places are the account's, active how many are taken. On an account with a single place
+// there is none to leave.
+func keepPlaceFor(places, active int) bool { return places <= 1 || active < places-1 }
+
+// keepCached reports whether rel is known or hinted as cached on e. What the account said for
+// certain goes before a hint.
 func (s *Service) keepCached(ctx context.Context, e *entry, rel core.Release, hinted bool) bool {
 	cached, known, uncertain, _ := s.knownForDetail(ctx, e.serviceRef().ID, rel.InfoHash)
 	return cached || (!known || uncertain) && (hinted || slices.Contains(rel.DebridCached, e.config().Kind))
 }
 
 // KeepPlaceAt is until when a download that nobody waits for has no place on the account
-// providerID, zero if it has one or nobody can say. It counts, unless a count that found none
-// is still believed (keepPlaceWait).
+// providerID, zero if it has one. It counts, unless a count that found none is still
+// believed (keepPlaceWait).
 func (s *Service) KeepPlaceAt(ctx context.Context, providerID string) time.Time {
 	e := s.entryByID(providerID)
 	if e == nil {
@@ -60,7 +76,7 @@ func (s *Service) keepWaitsForPlace(ctx context.Context, e *entry, sending bool)
 	if until := k.noPlaceUntil(); now.Before(until) {
 		return until
 	}
-	places := 0
+	var places int
 	var count func(context.Context) (active int, err error)
 	switch p := e.p.(type) {
 	case *realDebrid:
@@ -69,23 +85,21 @@ func (s *Service) keepWaitsForPlace(ctx context.Context, e *entry, sending bool)
 			return active, err
 		}
 	case *torBox:
-		if places = k.placesNamed(); places > 0 {
-			count = p.downloading
-		}
+		places, count = cmp.Or(k.placesNamed(), keepPlacesLeast), p.downloading
 	case *allDebrid:
-		if places = keepADActiveShare; !sending {
-			count = p.downloading
+		if sending {
+			return time.Time{}
 		}
-	}
-	if count == nil {
-		return time.Time{} // it is counted later, or nobody knows how many places there are
+		places, count = keepADActiveShare, p.downloading
+	default:
+		return k.noteNoPlace(now)
 	}
 	active, current := 0, func() bool { return s.entryByID(e.serviceRef().ID) == e }
 	err := s.readForKeep(ctx, e, current, func(ctx context.Context) (err error) {
 		active, err = count(ctx)
 		return err
 	})
-	if err != nil || !keepPlaceFor(places, active, true, false) {
+	if err != nil || !keepPlaceFor(places, active) {
 		return k.noteNoPlace(now)
 	}
 	k.notePlace()
@@ -105,20 +119,15 @@ func (p *realDebrid) activeCount(ctx context.Context) (places, active int, err e
 	return *out.Limit, *out.Nb, nil
 }
 
-// downloading is how many torrents the account downloads now, by one reading of its newest
-// ones, whoever began them.
+// downloading is how many torrents the account downloads now, whoever began them, with those
+// in a state that nobody here knows. It is an error if the list cannot be read whole.
 func (p *torBox) downloading(ctx context.Context) (active int, err error) {
-	q := url.Values{"bypass_cache": {"true"}, "files": {"false"}, "limit": {strconv.Itoa(keepTBPage)}}
-	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: q, strict: true})
+	rows, _, _, err := p.keepTorrents(ctx)
 	if err != nil {
 		return 0, err
 	}
-	rows, err := keepListedRows(data, func(t *keepTBTorrent) bool { return t.ID.String()+t.Hash != "" })
-	if rows == nil {
-		return 0, cmp.Or(err, ErrListIncomplete)
-	}
 	for _, r := range rows {
-		if classifyKeepRow(r.Row) == ObservedTransfer {
+		if r.State == ObservedTransfer || r.State == ObservedUnknown {
 			active++
 		}
 	}
@@ -127,7 +136,7 @@ func (p *torBox) downloading(ctx context.Context) (active int, err error) {
 
 func (p *allDebrid) downloading(ctx context.Context) (active int, err error) {
 	held, err := p.readHeld(ctx, "", p.do)
-	return held.active, err
+	return held.active + held.unsure, err
 }
 
 // torBoxPlaces are how many downloads run at a time by the plan (/user/me), without those
@@ -156,7 +165,7 @@ func keepLeavesNoPlace(ctx context.Context, places, active int) bool {
 	if t == nil || !t.leavesPlace {
 		return false
 	}
-	free := keepPlaceFor(places, active, true, false)
+	free := keepPlaceFor(places, active)
 	t.mu.Lock()
 	t.place, t.noPlace = free, !free
 	t.mu.Unlock()

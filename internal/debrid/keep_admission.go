@@ -100,7 +100,7 @@ type KeepAdd struct {
 	// Hinted is a release a cache-hint source listed as cached here.
 	Hinted bool
 	// Unattended is an add that nobody waits for. One that may download leaves a place of
-	// the account free for people (keepPlaceFor).
+	// the account free for people (keep_place.go).
 	Unattended bool
 	// Backup is a second copy of a title already held on another account.
 	Backup bool
@@ -275,7 +275,7 @@ type keepTicket struct {
 	content                        func(context.Context) (KeepContent, error)
 	removes                        func() bool // an uncached item of a cached-only add is removed again, now
 
-	leavesPlace bool // it may download and nobody waits for it (keep_place.go)
+	leavesPlace bool // nobody waits for it, and downloads are allowed (keep_place.go)
 	// What the account said of its places, under mu.
 	places         int
 	place, noPlace bool
@@ -549,10 +549,11 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if s.closing() {
 		return rcpt, errKeepClosed
 	}
-	leaves := req.Unattended && download && !s.keepCached(ctx, e, rel, req.Hinted)
+	leaves := req.Unattended && download
+	var noPlace time.Time // until when; the add takes only what is cached then
 	if leaves {
-		if until := s.keepWaitsForPlace(ctx, e, true); !until.IsZero() {
-			return rcpt, keepPacedUntil(kind, until)
+		if noPlace = s.keepWaitsForPlace(ctx, e, true); !noPlace.IsZero() && !(keepPolicies[kind].cacheAlone && s.keepCached(ctx, e, rel, req.Hinted)) {
+			return rcpt, keepPacedUntil(kind, noPlace)
 		}
 		pace = pace.unattended()
 	}
@@ -560,6 +561,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if err != nil {
 		return rcpt, err
 	}
+	download = download && noPlace.IsZero()
 	t := newKeepTicket(providerID, rcpt.CredentialFP, hash, e.api, !download)
 	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = class, req.Purpose, &s.keepAdds, req.Recheck, e.playWaiting, s.keepBeforeSend
 	t.authorize, t.authorizeSelect = req.Authorize, req.AuthorizeSelect
@@ -599,9 +601,12 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(parent), keepSettleTimeout)
 	defer cancel()
 	var rerr error
-	if !granted {
+	switch cached := rcpt.Outcome == KeepReady || rcpt.Outcome == KeepReused; {
+	case !granted:
 		// No add request went out: the allowance is given back.
-		rerr = s.refundKeepAdd(wctx, e, reserved)
+		rerr = s.refundKeepAdd(wctx, e, reserved, true)
+	case !noPlace.IsZero() && cached:
+		rerr = s.refundKeepAdd(wctx, e, reserved, false) // only what is not there counts for the hour
 	}
 	if vetoed != nil {
 		return rcpt, errors.Join(fmt.Errorf("%w: %w", ErrKeepVetoed, vetoed), rerr)
@@ -621,6 +626,11 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		if rerr := s.noteKeepOutcome(wctx, e, hash, err); rerr != nil {
 			err = errors.Join(err, rerr)
 		}
+	}
+	if !noPlace.IsZero() && rcpt.Outcome == KeepRejected && errors.Is(err, core.ErrNotCached) {
+		// The hint was wrong, and the service made nothing. That is no word on the
+		// release, which waits for a place now.
+		rcpt.Sent, rcpt.Outcome, err = false, KeepUnsent, errors.Join(keepPacedUntil(kind, noPlace), rerr)
 	}
 	if denied != nil {
 		// The boundary's refusal wins over how the acquisition classified

@@ -121,6 +121,28 @@ func (j Job) LooksAgain() bool {
 	return j.Status == JobParked && !at.IsZero() && at.UnixMilli() == j.WaitUntil.UnixMilli()
 }
 
+// A title that waits for a download place is searched for once a day. When a source last
+// answered a search of its job is in the job's resume record under "searched": each version
+// of a title has a job of its own, and what the history shows decides nothing.
+
+// SearchedAt is that time, zero without one, and WithSearchedAt is the record with it.
+func SearchedAt(record string) time.Time {
+	var r struct {
+		Searched int64 `json:"searched"`
+	}
+	if record == "" || json.Unmarshal([]byte(record), &r) != nil {
+		return time.Time{}
+	}
+	return fromMS(r.Searched)
+}
+
+func WithSearchedAt(record string, at time.Time) string {
+	if at.IsZero() || at.Equal(SearchedAt(record)) {
+		return record
+	}
+	return withField(record, "searched", json.RawMessage(strconv.FormatInt(at.UnixMilli(), 10)))
+}
+
 func withAnswer(record string, answer json.RawMessage) string {
 	return withField(record, "answer", answer)
 }
