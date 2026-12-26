@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // upWorld is an episode with a copy at 720p, one account, and an indexer of NZBs.
@@ -28,6 +29,7 @@ type upWorld struct {
 	name     string
 	account  debrid.KeepInventory
 	size     int64 // of the title's file, wherever it is
+	grown    int64 // the size its copy was proven to have since, if it was
 	adds     []string
 	searches int
 	no       bool  // the comparison says that nothing is better any more
@@ -120,7 +122,7 @@ func newHeldWorld(t *testing.T, old core.Release, rows ...core.Release) *upWorld
 		if w.no {
 			return core.KeepComparison{Why: core.KeepWhyOff}, nil
 		}
-		if profile != "HD" || held.Name != w.name || held.File != w.was.FilePath || held.Size != w.was.FileSize {
+		if profile != "HD" || held.Name != w.name || held.File != w.was.FilePath || held.Size != w.was.FileSize && (w.grown == 0 || held.Size != w.grown) {
 			t.Errorf("compared with %+v for %s", held, profile)
 		}
 		if h := releaseparse.Parse(held.Name).Height; releaseparse.Parse(c.Name).Height <= h {
@@ -212,6 +214,20 @@ func (w *upWorld) read(is keep.ItemState) {
 	must(w.Store.SettleDispatch(w.Context(), keep.Settler{Node: "node"}, keep.Settlement{DispatchID: open[0].ID, CanResume: true,
 		Claim:   keep.Claim{State: keep.ClaimAcked, Origin: keep.ClaimOriginCreated, Proof: keep.ClaimProofStrong, KeepLane: true, ClaimID: open[0].ClaimID, InstallID: "local", ItemID: "item"},
 		Reading: keep.Reading{State: keep.ReadComplete, At: w.clock, Item: is, ItemID: "item"}}, runner.Continuation(runner.Result{})))
+}
+
+// proven has a check find the kept NZB with a file of another size, as it is described now.
+func (w *upWorld) proven(size int64) {
+	w.Helper()
+	ctx := w.Context()
+	key := vault.Key(must(w.Store.Hold(ctx, w.was.HoldID)).VaultKey)
+	check(w.T, w.Vault.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{{Name: w.was.FilePath, Size: size, Stored: true, Extents: []vault.Extent{{Size: size}}}}}))
+	must(w.Store.RecordChanged(ctx, key))
+	b := keep.Binding{FilePath: w.was.FilePath, FileSize: size}
+	if !b.Verify(ctx, w.Vault, key) {
+		w.Fatal("not covered")
+	}
+	check(w.T, w.Store.WriteNZBCheck(ctx, nextCheck(w.T, w.Sources, w.set), w.set, keep.NZBResult{Answer: keep.NZBThere, Whole: true, Proof: &b}, 1))
 }
 
 func (w *upWorld) replaced() string {
@@ -425,6 +441,47 @@ func TestUpgradeBindsOnlyTheBetter(t *testing.T) {
 				}
 				if tc.name == "worse by its size" && !strings.HasSuffix(tried(j), by.row.ID+" "+keep.AttemptUnfit) {
 					t.Errorf("tried %q", tried(j))
+				}
+			})
+		}
+	}
+}
+
+// The copy that a title has is proven to be larger while a better one is on its way. What
+// comes is judged by the size of today: beside 3 GiB one of 1 GiB is not better any more.
+func TestUpgradeOfACopyThatIsLarger(t *testing.T) {
+	there := []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
+	for name, row := range map[string]core.Release{"on the account": upTorrent(1, 1080), "added at once": upTorrent(1, 1080), "NZB": upNZB("a", 1080)} {
+		for _, grows := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, grows %v", name, grows), func(t *testing.T) {
+				w := newHeldWorld(t, upNZB("old", 720), row)
+				if name == "on the account" {
+					w.account.Items[row.TorrentInfoHash()] = there
+				}
+				meanwhile := func() {
+					if !grows || w.grown != 0 {
+						return
+					}
+					w.grown = 3 << 30
+					w.proven(w.grown)
+				}
+				w.RemovalStarted = func(context.Context, string, string, string) (bool, error) { meanwhile(); return false, nil }
+				w.during = func(string) { meanwhile() }
+				j := w.run(w.press())
+				if len(w.open()) != 0 { // the leader reads it, and hands it to the job
+					w.account.Items[row.TorrentInfoHash()] = there
+					w.read(keep.ItemUsable)
+					j = w.run(j)
+				}
+				b := w.binding()
+				if grows && (b.HoldID != w.was.HoldID || b.FileSize != w.grown || w.replaced() != "") {
+					t.Errorf("bound to %+v, let go %q: %+v", b, w.replaced(), j)
+				}
+				if grows && !strings.HasSuffix(tried(j), row.ID+" "+keep.AttemptUnfit) {
+					t.Errorf("not judged anew: tried %q, %+v", tried(j), j)
+				}
+				if !grows && (b.HoldID == w.was.HoldID || j.Status != keep.JobDone) {
+					t.Errorf("bound to %+v: %+v", b, j)
 				}
 			})
 		}

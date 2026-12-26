@@ -634,15 +634,30 @@ func (s *Store) boundNZB(ctx context.Context, r Route, selection string, now tim
 
 // proveNZB writes that the file c is described as in proof, with its size, for all titles
 // bound to it, whatever they had it as, and in the vault. They come before the hold and
-// its routes (locks.go).
+// its routes (locks.go). Another size is a change of the copy, so the binding's revision goes
+// up: what was judged by the size before counts for nothing. The title's work is about the
+// same copy still and goes on, as does the mark of a renumbered title.
 func (s *Store) proveNZB(ctx context.Context, c NZBCheck, b Binding) error {
 	p := b.proof
 	if p == nil || !p.nzb || p.key != string(c.Key) || p.path != c.File {
 		return ErrStale
 	}
 	lock := store.ForUpdate(store.DialectOf(s.pool))
-	if err := s.each(ctx, `SELECT keep_id FROM keep_bindings WHERE hold_id=? AND file_path=? ORDER BY keep_id,title_key`+lock, func(*sql.Rows) error { return nil }, c.Hold, c.File); err != nil {
+	const ofFile = `hold_id=? AND file_path=?`
+	titles, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE id IN (SELECT keep_id FROM keep_bindings WHERE `+ofFile+`)`+rowOrder+lock, c.Hold, c.File)
+	if err != nil {
 		return err
+	}
+	jobs, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE (keep_id,title_key,binding_revision) IN (SELECT keep_id,title_key,revision FROM keep_bindings WHERE `+ofFile+` AND file_size<>?)`, c.Hold, c.File, p.size)
+	if err != nil {
+		return err
+	}
+	bound, err := s.readIDs(ctx, `SELECT keep_id FROM keep_bindings WHERE `+ofFile+` ORDER BY keep_id,title_key`+lock, c.Hold, c.File)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(bound, func(id int64) bool { return !slices.Contains(titles, id) }) {
+		return ErrStale // it was bound just now, and is not locked in order
 	}
 	var crc int64
 	if err := s.db.QueryRowContext(ctx, `SELECT crc FROM vault_releases WHERE key=? AND dead=0`+lock, c.Key).Scan(&crc); errors.Is(err, sql.ErrNoRows) || err == nil && crc != p.crc {
@@ -653,8 +668,18 @@ func (s *Store) proveNZB(ctx context.Context, c NZBCheck, b Binding) error {
 	if err := changed(s.db.ExecContext(ctx, `UPDATE vault_members SET file_sum=? WHERE key=? AND member=? AND size=?`, p.sum, c.Key, p.member, p.size)); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET payload_crc=?,file_size=? WHERE hold_id=? AND file_path=?`, p.sum, p.size, c.Hold, c.File)
-	return err
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET revision=revision+1,renumbered_revision=CASE WHEN renumbered_revision=revision THEN revision+1 END WHERE `+ofFile+` AND file_size<>?`, c.Hold, c.File, p.size); err != nil {
+		return err
+	}
+	for part := range slices.Chunk(jobs, 256) {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET binding_revision=binding_revision+1 WHERE id IN (`+marks(len(part))+`)`, anys(part)...); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET payload_crc=?,file_size=? WHERE `+ofFile, p.sum, p.size, c.Hold, c.File); err != nil {
+		return err
+	}
+	return s.refreshNeeds(ctx, ` WHERE b.hold_id=? AND b.file_path=?`, c.Hold, c.File)
 }
 
 // LostNZB reports whether no title gets a file of the stored NZB key without proof, as

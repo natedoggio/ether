@@ -256,7 +256,7 @@ func TestUpgradeIsPermitted(t *testing.T) {
 			{"bound", false, func(w *readyWorld, j Job, _ Dispatch) error {
 				return w.s.Publish(w.t.Context(), j, Hold{ReleaseID: "better", Name: "Better", Protocol: core.ProtocolTorrent, ContentKey: hashB, Size: 2},
 					Route{ProviderID: "p", AccountFP: "a", ItemID: "better", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: w.clock.db},
-					Binding{BoundBy: BoundByMatch, FilePath: "f", FileSize: 2, Better: core.KeepWhyQuality})
+					Binding{BoundBy: BoundByMatch, FilePath: "f", FileSize: 2, Better: core.KeepWhyQuality, Beside: j.BindingRevision})
 			}},
 		} {
 			for who, begin := range begins {
@@ -546,7 +546,7 @@ func TestSettleLocksTheRoutesItReplaces(t *testing.T) {
 			w.exec(`INSERT INTO cluster_leader(id,epoch,node_id,acquired_at) VALUES(1,3,'a',0)`)
 			w.exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,times,why) VALUES(2,2,'a','gone',1,1,'')`)
 			pub := pubFor(d, "T1")
-			pub.Binding.FilePath, pub.Binding.FileSize, pub.Binding.Better = "f", 2, core.KeepWhyQuality
+			pub.Binding.FilePath, pub.Binding.FileSize, pub.Binding.Better, pub.Binding.Beside = "f", 2, core.KeepWhyQuality, j.BindingRevision
 			pub.Route.Selection = Selection{All: true}
 			hold := int64(1)
 			if block == "of its new copy" {

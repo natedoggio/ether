@@ -384,7 +384,7 @@ func (s *Store) Replaced(ctx context.Context, keep int64) (map[string]bool, erro
 // noteReplaced writes down the copy that the choice b of an upgrade is to replace, in
 // the transaction that replaces it. If the title has lost it since, nothing better took
 // its place, and it may come back. ErrStale: b was not compared with a copy that is
-// there.
+// there, as it is now.
 func (s *Store) noteReplaced(ctx context.Context, b Binding) error {
 	if lost, err := s.HasNoCopy(ctx, b.KeepID, b.TitleKey); err != nil || lost {
 		return err
@@ -393,7 +393,7 @@ func (s *Store) noteReplaced(ctx context.Context, b Binding) error {
 	if err != nil {
 		return err
 	}
-	if b.Better == "" || was.Hold.ID == b.HoldID {
+	if b.Better == "" || b.Beside != was.Revision || was.Hold.ID == b.HoldID {
 		return ErrStale
 	}
 	at, err := s.DatabaseTime(ctx)
