@@ -159,9 +159,9 @@ func keepForget(p Provider, id string) {
 }
 
 // keepGone drops all that is remembered of an item that is gone.
-func (s *Service) keepGone(e *entry, id string) {
+func (s *Service) keepGone(e *entry, k *keepKnown, id string) {
 	keepForget(e.p, id)
-	e.keepKnown().gone(id, s.now())
+	k.gone(id, s.now())
 }
 
 // keepReclaim is reclaimOrFind for a Keep add that cannot use item stale:
@@ -175,7 +175,7 @@ func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string,
 	if leftover {
 		not = ""
 	} else {
-		s.keepGone(e, stale)
+		s.keepGone(e, k, stale)
 	}
 	found, _ := k.find(e.p, hash, not)
 	if found.id == "" || found.waits {

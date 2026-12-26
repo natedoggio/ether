@@ -38,10 +38,8 @@ type KeepInventory struct {
 	// is neither held nor absent. Err is about the account.
 	Uncertain map[string]bool
 	Err       error
-	// Current: the entry is there and, as far as anybody was told, still the user's
-	// (Fingerprint). Named says whose the view is if it does not name him itself.
+	// Current: the entry is there, and no other user was named behind its key since.
 	Current func() bool
-	Named   func(user string)
 	// State asks the provider for one item (hash, id; a queued one as
 	// "queued:<id>"), listed or not. An item that is there and names another
 	// hash is not the one asked for.

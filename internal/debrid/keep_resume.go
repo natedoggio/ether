@@ -248,7 +248,7 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 	t.private, t.content = q.Release.Private, q.Content
 	t.allow = func() bool { return q.AllowDownload != nil && q.AllowDownload() }
 	t.class, t.sw, t.waiting = kind, &s.keepAdds, e.playWaiting
-	t.closing = s.keepEntryClosing(providerID, e)
+	t.closing = s.keepEntryClosing(providerID, e, e.keepKnown())
 	t.slot, t.resumeItem, t.selects, t.authorizeSelect = keepSlotSpent, c.ItemID, q.SelectCount, q.AuthorizeSelect
 	ctx = context.WithValue(core.WithKeepAdd(keepOwnLane(ctx)), keepTicketKey{}, t)
 	if err := t.localChecks(ctx); err != nil {

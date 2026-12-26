@@ -332,7 +332,6 @@ type adHeld struct {
 	hashPresent bool
 	complete    bool
 	active      int // the account's magnets still moving, of any hash
-	unsure      int // and those in a state that nobody here knows
 }
 
 // readHeld looks the hash up on the account in any state, bypassing the
@@ -364,11 +363,8 @@ func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context
 	held.ids = make(map[string]bool, len(ms))
 	for _, magnet := range ms {
 		id := magnet.ID.String()
-		switch classifyKeepRow(magnet) {
-		case ObservedTransfer:
+		if classifyKeepRow(magnet) == ObservedTransfer {
 			held.active++
-		case ObservedUnknown:
-			held.unsure++
 		}
 		if held.ids[id] || !reKeepNumericID.MatchString(id) || magnet.Error != nil || magnet.StatusCode == nil || *magnet.StatusCode < 0 ||
 			!isInfoHashV1(strings.ToLower(magnet.Hash)) {
@@ -431,7 +427,7 @@ func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, can
 				return nil, readErr
 			}
 			if keepSent(ctx) {
-				if keepLeavesNoPlace(ctx, keepADActiveShare, held.active+held.unsure) || held.active >= keepADActiveShare {
+				if held.active >= keepADActiveShare {
 					// Keep adds nothing that could take one of the rest.
 					return nil, keepPacedUntil("alldebrid", p.opts.Now().Add(time.Minute))
 				}

@@ -307,17 +307,18 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		return o.Current() && s.entryByID(o.ProviderID) == e && e.accountFP() == o.CredentialFP && !s.closing()
 	}
 	err = s.readForKeep(ctx, e, current, func(ctx context.Context) error {
-		if account, err := s.keepAccountNow(ctx, e); err != nil {
+		if account, err := keepAccountNow(ctx, e); err != nil {
 			return err
 		} else if !current() || account != o.AccountFP {
 			return errKeepLookupAccount
 		}
+		k := e.keepKnown()
 		got := keepLookupWhole(ctx, e.p, item.Kind, item.ID)
 		if got.Err != nil {
 			return got.Err
 		}
 		if got.Answer == KeepGone {
-			s.keepGone(e, item.ID)
+			s.keepGone(e, k, item.ID)
 			res.Outcome = CleanupGone
 			return nil
 		}

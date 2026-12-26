@@ -138,7 +138,7 @@ func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, i
 		return KeepLookup{Kind: kind, Err: errKeepLookupID}
 	}
 	k, out, at := e.keepKnown(), KeepLookup{}, time.Time{}
-	current := func() bool { return s.entryByID(e.config().ID) == e }
+	current := func() bool { return s.entryByID(e.config().ID) == e && e.knows(k) }
 	if err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
 		at = s.now()
 		out = wholeLookup(ctx, func(ctx context.Context) KeepLookup {
@@ -158,6 +158,8 @@ func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, i
 	}
 	out.Kind, out.At = kind, at
 	switch {
+	case !e.knows(k): // it is another user's account now
+		return KeepLookup{Kind: kind, At: at, Err: errKeepLookupAccount}
 	case !current(): // the caller sees that for itself; nothing is kept of it
 	case out.Answer == KeepPresent:
 		k.learn(ObservedItem{kind, id, out.Hash, out.State}, at)

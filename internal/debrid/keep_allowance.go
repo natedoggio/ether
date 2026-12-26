@@ -47,9 +47,7 @@ type keepPace struct {
 //	the 30 active magnets the provider allows are downloading
 //	(keepADActiveShare).
 //	What nobody waits for leaves one of TorBox's downloads an hour, and of
-//	whatever an account downloads at a time one place (keep_place.go). An
-//	add that TorBox is to take from its cache alone counts for the hour if
-//	it is not there: reference clients saw TorBox count it.
+//	whatever an account downloads at a time one place (keep_place.go).
 const (
 	keepTorBoxAddsPerMinute   = 80
 	keepTorBoxUncachedShare   = 30
@@ -167,9 +165,8 @@ func (s *Service) reserveKeepAdd(ctx context.Context, e *entry, pace keepPace, d
 	return now, nil
 }
 
-// refundKeepAdd gives back a reservation that no add request used, or, unless whole, only
-// its download of the hour.
-func (s *Service) refundKeepAdd(ctx context.Context, e *entry, at time.Time, whole bool) error {
+// refundKeepAdd gives back a reservation no add request used.
+func (s *Service) refundKeepAdd(ctx context.Context, e *entry, at time.Time) error {
 	if at.IsZero() {
 		return nil
 	}
@@ -182,9 +179,7 @@ func (s *Service) refundKeepAdd(ctx context.Context, e *entry, at time.Time, who
 			}
 			return times
 		}
-		if st.Uncached = drop(st.Uncached); whole {
-			st.Sends = drop(st.Sends)
-		}
+		st.Sends, st.Uncached = drop(st.Sends), drop(st.Uncached)
 		return changed // nothing to give back (already given, or expired): no write
 	})
 }

@@ -75,7 +75,7 @@ func (s *Service) readKeepPage(ctx context.Context, e *entry, k *keepKnown) erro
 	case err == nil && !whole.complete():
 		err = ErrListIncomplete
 	}
-	if s.entryByID(e.config().ID) != e {
+	if s.entryByID(e.config().ID) != e || !e.knows(k) {
 		return cmp.Or(err, ErrListIncomplete) // nobody's answer any more
 	}
 	k.mu.Lock()

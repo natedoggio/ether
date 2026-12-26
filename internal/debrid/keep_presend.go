@@ -57,6 +57,7 @@ var keepPreSend = []struct {
 	{core.ErrDownloadPaused, KeepPreSendWait},
 	{errKeepRefusalWait, KeepPreSendWait},
 	{errRDAddPaused, KeepPreSendWait},
+	{ErrKeepNoPlace, KeepPreSendWait},
 	// The account takes no Keep adds: switched off, none configured, no
 	// backups here, nothing behind it.
 	{ErrKeepAddsOff, KeepPreSendOff},

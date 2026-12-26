@@ -846,7 +846,7 @@ func (p *torBox) Account(ctx context.Context) (Account, error) {
 	}
 	var out struct {
 		Email   string `json:"email"`
-		Plan    int    `json:"plan"`
+		Plan    *int   `json:"plan"`
 		Expires string `json:"premium_expires_at"`
 		// Places bought besides those of the plan; in whatever form, it fails no reading.
 		Extra json.RawMessage `json:"additional_concurrent_slots"`
@@ -854,7 +854,10 @@ func (p *torBox) Account(ctx context.Context) (Account, error) {
 	if err := json.Unmarshal(data, &out); err != nil {
 		return Account{}, errors.New("torbox: unexpected account response")
 	}
-	a := Account{User: out.Email, Premium: out.Plan > 0, places: torBoxPlaces[out.Plan]}
+	a := Account{User: out.Email}
+	if out.Plan != nil { // else nobody knows
+		a.Premium, a.places = *out.Plan > 0, torBoxPlaces[*out.Plan]
+	}
 	if extra := tbCount(json.Number(out.Extra)); extra != nil && a.places > 0 {
 		a.places += *extra
 	}

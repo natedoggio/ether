@@ -420,18 +420,3 @@ func TestRequestsOfOneRun(t *testing.T) {
 		})
 	}
 }
-
-// A view that does not say whose account it shows is told whom Keep has written down for its
-// key: it ends when the service names another user (debrid.KeepInventory.Current).
-func TestAccountNamedByKeep(t *testing.T) {
-	s, _ := execution(t)
-	check(t, s.Store.RememberAccount(t.Context(), "p", "cred", "user", func() bool { return true }))
-	for user, want := range map[string]string{"": "user", "other": ""} {
-		named := ""
-		a := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: user, Named: func(user string) { named = user }}
-		check(t, s.NewPass().(*pass).identify(t.Context(), &a))
-		if named != want || a.Fingerprint == "" {
-			t.Errorf("of %q: told %q, shows %q", user, named, a.Fingerprint)
-		}
-	}
-}

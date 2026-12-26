@@ -75,6 +75,7 @@ var keepPreSendSentinels = []struct {
 	{"errAddsPaused", errAddsPaused, KeepPreSendWait},
 	{"errKeepRefusalWait", errKeepRefusalWait, KeepPreSendWait},
 	{"errRDAddPaused", errRDAddPaused, KeepPreSendWait},
+	{"ErrKeepNoPlace", ErrKeepNoPlace, KeepPreSendWait},
 	{"core.ErrDownloadLimit", core.ErrDownloadLimit, KeepPreSendWait},
 	{"core.ErrDownloadPaused", core.ErrDownloadPaused, KeepPreSendWait},
 	{"core.ErrStoredLimit", core.ErrStoredLimit, KeepPreSendWait},

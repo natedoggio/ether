@@ -639,7 +639,7 @@ func TestKeepAllowanceRefund(t *testing.T) {
 			if want := map[bool]int{false: 1, true: 2}[r.download && pace.uncachedShare > 0]; windows != want {
 				t.Fatalf("reserved in %d windows, want %d", windows, want)
 			}
-			if err := s.refundKeepAdd(t.Context(), e, at, true); err != nil {
+			if err := s.refundKeepAdd(t.Context(), e, at); err != nil {
 				t.Fatal(err)
 			}
 			if st, _ = s.readKeepState(t.Context(), e); len(st.Sends)+len(st.Uncached) != 0 {
@@ -650,7 +650,7 @@ func TestKeepAllowanceRefund(t *testing.T) {
 				t.Fatal(err)
 			}
 			for name, at := range map[string]time.Time{"once more": at, "absent": now.Add(time.Second), "none": {}} {
-				if err := s.refundKeepAdd(t.Context(), e, at, true); err != nil || keepRow(t, s, e) {
+				if err := s.refundKeepAdd(t.Context(), e, at); err != nil || keepRow(t, s, e) {
 					t.Fatalf("refund of %s: %v, row made again %t", name, err, keepRow(t, s, e))
 				}
 			}
@@ -667,7 +667,7 @@ func TestKeepAllowanceRefund(t *testing.T) {
 			if _, err := db.ExecContext(t.Context(), `DELETE FROM debrid_keep_admission`); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.refundKeepAdd(t.Context(), e, at, true); err != nil || keepRow(t, s, e) {
+			if err := s.refundKeepAdd(t.Context(), e, at); err != nil || keepRow(t, s, e) {
 				t.Fatalf("refund of an expired reservation: %v, row made again %t", err, keepRow(t, s, e))
 			}
 		})
