@@ -263,6 +263,19 @@ func TestStaleRevisionRejected(t *testing.T) {
 	}
 }
 
+// A hold's id is a 64-bit number to PostgreSQL also where a statement compares it with 0.
+func TestBindToAHoldWithALargeID(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	ctx, id := t.Context(), int64(1)<<40
+	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "HD"}, owner))
+	h := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashA}))
+	must(db.ExecContext(ctx, `UPDATE keep_holds SET id=? WHERE id=?`, id, h.ID))
+	check(t, s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: id, BoundBy: BoundByMatch, FilePath: "f"}))
+	if b := must(s.Bindings(ctx, k.ID)); len(b) != 1 || b[0].HoldID != id {
+		t.Errorf("bound to %+v", b)
+	}
+}
+
 func TestHoldsBindingsRoutesRoundTrip(t *testing.T) {
 	s, _, clock := newTestStore(t)
 	ctx := t.Context()

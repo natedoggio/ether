@@ -145,7 +145,7 @@ func (f *seasonFixture) tvdb() {
 		now := *was
 		now.IDs = core.IDs{TVDB: 8000 + int64(key%1e6)}
 		now.EpisodeOrder = core.EpisodeOrder{Source: f.order, Kind: core.OrderAired}
-		f.titles[key], f.same = &now, append(f.same, core.SameEpisode{By: core.MetadataTMDB, ID: was.IDs.TMDB, Key: key})
+		f.titles[key], f.same = &now, append(f.same, core.SameEpisode{By: core.MetadataTMDB, ID: was.IDs.TMDB, Is: now.IDs.TVDB, Key: key})
 	}
 }
 
@@ -258,7 +258,7 @@ func TestSeasonGoesOnInAnotherOrder(t *testing.T) {
 	}
 	var same []core.SameEpisode
 	for key, e := range h.episode {
-		same = append(same, core.SameEpisode{By: core.MetadataTMDB, ID: e.IDs.TMDB, Key: key})
+		same = append(same, core.SameEpisode{By: core.MetadataTMDB, ID: e.IDs.TMDB, Is: e.IDs.TMDB + 8000, Key: key})
 		e.IDs = core.IDs{TVDB: e.IDs.TMDB + 8000}
 		h.episode[key] = e
 	}

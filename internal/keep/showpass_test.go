@@ -79,7 +79,7 @@ func (w *showWorld) episodes(_ context.Context, key core.RatingKey) (core.Episod
 // has 8000 more for its id at TVDB than at TMDB, if it does not say both. One that is
 // in today's list twice is not told.
 func (w *showWorld) same() (out []core.SameEpisode) {
-	at := map[Story]core.RatingKey{}
+	at := map[Story]core.SameEpisode{}
 	for _, e := range w.list.Episodes {
 		tmdb, tvdb := e.IDs.TMDB, e.IDs.TVDB
 		if tmdb == 0 && tvdb != 0 {
@@ -94,16 +94,19 @@ func (w *showWorld) same() (out []core.SameEpisode) {
 			if who.By == w.list.Order.Normalized().Source {
 				continue
 			}
-			key := e.Key
-			if _, twice := at[who]; twice {
-				key = 0
+			is := core.SameEpisode{By: who.By, ID: who.ID, Is: tmdb, Key: e.Key}
+			if who.By == core.MetadataTMDB {
+				is.Is = tvdb
 			}
-			at[who] = key
+			if _, twice := at[who]; twice {
+				is.Key = 0
+			}
+			at[who] = is
 		}
 	}
-	for who, key := range at {
-		if key != 0 {
-			out = append(out, core.SameEpisode{By: who.By, ID: who.ID, Key: key})
+	for _, is := range at {
+		if is.Key != 0 {
+			out = append(out, is)
 		}
 	}
 	return out
@@ -694,7 +697,7 @@ func planned(p showPlan) string {
 	}
 	add("drop", p.drops...)
 	for _, from := range slices.Sorted(maps.Keys(p.renamed)) {
-		out = append(out, strings.TrimSpace(fmt.Sprintf("%s is %s %s", from, p.renamed[from], p.said[from])))
+		out = append(out, strings.TrimSpace(fmt.Sprintf("%s is %s %s", from, p.renamed[from], p.said[from].choice)))
 	}
 	for _, r := range p.attach {
 		add("keep", r.key)
@@ -737,10 +740,10 @@ func TestPlanShowEpisodes(t *testing.T) {
 		return k
 	}
 	was := func(rows []memberRow, more ...memberRow) []memberRow { return append(rows, more...) }
-	off := func(who ...string) map[string]string {
-		out := map[string]string{}
+	off := func(who ...string) map[string]saying {
+		out := map[string]saying{}
 		for _, one := range who {
-			out[one] = choiceOff
+			out[one] = saying{choice: choiceOff}
 		}
 		return out
 	}
@@ -749,7 +752,7 @@ func TestPlanShowEpisodes(t *testing.T) {
 		return func(sh *showRow, _ *core.EpisodeList) { sh.policy.Policy, sh.narrowed = Policy{}, &before }
 	}
 	whole, half := []core.ListedSeason{{Season: 1, Count: 2, Whole: true}}, []core.ListedSeason{{Season: 1, Count: 9}}
-	type said = map[string]string
+	type said = map[string]saying
 	type keeps = []showKeep
 	first := Policy{Seasons: []int{1}}
 	unproven := func(_ *showRow, l *core.EpisodeList) { l.Same = []core.SameEpisode{} }
@@ -826,7 +829,7 @@ func TestPlanShowEpisodes(t *testing.T) {
 		}
 		if order := today.Order.Normalized().Source; order != core.MetadataTMDB && today.Same == nil {
 			for _, e := range tc.episodes {
-				today.Same = append(today.Same, core.SameEpisode{By: core.MetadataTMDB, ID: e.IDs.TMDB, Key: e.Key})
+				today.Same = append(today.Same, core.SameEpisode{By: core.MetadataTMDB, ID: e.IDs.TMDB, Is: e.IDs.TVDB, Key: e.Key})
 			}
 		}
 		stored := map[core.RatingKey]memberRow{}

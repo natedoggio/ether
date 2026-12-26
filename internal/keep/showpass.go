@@ -127,7 +127,7 @@ type showRow struct {
 
 // wants is the policy the show goes by now, and what people said of single
 // episodes: both are over for one that has left its lists.
-func (sh showRow) wants(choices map[string]string) (Policy, map[string]string) {
+func (sh showRow) wants(choices map[string]saying) (Policy, map[string]saying) {
 	if sh.left {
 		return Policy{}, nil
 	}
@@ -144,6 +144,7 @@ type showKeep struct {
 	listed  bool  // somebody else keeps it too
 	held    bool  // it has or had a copy, in any version
 	working bool  // a job is active, for any version
+	picked  bool  // a person picked a release for the episode it is about, and that is still waited for
 	further []Version
 	none    bool // it does not stand for its profile's version
 }
@@ -172,7 +173,7 @@ type showPlan struct {
 	rows      []memberRow           // of the list that are new or not as they were
 	drops     []core.RatingKey      // members that have left
 	renamed   map[string]string     // who an episode is from now on
-	said      map[string]string     // the choices of those, by who they were
+	said      map[string]saying     // the choices of those, by who they were
 	attach    []memberRow           // to be kept for the show, in key order
 	end       []int64               // the show is no reason any more
 	endUnheld []int64               // nor for these, if there still never was a copy
@@ -206,7 +207,7 @@ func (p showPlan) renumbers(sh showRow, stored map[core.RatingKey]memberRow) boo
 // other case it stays as it is. An off has ended it when it was said
 // (chooseEpisode); one that is only written down says no more than that the
 // episode is not wanted.
-func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]string, keeps []showKeep, now time.Time) showPlan {
+func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]saying, keeps []showKeep, now time.Time) showPlan {
 	var p showPlan
 	if !sh.kept {
 		for _, k := range keeps {
@@ -248,6 +249,8 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 		case sh.anew, !sh.left && certain && sh.narrowed != nil && e.wants(*sh.narrowed, r):
 			p.end = append(p.end, k.id)
 			stays = false
+		case !k.held && k.picked && !there && k.about.By != p.by:
+			// Nobody can tell who it is in this order: what a person picked for it waits.
 		case !k.held && (there || e.all || k.about.By == p.by):
 			p.endUnheld = append(p.endUnheld, k.id)
 			stays = false
@@ -275,19 +278,21 @@ type showToday struct {
 	rows    map[core.RatingKey]memberRow // also those of the order the show had before
 	all     bool                         // the list is all there
 	renamed map[string]string            // who an episode is from now on, by who it was
-	said    map[string]string            // what was said of these, by who they were
+	said    map[string]saying            // what was said of these, by who they were
 }
 
-func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]string) showToday {
+func (sh showRow) with(list core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]saying) showToday {
 	by := list.Order.Normalized().Source
-	out := showToday{said: map[string]string{}}
+	out := showToday{said: map[string]saying{}}
 	out.rows, out.all = today(stored, sh.by, list)
 	out.renamed = renamed(sh.by, by, stored, out.rows, list.Same)
 	choices = maps.Clone(choices)
 	for _, from := range slices.Sorted(maps.Keys(out.renamed)) {
-		if choice, to := choices[from], out.renamed[from]; choice != "" {
-			// What was said by its id of today was said after the change, and stays.
-			choices[to] = cmp.Or(choices[to], choice)
+		if was, to := choices[from], out.renamed[from]; was.choice != "" {
+			// The last word is the one that holds, by whichever id it was said.
+			if now := choices[to]; now.choice == "" || was.at > now.at {
+				choices[to] = was
+			}
 			out.said[from] = choices[to]
 			delete(choices, from)
 		}
@@ -431,7 +436,8 @@ const missesSQL = `(NOT ` + everHeldSQL + ` OR EXISTS(SELECT 1 FROM keep_losses 
 var keepsSQL = `SELECT k.id,k.title_key,k.profile,k.has_version=0,` + titleListedSQL("k.id") + `,` + titleHeldSQL("k.id") + `,
  COALESCE((SELECT b.story FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key),''),
  EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key AND ` + currentRenumbered + `),
- EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id IN (` + rowsSQL("k.id") + `) AND j.status IN ('queued','running','waiting'))
+ EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id IN (` + rowsSQL("k.id") + `) AND j.status IN ('queued','running','waiting')),
+ ` + pickedSQL + `
  FROM keep_titles k WHERE `
 
 var showKeepsSQL = keepsSQL + `k.id IN (` + showEpisodesSQL + `) ORDER BY k.id`
@@ -443,9 +449,10 @@ func (s *Store) readShowKeeps(ctx context.Context, show int64) (out []showKeep, 
 func (s *Store) showKeeps(ctx context.Context, query string, args ...any) (out []showKeep, err error) {
 	err = s.each(ctx, query, func(rows *sql.Rows) error {
 		var k showKeep
-		var story string
-		err := rows.Scan(&k.id, &k.key, &k.profile, &k.none, &k.listed, &k.held, &story, &k.marked, &k.working)
+		var story, record string
+		err := rows.Scan(&k.id, &k.key, &k.profile, &k.none, &k.listed, &k.held, &story, &k.marked, &k.working, &record)
 		k.about = parseStory(story, "")
+		k.picked = k.about.picked(record)
 		out = append(out, k)
 		return err
 	}, args...)
@@ -493,7 +500,7 @@ func (s *Store) reconcile(ctx context.Context, id int64, episodes ShowEpisodes, 
 // another provider, or is marked. What was said of an episode by such an id is a reason
 // too, but one nobody can tell stays for good: only when the list has changed. Where nobody
 // ever chose another order none is.
-func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]string, rows []keptRow) bool {
+func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]memberRow, choices map[string]saying, rows []keptRow) bool {
 	by, foreign := list.Order.Normalized().Source, foreignTo(list)
 	if sh.by != by || slices.ContainsFunc(rows, func(r keptRow) bool { return r.seen > 0 || foreign(r.key, r.story) }) {
 		return true
@@ -514,17 +521,30 @@ func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]me
 	return false
 }
 
+// outdated reports whether a show's list, read after the comparison, is of another order
+// than was compared, or has another episode where one is proven to be that something was
+// said of: that would wait for the next change of the list then (toCompare).
+func (c compared) outdated(list *core.EpisodeList, choices map[string]saying) bool {
+	by, at := list.Order.Normalized().Source, map[core.RatingKey]string{}
+	for _, e := range list.Episodes {
+		at[e.Key] = listedID(e, list.Order)
+	}
+	return c.by != "" && c.by != by || slices.ContainsFunc(c.same, func(e core.SameEpisode) bool {
+		return choices[cmp.Or(Story{By: e.By, ID: e.ID}.id(), keyed(e.Was))].choice != "" && !parseStory(at[e.Key], "").is(e)
+	})
+}
+
 func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, episodes ShowEpisodes, compare comparison, pages int) (used int, done bool, err error) {
 	var sh showRow
 	var stored map[core.RatingKey]memberRow
-	var choices map[string]string
+	var choices map[string]saying
 	var keeps []showKeep
 	var rows []keptRow
 	var now time.Time
 	var list *core.EpisodeList
 	var last compared
 	for {
-		stored, choices, list = map[core.RatingKey]memberRow{}, map[string]string{}, nil
+		stored, choices, list = map[core.RatingKey]memberRow{}, map[string]saying{}, nil
 		if err := s.snapshot(ctx, func(st *Store) (err error) {
 			if sh, err = st.readShow(ctx, id); err != nil {
 				return err
@@ -560,6 +580,9 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			list = sh.today(&l)
 		}
 		if compare == nil {
+			if list != nil && last.outdated(list, choices) {
+				return 0, false, ErrStale // the catalogue has changed since: it is compared anew
+			}
 			l.Same = append(l.Same, last.same...)
 			break
 		}

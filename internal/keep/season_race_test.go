@@ -605,3 +605,42 @@ func TestPressWhileVersionsChange(t *testing.T) {
 		})
 	}
 }
+
+// Whoever changes the lists offered for a title takes that of its season first and then its
+// own. A renamed profile finds them by its name, and the title can have another one by then:
+// so no lock of a title comes before.
+func TestListsOfATitleAreLockedInOneOrder(t *testing.T) {
+	for name, do := range map[string]func(raceWorld, Keep, context.Context) error{
+		"a renamed profile": func(w raceWorld, _ Keep, ctx context.Context) error {
+			return w.s.MoveProfiles(ctx, []ProfileMove{{From: "HD", To: "New", Renamed: true}})
+		},
+		"another order": func(w raceWorld, _ Keep, ctx context.Context) error {
+			_, _, _, err := w.follower().Check(ctx, 0)
+			return err
+		},
+		"a pick": func(w raceWorld, k Keep, ctx context.Context) error {
+			return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).revokeChoices(ctx, k.ID, k.TitleKey) })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newRaceWorld(t, newShowWorld(t, Policy{All: true}, 1))
+			w.pass(20)
+			k := w.find(sxe(1, 1))
+			w.exec(`INSERT INTO keep_candidates(keep_id,title_key,keep_revision,binding_revision,profile,checked_at,candidates,choices) VALUES(?,?,1,1,'HD',1,'{}','[1]')`, k.ID, k.TitleKey)
+			w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,choices) VALUES(?,?,?,1,1,1,'HD','[1]')`, k.ID, k.TitleKey, w.show.TitleKey)
+			w.exec(`UPDATE keep_titles SET profile='Other' WHERE id=?`, k.ID)
+			w.tvdb(numbered(1), true)
+			lock := func(table, or string) *sql.Tx {
+				return w.begin(func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `SELECT 1 FROM `+table+` WHERE keep_id=? FOR UPDATE`+or, k.ID)
+					return err
+				})
+			}
+			season := lock("keep_season_candidates", "")
+			done := w.start(func(ctx context.Context) error { return do(w, k, ctx) })
+			check(t, lock("keep_candidates", " NOWAIT").Rollback())
+			check(t, season.Commit())
+			check(t, <-done)
+		})
+	}
+}

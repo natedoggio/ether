@@ -335,7 +335,7 @@ func TestOwnTitleIsNoProof(t *testing.T) {
 	}
 	a.ordered(show.Key, []orderedEpisode{{7019, "Mine", "2020-01-01"}, {7012, "Harbour", "2020-01-01"}})
 	list, err := a.catalog.StoredEpisodeList(t.Context(), show.Key)
-	if want := []core.SameEpisode{{By: core.MetadataTMDB, ID: 12, Key: core.EpisodeKey(81, 1, 2)}}; err != nil || !slices.Equal(list.Same, want) {
+	if want := []core.SameEpisode{{By: core.MetadataTMDB, ID: 12, Is: 7012, Key: core.EpisodeKey(81, 1, 2)}}; err != nil || !slices.Equal(list.Same, want) {
 		t.Errorf("proven %+v, want %+v, %v", list.Same, want, err)
 	}
 }

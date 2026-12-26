@@ -390,10 +390,10 @@ func (s *Store) calendarShows(ctx context.Context, entries []CalendarEntry) (map
 			return nil, err
 		}
 	}
-	rows, choices := map[int64]map[core.RatingKey]memberRow{}, map[int64]map[string]string{}
+	rows, choices := map[int64]map[core.RatingKey]memberRow{}, map[int64]map[string]saying{}
 	var pairs, shows []any
 	for id := range kept {
-		rows[id], choices[id] = map[core.RatingKey]memberRow{}, map[string]string{}
+		rows[id], choices[id] = map[core.RatingKey]memberRow{}, map[string]saying{}
 		shows = append(shows, id)
 	}
 	for _, c := range entries {
@@ -415,7 +415,7 @@ func (s *Store) calendarShows(ctx context.Context, entries []CalendarEntry) (map
 			var show int64
 			var who, choice string
 			err := q.Scan(&show, &who, &choice)
-			choices[show][who] = choice
+			choices[show][who] = saying{choice: choice}
 			return err
 		}, append(slices.Clone(shows), part...)...); err != nil {
 			return nil, err

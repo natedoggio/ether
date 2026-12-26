@@ -90,6 +90,9 @@ func (s Story) Same(other Story) (same, told bool) {
 	return told && s.ID == other.ID, told
 }
 
+// is reports whether s, which is where a proof has the episode, is that one still.
+func (s Story) is(e core.SameEpisode) bool { return s.Known() && s.ID == e.Is && s.By != e.By }
+
 // Other is the one question about a kept row, asked before anything is done
 // for it: whether the episode at its key now counts as another than the one it was
 // kept for. An episode that another provider numbers does, until the row has that

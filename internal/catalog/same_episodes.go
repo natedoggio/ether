@@ -53,16 +53,16 @@ func (c *Catalog) sameEpisodes(ctx context.Context, db identityQueryDB, show *co
 		id  int64
 		key core.RatingKey // of one without an id
 	}
-	found := map[episode]core.RatingKey{}
-	add := func(by core.MetadataSourceID, e factEpisode, key core.RatingKey) {
+	found := map[episode]int{} // which one of now; -1 where two orders of one provider do not agree
+	add := func(by core.MetadataSourceID, e factEpisode, is int) {
 		who := episode{by, e.id, 0}
 		if e.id == 0 {
 			who.key = e.key
 		}
-		if was, there := found[who]; there && was != key {
-			key = 0 // two orders of one provider do not agree
+		if was, there := found[who]; there && was != is {
+			is = -1
 		}
-		found[who] = key
+		found[who] = is
 	}
 	list, err := c.factList(ctx, db, show, order, now)
 	if err != nil {
@@ -79,22 +79,22 @@ func (c *Catalog) sameEpisodes(ctx context.Context, db identityQueryDB, show *co
 		for i, j := range pairEpisodes(old, list) {
 			// Where the order gives no id nobody could tell later who it was.
 			if now[j].id != 0 {
-				add(was.Source, episodes[i], now[j].key)
+				add(was.Source, episodes[i], j)
 			}
 		}
 	}
 	type place struct {
-		by  core.MetadataSourceID
-		key core.RatingKey
+		by core.MetadataSourceID
+		is int
 	}
 	taken := map[place]int{}
-	for who, key := range found {
-		taken[place{who.by, key}]++
+	for who, is := range found {
+		taken[place{who.by, is}]++
 	}
 	var out []core.SameEpisode
-	for who, key := range found {
-		if key != 0 && taken[place{who.by, key}] == 1 {
-			out = append(out, core.SameEpisode{By: who.by, ID: who.id, Was: who.key, Key: key})
+	for who, is := range found {
+		if is >= 0 && taken[place{who.by, is}] == 1 {
+			out = append(out, core.SameEpisode{By: who.by, ID: who.id, Is: now[is].id, Was: who.key, Key: now[is].key})
 		}
 	}
 	slices.SortFunc(out, func(a, b core.SameEpisode) int {

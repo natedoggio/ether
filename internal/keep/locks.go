@@ -97,7 +97,9 @@ import (
 // Whoever changes or deletes several rows of keep_season_searches,
 // keep_season_candidates or keep_seasons, by a cascade too, locks them first in
 // the order of their primary key (lockRows): a new source and an edit of a show
-// change them without a lock on the titles.
+// change them without a lock on the titles. A title's own list (keep_candidates) comes
+// after that of its season: a renamed profile changes both by its name, also of titles
+// that have another one by now.
 //
 // After all of them comes keep_list, whose rows a transaction locks once,
 // near its end (listFlush). keep_history is never waited for, so an event can

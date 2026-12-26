@@ -101,8 +101,11 @@ type showTale struct {
 // said are the choices as they are written down.
 func (w *showWorld) said() map[string]string {
 	w.t.Helper()
-	out := map[string]string{}
-	check(w.t, w.s.readChoices(w.t.Context(), out, w.show.ID, ``))
+	said, out := map[string]saying{}, map[string]string{}
+	check(w.t, w.s.readChoices(w.t.Context(), said, w.show.ID, ``))
+	for who, one := range said {
+		out[who] = one.choice
+	}
 	return out
 }
 
