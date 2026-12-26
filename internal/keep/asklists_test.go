@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +22,7 @@ type watchWorld struct {
 	leader *Lists
 	has    map[string][]core.RatingKey
 	failed error
-	reads  int
+	reads  atomic.Int64
 	// marks says how new a reading is; without one each is new.
 	marks string
 	// linked: the readings have a second account.
@@ -36,10 +37,10 @@ func newWatchWorld(t *testing.T) *watchWorld {
 		if w.failed != nil {
 			return ListReading{}, w.failed
 		}
-		w.reads++
+		read := w.reads.Add(1)
 		mark := w.marks
 		if mark == "" {
-			mark = fmt.Sprint(w.reads)
+			mark = fmt.Sprint(read)
 		}
 		stamp := ListStamp{"account": mark}
 		if w.linked {
@@ -556,7 +557,7 @@ func TestWatchlistRestsWithItsViewer(t *testing.T) {
 	w.wantAsked("before", child, ten...)
 	on = false
 	check(t, w.answer(core.MovieKey(601), RequestAnswer{}))
-	reads := w.reads
+	reads := w.reads.Load()
 	w.has[watchlistOf(child)] = append([]core.RatingKey{film}, w.has[watchlistOf(child)]...)
 	for range 3 * 24 {
 		w.clock.db = w.clock.db.Add(listLookEvery)
@@ -564,8 +565,8 @@ func TestWatchlistRestsWithItsViewer(t *testing.T) {
 	}
 	w.wantAsked("switched off, with room for one", child, ten[1:]...)
 	l := must(w.svc.Asking(t.Context(), keeper, ""))
-	if w.reads != reads || len(l) != 1 || l[0].Trouble != ListRests {
-		t.Errorf("read %d times, %+v", w.reads-reads, l)
+	if w.reads.Load() != reads || len(l) != 1 || l[0].Trouble != ListRests {
+		t.Errorf("read %d times, %+v", w.reads.Load()-reads, l)
 	}
 	if did, wait, err := w.leader.Next(t.Context()); did || err != nil || wait <= 0 || wait > listLookEvery {
 		t.Errorf("did %v, looks again in %v, %v", did, wait, err)
