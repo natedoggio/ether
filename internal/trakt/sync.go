@@ -1,6 +1,7 @@
 package trakt
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,6 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -1178,11 +1178,11 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 		blank := 0
 		for _, it := range batch {
 			title, kind := it.title()
-			if (kind != "" || it.Type == "") && (title == nil || title.Title == "" && title.IDs == (traktIDs{})) {
+			says := cmp.Or(title, it.Movie, it.Show)
+			if _, other := core.ListedKind(it.Type); other {
+				count.Other++
+			} else if says == nil || says.Title == "" && says.IDs == (traktIDs{}) {
 				blank++
-			}
-			if kind != "" && (title == nil || title.IDs.TMDB == 0) {
-				count.Left++ // no title comes of it (watchlistTitles)
 			}
 			if title == nil || title.IDs == (traktIDs{}) {
 				continue
@@ -1237,14 +1237,13 @@ func (c *Client) watchlistPage(ctx context.Context, userID int64, path string) (
 }
 
 func (it watchlistItem) title() (*traktTitle, core.MediaType) {
-	switch strings.ToLower(it.Type) {
-	case "movie":
-		return it.Movie, core.TypeMovie
-	case "show":
-		return it.Show, core.TypeShow
-	default:
-		return nil, ""
+	switch kind, _ := core.ListedKind(it.Type); kind {
+	case core.TypeMovie:
+		return it.Movie, kind
+	case core.TypeShow:
+		return it.Show, kind
 	}
+	return nil, ""
 }
 
 func (c *Client) watchlistTitles(ctx context.Context, items []watchlistItem, limit int, strict bool) ([]core.Title, error) {

@@ -101,6 +101,35 @@ func TestEmptyWatchlistAnswers(t *testing.T) {
 	}
 }
 
+// What an entry is told to be, however it is written, and what that makes of a watchlist
+// that has nothing else, for a viewer's own and for a friend's.
+func TestWatchlistEntryKinds(t *testing.T) {
+	s, _, _, _, _, _ := setup(t)
+	body := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))
+	defer server.Close()
+	s.o.PlexBaseURL, s.o.Community = server.URL, &plextv.CommunityClient{URL: server.URL, MinInterval: 1}
+	for word, want := range map[string]struct {
+		titles int
+		unsaid bool
+	}{"movie": {1, false}, "MOVIE": {1, false}, " movie ": {1, false}, "person": {0, false}, " Season ": {0, false}, "": {0, true}, " ": {0, true}} {
+		for id, known := range map[int]bool{1: true, 9: false} {
+			titles, unsaid := want.titles, want.unsaid
+			if !known && titles > 0 {
+				titles, unsaid = 0, true
+			}
+			body = fmt.Sprintf(`{"MediaContainer":{"size":1,"totalSize":1,"Metadata":[{"type":%q,"ratingKey":"x","Guid":[{"id":"tmdb://%d"}]}]}}`, word, id)
+			if got, err := s.plex(t.Context(), "fixture"); err != nil || !got.Complete || got.Unsaid != unsaid || len(got.Titles) != titles {
+				t.Errorf("Plex, %q, %d: %+v, %v", word, id, got, err)
+			}
+			body = fmt.Sprintf(`{"data":{"userV2":{"watchlist":{"nodes":[{"id":"tmdb://%d","type":%q}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`, id, word)
+			if got, _, err := s.communitySnapshot(t.Context(), "fixture", "f"); err != nil || !got.Complete || got.Unsaid != unsaid || len(got.Titles) != titles {
+				t.Errorf("a friend's, %q, %d: %+v, %v", word, id, got, err)
+			}
+		}
+	}
+}
+
 // Friends of whom Plex says nothing at all keep their watchlists until somebody asks for
 // the sync. One who is missing among others is gone.
 func TestNoFriendsAtAll(t *testing.T) {

@@ -3,6 +3,7 @@ package mdblist
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -147,6 +148,30 @@ func TestWatchlistOfNothingUsable(t *testing.T) {
 			t.Errorf("%s: %+v, %v", body, got, err)
 		}
 		srv.Close()
+	}
+}
+
+// What an entry is told to be, however it is written, and what that makes of a watchlist
+// that has nothing else.
+func TestWatchlistEntryKinds(t *testing.T) {
+	for word, want := range map[string]struct {
+		titles int
+		unsaid bool
+	}{"movie": {1, false}, "MOVIE": {1, false}, " movie ": {1, false}, "tv": {1, false}, "person": {0, false}, " Season ": {0, false}, "": {0, true}, " ": {0, true}} {
+		for id, known := range map[string]bool{`"tmdb_id":5`: true, `"imdb_id":"tt1"`: false} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = fmt.Fprintf(w, `[{"title":"A Film","mediatype":%q,%s}]`, word, id)
+			}))
+			titles, unsaid := want.titles, want.unsaid
+			if !known && titles > 0 {
+				titles, unsaid = 0, true
+			}
+			src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+			if got, err := src.WatchlistSnapshot(t.Context(), 1); err != nil || !got.Complete || got.Unsaid != unsaid || len(got.Titles) != titles {
+				t.Errorf("%q, %s: %+v, %v", word, id, got, err)
+			}
+			srv.Close()
+		}
 	}
 }
 

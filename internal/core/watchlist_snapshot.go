@@ -17,11 +17,13 @@ type WatchlistSnapshot struct {
 }
 
 // Finish says of a list that was read to where it ends whether that is all of it
-// (ListCount). One with gaps can add titles and takes none away, as a prefix does. name
+// (ListCount). Its titles were looked up. One with gaps can add titles and takes none away, as a prefix does. name
 // is what an error calls it.
 func (s *WatchlistSnapshot) Finish(name string, count *ListCount) error {
-	count.Titles = len(s.Titles)
 	end, why := count.End()
+	if end == ListWhole && NothingUsable(len(s.Titles), count.Entries()-count.Other) {
+		end = ListSilent
+	}
 	if end == ListUnsure {
 		return errors.New(name + " could not be read in full: " + why)
 	}

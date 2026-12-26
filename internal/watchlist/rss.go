@@ -639,11 +639,8 @@ func rssItemMediaType(it rssItem) core.MediaType {
 		if val == "" {
 			val = strings.TrimSpace(c.Term)
 		}
-		switch strings.ToLower(val) {
-		case "movie", "movies", "film":
-			return core.TypeMovie
-		case "show", "shows", "tv", "series":
-			return core.TypeShow
+		if kind, _ := core.ListedKind(val); kind != "" {
+			return kind
 		}
 	}
 	for _, raw := range append(append([]string(nil), it.Links...), it.Guids...) {

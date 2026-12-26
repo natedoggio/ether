@@ -105,6 +105,8 @@ func (e *emptyTMDB) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"status_message":"down"}`, http.StatusBadGateway)
 	case strings.HasPrefix(r.URL.Path, "/search/"):
 		fmt.Fprint(w, `{"page":1,"results":[],"total_pages":1,"total_results":0}`)
+	case r.URL.Path == "/find/tt0000062":
+		fmt.Fprint(w, `{"movie_results":[],"tv_results":[],"tv_episode_results":[{"id":62,"name":"An Episode","show_id":502}]}`)
 	case strings.HasPrefix(r.URL.Path, "/find/"):
 		fmt.Fprint(w, `{"movie_results":[],"tv_results":[],"tv_episode_results":[]}`)
 	case e.film(r.URL.Path) > 0:

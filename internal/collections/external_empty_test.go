@@ -36,7 +36,7 @@ func (l *listAnswers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // titles or none, that it goes on after what Ether reads, that it answered with nothing
 // although nothing says it is empty, or that it was cut off.
 func TestWhatIsKnownOfAList(t *testing.T) {
-	const whole, empty, goesOn, gaps, silent, useless, unsure = "whole", "empty", "goes on", "gaps", "silent", "useless", "unsure"
+	const whole, empty, goesOn, gaps, some, silent, useless, unsure = "whole", "empty", "goes on", "gaps", "some", "silent", "useless", "unsure"
 	type header = map[string]string
 	trakt := func(ids ...int) string {
 		var items []string
@@ -116,8 +116,10 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 		{"", "", "none of those that it counts", nil, []string{tmdbPage(`,"total_pages":1,"total_results":9`)}, unsure},
 		{"", "", "one of nothing among others", nil, []string{`{"results":[{"id":0},{"id":700001,"media_type":"movie"}],"total_results":2}`}, gaps},
 		{"", "", "entries of nothing", nil, []string{`{"results":[{"id":0}],"total_results":1}`}, unsure},
+		{"", "", "nobody knows any of them", nil, []string{tmdbPage("", 98, 99)}, useless},
+		{"", "", "nobody knows one of them", nil, []string{tmdbPage("", 1, 99)}, some},
 		{"", "", "it says of none what it is", nil, []string{`{"results":[{"id":700001},{"id":700002}],"total_results":2}`}, useless},
-		{"", "", "it says of one what it is", nil, []string{`{"results":[{"id":700001},{"id":700002,"media_type":"movie"}],"total_results":2}`}, whole},
+		{"", "", "it says of one what it is", nil, []string{`{"results":[{"id":700001},{"id":700002,"media_type":"movie"}],"total_results":2}`}, some},
 
 		{"mdblist", "https://mdblist.com/lists/alice/long", "a short page", nil, []string{mdb(1)}, whole},
 		{"", "", "a full page, and nothing after it", nil, []string{mdb(1, 2), `[]`}, whole},
@@ -190,6 +192,8 @@ func TestWhatIsKnownOfAList(t *testing.T) {
 				got = useless
 			case g.Res.silent:
 				got = silent
+			case has && strings.Contains(strings.Join(g.Res.warnings, ""), "could not be matched"):
+				got = some
 			case has:
 				got = whole
 			}
@@ -376,19 +380,98 @@ func TestTMDBUserListThatIsLonger(t *testing.T) {
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			var items []string
 			for i := range 100 {
-				items = append(items, fmt.Sprintf(`{"id":%d,"media_type":"movie"}`, 100*page+i))
+				items = append(items, fmt.Sprintf(`{"id":%d,"media_type":"movie"}`, 700000+100*(page-1)+i+1))
 			}
 			fmt.Fprintf(w, `{"page":%d,"total_pages":%d,"total_results":%d,"results":[%s]}`, page, tc.pages, 100*tc.pages, strings.Join(items, ","))
 		}))
-		f := newLongListFixture(t, 1, 0)
+		f := newLongListFixture(t, maxMembers, 0)
 		client := tmdb.New("test-key", f.svc.log, tmdb.WithBaseURL(srv.URL), tmdb.WithRateLimit(100000, 100000), tmdb.WithMaxRetries(0))
 		f.svc.api.c = client
 		g := &Gather{Ctx: t.Context(), Svc: f.svc, Spec: &core.CollectionSpec{MediaType: MediaMixed}, Src: core.CollectionSource{Kind: "tmdbUserList", URL: "5"}}
 		tmdbUserListKind{}.Gather(g)
-		if len(g.Res.keys) != maxMembers || g.Res.longer != tc.longer || (len(g.Res.warnings) == 1) != tc.longer {
-			t.Errorf("%d pages: %d titles, longer %t, warnings %v", tc.pages, len(g.Res.keys), g.Res.longer, g.Res.warnings)
+		if len(g.Res.titles) != maxMembers || g.Res.longer != tc.longer || (len(g.Res.warnings) == 1) != tc.longer {
+			t.Errorf("%d pages: %d titles, longer %t, warnings %v", tc.pages, len(g.Res.titles), g.Res.longer, g.Res.warnings)
 		}
 		client.Close()
 		srv.Close()
+	}
+}
+
+// What an entry is told to be, however it is written, and what that makes of a list that
+// has nothing else, by every reader that is told.
+func TestListEntryKinds(t *testing.T) {
+	const has, empty, useless = "has a title", "empty", "useless"
+	f := newLongListFixture(t, 1, 3)
+	matches := f.svc.api.c
+	card := func(word string, id int) string {
+		return fmt.Sprintf(`<div id="list-items-count" data-total="1"></div><div class="card" data-media-id="1" data-mediatype=%q><a href="https://www.themoviedb.org/movie/%d"></a></div>`, word, id)
+	}
+	readers := map[string]struct {
+		src  core.CollectionSource
+		page func(word string, id int) string
+		none string // of an entry that is not told to be anything
+	}{
+		"Trakt": {core.CollectionSource{Kind: "traktList", URL: "https://trakt.tv/users/alice/lists/long"}, func(word string, id int) string {
+			if word == "person" {
+				return `[{"type":"person","person":{"name":"P"}}]`
+			}
+			return fmt.Sprintf(`[{"type":%q,"movie":{"title":"A Film","ids":{"tmdb":%d}}}]`, word, id)
+		}, has},
+		"MDBList": {core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/alice/long?sort=rank&order=asc"}, func(word string, id int) string {
+			return fmt.Sprintf(`[{"mediatype":%q,"tmdb_id":%d}]`, word, id)
+		}, has},
+		"a shared MDBList": {core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/share/abc"}, card, has},
+		"TMDB": {core.CollectionSource{Kind: "tmdbUserList", URL: "5"}, func(word string, id int) string {
+			return fmt.Sprintf(`{"results":[{"id":%d,"media_type":%q}],"total_results":1}`, id, word)
+		}, useless},
+	}
+	read := func(src core.CollectionSource, page string) (string, *Gather) {
+		srv := httptest.NewServer(&listAnswers{pages: []string{page}})
+		defer srv.Close()
+		client := tmdb.New("test-key", f.svc.log, tmdb.WithBaseURL(srv.URL), tmdb.WithRateLimit(100000, 100000), tmdb.WithMaxRetries(0))
+		defer client.Close()
+		f.svc.api.c, f.svc.web = matches, newWebClient(srv.Client(), "Ether/test", f.svc.now)
+		if src.Kind == "tmdbUserList" {
+			f.svc.api.c = client
+		}
+		f.svc.bases = ExternalBases{TraktAPI: srv.URL, MDBList: srv.URL, MDBListAPI: srv.URL, ListMaxItems: 3, MDBListMaxItems: 3, MDBListPageSize: 2}
+		g := &Gather{Ctx: t.Context(), Svc: f.svc, Spec: &core.CollectionSpec{MediaType: MediaMixed, Sources: []core.CollectionSource{src}}, Src: src}
+		kind, _ := f.svc.kindRegistry().Lookup(src.Kind)
+		kind.Gather(g)
+		switch {
+		case len(g.Res.titles)+len(g.Res.keys) > 0:
+			return has, g
+		case g.Res.silent:
+			return useless, g
+		}
+		return empty, g
+	}
+	for name, reader := range readers {
+		for word, want := range map[string]string{"movie": has, "MOVIE": has, " movie ": has, "person": empty, " Season ": empty, "": reader.none, " ": reader.none} {
+			for id, known := range map[int]bool{700001: true, 700099: false} {
+				got, g := read(reader.src, reader.page(word, id))
+				want := want
+				if want == has && !known {
+					want = useless
+				}
+				if got != want || g.Res.incomplete || g.Res.err != nil {
+					t.Errorf("%s, %q, %d: %s, want %s: %+v", name, word, id, got, want, g.Res)
+				}
+			}
+		}
+	}
+
+	// An episode on an MDBList counts as its show, by its IMDb id alone.
+	show := core.ShowKey(502)
+	if err := f.cat.UpsertCollectionTitles(t.Context(), []core.Title{{Key: show, Type: core.TypeShow, IDs: core.IDs{TMDB: 502}, Title: "A Show", Year: 2000, Released: f.now.AddDate(-1, 0, 0)}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, word := range []string{"episode", " Episode "} {
+		for ids, want := range map[string]string{`"imdb_id":"tt0000062","tmdb_id":700001`: has, `"imdb_id":"tt0000063"`: useless, `"tmdb_id":700001`: empty} {
+			got, g := read(readers["MDBList"].src, fmt.Sprintf(`[{"mediatype":%q,"title":"An Episode",%s}]`, word, ids))
+			if got != want || want == has && (len(g.Res.titles) != 1 || g.Res.titles[0].Key != show) {
+				t.Errorf("%q with %s: %s, want %s: %+v", word, ids, got, want, g.Res)
+			}
+		}
 	}
 }

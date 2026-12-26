@@ -98,6 +98,12 @@ func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapsho
 		}
 		blank := 0
 		for _, item := range page.Metadata {
+			kind, other := core.ListedKind(item.Type)
+			if other {
+				count.Other++
+			} else {
+				item.Type = string(kind) // as its identity and its guid have it
+			}
 			identity := item.snapshotIdentity()
 			if identity == "" {
 				blank++
@@ -111,11 +117,8 @@ func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapsho
 			if err != nil {
 				return snapshot, fmt.Errorf("Plex watchlist metadata: %w", err)
 			}
-			switch kind := core.MediaType(item.Type); {
-			case title != nil:
+			if title != nil {
 				snapshot.Titles = append(snapshot.Titles, *title)
-			case kind == core.TypeMovie || kind == core.TypeShow || kind == "":
-				count.Left++
 			}
 		}
 		count.Page(n, blank, false)
@@ -160,8 +163,8 @@ func (item plexWatchlistItem) snapshotIdentity() string {
 // Discover can omit external IDs from the list even with includeGuids set.
 // Request only the missing metadata, with the same viewer's credentials.
 func (s *Service) resolvePlexWatchlistItem(ctx context.Context, token string, item plexWatchlistItem) (*core.Title, error) {
-	kind := core.MediaType(item.Type)
-	if kind != core.TypeMovie && kind != core.TypeShow {
+	kind, _ := core.ListedKind(item.Type)
+	if kind == "" {
 		return nil, nil
 	}
 	title, err := s.resolvePlexWatchlistGUIDs(ctx, kind, item)
@@ -182,7 +185,10 @@ func (s *Service) resolvePlexWatchlistItem(ctx context.Context, token string, it
 	if err != nil {
 		return nil, err
 	}
-	if len(page.Metadata) != 1 || page.Metadata[0].Type != item.Type {
+	if len(page.Metadata) != 1 {
+		return nil, nil
+	}
+	if is, _ := core.ListedKind(page.Metadata[0].Type); is != kind {
 		return nil, nil
 	}
 	return s.resolvePlexWatchlistGUIDs(ctx, kind, page.Metadata[0])
