@@ -56,7 +56,7 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 		if !on {
 			r.Unread = w.left != nil && p.nzbs()
 			if w.off != nil && r.WaitAccountFP == "" { // the torrents still wait for it
-				r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = w.off.WaitProviderID, w.off.WaitAccountFP, w.off.ReleaseDate
+				r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate, r.NoPlace = w.off.WaitProviderID, w.off.WaitAccountFP, w.off.ReleaseDate, w.off.NoPlace
 			}
 			if !w.rooms.none.IsZero() && r.WaitAccountFP == "" { // or for a full one
 				p.nameFull(&r, &w)
@@ -343,6 +343,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		waits := !receipt.Sent && receipt.Outcome != debrid.KeepPending && debrid.KeepAccountWait(err)
 		if waits {
 			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, t.Released
+			r.NoPlace = errors.Is(err, debrid.ErrKeepNoPlace)
 		}
 		if row.ID != "" {
 			r.Search = nil // recorded with the add's start

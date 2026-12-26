@@ -38,9 +38,9 @@ func (s *Service) KeepHeldOn(ctx context.Context, clock func(context.Context) (t
 // for each of them. A last reading whose time is over shows what may still be
 // there and proves no miss.
 func (s *Service) keepReview(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) Observation {
-	o, k := s.keepView(e, cfg), e.keepKnown()
+	k, release, err := e.readingTurn(ctx)
+	o := s.keepView(e, cfg, k)
 	o.Coverage = CoverageFailed
-	release, err := k.reading.take(ctx)
 	if err != nil {
 		o.Err = err
 		return o
@@ -52,8 +52,11 @@ func (s *Service) keepReview(ctx context.Context, e *entry, cfg config.DebridPro
 			o.Err = err
 			return o
 		}
-		if taken != nil || k.lastReading() == nil {
+		if now := read.known.Load(); taken != nil || now.lastReading() == nil {
 			return read
+		} else if now != k {
+			k, o = now, s.keepView(e, cfg, now)
+			o.Coverage = CoverageFailed
 		}
 	}
 	last := k.lastReading()

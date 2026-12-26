@@ -1104,9 +1104,7 @@ func (p *pass) load(ctx context.Context, now time.Time) error {
 // as Keep wrote it down for the same key.
 func (p *pass) identify(ctx context.Context, a *debrid.KeepInventory) (err error) {
 	if a.Fingerprint == "" && a.ProviderID != "" && a.CredentialFP != "" {
-		if a.Fingerprint, err = p.Store.AccountIdentity(ctx, a.ProviderID, a.CredentialFP); a.Named != nil {
-			a.Named(a.Fingerprint)
-		}
+		a.Fingerprint, err = p.Store.AccountIdentity(ctx, a.ProviderID, a.CredentialFP)
 	}
 	return err
 }

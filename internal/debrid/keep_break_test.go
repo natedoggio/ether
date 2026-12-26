@@ -172,6 +172,7 @@ func TestKeepReadingCountsWholeOrNotAtAll(t *testing.T) {
 				last, page, changes := k.last, k.page.at, len(k.changes)
 				on.Store(true)
 				o := s.ObserveKeepAccounts(t.Context(), func(context.Context) (time.Time, error) { return a.clock.now(), nil })[0]
+				k = s.active()[0].keepKnown() // the first reading names the user
 				if o.Err == nil || k.last != last || !k.page.at.Equal(page) || len(k.changes) != changes || k.whole.failed != 1 {
 					t.Errorf("another snapshot %t, the page of %v, %d changes, %d failures: %v", k.last != last, k.page.at, len(k.changes), k.whole.failed, o.Err)
 				}
@@ -209,6 +210,7 @@ func TestKeepLimitKeepsWhatLiesBeyond(t *testing.T) {
 			k := s.active()[0].keepKnown()
 			if before {
 				readInventories(s, t.Context())
+				k = s.active()[0].keepKnown()
 				a.clock.add(time.Minute)
 				k.forget(ObservedTorrent, rows[5900].id, a.clock.now())
 				k.learn(ObservedItem{ObservedTorrent, "1", hash(9001), ObservedFinished}, a.clock.now())
@@ -224,6 +226,7 @@ func TestKeepLimitKeepsWhatLiesBeyond(t *testing.T) {
 			})
 			for reading := range 2 {
 				inv := readInventories(s, ctx)[0]
+				k = s.active()[0].keepKnown()
 				if inv.Err != nil || k.whole.failed != 0 {
 					t.Fatalf("%d failures: %v", k.whole.failed, inv.Err)
 				}
@@ -241,7 +244,7 @@ func TestKeepLimitKeepsWhatLiesBeyond(t *testing.T) {
 // What is kept beyond Ether's own limit is bounded: as many rows as one reading
 // may have, the newest of them.
 func TestKeepBeyondTheLimitIsBounded(t *testing.T) {
-	k, now := &keepKnown{}, time.UnixMilli(1_900_000_000_000)
+	k, now := newKeepKnown(), time.UnixMilli(1_900_000_000_000)
 	const page = 1000
 	n := 0 // rows added so far; the newest is listed first
 	for range 3 * rdListMaxRows / (page - 1) {
@@ -478,8 +481,9 @@ func readCtx(t *testing.T, s *Service) context.Context {
 }
 
 // A key that names another user than before names another account: nothing of
-// the first one is left, no failure or missing torrent either, though the list
-// of the second is not read whole.
+// the first one is left, no missing torrent either, though the list of the second
+// is not read whole. That the reads of this key fail goes on, and an add that asked
+// for a reading still waits for one.
 func TestKeepAnotherUserBehindTheKey(t *testing.T) {
 	var other atomic.Bool
 	a, s := breaking(t, config.DebridRealDebrid, many(6000), func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
@@ -504,18 +508,26 @@ func TestKeepAnotherUserBehindTheKey(t *testing.T) {
 	k.whole.failed, k.seek.failed = 5, 5
 	a.clock.add(keepReadingLife)
 	inv := readInventories(s, t.Context())[0]
-	if inv.Err == nil || inv.Left || inv.Fingerprint == first.Fingerprint || len(inv.Items) != 0 {
+	if inv.Err == nil || !inv.Left || inv.Fingerprint == first.Fingerprint || len(inv.Items) != 0 {
 		t.Errorf("%d items, left out %t: %v", len(inv.Items), inv.Left, inv.Err)
 	}
-	if k.whole.failed != 1 || k.seek.failed != 0 || len(k.want) != 0 || len(k.reads) != 0 {
-		t.Errorf("%d failures, %d searches, missing %v, read for %v", k.whole.failed, k.seek.failed, k.want, k.reads)
+	if now := s.active()[0].keepKnown(); now == k {
+		t.Error("the other user has what was known of the first")
+	} else {
+		k = now
+	}
+	if k.whole.failed != 6 || k.seek.failed != 0 || len(k.want) != 0 {
+		t.Errorf("%d failures, %d searches, missing %v", k.whole.failed, k.seek.failed, k.want)
+	}
+	if k.lastFor("an open add", a.clock.now()) != nil {
+		t.Error("an open add is answered with a reading of the first user")
 	}
 }
 
 // Once the service names another user under the same key, nothing that was read or learned of
-// the first one counts any more, whoever has it in hand and whoever asked: a reading of the
-// account, the matcher's view, one that names the user as Keep had written it down, and how
-// many downloads it has room for. What is read from then on is the other user's.
+// the first one counts any more, whoever has it in hand and whoever asked, and it does not
+// count again if the first one comes back. A view from before anybody was named ends too.
+// What is read from then on is the other user's.
 func TestKeepAnotherUserEndsWhatWasRead(t *testing.T) {
 	for _, kind := range obsListingKinds {
 		for name, ask := range map[string]func(*Service, *entry) error{
@@ -524,65 +536,179 @@ func TestKeepAnotherUserEndsWhatWasRead(t *testing.T) {
 				s.observeKeepAccount(readCtx(t, s), e, e.config(), nil)
 				return nil
 			},
-			"before a removal": func(s *Service, e *entry) error { _, err := s.keepAccountNow(t.Context(), e); return err },
+			"before a removal": func(s *Service, e *entry) error { _, err := keepAccountNow(t.Context(), e); return err },
 		} {
-			var other atomic.Bool
+			user := "owner"
 			a, s := breaking(t, kind, []findRow{{"88", testHash, "finished"}}, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
-				if !other.Load() || obsAccounts[r.URL.Path] == "" {
+				if obsAccounts[r.URL.Path] == "" {
 					return false
 				}
-				fmt.Fprint(w, strings.ReplaceAll(obsAccounts[r.URL.Path], "owner", "another"))
+				fmt.Fprint(w, strings.ReplaceAll(obsAccounts[r.URL.Path], "owner", user))
 				return true
 			})
 			e := s.active()[0]
-			k := e.keepKnown()
 			clock := func(context.Context) (time.Time, error) { return s.now(), nil }
 			unnamed := s.KeepInventories(t.Context())[0]
 			s.LastKeepReading("account", "add") // it asks for the reading that follows
 			first := s.ObserveKeepAccount(t.Context(), "account", clock)
-			if first.Err != nil || !first.Current() || unnamed.Fingerprint != "" || !unnamed.Current() {
-				t.Fatalf("%s, %s: %+v", kind, name, first.Err)
+			if first.Err != nil || unnamed.Fingerprint != "" || unnamed.Current() {
+				t.Fatalf("%s, %s: %v, before the first name %q", kind, name, first.Err, unnamed.Fingerprint)
 			}
-			unnamed.Named(first.AccountFP)
-			review := s.keepReview(t.Context(), e, e.config(), clock)
+			view, review := readInventories(s, t.Context())[0], s.keepReview(t.Context(), e, e.config(), clock)
 			last, ok := s.LastKeepReading("account", "add")
-			views := map[string]func() bool{"the reading": first.Current, "the view": readInventories(s, t.Context())[0].Current, "the review": review.Current,
-				"the last reading": last.Current, "the view named by Keep": unnamed.Current}
+			views := map[string]func() bool{"the reading": first.Current, "the view": view.Current, "the review": review.Current, "the last reading": last.Current}
 			for of, current := range views {
 				if !ok || !current() {
 					t.Errorf("%s, %s: %s does not count for its own user", kind, name, of)
 				}
 			}
+			k := e.keepKnown()
 			k.places, k.noPlace, k.placeWait = 3, s.now().Add(time.Hour), time.Hour
 			k.notePlan(5)
 
-			other.Store(true)
-			if name == "a reading whose list fails" {
-				a.with(func() { a.broken = refusePage(1) })
-			}
-			if err := ask(s, e); err != nil {
-				t.Fatalf("%s, %s: %v", kind, name, err)
-			}
-			for of, current := range views {
-				if current() {
-					t.Errorf("%s, %s: %s of the first user still counts", kind, name, of)
+			for _, user = range []string{"another", "owner"} {
+				if name == "a reading whose list fails" {
+					a.with(func() { a.broken = refusePage(1) })
+				}
+				if err := ask(s, e); err != nil {
+					t.Fatalf("%s, %s: %v", kind, name, err)
+				}
+				for of, current := range views {
+					if current() {
+						t.Errorf("%s, %s: %s of the first user counts with %s", kind, name, of, user)
+					}
+				}
+				if _, err := first.Files(t.Context(), testHash, "88"); err == nil {
+					t.Errorf("%s, %s: the files of the first user's item are read", kind, name)
+				}
+				if l := view.State(t.Context(), testHash, "88"); !errors.Is(l.Err, errKeepLookupAccount) {
+					t.Errorf("%s, %s: the first user's item is looked up: %+v", kind, name, l)
+				}
+				if k := e.keepKnown(); k.places != 0 || !k.noPlace.IsZero() || k.placeWait != 0 || k.planned == 5 || (k.user() == first.AccountFP) != (user == "owner") {
+					t.Errorf("%s, %s: learned of the first user: %d and %d places, none until %s", kind, name, k.places, k.planned, k.noPlace)
+				}
+				a.with(func() { a.broken = nil })
+				a.clock.add(keepPauseMax)
+				if now := s.ObserveKeepAccount(t.Context(), "account", clock); now.Err != nil || !now.Current() || !readInventories(s, t.Context())[0].Current() {
+					t.Errorf("%s, %s: the reading of %s: %v", kind, name, user, now.Err)
 				}
 			}
-			if _, err := first.Files(t.Context(), testHash, "88"); err == nil {
-				t.Errorf("%s, %s: the files of the first user's item are read", kind, name)
+		}
+	}
+}
+
+// What is under way when another user is named ends as nobody's: an add that was sent, or a
+// look at one item, writes nothing of the first user where the other's is known, and an add
+// that was not sent yet stays.
+func TestKeepUnderWayForAnotherUser(t *testing.T) {
+	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox} {
+		var during atomic.Pointer[func()]
+		f := newLifecycle(t, kind, "ready")
+		f.magnets.Store("/torrents/createtorrent", lookupAnswer{200, `{"success":true,"data":{"torrent_id":77,"active_limit":10}}`})
+		intercept(t, f, func(_ http.ResponseWriter, r *http.Request) bool {
+			if do := during.Swap(nil); do != nil {
+				(*do)()
 			}
-			if l := unnamed.State(t.Context(), testHash, "88"); !errors.Is(l.Err, errKeepLookupAccount) {
-				t.Errorf("%s, %s: the first user's item is looked up: %+v", kind, name, l)
-			}
-			if k.places != 0 || !k.noPlaceUntil().IsZero() || k.placeWait != 0 || k.planned == 5 || k.user() == first.AccountFP {
-				t.Errorf("%s, %s: learned of the first user: %d and %d places, none until %s", kind, name, k.places, k.planned, k.noPlace)
-			}
-			a.with(func() { a.broken = nil })
-			a.clock.add(keepPauseMax)
-			if now := s.ObserveKeepAccount(t.Context(), "account", clock); now.Err != nil || !now.Current() || now.AccountFP == first.AccountFP || !readInventories(s, t.Context())[0].Current() {
-				t.Errorf("%s, %s: the other user's reading: %v", kind, name, now.Err)
+			return false
+		})
+		s := keepAll(f.service(store.OpenTest(t), nil))
+		e := s.active()[0]
+		name := func(user string) func() {
+			return func() {
+				e.belongs(e.keepKnown(), user)
+				e.keepKnown().notePlan(3)
 			}
 		}
+		name("one")()
+		clean := func(after string) {
+			t.Helper()
+			if k := e.keepKnown(); k.placesNamed() != 3 || len(k.items("")) != 0 || len(k.want) != 0 || len(k.sent) != 0 {
+				t.Errorf("%s, %s: %d places, items %+v", kind, after, k.placesNamed(), k.items(""))
+			}
+		}
+		req := keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+		allow := req.Authorize
+		req.Authorize = func(ctx context.Context, d KeepDispatch) error {
+			do := name("two")
+			during.Store(&do) // with the add's own request
+			return allow(ctx, d)
+		}
+		if r, err := s.AcquireForKeep(t.Context(), "account", req); !r.Sent || f.adds.Load() != 1 {
+			t.Errorf("%s: the add that was sent: %+v, %v", kind, r, err)
+		}
+		if e.keepKnown().user() != "two" {
+			t.Fatalf("%s: the user was not named while the add ran", kind)
+		}
+		clean("after the add")
+
+		do := name("three")
+		during.Store(&do)
+		if l := s.lookupKeepItem(t.Context(), e, ObservedTorrent, "77"); !errors.Is(l.Err, errKeepLookupAccount) {
+			t.Errorf("%s: the look: %+v", kind, l)
+		}
+		clean("after the look")
+
+		f.clock.add(time.Minute)
+		f.hash.Store(keepHash(5))
+		req.Release.InfoHash = keepHash(5)
+		req.Authorize = func(ctx context.Context, d KeepDispatch) error { name("four")(); return allow(ctx, d) }
+		if r, err := s.AcquireForKeep(t.Context(), "account", req); r.Sent || !errors.Is(err, errKeepClosed) || f.adds.Load() != 1 {
+			t.Errorf("%s: the add that was not sent yet: %+v, %d adds, %v", kind, r, f.adds.Load(), err)
+		}
+		clean("after the add that was not sent")
+	}
+}
+
+// A key that changes its user twice in a minute gets nothing twice: the downloads of the
+// hour, the reads of the minute, the pause after a refused login and the reads that failed go
+// by the key.
+func TestKeepAnotherUserHasNoSecondAllowance(t *testing.T) {
+	f := newLifecycle(t, config.DebridTorBox, "ready")
+	s := keepAll(f.service(store.OpenTest(t), nil))
+	e, n := s.active()[0], 0
+	add := func() error {
+		n++
+		f.hash.Store(keepHash(n))
+		_, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(n), Name: "Film"}, Download: true}))
+		return err
+	}
+	e.belongs(e.keepKnown(), "one")
+	for range keepTorBoxUncachedShare {
+		if err := add(); err != nil {
+			t.Fatal(err)
+		}
+		f.clock.add(10 * time.Second)
+	}
+	lookups := 0
+	look := func() error { return s.lookupKeepItem(t.Context(), e, ObservedTorrent, "77").Err }
+	for f.clock.add(time.Minute); look() == nil; lookups++ {
+		if lookups > 200 {
+			t.Fatal("the reads of a minute have no end")
+		}
+	}
+	e.keepLogin = f.clock.now().Add(time.Hour)
+	k := e.keepKnown()
+	k.whole.fails(ErrListIncomplete, f.clock.now(), keepPauseMin, keepPauseMax)
+	k.whole.fails(ErrListIncomplete, f.clock.now(), keepPauseMin, keepPauseMax)
+	k.whole.fails(ErrListIncomplete, f.clock.now(), keepPauseMin, keepPauseMax)
+	k.page.fails(ErrListIncomplete, f.clock.now(), keepPauseMin, keepPauseMax)
+	for _, user := range []string{"two", "one"} {
+		e.belongs(e.keepKnown(), user)
+		now := e.keepKnown()
+		if now == k || now.whole.failed != 3 || !now.whole.rests(f.clock.now()) || now.page.failed != 1 || !now.leftNow(e.p, f.clock.now()) {
+			t.Errorf("%s: %d failed readings, %d of the page", user, now.whole.failed, now.page.failed)
+		}
+		if err := look(); !errors.Is(err, core.ErrWaitingForSlot) {
+			t.Errorf("%s: another read in the minute: %v", user, err)
+		}
+		if err := add(); !errors.Is(err, ErrAuth) {
+			t.Errorf("%s: an add after a refused login: %v", user, err)
+		}
+	}
+	e.keepLogin = time.Time{}
+	f.clock.add(time.Minute)
+	if err := add(); !errors.Is(err, errKeepPaced) || int(f.adds.Load()) != keepTorBoxUncachedShare {
+		t.Errorf("a download more in the hour: %d adds, %v", f.adds.Load(), err)
 	}
 }
 
@@ -1234,7 +1360,7 @@ func TestKeepPageOfAnAddHasItsTime(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
 		defer cancel()
 		began := time.Now()
-		_, err := s.keepLook(ctx, e, &keepKnown{}, testHash, "")
+		_, err := s.keepLook(ctx, e, newKeepKnown(), testHash, "")
 		if took := time.Since(began); err == nil || took != keepReadTimeout || ctx.Err() != nil {
 			t.Errorf("the page had %v: %v", took, err)
 		}

@@ -117,7 +117,7 @@ func TestNoSearchForWantOfAPlace(t *testing.T) {
 				return rankedRows(1), nil
 			}
 			s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
-				return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, until(h.now.Add(none), core.ErrWaitingForSlot)
+				return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, until(h.now.Add(none), debrid.ErrKeepNoPlace)
 			}
 			s.Place = func(_ context.Context, id string) time.Time {
 				if id == tc.free {
@@ -127,7 +127,11 @@ func TestNoSearchForWantOfAPlace(t *testing.T) {
 			}
 			look := func() {
 				j = waitStep(t, s, j, h.now)
-				if j.Outcome != keep.JobWaiting || j.Reason != keep.ReasonWaitingForSlot || !j.WaitingSince.Equal(executionTime) {
+				outcome, reason := keep.JobWaiting, keep.ReasonWaitingForSlot
+				if h.now.Sub(executionTime) >= 24*time.Hour { // and it goes on waiting
+					outcome, reason = keep.JobWaitedTooLong, ""
+				}
+				if j.Outcome != outcome || j.Reason != reason || !j.WaitingSince.Equal(executionTime) {
 					t.Fatalf("at %s: %+v", h.now.Sub(executionTime), j)
 				}
 				h.now = j.WaitUntil
@@ -188,7 +192,7 @@ func TestSearchForAPlaceIsTheVersionsOwn(t *testing.T) {
 			return rankedRows(1), nil
 		}
 		s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
-			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, until(h.now.Add(none), core.ErrWaitingForSlot)
+			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, until(h.now.Add(none), debrid.ErrKeepNoPlace)
 		}
 		s.Place = func(context.Context, string) time.Time { return h.now.Add(none) }
 		for h.now.Before(executionTime.Add(days * 24 * time.Hour)) {
@@ -198,6 +202,65 @@ func TestSearchForAPlaceIsTheVersionsOwn(t *testing.T) {
 		}
 		if len(searches) != days {
 			t.Errorf("%s: searched after %v, want once in each of %d days", name, searches, days)
+		}
+	}
+}
+
+// Waiting for a place is waiting for an account: the job names it from its first look on, and
+// when that has lasted a day it is told of as any other such wait. It goes on waiting, with a
+// search a day, and takes the place that comes. With two accounts it is the same one all the
+// time, though now one and now the other is looked at again first.
+func TestWaitForAPlaceIsToldOf(t *testing.T) {
+	const none = 10 * time.Minute
+	for _, accounts := range [][]string{{"one"}, {"one", "two"}} {
+		s, j := execution(t)
+		ctx := t.Context()
+		must(dbOf(s.Store).ExecContext(ctx, `UPDATE keep_reasons SET reason=? WHERE keep_id=?`, keep.ReasonList, j.KeepID))
+		h := newHousehold(t, &s, accounts...)
+		s.Download = func() bool { return true }
+		searches, looks, place := 0, 0, false
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			searches++
+			return rankedRows(1), nil
+		}
+		add := s.Add
+		s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			if place {
+				return add(ctx, id, q)
+			}
+			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, until(h.now.Add(none), debrid.ErrKeepNoPlace)
+		}
+		s.Place = func(_ context.Context, id string) time.Time {
+			if place {
+				return time.Time{}
+			}
+			if looks++; looks%3 == 0 && id == accounts[len(accounts)-1] {
+				return h.now.Add(none / 2)
+			}
+			return h.now.Add(none)
+		}
+		var told time.Time
+		for h.now.Before(executionTime.Add(72 * time.Hour)) {
+			j = waitStep(t, s, j, h.now)
+			if j.WaitProviderID != "one" || j.WaitAccountFP != "one user" || !j.WaitingSince.Equal(executionTime) {
+				t.Fatalf("%v, after %s: %+v", accounts, h.now.Sub(executionTime), j)
+			}
+			if j.Outcome == keep.JobWaitedTooLong && told.IsZero() {
+				told = h.now
+			} else if (j.Outcome == keep.JobWaitedTooLong) == told.IsZero() {
+				t.Fatalf("%v, after %s: %s", accounts, h.now.Sub(executionTime), j.Outcome)
+			}
+			h.now = j.WaitUntil
+		}
+		if after := told.Sub(executionTime); told.IsZero() || after < 6*time.Hour || after > 24*time.Hour+none {
+			t.Errorf("%v: told of after %s", accounts, after)
+		}
+		if searches != 3 {
+			t.Errorf("%v: %d searches in three days", accounts, searches)
+		}
+		place = true
+		if j = waitStep(t, s, j, h.now); len(h.sent) != 1 {
+			t.Errorf("%v: with a place: %+v, sent to %v", accounts, j, h.sent)
 		}
 	}
 }

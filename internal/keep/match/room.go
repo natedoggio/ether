@@ -129,9 +129,12 @@ const searchForPlace = 24 * time.Hour
 
 // waitsForPlace says that a job goes on waiting for a download place without another search:
 // nobody waits for its title, and no account that may take its add has a place. An account
-// that a download of the title has failed on already is not one of them.
+// that a download of the title has failed on already is not one of them. It goes on waiting
+// for the account it has waited for, or the first in the owner's order, which is warned of
+// in time.
 func (p *pass) waitsForPlace(ctx context.Context, j keep.Job, now time.Time) (r runner.Result, waits bool, err error) {
-	if p.Place == nil || j.Outcome != keep.JobWaiting || j.Reason != keep.ReasonWaitingForSlot || !p.downloads() {
+	waited := j.Outcome == keep.JobWaiting && j.Reason == keep.ReasonWaitingForSlot || j.Outcome == keep.JobWaitedTooLong
+	if p.Place == nil || !waited || !p.downloads() {
 		return r, false, nil
 	}
 	if alone, err := p.unattended(ctx, j); err != nil || !alone {
@@ -161,7 +164,11 @@ func (p *pass) waitsForPlace(ctx context.Context, j keep.Job, now time.Time) (r 
 			return r, false, nil
 		}
 		until = sooner(until, at)
+		if r.WaitAccountFP == "" || a.Fingerprint == j.WaitAccountFP {
+			r.WaitProviderID, r.WaitAccountFP = a.ProviderID, a.Fingerprint
+		}
 	}
+	r.NoPlace = true
 	r.Err = &core.SourceCooldownError{Until: until, Cause: core.ErrWaitingForSlot}
 	return r, !until.IsZero(), nil
 }

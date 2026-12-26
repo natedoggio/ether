@@ -248,14 +248,14 @@ func (p *CleanupPreview) lastCopy(ctx context.Context, e *entry, row int, files 
 // there reads a row by its id: it is on the account as the preview showed
 // it.
 func (p *CleanupPreview) there(ctx context.Context, e *entry, row int) (bool, error) {
-	item := p.reading.Rows[row]
+	item, k := p.reading.Rows[row], e.keepKnown()
 	got := keepLookupWhole(ctx, e.p, item.Kind, item.ID)
 	if got.Err != nil {
 		return false, got.Err
 	}
 	switch got.Answer {
 	case KeepGone:
-		p.service.keepGone(e, item.ID)
+		p.service.keepGone(e, k, item.ID)
 		p.mu.Lock()
 		if p.results[row].Outcome == "" {
 			p.results[row] = CleanupResult{Outcome: CleanupGone}

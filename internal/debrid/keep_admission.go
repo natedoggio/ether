@@ -275,10 +275,9 @@ type keepTicket struct {
 	content                        func(context.Context) (KeepContent, error)
 	removes                        func() bool // an uncached item of a cached-only add is removed again, now
 
-	leavesPlace bool // nobody waits for it, and downloads are allowed (keep_place.go)
-	// What the account said of its places, under mu.
-	places         int
-	place, noPlace bool
+	// What the account said of its places, under mu (keep_place.go).
+	places  int
+	noPlace bool
 
 	// The mutation boundary (keep_receipt.go), under mu.
 	authorize       func(context.Context, KeepDispatch) error
@@ -492,6 +491,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if e == nil {
 		return rcpt, ErrNoProvider
 	}
+	account := e.keepKnown() // of the user there now, to the end
 	kind := e.config().Kind
 	rcpt.Kind, rcpt.CredentialFP = kind, e.accountFP()
 	if kind == config.DebridRealDebrid && req.AuthorizeSelect == nil {
@@ -549,11 +549,9 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if s.closing() {
 		return rcpt, errKeepClosed
 	}
-	leaves := req.Unattended && download
-	var noPlace time.Time // until when; the add takes only what is cached then
-	if leaves {
-		if noPlace = s.keepWaitsForPlace(ctx, e, true); !noPlace.IsZero() && !(keepPolicies[kind].cacheAlone && s.keepCached(ctx, e, rel, req.Hinted)) {
-			return rcpt, keepPacedUntil(kind, noPlace)
+	if req.Unattended && download {
+		if until := s.keepWaitsForPlace(ctx, e, account); !until.IsZero() && !s.keepSaysCached(ctx, e, account, rel, req.Hinted) {
+			return rcpt, &core.SourceCooldownError{Account: kind, Until: until, Cause: ErrKeepNoPlace}
 		}
 		pace = pace.unattended()
 	}
@@ -561,11 +559,13 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if err != nil {
 		return rcpt, err
 	}
-	download = download && noPlace.IsZero()
+	if download {
+		account.adds(now, true)
+	}
 	t := newKeepTicket(providerID, rcpt.CredentialFP, hash, e.api, !download)
 	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = class, req.Purpose, &s.keepAdds, req.Recheck, e.playWaiting, s.keepBeforeSend
 	t.authorize, t.authorizeSelect = req.Authorize, req.AuthorizeSelect
-	t.closing, t.leavesPlace = s.keepEntryClosing(providerID, e), leaves
+	t.closing = s.keepEntryClosing(providerID, e, account)
 	t.private, t.allow, t.content, t.known = base.Private, req.AllowDownload, req.Content, known
 	parent := ctx
 	// Once admitted, the ticket decides the lane: the add is Keep work for
@@ -581,7 +581,6 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		choose = t.chooseRestored(choose)
 		t.lastLook = func(ctx context.Context, claim string) error { return req.run.lastLook(ctx, hash, claim) }
 	}
-	memory := e.keepKnown()
 	p, err := s.acquireOn(hintedAdd(ctx, req.Hinted), e, base, choose, download, false)
 	t.mu.Lock()
 	vetoed, granted, refused, denied := t.vetoed, t.granted, t.refused, t.denied
@@ -590,23 +589,21 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		err = refused // as the provider answered
 	}
 	rcpt = t.receipt(rcpt, p, err, parent.Err() != nil)
-	memory.answered(rcpt, s.now())
-	if until := memory.notePlaces(t, err, s.now()); !until.IsZero() && errors.Is(err, errKeepPaced) {
-		err = keepPacedUntil(kind, until)
-	}
+	account.answered(rcpt, s.now())
+	account.notePlaces(t, err, s.now())
 	if KeepHeld(err) {
-		memory.missed(hash)
+		account.missed(hash)
 	}
 	// Settlement does not depend on the caller still waiting.
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(parent), keepSettleTimeout)
 	defer cancel()
 	var rerr error
-	switch cached := rcpt.Outcome == KeepReady || rcpt.Outcome == KeepReused; {
-	case !granted:
+	if !granted {
 		// No add request went out: the allowance is given back.
-		rerr = s.refundKeepAdd(wctx, e, reserved, true)
-	case !noPlace.IsZero() && cached:
-		rerr = s.refundKeepAdd(wctx, e, reserved, false) // only what is not there counts for the hour
+		rerr = s.refundKeepAdd(wctx, e, reserved)
+		if download {
+			account.adds(now, false)
+		}
 	}
 	if vetoed != nil {
 		return rcpt, errors.Join(fmt.Errorf("%w: %w", ErrKeepVetoed, vetoed), rerr)
@@ -627,11 +624,6 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 			err = errors.Join(err, rerr)
 		}
 	}
-	if !noPlace.IsZero() && rcpt.Outcome == KeepRejected && errors.Is(err, core.ErrNotCached) {
-		// The hint was wrong, and the service made nothing. That is no word on the
-		// release, which waits for a place now.
-		rcpt.Sent, rcpt.Outcome, err = false, KeepUnsent, errors.Join(keepPacedUntil(kind, noPlace), rerr)
-	}
 	if denied != nil {
 		// The boundary's refusal wins over how the acquisition classified
 		// it later (a takeover check's wait, say): the error always carries
@@ -646,13 +638,14 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 }
 
 // keepEntryClosing is a Keep mutation's closing check on the account entry
-// e it was admitted on as providerID: the Service is closing, or providerID
-// no longer names e (disabled, removed or given other credentials, as an
-// UpdateConfig rebuilds it). Read again at the last check, after the
-// mutation's database work, so an account changed while that waited sends
-// nothing. The add and the selection resume use it alike.
-func (s *Service) keepEntryClosing(providerID string, e *entry) func() bool {
-	return func() bool { return s.closing() || s.entryByID(providerID) != e }
+// e it was admitted on as providerID, with k known of it: the Service is
+// closing, or providerID no longer names e (disabled, removed or given other
+// credentials, as an UpdateConfig rebuilds it), or another user was named
+// behind its key. Read again at the last check, after the mutation's database
+// work, so an account changed while that waited sends nothing. The add and the
+// selection resume use it alike.
+func (s *Service) keepEntryClosing(providerID string, e *entry, k *keepKnown) func() bool {
+	return func() bool { return s.closing() || s.entryByID(providerID) != e || !e.knows(k) }
 }
 
 // keepSettleTimeout bounds a Keep add's settlement writes.

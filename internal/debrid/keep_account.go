@@ -24,14 +24,14 @@ func (a Account) KeepFingerprint(cfg config.DebridProvider, lookupErr error) str
 // keepAccountNow asks the provider whose account e is, by a whole answer
 // only. The caller holds the account's slot. "" is an account that cannot be
 // identified.
-func (s *Service) keepAccountNow(ctx context.Context, e *entry) (string, error) {
-	began := s.now()
+func keepAccountNow(ctx context.Context, e *entry) (string, error) {
+	k := e.keepKnown()
 	ctx, whole := withKeepWhole(ctx)
 	account, err := readProviderAccount(ctx, e.p, e.config().APIKey)
 	if err == nil && !whole.complete() {
 		err = ErrListIncomplete
 	}
 	user := account.KeepFingerprint(e.config(), err)
-	e.keepKnown().belongs(user, began)
+	e.belongs(k, user)
 	return user, err
 }
